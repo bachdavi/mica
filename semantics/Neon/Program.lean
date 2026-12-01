@@ -37,11 +37,14 @@ count. An `or` in that scope belongs to the domain when it reads data and
 keys only, and is a bound when it combines comparisons only; any other has
 no instance domain (unsupported).
 
-Consequences proven in `Neon.Theorems` and `Neon.ExecSymRun`:
+Consequences proven in `Neon.Theorems`, `Neon.ExecSymRun` and
+`Neon.BigMCorrect`:
 
 * a `var` body implies its domain (`sat_instDom`);
 * a requirement's instances are the same under every assignment
-  (`Neon.Sym.requirement_instances_indep`, given what the oracle reports).
+  (`Neon.Sym.requirement_instances_indep`, given what the oracle reports);
+* the optimal solutions of the big-M program the oracle emits are the
+  `Optimal` assignments (`Neon.Sym.optimal_correct`).
 -/
 
 namespace Neon

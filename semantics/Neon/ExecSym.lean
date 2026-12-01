@@ -23,7 +23,7 @@ The model of a program:
 * a decision per key tuple of a `var` body's instance domain and column, with
   the rows its body imposes at that instance (bounds);
 * a root per requirement instance (key tuple of its stated domain): its
-  condition's alternatives (`normalize`), a disjunction the engine encodes
+  condition's alternatives (`normalize`), a disjunction `Neon.BigM` lowers
   with indicator variables (big-M); no alternative is a false instance;
 * each objective's value: the affine form of its result, which must be the
   same at every valuation satisfying its body.

@@ -15,7 +15,8 @@
 //! the requirement instances (false ones included, as instances without
 //! rows), the solver model (decisions with kinds and bounds, rows per
 //! instance, objectives) and a solved
-//! solution, against the oracle's model. The solver model is rendered
+//! solution, against the oracle's model; the solve's optimum against the
+//! optimum of the oracle's big-M program, proven to be the program's. The solver model is rendered
 //! canonically (variables and roots by name and keys, rows sorted within
 //! their root) and appended to the returned text, for snapshots.
 //!
@@ -54,6 +55,7 @@ const oracle_check = @import("oracle.zig");
 const core_export = @import("core_export.zig");
 const undefined_rows = @import("../evaluation/undefined.zig");
 const backend = @import("../solver/backend.zig");
+const Solver = @import("../solver/Solver.zig");
 const snaptest = @import("snaptest.zig");
 const text_table = @import("../text_table.zig");
 
@@ -784,6 +786,7 @@ fn checkSolution(gpa: std.mem.Allocator, plan: *const Plan, model: *const Solver
     var instance = try backend.Instance.init(.highs, gpa, model.variables.len, null);
     defer instance.deinit();
     const solver = instance.interface();
+    try solver.setOptions(&exact_gap);
     solver.load(model, objective) catch |err| switch (err) {
         // A documented solver limit: the model was compared, nothing to solve.
         error.ValueBeyondSolverRange => return,
@@ -791,6 +794,8 @@ fn checkSolution(gpa: std.mem.Allocator, plan: *const Plan, model: *const Solver
     };
     const values = try a.alloc(f64, model.variables.len);
     const result = try solver.run(values);
+    const optimized: ?Air.RelationId = if (objective) |root| model.roots[@backingInt(root)].declaration else null;
+    try checkOptimum(gpa, plan, result, optimized, oracle, expected.milp, source);
     if (!result.has_primal) return;
 
     const tolerance = 1e-6;
@@ -847,6 +852,163 @@ fn checkSolution(gpa: std.mem.Allocator, plan: *const Plan, model: *const Solver
         std.debug.print("objective {s}: solver {d}, Lean semantics {d}\n", .{ plan.relations[declaration].name, actual, at.activity });
         return report(source, error.ObjectiveMismatch);
     }
+}
+
+/// HiGHS stops a MIP within a relative gap of 1e-4 by default; solves whose
+/// optima are compared run to optimality.
+const exact_gap = [_][]const u8{ "mip_rel_gap=0", "mip_abs_gap=0" };
+
+/// Solve the oracle's big-M program (`Neon.Sym.lower`), whose optimal
+/// solutions are proven to be the optimal assignments of the program
+/// (`Neon.Sym.optimal_correct`), and require native's solve to agree: not
+/// one optimal and the other infeasible, and for objective `declaration`
+/// the same optimal value (within 1e-6, relative). Skipped when the oracle
+/// could not lower its model (`{"error": …}`) or HiGHS cannot read it.
+fn checkOptimum(gpa: std.mem.Allocator, plan: *const Plan, native: Solver.Result, declaration: ?Air.RelationId, oracle: OracleModel, milp: std.json.Value, source: []const u8) !void {
+    if (milp.object.get("error") != null) return;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Columns: decisions, then indicators, by label.
+    var index: std.StringHashMapUnmanaged(u64) = .empty;
+    var variables: std.ArrayList(SolverModel.Variable) = .empty;
+    for (milp.object.get("decisions").?.array.items) |decision| {
+        const object = decision.object;
+        const label = try oracleLabel(a, plan, decision);
+        const slot = try index.getOrPut(a, label);
+        if (slot.found_existing) continue;
+        slot.value_ptr.* = variables.items.len;
+        const kind = std.meta.stringToEnum(Air.DecisionType, object.get("kind").?.string).?;
+        const bounds = kind.defaultBounds();
+        try variables.append(a, .{ .id = variables.items.len, .declaration = try oracle_check.relationId(object.get("rel").?.string), .keys = &.{}, .column = @intCast(object.get("col").?.integer), .name = label, .kind = kind, .lower = bounds.lower, .upper = bounds.upper });
+    }
+    for (milp.object.get("indicators").?.array.items) |indicator| {
+        const label = try indicatorLabel(a, indicator);
+        const slot = try index.getOrPut(a, label);
+        if (slot.found_existing) continue;
+        slot.value_ptr.* = variables.items.len;
+        try variables.append(a, .{ .id = variables.items.len, .declaration = 0, .keys = &.{}, .column = 0, .name = label, .kind = .binary, .lower = 0, .upper = 1, .origin = .indicator });
+    }
+    const Entry = struct { column: u64, value: f64 };
+    const Terms = struct {
+        /// Sorted by column, repeated columns summed, zeros dropped.
+        fn canonical(entries: []Entry) []Entry {
+            std.mem.sort(Entry, entries, {}, struct {
+                fn less(_: void, x: Entry, y: Entry) bool {
+                    return x.column < y.column;
+                }
+            }.less);
+            var n: usize = 0;
+            for (entries) |entry| {
+                if (n > 0 and entries[n - 1].column == entry.column) {
+                    entries[n - 1].value += entry.value;
+                } else {
+                    entries[n] = entry;
+                    n += 1;
+                }
+            }
+            var kept: usize = 0;
+            for (entries[0..n]) |entry| if (entry.value != 0) {
+                entries[kept] = entry;
+                kept += 1;
+            };
+            return entries[0..kept];
+        }
+    };
+    const rows = milp.object.get("rows").?.array.items;
+    var lower: std.ArrayList(f64) = try .initCapacity(a, rows.len);
+    var upper: std.ArrayList(f64) = try .initCapacity(a, rows.len);
+    var starts: std.ArrayList(u64) = try .initCapacity(a, rows.len + 1);
+    var row_roots: std.ArrayList(u64) = try .initCapacity(a, rows.len);
+    var columns: std.ArrayList(u64) = .empty;
+    var values: std.ArrayList(f64) = .empty;
+    for (rows) |row| {
+        const items = row.object.get("terms").?.array.items;
+        const entries = try a.alloc(Entry, items.len);
+        for (entries, items) |*entry, term| {
+            const label = if (term.object.get("ind")) |ind| try indicatorLabel(a, ind) else try oracleLabel(a, plan, term);
+            entry.* = .{ .column = index.get(label) orelse return report(source, error.ModelDiffers), .value = try oracle_check.oracleNumber(term.object.get("coef").?) };
+        }
+        starts.appendAssumeCapacity(columns.items.len);
+        for (Terms.canonical(entries)) |entry| {
+            try columns.append(a, entry.column);
+            try values.append(a, entry.value);
+        }
+        const lo = row.object.get("lo").?;
+        const hi = row.object.get("hi").?;
+        lower.appendAssumeCapacity(if (lo == .null) -std.math.inf(f64) else try oracle_check.oracleNumber(lo));
+        upper.appendAssumeCapacity(if (hi == .null) std.math.inf(f64) else try oracle_check.oracleNumber(hi));
+        row_roots.appendAssumeCapacity(0);
+    }
+    starts.appendAssumeCapacity(columns.items.len);
+    var roots: std.ArrayList(SolverModel.Root) = .empty;
+    try roots.append(a, .{ .declaration = 0, .keys = &.{}, .name = "requirements", .root = 0, .kind = .requirement });
+    var objectives: std.ArrayList(SolverModel.Matrix.Objective) = .empty;
+    var objective_columns: std.ArrayList(u64) = .empty;
+    var objective_values: std.ArrayList(f64) = .empty;
+    if (declaration) |id| for (oracle.objectives) |goal| {
+        if (goal.declaration != id) continue;
+        const maximize = std.mem.eql(u8, goal.sense, "maximize");
+        try roots.append(a, .{ .declaration = id, .keys = &.{}, .name = "objective", .root = 1, .kind = if (maximize) .maximize else .minimize });
+        const entries = try a.alloc(Entry, goal.value.labels.len);
+        for (entries, goal.value.labels, goal.value.values) |*entry, label, value| {
+            entry.* = .{ .column = index.get(label) orelse return report(source, error.ModelDiffers), .value = value };
+        }
+        for (Terms.canonical(entries)) |entry| {
+            try objective_columns.append(a, entry.column);
+            try objective_values.append(a, entry.value);
+        }
+        try objectives.append(a, .{ .root = 1, .maximize = maximize, .offset = goal.value.constant, .start = 0, .end = objective_columns.items.len });
+        break;
+    };
+    // The objective the native solve optimized is not in the oracle's model.
+    if (declaration != null and objectives.items.len == 0) return;
+    const lean: SolverModel = .{
+        .arena = undefined,
+        .variables = variables.items,
+        .roots = roots.items,
+        .matrix = .{
+            .lower = lower.items,
+            .upper = upper.items,
+            .starts = starts.items,
+            .columns = columns.items,
+            .values = values.items,
+            .roots = row_roots.items,
+            .objectives = objectives.items,
+            .objective_columns = objective_columns.items,
+            .objective_values = objective_values.items,
+        },
+    };
+    try lean.matrix.validate(variables.items.len, roots.items.len);
+    var instance = try backend.Instance.init(.highs, gpa, variables.items.len, null);
+    defer instance.deinit();
+    const solver = instance.interface();
+    try solver.setOptions(&exact_gap);
+    solver.load(&lean, null) catch |err| switch (err) {
+        error.ValueBeyondSolverRange => return,
+        else => return err,
+    };
+    const solution = try a.alloc(f64, variables.items.len);
+    const result = try solver.run(solution);
+    const optimal = Solver.Status.optimal;
+    const infeasible = Solver.Status.infeasible;
+    if ((native.status == optimal and result.status == infeasible) or (native.status == infeasible and result.status == optimal)) {
+        std.debug.print("native solve is {s}, the Lean big-M program {s}\n", .{ Solver.statusName(native.status), Solver.statusName(result.status) });
+        return report(source, error.OptimumDiffers);
+    }
+    if (declaration == null or native.status != optimal or result.status != optimal) return;
+    const want = result.objective orelse return;
+    const got = native.objective orelse return;
+    if (@abs(want - got) <= 1e-6 * @max(1, @abs(want))) return;
+    std.debug.print("optimum: native {d}, Lean big-M program {d}\n", .{ got, want });
+    return report(source, error.OptimumDiffers);
+}
+
+/// Label of an indicator `[instance, alternative]` of the oracle's big-M
+/// program.
+fn indicatorLabel(a: std.mem.Allocator, indicator: std.json.Value) ![]const u8 {
+    const pair = indicator.array.items;
+    return std.fmt.allocPrint(a, "ind {d} {d}", .{ pair[0].integer, pair[1].integer });
 }
 
 fn keysEqual(a: []const types.Value, b: []const types.Value) bool {

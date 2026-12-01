@@ -6,7 +6,8 @@
 //! runs the oracle on it and returns what it computed: every
 //! decision-independent relation, the declarations that reach an undefined
 //! operation, the failing check instances, and the solver model
-//! (decisions, requirement rows, objectives; `Neon.Sym.model`).
+//! (decisions, requirement rows, objectives; `Neon.Sym.model`) with its
+//! big-M lowering (`Neon.Sym.lower`).
 //! `differential.zig` compares the engine with it.
 //!
 //! `ORACLE_SHOW=1` prints each core program and the oracle's answer.
@@ -40,6 +41,10 @@ pub const Report = struct {
     /// oracle printed it: decisions with their bound rows, requirement
     /// instances with their rows, objectives.
     model: std.json.Value,
+    /// The model lowered with big-M (`Neon.Sym.lower`), proven to have the
+    /// same solutions on the decisions (`Neon.Sym.lower_correct`): decisions,
+    /// indicators and closed rows, or `{"error": why}`.
+    milp: std.json.Value,
 
     pub const Instance = struct { relation: Air.RelationId, keys: []const u8 };
 };
@@ -161,6 +166,7 @@ pub fn checkAir(a: Allocator, air: *const Air, source: []const u8, external: ?co
         .duplicate_keys = duplicate_keys.items,
         .skipped = skipped.items,
         .model = root.get("model").?,
+        .milp = root.get("milp").?,
     } };
 }
 

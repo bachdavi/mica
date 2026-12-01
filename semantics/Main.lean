@@ -1,5 +1,5 @@
 import Lean.Data.Json
-import Neon.ExecSym
+import Neon.BigM
 
 /-!
 # `neon-oracle`
@@ -39,6 +39,13 @@ decisions with the rows of their `var` body, each requirement instance's rows
 declarations outside the supported fragment. Affine forms are `{"const", "terms": [{"rel", "keys", "col",
 "coef"}]}`, rows `{"op", "lhs"}` meaning `lhs op 0`; numbers are the bits of
 the nearest float.
+
+The `"milp"` is the model lowered with big-M (`Neon.Sym.lower`), or
+`{"error": why}`: the decisions with their kinds, the binary indicators
+`[instance, alternative]`, and rows `{"terms": [{column, "coef"}], "lo",
+"hi"}` meaning `lo ≤ Σ coef·column ≤ hi` (`null`: unbounded). A column is a
+decision `{"rel", "keys", "col"}` or an indicator `{"ind": [instance,
+alternative]}`.
 -/
 
 open Lean Neon
@@ -255,6 +262,23 @@ def modelJson (m : Sym.Model) : Json :=
         | .error e => Json.mkObj [("error", e)])]).toArray),
     ("unsupported", Json.arr (m.unsupported.map Json.str).toArray)]
 
+def mvarJson : Sym.MVar → Json
+  | .dec x => Json.mkObj [("rel", x.rel), ("keys", Json.arr (x.keys.map valueJson).toArray), ("col", x.col)]
+  | .ind j t => Json.mkObj [("ind", Json.arr #[toJson j, toJson t])]
+
+def boundJson : Option Rat → Json
+  | none => Json.null
+  | some q => ratJson q
+
+def milpJson : Except String Sym.MILP → Json
+  | .error e => Json.mkObj [("error", e)]
+  | .ok M => Json.mkObj [
+    ("decisions", Json.arr (M.decisions.map fun (x, k) => (mvarJson (.dec x)).setObjVal! "kind" (kindName k)).toArray),
+    ("indicators", Json.arr (M.indicators.map fun (j, t) => Json.arr #[toJson j, toJson t]).toArray),
+    ("rows", Json.arr (M.rows.map fun r => Json.mkObj [
+      ("terms", Json.arr (r.terms.map fun (v, q) => (mvarJson v).setObjVal! "coef" (ratJson q)).toArray),
+      ("lo", boundJson r.lo), ("hi", boundJson r.hi)]).toArray)]
+
 def runJson (input : String) : Except String Json := do
   let j ← Json.parse input
   let decls ← (← (← field j "decls").getArr?).toList.mapM decl
@@ -267,7 +291,8 @@ def runJson (input : String) : Except String Json := do
   let r := Exec.run P strata
   let m := Sym.model P strata
   -- Everything outside the verified fragment, data and model alike.
-  return (report { r with unverified := r.unverified ++ m.unverified }).setObjVal! "model" (modelJson m)
+  return ((report { r with unverified := r.unverified ++ m.unverified }).setObjVal! "model" (modelJson m)).setObjVal!
+    "milp" (milpJson (Sym.lower m))
 
 end Oracle
 
