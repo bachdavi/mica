@@ -711,18 +711,46 @@ fn headText(g: *Gen, head: []const Var) ![]const u8 {
     return out.written();
 }
 
-/// `def <name>(head) { body }`, in a module when `module` is given.
+/// `def <name>(head) { body }`, in a module when `module` is given. A
+/// module sees only its own declarations, so it brings in the top-level
+/// relations the body reads.
 fn declare(g: *Gen, module: ?[]const u8, name: []const u8, head: []const Var, body: Item) !void {
     const h = try headText(g, head);
     if (module) |ns| {
+        const uses = try topLevelUses(g, body.o);
         try g.decls.append(g.a, .{
-            .o = try g.print("module {s} {{ def {s}({s}) {{ {s} }} }}", .{ ns, name, h, body.o }),
-            .v = try g.print("module {s} {{ def {s}({s}) {{ {s} }} }}", .{ ns, name, h, body.v }),
+            .o = try g.print("module {s} {{ {s}def {s}({s}) {{ {s} }} }}", .{ ns, uses, name, h, body.o }),
+            .v = try g.print("module {s} {{ {s}def {s}({s}) {{ {s} }} }}", .{ ns, uses, name, h, body.v }),
         });
     } else try g.decls.append(g.a, .{
         .o = try g.print("def {s}({s}) {{ {s} }}", .{ name, h, body.o }),
         .v = try g.print("def {s}({s}) {{ {s} }}", .{ name, h, body.v }),
     });
+}
+
+/// `use super::{...}; ` for the top-level relations `text` reads by their
+/// plain names, or nothing.
+fn topLevelUses(g: *Gen, text: []const u8) ![]const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (g.rels.items) |rel| if (std.mem.indexOf(u8, rel.name, "::") == null and readsName(text, rel.name)) try names.append(g.a, rel.name);
+    for (g.symbolic.items) |name| if (readsName(text, name)) try names.append(g.a, name);
+    if (names.items.len == 0) return "";
+    return g.print("use super::{{{s}}}; ", .{try std.mem.join(g.a, ", ", names.items)});
+}
+
+/// Whether `name` stands in `text` as a whole, unqualified name.
+fn readsName(text: []const u8, name: []const u8) bool {
+    const isName = struct {
+        fn f(c: u8) bool {
+            return std.ascii.isAlphanumeric(c) or c == '_' or c == ':';
+        }
+    }.f;
+    var start: usize = 0;
+    while (std.mem.indexOfPos(u8, text, start, name)) |at| : (start = at + 1) {
+        const end = at + name.len;
+        if ((at == 0 or !isName(text[at - 1])) and (end == text.len or !isName(text[end]))) return true;
+    }
+    return false;
 }
 
 fn derived(g: *Gen, chain: bool) !void {

@@ -1,5 +1,6 @@
-// The module `source::calendar`. Names of the modules around it need no
-// import: `Nurse` is `source::Nurse`.
+// The module `source::calendar`. A module sees its own declarations and
+// what its file brings in with `use`; `super` is the module around it.
+use super::Nurse;
 
 def day(day: i64) {
     day in 0..7

@@ -71,8 +71,8 @@ shared capacity, rather than for individual variable bounds.
 - Reserved, never names: `def var require check minimize maximize output
   module use entity insert remove update key as by and or not implies
   exists forall in for where else true false`, the type names (`u8` ...
-  `bool`, `binary`, `integer`, `real`), `std` and `_`. Every other word is a
-  name.
+  `bool`, `binary`, `integer`, `real`), `std`, `super` and `_`. Every other
+  word is a name.
 - A variable may have the name of a relation: in its scope the name is the
   variable, and the relation stays reachable as `day[]` or `day(x)`
   (`def day(day: i64) { day in 0..7 }`, `for week in week`). Variables never
@@ -144,8 +144,10 @@ shared capacity, rather than for individual variable bounds.
 - Modules `module n { ... }`, qualified names `n::rel`, `use`
   `use n::{a, b};` (or one name, `use n::a;`). A file is a module:
   `module data;` adds `data.neon` (beside a root file; for `x.neon`, in
-  directory `x`) as `data`. Every file names every declaration; `use`
-  serve their own file; a module belongs to one file. `//` comments.
+  directory `x`) as `data`. A module sees its own declarations and its
+  file's `use`, not those of the modules around it: `use super::item;`
+  (the module around), `use data::item;` (from the top level), `use top;`.
+  A path names any declaration; a module belongs to one file. `//` comments.
 - Builtins are relations whose last argument is the value, read like any
   other: `std::math::sqrt[x]`, `std::numeric::toF64[i]`,
   `std::string::concat[a, b]`, `std::date::parseDate[text]`, or as a call,

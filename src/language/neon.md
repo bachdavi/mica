@@ -147,11 +147,17 @@ module plan {
 def item { 1; 2; 3 }
 ```
 
-- Every file names every declaration of the model, by its path
-  (`data::item`) or as a name an enclosing module declares (inside
-  `data::inputs`, `item` is `data::item`). Files may read each other.
+- A module sees its own declarations, its child modules among them, and
+  what its file brings in with `use`; the declarations of the modules
+  around it are not in scope. Inside `data::inputs`, `item` alone is an
+  error: write `use super::item;` (or `use data::item;`).
+- A path names any declaration of the model, so files may read each other.
+  `super::` steps out to the module around the current one (`super::super::`
+  two), a path whose first segment is a child module or a name brought in
+  by `use` starts there, and any other path starts at the top level
+  (`data::item`, `window`).
 - `use` serves its own file (`use data::item;` in `model.neon` does not
-  reach `data.neon`).
+  reach `data.neon`), the modules written in it included.
 - A module belongs to one file: the file's own module is declared only
   there, so `module data { ... }` or `def data::x` elsewhere is an error.
   A relation's definitions, literal rows included, are therefore in one
@@ -171,7 +177,7 @@ name the original file and line.
   modules): `def var require check minimize maximize output module
   use entity insert remove update key as by and or not implies exists
   forall in for where else true false`. Neither are the type names `u8 u32
-  u64 u128 i32 i64 f32 f64 string bool binary integer real`, `std`, or `_`.
+  u64 u128 i32 i64 f32 f64 string bool binary integer real`, `std`, `super`, or `_`.
   Every other word is a name, wherever it stands.
 - A variable (head parameter, decision column, `forall`/`exists`/`for`
   variable) may have the name of a relation. Within its scope the name means
@@ -616,7 +622,8 @@ module plan {
 (`use std::math::sqrt as root;`), and braces group several paths under
 one prefix, nested if needed (`use std::{count, sum, math::floor};`). A
 path may end in a module, whose members are then named through it
-(`use std::math;` reads `math::sqrt`). `neon fmt` sorts the names in
+(`use std::math;` reads `math::sqrt`); a path of one segment brings in a
+top-level declaration (`use window;`). `neon fmt` sorts the names in
 braces and drops braces around a single path. Qualified calls such as
 `source::item(k)` or `std::math::sqrt(k,r)` work without `use`. A `use` serves the file it is written in (in the module it is
 written in, and those nested there), never another file. A module nested in another cannot be named like a top-level one:
@@ -1170,6 +1177,7 @@ require limit { exists w { weight(w) and w <= 2.0 } }
 maximize value { sum { c * x for k, c, x where item(k, c) and take(k, x) } }
 
 module report {
+    use super::{item, take, value, weight};
     output taken(k, earned) { exists c { take(k, 1.0) and item(k, c) and earned = c } }
     output totals(weight, value) { weight(weight) and value(value) }
     output status(s) { solution::status(s) }

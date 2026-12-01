@@ -34,6 +34,8 @@ module plan {
     // Imports serve this file only, and nest as in Rust.
     use source::{Nurse, Shift, calendar::day, demand};
     use domain::{candidate, nextDay, penalty, windowStart};
+    // `window` is declared around this module, so it is brought in too.
+    use super::window;
     use std::math::abs;
 
     var assigned(nurse: Nurse, day: i64, shift: Shift) -> (selected: binary) {

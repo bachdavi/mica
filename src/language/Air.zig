@@ -1303,7 +1303,7 @@ const Analyzer = struct {
         const root_scopes = try a.scratch.alloc(*Scope, file_count);
         for (root_scopes) |*scope| {
             scope.* = try a.scratch.create(Scope);
-            scope.*.* = .{ .path = "", .parent = null };
+            scope.*.* = .{ .path = "", .parent = null, .root = "" };
         }
         {
             const block = profile.beginBlock("air.collect");
@@ -1374,6 +1374,7 @@ const Analyzer = struct {
                     else => unreachable,
                 };
                 if (hasStandardSegment(name)) return a.fail(.name, a.tree.nodeMainToken(decl), "'std' is reserved for the standard library; rename '{s}'", .{name});
+                if (hasSegment(name, "super")) return a.fail(.name, a.tree.nodeMainToken(decl), "'super' names the module around this one; rename '{s}'", .{name});
                 if (primitiveSegment(name)) |segment| return a.fail(.name, a.tree.nodeMainToken(def.name), "'{s}' is a type and cannot be a name; rename '{s}'", .{ segment, name });
                 // A check in an entity belongs to the entity's file, and its
                 // entity's scope is no module.
@@ -1696,9 +1697,19 @@ const Analyzer = struct {
         return name.items;
     }
 
+    /// A module, or the scope of an entity's checks. A plain name resolves
+    /// in its module alone; a path may also start at `root` (`resolveText`).
     const Scope = struct {
         path: []const u8,
         parent: ?*Scope,
+        /// Where a path that names nothing in scope starts: the module of
+        /// the model's root files, `""`, or `model` for the saved model of
+        /// a query (`query.zig` analyzes it inside `module model { ... }`),
+        /// whose paths outside it read the query's `solution::` relations.
+        root: []const u8,
+        /// The scope of an entity's checks (`source::Job`), no module:
+        /// its names resolve in it, then in the module around it.
+        entity: bool = false,
         aliases: std.StringHashMapUnmanaged([]const u8) = .empty,
     };
     /// `entity`: of a check in an entity, the entity's declaration. Such a
@@ -2057,10 +2068,11 @@ const Analyzer = struct {
                 while (parts.next()) |part| {
                     const path = try a.qualify(parent.path, part);
                     if (hasStandardSegment(path)) return a.fail(.name, a.tree.nodeMainToken(index), "'std' is reserved for the standard library; rename '{s}'", .{path});
+                    if (std.mem.eql(u8, part, "super")) return a.fail(.name, a.tree.nodeMainToken(index), "'super' names the module around this one; rename '{s}'", .{path});
                     const entry = try a.modules.getOrPut(a.scratch, path);
                     if (!entry.found_existing) entry.value_ptr.* = a.tree.nodeMainToken(index);
                     const child = try a.scratch.create(Scope);
-                    child.* = .{ .path = path, .parent = parent };
+                    child.* = .{ .path = path, .parent = parent, .root = if (a.isSavedModel(parent, index)) path else parent.root };
                     parent = child;
                 }
                 try a.claimModule(parent.path, a.tree.nodeMainToken(index));
@@ -2075,7 +2087,7 @@ const Analyzer = struct {
                 const checks = a.tree.span(a.tree.nodeData(index).definition.decisions);
                 if (checks.len != 0) {
                     const inner = try a.scratch.create(Scope);
-                    inner.* = .{ .path = try a.qualify(scope.path, try a.qualifiedName(a.tree.nodeData(index).definition.name)), .parent = scope };
+                    inner.* = .{ .path = try a.qualify(scope.path, try a.qualifiedName(a.tree.nodeData(index).definition.name)), .parent = scope, .root = scope.root, .entity = true };
                     for (checks) |check| try a.declarations.append(a.scratch, .{ .node = check, .scope = inner, .entity = index });
                 }
             },
@@ -2087,6 +2099,16 @@ const Analyzer = struct {
         };
     }
 
+    /// Whether the module `node` declares inside `parent` is the `module
+    /// model { ... }` a query wraps the saved model in: the root its paths
+    /// start from.
+    fn isSavedModel(a: *const Analyzer, parent: *const Scope, node: Ast.Node.Index) bool {
+        const start = a.prelude_start orelse a.query_start orelse return false;
+        if (parent.parent != null or parent.path.len != 0) return false;
+        const token = a.tree.nodeMainToken(node);
+        return a.tree.tokens.items[token].loc.start < start;
+    }
+
     fn isStandard(name: []const u8) bool {
         return std.mem.eql(u8, name, "std") or std.mem.startsWith(u8, name, "std::");
     }
@@ -2095,8 +2117,12 @@ const Analyzer = struct {
     /// `std` or `std::...` always resolve to the standard library, so a
     /// declaration `std` inside a module could never be called from there.
     fn hasStandardSegment(name: []const u8) bool {
+        return hasSegment(name, "std");
+    }
+
+    fn hasSegment(name: []const u8, segment: []const u8) bool {
         var parts = std.mem.splitSequence(u8, name, "::");
-        while (parts.next()) |part| if (std.mem.eql(u8, part, "std")) return true;
+        while (parts.next()) |part| if (std.mem.eql(u8, part, segment)) return true;
         return false;
     }
 
@@ -2258,22 +2284,67 @@ const Analyzer = struct {
         return name;
     }
 
-    /// The full name `text` has in the current scope: declared in it or an
-    /// enclosing module, or brought in by `use`. `text` itself when it
-    /// names nothing there.
+    /// The full name `text` has in the current scope. A plain name is
+    /// declared in the current module or brought in by a `use` of its file;
+    /// the declarations of the modules around it are not searched. A path starts with `super::` (the module
+    /// around the current one), a name of the current module or of `use`,
+    /// or else at the root (`Scope.root`). A name in the current module
+    /// that does not exist when a plain `text` names nothing; `text` when a
+    /// path does.
     fn resolveText(a: *Analyzer, text: []const u8) Error![]const u8 {
         if (isStandard(text)) return text;
+        const module = moduleOf(a.scope);
+        if (try a.fromSuper(module, text)) |full| return full;
         // `a::b` through a `use` of `a`.
         const first = text[0 .. std.mem.indexOf(u8, text, "::") orelse text.len];
         var current: ?*Scope = a.scope;
-        while (current) |scope| : (current = scope.parent) {
-            const candidate = try a.qualify(scope.path, text);
-            if (a.names.contains(candidate)) return candidate;
+        while (current) |scope| : (current = fileParent(module, scope)) {
+            if (scope == a.scope or scope == module) {
+                const candidate = try a.qualify(scope.path, text);
+                if (a.names.contains(candidate)) return candidate;
+            }
             if (scope.aliases.get(text)) |target| return target;
             if (first.len != text.len) if (scope.aliases.get(first)) |target|
                 return try std.fmt.allocPrint(a.gpa, "{s}{s}", .{ target, text[first.len..] });
         }
-        return text;
+        if (first.len != text.len) {
+            // A query's `solution::` relations are outside the saved model.
+            const rooted = try a.qualify(module.root, text);
+            return if (a.names.contains(rooted)) rooted else text;
+        }
+        return try a.qualify(module.path, text);
+    }
+
+    /// The module of `scope`: itself, or the module around an entity's
+    /// checks.
+    fn moduleOf(scope: *Scope) *Scope {
+        const module = if (scope.entity) scope.parent.? else scope;
+        assert(!module.entity);
+        return module;
+    }
+
+    /// The scope around `scope` in its file, up to the root of `module`;
+    /// null past it. A `use` serves its whole file, so the names it brings
+    /// in resolve in the modules inside it too; each file has a scope tree
+    /// of its own (`analyze`).
+    fn fileParent(module: *const Scope, scope: *Scope) ?*Scope {
+        return if (scope.path.len == module.root.len) null else scope.parent;
+    }
+
+    /// `text` from the module its leading `super::` segments lead to, each
+    /// the module around the one before. Null when `text` has no such
+    /// segment, and `text` itself, which names nothing, when they lead past
+    /// the root.
+    fn fromSuper(a: *Analyzer, module: *const Scope, text: []const u8) Allocator.Error!?[]const u8 {
+        const prefix = "super::";
+        if (!std.mem.startsWith(u8, text, prefix)) return null;
+        var base = module.path;
+        var rest = text;
+        while (std.mem.startsWith(u8, rest, prefix)) : (rest = rest[prefix.len..]) {
+            if (base.len == module.root.len) return text;
+            base = base[0 .. std.mem.lastIndexOf(u8, base, "::") orelse 0];
+        }
+        return try a.qualify(base, rest);
     }
 
     /// What the plain name `name` (no `::`) names in the current scope,
@@ -2418,7 +2489,7 @@ const Analyzer = struct {
         const text = try a.tree.aggregateName(a.gpa, index);
         const resolved = try a.resolveText(text);
         if (aggregateNamed(resolved)) |kind| return kind;
-        if (std.meta.stringToEnum(Aggregate.Kind, text) != null and std.mem.eql(u8, resolved, text)) {
+        if (std.meta.stringToEnum(Aggregate.Kind, text) != null and !isStandard(resolved) and !a.names.contains(resolved)) {
             const failure = a.fail(.invalid_aggregate, token, "the aggregate '{s}' is not in scope", .{text});
             if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "Add `use std::{s};` to this file, or write std::{s}.", .{ text, text });
             return failure;
@@ -2437,8 +2508,9 @@ const Analyzer = struct {
         const main = a.tree.nodeMainToken(index);
         const first = a.tree.tokenSlice(main);
         if (a.tree.tokenTag(main + 1) == .brace_open) {
+            const module = moduleOf(a.scope);
             var current: ?*Scope = a.scope;
-            while (current) |scope| : (current = scope.parent) {
+            while (current) |scope| : (current = fileParent(module, scope)) {
                 if (scope.aliases.get(first)) |target| return aggregateNamed(target);
             }
             return null;
@@ -2473,42 +2545,23 @@ const Analyzer = struct {
             leaves.clearRetainingCapacity();
             try a.useLeaves(a.tree.node(entry.node).data.use_decl.tree, "", &leaves);
             for (leaves.items) |leaf| {
-                // `use data;` names a module in scope: it brings nothing into scope.
-                const separator = std.mem.lastIndexOf(u8, leaf.path, "::") orelse {
-                    if (which == .standard or isStandard(leaf.path)) continue;
-                    var current: ?*Scope = entry.scope;
-                    const known = while (current) |scope| : (current = scope.parent) {
-                        if (a.modules.contains(try a.qualify(scope.path, leaf.path))) break true;
-                    } else false;
-                    if (!known) return a.fail(.unknown_relation, leaf.token, "unknown module '{s}'", .{leaf.path});
-                    continue;
-                };
-                const raw = leaf.path[0..separator];
-                const name = leaf.path[separator + 2 ..];
-                if (isStandard(raw) and which == .declared) {
+                const standard = isStandard(leaf.path);
+                if (standard != (which == .standard)) {
                     // Resolved before; a local definition of the name is known now.
-                    if (a.families.contains(try a.qualify(entry.scope.path, leaf.local)))
+                    if (standard and a.families.contains(try a.qualify(entry.scope.path, leaf.local)))
                         return a.fail(.name, leaf.token, "`use` of '{s}' conflicts with a local definition", .{leaf.local});
                     continue;
                 }
-                if (!isStandard(raw) and which == .standard) continue;
-                var target = raw;
-                var current: ?*Scope = entry.scope;
-                while (current) |scope| : (current = scope.parent) {
-                    const candidate = try a.qualify(scope.path, raw);
-                    if (a.modules.contains(candidate)) {
-                        target = candidate;
-                        break;
-                    }
-                }
-                if (!standardModule(target) and !a.modules.contains(target)) return a.fail(.unknown_relation, leaf.token, "unknown module '{s}'", .{raw});
+                // `use std;` names what every file reads as `std::`.
+                if (std.mem.eql(u8, leaf.path, "std")) continue;
                 if (std.mem.eql(u8, leaf.local, "std")) return a.fail(.name, leaf.token, "'std' is reserved for the standard library; `use` cannot bring it in as a name", .{});
-                const full = try a.qualify(target, name);
+                if (std.mem.eql(u8, leaf.local, "super")) return a.fail(.name, leaf.token, "'super' names the module around this one; `use` cannot bring it in as a name", .{});
+                const full = try a.usePath(entry.scope, leaf.path) orelse
+                    return a.fail(.unknown_relation, leaf.token, "`use` names '{s}', which does not exist", .{leaf.path});
                 const local = try a.qualify(entry.scope.path, leaf.local);
-                // A module can be brought in too: `use std::math;` reads `math::sqrt`.
-                const found = mathFunction(full) != null or numericConversion(full) != null or stringFunction(full) != null or builtinFunction(full) != null or std.mem.eql(u8, full, "std::math::pi") or aggregateNamed(full) != null or a.families.contains(full) or standardModule(full) or a.modules.contains(full);
-                if (a.families.contains(local)) return a.fail(.name, leaf.token, "`use` of '{s}' conflicts with a local definition", .{leaf.local});
-                if (!found) return a.fail(.unknown_relation, leaf.token, "`use` names '{s}', which does not exist", .{full});
+                // `use top;` beside `def top` brings it into the inline
+                // modules of the file.
+                if (!std.mem.eql(u8, full, local) and a.families.contains(local)) return a.fail(.name, leaf.token, "`use` of '{s}' conflicts with a local definition", .{leaf.local});
                 // The same `use` twice is one: a query's model joins the
                 // files of the model, which may hold the same `use`.
                 if (entry.scope.aliases.get(leaf.local)) |existing| {
@@ -2518,6 +2571,27 @@ const Analyzer = struct {
                 try entry.scope.aliases.put(a.scratch, leaf.local, full);
             }
         }
+    }
+
+    /// The full name the `use` path `path` in `scope` brings in, resolved
+    /// as `resolveText` resolves a path: from `super::`, the current module,
+    /// or the root. Null when it names nothing.
+    fn usePath(a: *Analyzer, scope: *Scope, path: []const u8) Error!?[]const u8 {
+        if (isStandard(path)) return if (a.isUsable(path)) path else null;
+        const module = moduleOf(scope);
+        if (try a.fromSuper(module, path)) |full| return if (a.isUsable(full)) full else null;
+        const local = try a.qualify(module.path, path);
+        if (a.isUsable(local)) return local;
+        const rooted = try a.qualify(module.root, path);
+        if (a.isUsable(rooted)) return rooted;
+        // A query's `solution::` relations are outside the saved model.
+        return if (a.isUsable(path)) path else null;
+    }
+
+    /// Whether `full` names something `use` can bring in: a declaration, a
+    /// module, or a part of `std`.
+    fn isUsable(a: *const Analyzer, full: []const u8) bool {
+        return mathFunction(full) != null or numericConversion(full) != null or stringFunction(full) != null or builtinFunction(full) != null or std.mem.eql(u8, full, "std::math::pi") or aggregateNamed(full) != null or a.families.contains(full) or standardModule(full) or a.modules.contains(full);
     }
 
     /// One name a `use` tree `use` declarations: `path` as written, below the group
@@ -2543,7 +2617,9 @@ const Analyzer = struct {
         const name = try a.resolveName(index);
         if (a.names.get(name)) |id| return id;
         if (a.skipped_outputs.contains(name)) return a.outputCalled(index, name);
-        const failure = a.fail(.unknown_relation, a.tree.nodeMainToken(index), "unknown relation '{s}'", .{name});
+        const written = try a.qualifiedName(index);
+        const failure = a.fail(.unknown_relation, a.tree.nodeMainToken(index), "unknown relation '{s}'", .{written});
+        if (failure == error.AnalysisFailed) try a.helpUse(written);
         // Queries see the run's model under a module such as `model::`.
         if (a.query_start != null) {
             var reserved = a.reserved.keyIterator();
@@ -2556,6 +2632,24 @@ const Analyzer = struct {
             }
         }
         return failure;
+    }
+
+    /// Help for the plain name `text`, which names nothing in scope, when a
+    /// module around the current one declares it: the `use` that brings it
+    /// in, as the modules around are not searched (`resolveText`).
+    fn helpUse(a: *Analyzer, text: []const u8) Error!void {
+        if (std.mem.indexOf(u8, text, "::") != null) return;
+        const module = moduleOf(a.scope);
+        var current = module.parent;
+        while (current) |scope| : (current = scope.parent) {
+            // Past the saved model's root, a query's own names.
+            if (scope.path.len < module.root.len) return;
+            const full = try a.qualify(scope.path, text);
+            if (!a.names.contains(full)) continue;
+            const shown = if (module.root.len == 0) full else full[module.root.len + 2 ..];
+            a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "'{s}' is declared in a module around this one; add `use {s};` to this file.", .{ text, shown });
+            return;
+        }
     }
 
     fn referencedRelation(a: *Analyzer, index: Ast.Node.Index) Error!RelationId {
@@ -2797,7 +2891,11 @@ const Analyzer = struct {
             const key = a.entities.items[entity];
             return a.unify(ty, a.columns.items[key.relation][key.key], token);
         }
-        try a.constrain(ty, try a.typeMask(type_node, type_names), token);
+        const mask = a.typeMask(type_node, type_names) catch |err| {
+            if (err == error.AnalysisFailed) try a.helpUse(text);
+            return err;
+        };
+        try a.constrain(ty, mask, token);
         if (own_key != null or a.inPrelude(token)) return;
         const r = a.root(ty);
         if (a.cells.items[r].entity != no_entity) {
@@ -2813,12 +2911,13 @@ const Analyzer = struct {
         return offset >= start and offset < a.query_start.?;
     }
 
-    /// The entity named `text` from the current scope: declared in it or an
-    /// enclosing module, or brought in by `use`.
+    /// The entity named `text` from the current scope: declared in its
+    /// module or brought in by a `use` of its file.
     fn findEntity(a: *const Analyzer, text: []const u8) ?u32 {
+        const module = moduleOf(a.scope);
         var current: ?*Scope = a.scope;
-        while (current) |scope| : (current = scope.parent) {
-            if (a.entityNamed(scope.path, text)) |entity| return entity;
+        while (current) |scope| : (current = fileParent(module, scope)) {
+            if (scope == a.scope or scope == module) if (a.entityNamed(scope.path, text)) |entity| return entity;
             if (scope.aliases.get(text)) |target| if (a.entityNamed("", target)) |entity| return entity;
         }
         return null;
@@ -3052,6 +3151,7 @@ const Analyzer = struct {
             a.scope = entry.scope;
             const name = try a.qualify(entry.scope.path, try a.qualifiedName(data.name));
             if (hasStandardSegment(name)) return a.fail(.name, token, "'std' is reserved for the standard library; rename '{s}'", .{name});
+            if (hasSegment(name, "super")) return a.fail(.name, token, "'super' names the module around this one; rename '{s}'", .{name});
             try a.claimDeclaration(name, token);
             try a.registerModulePrefixes(name, token);
             try a.families.put(a.scratch, name, {});
@@ -4081,7 +4181,9 @@ const Analyzer = struct {
                 const e = a.entities.items[binding.entity];
                 return a.fail(.type_mismatch, n.main_token, "'{s}' is a key of {s}, which has {d} key columns, so it is not one value here; pass it whole to a relation, compare it, or read a field, e.g. `{s}.{s}`", .{ text, e.name, e.width, text, a.entityFields(a.entityOf(e.relation).?)[e.key] });
             }
-            return a.fail(.unbound_variable, n.main_token, "variable '{s}' is not declared; use a head parameter or quantifier", .{text});
+            const failure = a.fail(.unbound_variable, n.main_token, "variable '{s}' is not declared; use a head parameter or quantifier", .{text});
+            if (failure == error.AnalysisFailed) try a.helpUse(text);
+            return failure;
         }
         const ty = try a.newType();
         const value: Value = switch (n.tag) {
@@ -7790,7 +7892,7 @@ test "module and use diagnostics" {
         \\2: name: 1:1: 'std' is reserved for the standard library; rename 'std::sum'
         \\3: name: 1:15: 'std' is reserved for the standard library; rename 'plan::std'
         \\4: name: 1:1: 'std' is reserved for the standard library; rename 'plan::std'
-        \\5: unknown_relation: 1:5: unknown module 'missing'
+        \\5: unknown_relation: 1:5: `use` names 'missing', which does not exist
         \\6: unknown_relation: 1:17: `use` names 'std::math::median', which does not exist
         \\7: name: 1:17: `use` of 'sqrt' conflicts with a local definition
         \\8: name: 1:44: `use` of 'sqrt' conflicts with a local definition
@@ -7964,35 +8066,36 @@ test "a name alone reads a relation without keys, as its brackets do" {
         \\  yield %2
         \\# End Relation AIR: fee
         \\# Begin Relation AIR: plan::base:
-        \\  %3: f64 = arg("v") // 3:14
-        \\  %4: f64 = constant(2) // 3:28
-        \\  %5: formula = equal(%3, %4) // 3:26
+        \\  %3: f64 = arg("v") // 4:14
+        \\  %4: f64 = constant(2) // 4:28
+        \\  %5: formula = equal(%3, %4) // 4:26
         \\  yield %5
         \\# End Relation AIR: plan::base
         \\# Begin Relation AIR: plan::total:
-        \\  %6: f64 = arg("t") // 4:15
-        \\  %7: f64 = variable("$read") // 4:30
-        \\  %8: f64 = variable("_") // 4:30
-        \\  %9: formula = call(@0, %7) // 4:30
-        \\  %10: f64 = variable("$read") // 4:36
-        \\  %11: f64 = variable("_") // 4:36
-        \\  %12: formula = call(@1, %10) // 4:36
-        \\  %13: f64 = add(%7, %10) // 4:34
-        \\  %14: f64 = variable("$read") // 4:44
-        \\  %15: f64 = variable("_") // 4:44
-        \\  %16: formula = call(@0, %14) // 4:44
-        \\  %17: f64 = multiply(%13, %14) // 4:42
-        \\  %18: formula = equal(%6, %17) // 4:27
-        \\  %19: formula = logical_and(%16, %18) // 4:44
-        \\  %20: formula = logical_and(%12, %19) // 4:36
-        \\  %21: formula = logical_and(%9, %20) // 4:30
-        \\  %22: formula = exists(%7, %10, %14; %21) // 4:30
+        \\  %6: f64 = arg("t") // 5:15
+        \\  %7: f64 = variable("$read") // 5:30
+        \\  %8: f64 = variable("_") // 5:30
+        \\  %9: formula = call(@0, %7) // 5:30
+        \\  %10: f64 = variable("$read") // 5:36
+        \\  %11: f64 = variable("_") // 5:36
+        \\  %12: formula = call(@1, %10) // 5:36
+        \\  %13: f64 = add(%7, %10) // 5:34
+        \\  %14: f64 = variable("$read") // 5:44
+        \\  %15: f64 = variable("_") // 5:44
+        \\  %16: formula = call(@0, %14) // 5:44
+        \\  %17: f64 = multiply(%13, %14) // 5:42
+        \\  %18: formula = equal(%6, %17) // 5:27
+        \\  %19: formula = logical_and(%16, %18) // 5:44
+        \\  %20: formula = logical_and(%12, %19) // 5:36
+        \\  %21: formula = logical_and(%9, %20) // 5:30
+        \\  %22: formula = exists(%7, %10, %14; %21) // 5:30
         \\  yield %22
         \\# End Relation AIR: plan::total
         \\
     , renderSource(
         \\def fee(f: f64) { f = 1.5 }
         \\module plan {
+        \\    use fee;
         \\    def base(v: f64) { v = 2.0 }
         \\    def total(t: f64) { t = (fee + base) * fee[] }
         \\}
@@ -8076,8 +8179,8 @@ test "files are modules: every file names every declaration, and owns its module
     const cases = [_][]const SourceSet.File{
         // By a `use` and qualified; files may read each other.
         &.{ .{ .path = "src/model.neon", .text = "module data;\nmodule plan {\n    use data::item;\n    def both(k: i64) { item(k) and data::item(k) }\n}\n" }, .{ .path = data.path, .text = "def item { 1; 2 }\ndef back(k: i64) { plan::both(k) }\n", .module = "data" } },
-        // A nested file names the declarations around it.
-        &.{ model, .{ .path = data.path, .text = "module inputs;\ndef item { 1 }\n", .module = "data" }, .{ .path = "src/data/inputs.neon", .text = "def x(k: i64) { item(k) or top(k) }\n", .module = "data::inputs" } },
+        // A nested file brings in the declarations around it.
+        &.{ model, .{ .path = data.path, .text = "module inputs;\ndef item { 1 }\n", .module = "data" }, .{ .path = "src/data/inputs.neon", .text = "use super::item;\nuse top;\ndef x(k: i64) { item(k) or top(k) }\n", .module = "data::inputs" } },
         // A module, and a qualified head into it, belong to one file.
         &.{ .{ .path = "src/model.neon", .text = "module data;\nmodule data { def extra { 3 } }\n" }, data },
         &.{ model, data, .{ .path = "src/what_if.neon", .text = "def data::item { 3 }\n" } },
@@ -8099,6 +8202,48 @@ test "files are modules: every file names every declaration, and owns its module
         \\src/what_if.neon:1: 'top' is declared in 'src/model.neon'; a declaration belongs to one file
         \\src/data.neon:1: this declares the module 'data::source', which would hide the module 'source' inside 'data'; a name cannot shadow another
         \\  help: To add to 'source', declare it inside `module source` in the file that owns it; otherwise rename one of the two.
+        \\
+    ).diff(out.written());
+}
+
+test "a module sees its declarations and its file's `use`; a path starts at `super`, the module, or the root" {
+    const model: SourceSet.File = .{ .path = "src/model.neon", .text = "module data;\ndef top { 5 }\n" };
+    const data: SourceSet.File = .{ .path = "src/data.neon", .text = "module inputs;\nentity Site { key name: string }\ndef item { 1 }\ndef z(k: i64) { inputs::x(k) }\n", .module = "data" };
+    const cases = [_][]const SourceSet.File{
+        // `super::` steps out one module per segment, a child module is in
+        // scope by name, and other paths start at the root.
+        &.{ model, data, .{ .path = "src/data/inputs.neon", .text = "def x(k: i64) { super::item(k) or data::item(k) or super::super::top(k) }\n", .module = "data::inputs" } },
+        // The modules around are not searched, for relations and entities.
+        &.{ model, data, .{ .path = "src/data/inputs.neon", .text = "def x(k: i64) { top(k) }\n", .module = "data::inputs" } },
+        &.{ model, data, .{ .path = "src/data/inputs.neon", .text = "def x(k: i64) { k = top }\n", .module = "data::inputs" } },
+        &.{ model, data, .{ .path = "src/data/inputs.neon", .text = "def x(k: i64) { k = 1 }\ndef y(s: Site) { s = \"a\" }\n", .module = "data::inputs" } },
+        // Nor are those of a file's inline modules; its `use` serves them.
+        &.{.{ .path = "src/model.neon", .text = "def top { 5 }\nmodule plan { def t(k: i64) { top(k) } }\n" }},
+        &.{.{ .path = "src/model.neon", .text = "def top { 5 }\nuse top;\nmodule plan { def t(k: i64) { top(k) } }\n" }},
+        &.{.{ .path = "src/model.neon", .text = "use std::sum;\nmodule plan { def r { 1.0; 2.0 } def t(x: f64) { x = sum { v for v in r } } }\n" }},
+        // `super` leads nowhere past the root, and is no name.
+        &.{.{ .path = "src/model.neon", .text = "def top { 5 }\ndef t(k: i64) { super::top(k) }\n" }},
+        &.{.{ .path = "src/model.neon", .text = "module super { def a { 1 } }\n" }},
+        &.{.{ .path = "src/model.neon", .text = "module plan { use std::sum as super; }\n" }},
+    };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    for (cases) |files| try renderFiles(&out.writer, files);
+    try snaptest.snap(@src(),
+        \\ok
+        \\src/data/inputs.neon:1: unknown relation 'top'
+        \\  help: 'top' is declared in a module around this one; add `use top;` to this file.
+        \\src/data/inputs.neon:1: variable 'top' is not declared; use a head parameter or quantifier
+        \\  help: 'top' is declared in a module around this one; add `use top;` to this file.
+        \\src/data/inputs.neon:2: unknown type 'Site'; expected u8, u32, u64, u128, i32, i64, f32, f64, string, or bool
+        \\  help: 'Site' is declared in a module around this one; add `use data::Site;` to this file.
+        \\src/model.neon:2: unknown relation 'top'
+        \\  help: 'top' is declared in a module around this one; add `use top;` to this file.
+        \\ok
+        \\ok
+        \\src/model.neon:2: unknown relation 'super::top'
+        \\src/model.neon:1: 'super' names the module around this one; rename 'super'
+        \\src/model.neon:1: 'super' names the module around this one; `use` cannot bring it in as a name
         \\
     ).diff(out.written());
 }
@@ -8565,7 +8710,7 @@ test "arithmetic rejects nonnumeric mixed and unbound operands" {
 test "JSON extraction is not a language builtin" {
     try snaptest.snapOwned(@src(),
         \\1: unknown_builtin: 1:17: unknown builtin 'std::json::i64'
-        \\2: unknown_relation: 1:17: unknown module 'std::json'
+        \\2: unknown_relation: 1:17: `use` names 'std::json::i64', which does not exist
         \\
     , diagnosticsFor(&.{
         "def p(x: i64) { std::json::i64(\"{}\",\"/x\",x) }",
