@@ -6274,6 +6274,8 @@ const Analyzer = struct {
         const failure = a.failAt(.unsafe_variable, inst.location, "variable '{s}' has no finite range in this branch", .{name});
         if (failure == error.AnalysisFailed and inst.data == .variable and a.expanded_formals.contains(ref))
             a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "'{s}' is a parameter of the helper called here, whose body computes from it and does not bind it; pass a value that is bound around the call.", .{name});
+        if (failure == error.AnalysisFailed and inst.data == .arg)
+            a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "'{s}' is a head parameter, and only an entity type ranges a parameter over its rows; a scalar type does not. Bind '{s}' in the body, e.g. `{s} in 1..10` or a relation call `r({s})`.", .{ name, name, name, name });
         return failure;
     }
 
@@ -9174,4 +9176,20 @@ test "reads, key iteration and bounding reducers: diagnostics" {
         prefix ++ "use std::{count}; def p(n: u64) { n = count { for i } }",
         prefix ++ "use std::{max}; require r { peak[] >= max { 1.0 for i } }",
     }));
+}
+
+test "a scalar-typed head parameter the body does not bind explains that only entity types range" {
+    var air = try analyzeSource(std.testing.allocator, "entity Job { key id: string } def Job { \"a\" } def f(j: Job, x: i64) { x > 0 }");
+    defer air.deinit();
+    try std.testing.expectEqual(@as(usize, 1), air.diagnostics.len);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try out.writer.print("{s}: ", .{@tagName(air.diagnostics[0].tag)});
+    try renderDiagnostic(air.diagnostics[0], &out.writer);
+    try out.writer.print("\nhelp: {s}\n", .{air.diagnostics[0].help.?});
+    try snaptest.snap(@src(),
+        \\unsafe_variable: 1:61: variable 'x' has no finite range in this branch
+        \\help: 'x' is a head parameter, and only an entity type ranges a parameter over its rows; a scalar type does not. Bind 'x' in the body, e.g. `x in 1..10` or a relation call `r(x)`.
+        \\
+    ).diff(out.written());
 }
