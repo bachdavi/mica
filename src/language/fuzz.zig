@@ -1,0 +1,282 @@
+//! Bounded raw-byte and grammar-directed frontend fuzzing. Each invocation owns
+//! and frees its source/AST/AIR. Diagnostics are outcomes, not fuzz failures.
+//! Run regressions: zig build test-fuzz
+//! Bounded campaign: zig build test-fuzz --fuzz=100K -Dprofiling_enabled=false
+//! Select a target with -Dtest-filter='fuzz neon grammar-directed' (or 'raw'
+//! / 'seeded mutations'). Raw inputs are capped at 4096 bytes; generated scalar
+//! and formula depth and declaration count are bounded independently.
+//! Syntax reference: neon.ebnf. The generator exercises a valid subset; seeds
+//! and byte mutation cover the remaining productions and invalid programs.
+const std = @import("std");
+const Ast = @import("Ast.zig");
+const Air = @import("Air.zig");
+const Smith = std.testing.Smith;
+
+const seeds = [_][]const u8{
+    "def p(x: i64) { x = - 1 or x in - 3..- 2 }",
+    "def p(x: i64) { 1 }",
+    "def p(x: i64) { 1; 2 }",
+    "def p(x: i64) { q(x)=1 }",
+    "def p(x: i64) { 1 and q(x) }",
+    "def p(x: i64, y: i64) { (1, 2,); (3, 4) }",
+    "var p(x -> y): binary { x=1 }",
+    "var p(x: i64) -> (y) { x=1 }",
+    "",
+    "\xef\xbb\xbf// comment",
+    "def",
+    "def p(x: i64) { (",
+    "\x00\xff",
+    "def d(x: i64) { x = -1 or x =  0 or x =  1_000 } def p(x: i64) { d(x) and not x=0 }",
+    "def d(x: i64,y: i64) { (x = 1 and y = 2) or (x = 2 and y = 3) } def p(x: i64,z: i64) { exists y { d(x,y) and d(y,z) } }",
+    "module a { def d(x: i64) { x in 0..4 } } use a::{d}; def p(x: i64) { x in d }",
+    "def label(x: string) { x = \"\\uD83D\\uDE00\" }",
+    "var v(k: i64) -> (x: integer,y: real) { k in 0..3 } require r { forall k where k in 0..3 { exists x,y { v(k,x,y) and x>=0 and y>=0.0 } } }",
+    "def d { 0..3 } var v(k: i64) -> (x: real) { d(k) } require r { forall k in d { exists x { v(k,x) and x>=0.0 } } }",
+    "def d { (0, 1.0); (1, 2.0) } var v(k: i64) -> (x: real) { d(k,_) } require r { forall k, c where d(k,c) and c > 1.0 { exists x { v(k,x) and x<=c } } }",
+    "def d { 0..3 } def e { (0, 1.0) } var v(k: i64) -> (x: real) { d(k) } require r { forall k where v(k,_) { forall j where e(k,j) { exists x { v(k,x) and x>=j } } } }",
+    "use std::{sum}; var v(k: i64) -> (x: real) { k in 0..3 } require r { exists t { t = sum { x for k, x where v(k,x) } and t<=9.0 } } require s { exists x { v(0,x) and x>=1.0 } }",
+    "var v(k: i64) -> (x: real) { k in 0..3 } require bad(k: i64) { exists x { v(k,x) and x>=0.0 } }",
+    "var v(k: i64) -> (x: real) { k in 0..3 } require r { forall k where v(k,_) { k > 1 implies exists x { v(k,x) and x>=0.0 } } }",
+    "def d { 0..3 } var v(k: i64) -> (x: real) { d(k) } require bad { forall k in d { exists x { v(k,x) and x>=0.0 } } and forall k in d { exists x { v(k,x) and x<=1.0 } } }",
+    "var x -> (v: real); minimize cost { x[] } maximize other { x[]*2.0 }",
+    "def p(x: string) { @\"duckdb://schema.table\"(x, _) }",
+    "def d(x: i64) { x in 0..3 } def all() { forall x in d {d(x)} }",
+    "def bad(x: i64) { missing(x) }",
+    "def bad(x: i64) { x=\"\\uD800\" }",
+    "def bad(x: f64) { x = 18446744073709551616 }",
+    "def bad(x: i64) { x = 1e9999 }",
+    "def bad(x: i64) { x < 2 < 3 }",
+    "def bad(x: i64) { exists y,z in 0..3 { x=y } }",
+    // Every scalar type: typed rows, limits, conversions, aggregates.
+    "def t { (255, 1.5, true); (0, -0.5, false) } def p(x: u8, y: f32, b: bool) { t(x, y, b) and b = true }",
+    "def p(x: u128, y: u64) { x = 340282366920938463463374607431768211455 and std::numeric::toU64(x, y) }",
+    "def p(x: i32, y: u32) { x in -2..3 and std::numeric::toU32(x, y) and x * 2147483647 > -2147483648 }",
+    "def p(x: f32, y: f64, z: f32) { x = 0.1 and std::numeric::toF64(x, y) and std::numeric::toF32(y, z) and z + 3.4028234663852886e38 > x }",
+    "use std::{sum, count, avg}; def t { (1, 200); (2, 100) } def s(z: u8, n: u64, m: f64) { z = sum { v for k, v where t(k, v) } and n = count { for k, v where t(k, v) } and m = avg { v for k, v where t(k, v) } }",
+    "def d(x: u8) { x in 0..4 } def f(x: u8, b: bool) { d(x) and (b = true or b = false) and x * 64 >= 128 }",
+    "def bad(x: u8) { x = 256 }",
+    "def bad(x: u8) { x = -1 }",
+    "def bad(x: f32) { x = 1e39 }",
+    "def bad(x: f32) { x = 16777217 }",
+    "def bad(x: bool) { x = true and x < false }",
+    "def bad(x: u16) { x = 1 }",
+    "def bad(x: u128) { x = 340282366920938463463374607431768211456 }",
+    "def bad(x: i32, y: i64) { x in 0..2 and y = x }",
+};
+
+/// Key types of generated programs (ranges need an integer type).
+const integer_types = [_][]const u8{ "u8", "u32", "u64", "u128", "i32", "i64" };
+/// Numeric types of generated rows, with literals each represents (its
+/// limits among them).
+const typed_literals = [_]struct { name: []const u8, literals: []const []const u8 }{
+    .{ .name = "u8", .literals = &.{ "0", "128", "255" } },
+    .{ .name = "u32", .literals = &.{ "0", "4294967295" } },
+    .{ .name = "u64", .literals = &.{ "1", "18446744073709551615" } },
+    .{ .name = "u128", .literals = &.{ "0", "340282366920938463463374607431768211455" } },
+    .{ .name = "i32", .literals = &.{ "-2147483648", "2147483647" } },
+    .{ .name = "i64", .literals = &.{ "-9223372036854775808", "9223372036854775807" } },
+    .{ .name = "f32", .literals = &.{ "0.1", "-3.4028234663852886e38", "1e-45" } },
+    .{ .name = "f64", .literals = &.{ "1e300", "-0.0", "0.5" } },
+};
+
+fn check(bytes: []const u8, valid: bool) !void {
+    const a = std.testing.allocator;
+    const source = try a.dupeSentinel(u8, bytes, 0);
+    defer a.free(source);
+    var tree = try Ast.parse(a, source);
+    defer tree.deinit(a);
+    try std.testing.expect(tree.tokens.items.len > 0);
+    var previous: usize = 0;
+    for (tree.tokens.items) |token| {
+        try std.testing.expect(token.loc.start >= previous);
+        try std.testing.expect(token.loc.start <= token.loc.end and token.loc.end <= source.len);
+        previous = token.loc.end;
+    }
+    try std.testing.expectEqual(Ast.Token.Tag.eof, tree.tokens.items[tree.tokens.items.len - 1].tag);
+    for (tree.errors.items) |diagnostic| try std.testing.expect(diagnostic.token < tree.tokens.items.len);
+    if (valid) try std.testing.expectEqual(@as(usize, 0), tree.errors.items.len);
+    if (tree.errors.items.len == 0) {
+        try std.testing.expectEqual(Ast.Node.Tag.root, tree.nodeTag(0));
+        for (tree.nodes.items(.main_token)) |token| try std.testing.expect(token < tree.tokens.items.len);
+        for (tree.extra_data.items) |node| try std.testing.expect(node < tree.nodes.len);
+        for (tree.nodes.items(.data)) |data| switch (data) {
+            .node => |node| try std.testing.expect(node < tree.nodes.len),
+            .node_and_node => |nodes| for (nodes) |node| try std.testing.expect(node < tree.nodes.len),
+            .extra_range => |range| try std.testing.expect(range.start <= range.end and range.end <= tree.extra_data.items.len),
+            else => {},
+        };
+    }
+    // Analyze malformed trees too: its public API promises syntax diagnostics.
+    var air = try Air.analyze(a, &tree);
+    defer air.deinit();
+    for (air.diagnostics) |diagnostic| {
+        try std.testing.expect(diagnostic.location.start <= diagnostic.location.end);
+        try std.testing.expect(diagnostic.location.end <= source.len);
+        try std.testing.expect(diagnostic.message.len > 0);
+    }
+    if (valid and air.diagnostics.len != 0) {
+        std.debug.print("Generated program:\n{s}\n", .{source});
+        for (air.diagnostics) |d| std.debug.print("{s}\n", .{d.message});
+        return error.GeneratedProgramRejected;
+    }
+    if (tree.errors.items.len > 0) try std.testing.expect(air.diagnostics.len > 0);
+    if (air.diagnostics.len != 0) return;
+    for (air.definitions) |definition| {
+        try std.testing.expect(definition.relation < air.relations.len);
+        try std.testing.expect(definition.start <= definition.end and definition.end <= air.instructions.len);
+        try std.testing.expect(definition.body < air.instructions.len);
+        for (definition.parameters) |ref| try std.testing.expect(ref < air.instructions.len);
+    }
+    for (air.instructions) |instruction| switch (instruction.data) {
+        .call => |call| {
+            try std.testing.expect(call.relation < air.relations.len);
+            try std.testing.expectEqual(air.relations[call.relation].columns.len, call.arguments.len);
+            for (call.arguments) |ref| try std.testing.expect(ref < air.instructions.len);
+        },
+        else => {},
+    };
+    const rendered = try air.renderAlloc(a);
+    defer a.free(rendered);
+}
+
+fn raw(_: void, smith: *Smith) !void {
+    var bytes: [4096]u8 = undefined;
+    const len = smith.slice(&bytes);
+    try check(bytes[0..len], false);
+}
+
+fn mutateSeed(_: void, smith: *Smith) !void {
+    const seed = seeds[smith.index(seeds.len)];
+    var payload: [128]u8 = undefined;
+    const size = smith.slice(&payload);
+    const start = smith.valueRangeAtMost(u16, 0, @intCast(seed.len));
+    const end = smith.valueRangeAtMost(u16, start, @intCast(seed.len));
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try out.writer.writeAll(seed[0..start]);
+    try out.writer.writeAll(payload[0..size]);
+    try out.writer.writeAll(seed[end..]);
+    try check(out.written(), false);
+}
+
+/// An arithmetic term over `variable` and integer literals (which adapt to the
+/// variable's type).
+fn scalar(smith: *Smith, out: *std.Io.Writer, variable: []const u8, depth: u8) anyerror!void {
+    if (depth == 0 or smith.value(bool)) {
+        if (smith.value(bool)) try out.writeAll(variable) else try out.print("{d}", .{smith.valueRangeAtMost(u8, 0, 20)});
+        return;
+    }
+    try out.writeByte('(');
+    try scalar(smith, out, variable, depth - 1);
+    try out.writeAll(switch (smith.valueRangeAtMost(u8, 0, 2)) {
+        0 => " + ",
+        1 => " - ",
+        else => " * ",
+    });
+    try scalar(smith, out, variable, depth - 1);
+    try out.writeByte(')');
+}
+
+fn formula(smith: *Smith, out: *std.Io.Writer, depth: u8) anyerror!void {
+    const choice = if (depth == 0) 0 else smith.valueRangeAtMost(u8, 0, 5);
+    switch (choice) {
+        0 => {
+            try scalar(smith, out, "x", 2);
+            try out.writeAll(switch (smith.valueRangeAtMost(u8, 0, 5)) {
+                0 => " = ",
+                1 => " != ",
+                2 => " < ",
+                3 => " <= ",
+                4 => " > ",
+                else => " >= ",
+            });
+            try scalar(smith, out, "x", 2);
+        },
+        1, 2 => {
+            try out.writeByte('(');
+            try formula(smith, out, depth - 1);
+            try out.writeAll(if (choice == 1) " and " else " or ");
+            try formula(smith, out, depth - 1);
+            try out.writeByte(')');
+        },
+        3 => {
+            try out.writeAll("not (");
+            try formula(smith, out, depth - 1);
+            try out.writeByte(')');
+        },
+        4 => try out.writeAll("exists y in d { d(y) and x>=0 }"),
+        else => try out.writeAll("forall y in d { y>=0 or x<5 }"),
+    }
+}
+
+fn generated(_: void, smith: *Smith) !void {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try out.writer.writeAll("use std::{sum, min, max};\n");
+    const count = smith.valueRangeAtMost(u8, 1, 4);
+    for (0..count) |i| {
+        // The keys' integer type; literals in `formula` (0 to 20) fit each.
+        const key = integer_types[smith.index(integer_types.len)];
+        try out.writer.print("module n{d} {{ def d(x: {s}) {{ x in 0..{d} }} def selected(x: {s}) {{ d(x) and (", .{ i, key, smith.valueRangeAtMost(u8, 1, 20), key });
+        try formula(smith, &out.writer, 3);
+        // Decisions are floats: integer data meets them through `toF64`.
+        try out.writer.print(") }} var amount(x: {s}) -> (v: integer) {{ d(x) }} ", .{key});
+        // A requirement states its instances with `forall`s (over a
+        // relation, a filter, an antecedent, or nested), or not at all (one
+        // instance).
+        const form = smith.valueRangeAtMost(u8, 0, 4);
+        switch (form) {
+            0 => try out.writer.writeAll("require bound { forall x in d { selected(x) implies "),
+            1 => try out.writer.writeAll("require bound { forall x in d { "),
+            2 => try out.writer.writeAll("require bound { forall x where selected(x) and amount(x,_) { "),
+            3 => try out.writer.writeAll("require bound { forall x where selected(x) { forall y in d { "),
+            else => try out.writer.writeAll("require bound { exists x { x = 0 and "),
+        }
+        try out.writer.writeAll("exists v, f { amount(x,v) and std::numeric::toF64(x, f) and v>=");
+        try scalar(smith, &out.writer, "f", 2);
+        try out.writer.writeAll(if (form == 3) " } } } }" else " } } }");
+        try out.writer.writeAll(" minimize cost { sum { v for x, v where amount(x,v) } }");
+        // Typed rows of another type with a bool column, a conversion, and
+        // an aggregate in the value's type.
+        const value = typed_literals[smith.index(typed_literals.len)];
+        const target = typed_literals[smith.index(typed_literals.len)];
+        try out.writer.writeAll(" def t {");
+        for (0..smith.valueRangeAtMost(u8, 1, 4)) |row| {
+            try out.writer.print("{s} ({d}, {s}, {s})", .{ if (row == 0) "" else ";", row, value.literals[smith.index(value.literals.len)], if (smith.value(bool)) "true" else "false" });
+        }
+        try out.writer.print(" }} def typed(x: {s}, v: {s}, b: bool) {{ d(x) and t(x, v, b) }}", .{ key, value.name });
+        try out.writer.print(" def conv(x: {s}, y: {s}) {{ exists v {{ typed(x, v, _) and std::numeric::to{c}{s}(v, y) }} }}", .{ key, target.name, std.ascii.toUpper(target.name[0]), target.name[1..] });
+        try out.writer.print(" def total(s: {s}) {{ s = {s} {{ v for x, v, b where typed(x, v, b) and b {s} true }} }} }}\n", .{ value.name, switch (smith.valueRangeAtMost(u8, 0, 2)) {
+            0 => "sum",
+            1 => "min",
+            else => "max",
+        }, if (smith.value(bool)) "=" else "!=" });
+    }
+    try check(out.written(), true);
+}
+
+test "fuzz neon raw parser and analyzer" {
+    try std.testing.fuzz({}, raw, .{});
+}
+test "fuzz neon grammar-directed parser and analyzer" {
+    try std.testing.fuzz({}, generated, .{});
+}
+test "fuzz neon seeded mutations parser and analyzer" {
+    try std.testing.fuzz({}, mutateSeed, .{});
+}
+test "fuzz neon corpus truncations and deterministic generated smoke" {
+    for (seeds) |seed| {
+        try check(seed, false);
+        for (0..seed.len) |length| try check(seed[0..length], false);
+    }
+    var random = std.Random.DefaultPrng.init(0x707269736d);
+    var bytes: [256]u8 = undefined;
+    for (0..64) |_| {
+        random.random().bytes(&bytes);
+        var smith: Smith = .{ .in = &bytes };
+        try generated({}, &smith);
+        smith = .{ .in = &bytes };
+        try mutateSeed({}, &smith);
+        try check(&bytes, false);
+    }
+}

@@ -1,0 +1,152 @@
+//! Builds and runs every example project through the built `neon` binary,
+//! each in a temporary copy, so saved runs and the solve cache of the
+//! checkout never take part.
+//!
+//! Every example must pass `neon build` with its base settings and with
+//! each profile of its `neon.zon`; `solves` lists the runs that must also
+//! solve, with the objective value they must report when it is exact. The
+//! saved evaluations of an example (`queries/*.neon`) must evaluate over its
+//! last solve listed here, with `neon eval --file`.
+const std = @import("std");
+const assert = std.debug.assert;
+const ProjectConfig = @import("../ProjectConfig.zig");
+const neon_binary = @import("neon_binary");
+const Allocator = std.mem.Allocator;
+
+/// Tests run in the build root.
+const examples_path = "examples";
+
+const Solve = struct {
+    example: []const u8,
+    profile: ?[]const u8 = null,
+    /// The `Objective value:` line's text; null checks only that the
+    /// solution is optimal (for values with rounding noise).
+    objective: ?[]const u8,
+};
+
+const solves = [_]Solve{
+    .{ .example = "transportation", .objective = "250" },
+    .{ .example = "transportation", .profile = "peak", .objective = "324" },
+    .{ .example = "staffing", .objective = "215" },
+    .{ .example = "staffing", .profile = "completion_time", .objective = "7" },
+    .{ .example = "staffing", .profile = "preferred_assignments", .objective = "6" },
+    .{ .example = "nurse_rostering", .objective = "3" },
+    .{ .example = "nurse_rostering", .profile = "sick", .objective = "8" },
+    .{ .example = "multi_commodity_network", .objective = "143.228" },
+    .{ .example = "cluster_placement", .objective = "9.4" },
+    .{ .example = "job_shop", .objective = "1" },
+    // 9.5 within big-M tolerances (`examples/workshop_schedule`).
+    .{ .example = "workshop_schedule", .objective = null },
+};
+
+/// Saved evaluations of an example, evaluated over its latest run.
+const queries_path = "queries";
+
+test "every example builds with every profile and solves to its known optimum" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, neon_binary.path, a);
+    var examples = try std.Io.Dir.cwd().openDir(io, examples_path, .{ .iterate = true });
+    defer examples.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var iterator = examples.iterate();
+    while (try iterator.next(io)) |entry| {
+        if (entry.kind == .directory) try names.append(a, try a.dupe(u8, entry.name));
+    }
+    std.mem.sort([]const u8, names.items, {}, lessThan);
+    // Every solve names an example that exists.
+    for (solves) |solve| assert(for (names.items) |name| {
+        if (std.mem.eql(u8, name, solve.example)) break true;
+    } else false);
+
+    var report: std.Io.Writer.Allocating = .init(a);
+    var failures: usize = 0;
+    for (names.items) |name| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const project = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const source = try std.fs.path.join(a, &.{ examples_path, name, "." });
+        const copied = try std.process.run(a, io, .{ .argv = &.{ "cp", "-R", source, project } });
+        if (!copied.term.success()) return error.CopyFailed;
+        // A copy of a checkout may hold its saved runs; start without them.
+        tmp.dir.deleteTree(io, ".neon") catch {};
+
+        const text = try tmp.dir.readFileAlloc(io, ProjectConfig.filename, a, .unlimited);
+        var ignored: std.Io.Writer.Discarding = .init(&.{});
+        const config = try ProjectConfig.parse(std.testing.allocator, a, try a.dupeSentinel(u8, text, 0), &ignored.writer);
+        const profiles = try a.alloc(?[]const u8, config.profiles.len + 1);
+        profiles[0] = null;
+        for (profiles[1..], config.profiles) |*profile, configured| profile.* = configured.name;
+        for (profiles) |profile| {
+            const args: []const []const u8 = if (profile) |p| &.{ "build", "--profile", p } else &.{"build"};
+            if (try run(a, binary, project, args, null)) |failure| {
+                failures += 1;
+                try report.writer.print("{s}:\n{s}\n", .{ name, failure });
+            }
+        }
+        var solved = false;
+        for (solves) |solve| if (std.mem.eql(u8, solve.example, name)) {
+            solved = true;
+            const args: []const []const u8 = if (solve.profile) |p| &.{ "build", "run", "--profile", p } else &.{ "build", "run" };
+            if (try run(a, binary, project, args, solve.objective)) |failure| {
+                failures += 1;
+                try report.writer.print("{s}:\n{s}\n", .{ name, failure });
+            }
+        };
+
+        var queries = tmp.dir.openDir(io, queries_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer queries.close(io);
+        var files: std.ArrayList([]const u8) = .empty;
+        var query_iterator = queries.iterate();
+        while (try query_iterator.next(io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".neon")) continue;
+            try files.append(a, try std.fs.path.join(a, &.{ queries_path, entry.name }));
+        }
+        std.mem.sort([]const u8, files.items, {}, lessThan);
+        // Queries read a saved run, so the example must solve one.
+        if (files.items.len != 0 and !solved) {
+            failures += 1;
+            try report.writer.print("{s}: has {s}/ but no solve to evaluate them over\n\n", .{ name, queries_path });
+        }
+        if (solved) for (files.items) |file| {
+            if (try run(a, binary, project, &.{ "eval", "--file", file }, null)) |failure| {
+                failures += 1;
+                try report.writer.print("{s}:\n{s}\n", .{ name, failure });
+            }
+        };
+    }
+    if (failures != 0) {
+        std.debug.print("{d} example commands failed:\n\n{s}", .{ failures, report.written() });
+        return error.ExampleFailed;
+    }
+}
+
+/// Runs `neon args...` in `project`; null when it succeeds (and, for a
+/// solve, reports an optimal solution with objective value `objective`),
+/// else the command and its output.
+fn run(a: Allocator, binary: []const u8, project: []const u8, args: []const []const u8, objective: ?[]const u8) !?[]const u8 {
+    const argv = try a.alloc([]const u8, args.len + 1);
+    argv[0] = binary;
+    @memcpy(argv[1..], args);
+    const result = try std.process.run(a, std.testing.io, .{ .argv = argv, .cwd = .{ .path = project } });
+    const solving = args.len >= 2 and std.mem.eql(u8, args[1], "run");
+    const expected = if (objective) |value| try std.fmt.allocPrint(a, "\nObjective value: {s}\n", .{value}) else "";
+    const ok = result.term.success() and (!solving or
+        (std.mem.indexOf(u8, result.stdout, "\nSolution: optimal\n") != null and std.mem.indexOf(u8, result.stdout, expected) != null));
+    if (ok) return null;
+    return try std.fmt.allocPrint(a, "$ neon {s}\n{s}{s}{s}", .{
+        try std.mem.join(a, " ", args),
+        result.stdout,
+        result.stderr,
+        if (objective) |value| try std.fmt.allocPrint(a, "(expected an optimal solution with objective value {s})\n", .{value}) else "",
+    });
+}
+
+fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.lessThan(u8, x, y);
+}

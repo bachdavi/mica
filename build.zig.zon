@@ -1,0 +1,20 @@
+.{
+    .name = .neon,
+    .version = "0.0.0",
+    .fingerprint = 0xfcce6dd0fc20615b,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .highs = .{ .path = "deps/highs" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "deps",
+        "examples",
+        "docs",
+        ".agents",
+        "README.md",
+        "DESIGN.md",
+    },
+}

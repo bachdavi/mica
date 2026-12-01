@@ -1,0 +1,23 @@
+// The module `domain`: which assignments exist, and what they cost.
+use source::{Nurse, Shift, calendar::{day, unavailable}, preferred, qualified};
+
+// Sparse decisions: unavailable or unqualified assignments never exist.
+def candidate(nurse: Nurse, day: i64, shift: Shift) {
+    day(day) and
+    qualified(nurse, shift) and
+    not unavailable(nurse, day)
+}
+def penalty(key nurse: Nurse, key shift: Shift, points: f64) {
+    ((preferred(nurse, shift) and points = 0) or (not preferred(nurse, shift) and points = 1))
+}
+def nextDay(day: i64, next: i64) {
+    day(day) and
+    day(next) and
+    next = day + 1
+}
+// All complete windows: `window` is declared at the top level of
+// src/model.neon, which names this file in turn.
+def windowStart(first: i64) {
+    day(first) and
+    day(first + window - 1)
+}

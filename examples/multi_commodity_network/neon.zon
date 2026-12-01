@@ -1,0 +1,9 @@
+.{
+    .name = "multi_commodity_network",
+    .description = "Multi-commodity network flow (JuMP tutorial) at minimum shipping and supply cost.",
+    .model = "src/model.neon",
+    .solver = .highs,
+    .profiles = .{
+        .{ .name = "quick", .description = "Short time limit for development.", .solver_options = .{"time_limit=10"} },
+    },
+}

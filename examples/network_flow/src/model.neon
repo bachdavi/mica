@@ -1,0 +1,32 @@
+use std::sum;
+
+// i,j,cap
+def edges {
+    (1, 2, 9);
+    (1, 3, 8);
+    (3, 2, 2);
+    (2, 4, 4);
+    (3, 5, 5);
+    (2, 5, 4);
+    (3, 6, 3);
+    (5, 6, 6);
+    (4, 6, 5);
+}
+
+var xFlow(i: i64, j: i64) -> (x: real) {
+    exists cap {
+        edges(i, j, cap) and
+        x <= cap and
+        x >= 0
+    }
+}
+
+require balance {
+    forall n where edges(n, ..) and edges(_, n, _) {
+        sum { xFlow[n, j] for j } = sum { xFlow[i, n] for i }
+    }
+}
+
+maximize totalFlow {
+    sum { x for (i, j, x) in xFlow where i = 1 }
+}

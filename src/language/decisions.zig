@@ -1,0 +1,500 @@
+//! Decision-dependency analysis on the core calculus (`Core.zig`). It runs
+//! after elaboration, so it reads the same formulas the planner and the Lean
+//! semantics do: a definition (`bind`) gives its variable the value's
+//! dependency but never makes a formula depend on decisions, while a test
+//! (`cmp`) of a decision value does. Analysing AIR instead would have to guess
+//! which equalities define, and a guess that a definition tests made the
+//! relations reading it look decision-dependent.
+//!
+//! Two facts come out of a monotone fixed point over the declarations:
+//! - a *symbolic* variable or relation column: its value depends on a
+//!   decision (an affine form until the solve);
+//! - a *guarded* formula or relation: whether a row holds depends on decision
+//!   values (it carries constraints). Only requirements may consume guards;
+//!   the rest of the model must not depend on them.
+//!
+//! Scratch arrays live only for `run`; the symbolic columns and retained
+//! diagnostic notes belong to the `owned` allocator (the AIR arena).
+const std = @import("std");
+const assert = std.debug.assert;
+const Air = @import("Air.zig");
+const Core = @import("Core.zig");
+const Ref = Air.Ref;
+const Allocator = std.mem.Allocator;
+
+pub const Result = struct {
+    /// Per relation and column: whether its values depend on a decision.
+    symbolic: []const []const bool,
+    /// Per relation: whether a row of it holds depending on decision values.
+    /// Allocated in `owned`.
+    guarded: []const bool,
+    /// Per AIR instruction, for variables: whether the value depends on a
+    /// decision. Allocated in `scratch`.
+    variables: []const bool,
+    /// The first unsupported decision dependency or misannotated column.
+    diagnostic: ?Air.Diagnostic,
+};
+
+/// Analyse `air`, which must have no diagnostics.
+pub fn run(scratch: Allocator, owned: Allocator, air: *const Air) Allocator.Error!Result {
+    var core = try Core.elaborate(scratch, air);
+    defer core.deinit();
+    const columns = try owned.alloc([]bool, air.relations.len);
+    for (air.relations, columns) |relation, *cols| {
+        cols.* = try owned.alloc(bool, relation.columns.len);
+        @memset(cols.*, false);
+        if (relation.kind == .variable) @memset(cols.*[relation.key_count..], true);
+    }
+    var analysis: Analysis = .{
+        .air = air,
+        .variables = try scratch.alloc(bool, air.instructions.len),
+        .guards = try scratch.alloc(bool, air.instructions.len),
+        .columns = columns,
+        .guarded = try scratch.alloc(bool, air.relations.len),
+    };
+    @memset(analysis.variables, false);
+    @memset(analysis.guards, false);
+    @memset(analysis.guarded, false);
+    analysis.solve(core.declarations);
+    // The same fixed point seeded with only the `real` decision columns:
+    // which values depend on a continuous decision. A strict comparison of
+    // such a value (written, or the complement of a negated one) has no
+    // exact LP/MIP form; over integer decisions it tightens by one.
+    const real_columns = try scratch.alloc([]bool, air.relations.len);
+    for (air.relations, real_columns) |relation, *cols| {
+        cols.* = try scratch.alloc(bool, relation.columns.len);
+        @memset(cols.*, false);
+        if (relation.kind != .variable) continue;
+        for (relation.decisions, cols.*[relation.key_count..][0..relation.decisions.len]) |kind, *col| col.* = kind == .real;
+    }
+    var reals: Analysis = .{
+        .air = air,
+        .variables = try scratch.alloc(bool, air.instructions.len),
+        .guards = try scratch.alloc(bool, air.instructions.len),
+        .columns = real_columns,
+        .guarded = try scratch.alloc(bool, air.relations.len),
+    };
+    @memset(reals.variables, false);
+    @memset(reals.guards, false);
+    @memset(reals.guarded, false);
+    reals.solve(core.declarations);
+    analysis.reals = &reals;
+    const variables = analysis.variables;
+    if (try analysis.membershipError(scratch, owned, core.declarations)) |diagnostic| return .{ .symbolic = columns, .guarded = try owned.dupe(bool, analysis.guarded), .variables = variables, .diagnostic = diagnostic };
+    if (try analysis.modelError(owned, core.declarations)) |diagnostic| return .{ .symbolic = columns, .guarded = try owned.dupe(bool, analysis.guarded), .variables = variables, .diagnostic = diagnostic };
+    return .{ .symbolic = columns, .guarded = try owned.dupe(bool, analysis.guarded), .variables = variables, .diagnostic = null };
+}
+
+const Analysis = struct {
+    air: *const Air,
+    /// Per AIR instruction, for variables: whether the value depends on a
+    /// decision.
+    variables: []bool,
+    /// Per AIR instruction, for formulas (by `Core.Formula.ref`): whether the
+    /// formula's truth depends on decision values. Read once `solve` is done.
+    guards: []bool,
+    /// Per relation and column: f64 (owned by the caller).
+    columns: []const []bool,
+    /// Per relation: some row of it holds only under decision values.
+    guarded: []bool,
+    /// The analysis seeded with only `real` decision columns (`run`):
+    /// whether a value depends on a continuous decision.
+    reals: ?*const Analysis = null,
+    changed: bool = false,
+
+    fn mark(an: *Analysis, value: *bool) void {
+        if (value.*) return;
+        value.* = true;
+        an.changed = true;
+    }
+
+    fn isVariable(an: *const Analysis, ref: Ref) bool {
+        return switch (an.air.instructions[ref].data) {
+            .arg, .variable => true,
+            else => false,
+        };
+    }
+
+    /// Whether the value `ref` depends on a decision.
+    fn term(an: *const Analysis, ref: Ref) bool {
+        return switch (an.air.instructions[ref].data) {
+            .arg, .variable => an.variables[ref],
+            .add, .subtract, .multiply, .divide, .remainder => |pair| an.term(pair.lhs) or an.term(pair.rhs),
+            .string_match => |s| an.term(s.lhs) or an.term(s.rhs),
+            .math => |m| an.term(m.input),
+            .convert => |c| an.term(c.input),
+            .builtin => |b| for (b.inputs) |input| {
+                if (an.term(input)) break true;
+            } else false,
+            else => false,
+        };
+    }
+
+    /// The fixed point: every declaration is analysed until no variable,
+    /// column or relation changes.
+    fn solve(an: *Analysis, declarations: []const Core.Declaration) void {
+        while (true) {
+            an.changed = false;
+            for (declarations) |declaration| {
+                const body = declaration.body orelse continue;
+                const definition = declaration.definition;
+                const guard = an.formula(body);
+                for (definition.parameters, an.columns[definition.relation]) |parameter, *column| {
+                    if (an.term(parameter)) an.mark(column);
+                }
+                if (guard and an.air.relations[definition.relation].kind != .variable) an.mark(&an.guarded[definition.relation]);
+            }
+            if (!an.changed) return;
+        }
+    }
+
+    /// Propagate dependencies through `f`; whether `f` is guarded.
+    fn formula(an: *Analysis, f: *const Core.Formula) bool {
+        const guard = switch (f.*) {
+            .tt, .ff, .bound => false,
+            .atom => |atom| switch (atom.source) {
+                .external => false,
+                .relation => |relation| blk: {
+                    // A constant in a decision column, or a variable there
+                    // that another argument repeats, tests the decision's
+                    // value (`Neon.Syntax`: such arguments are `cmp` tests).
+                    var tests = false;
+                    const columns = an.columns[relation];
+                    for (atom.args, columns, 0..) |arg, symbolic, i| {
+                        if (symbolic and an.isVariable(arg)) an.mark(&an.variables[arg]);
+                        if (symbolic and !an.isVariable(arg)) tests = true;
+                        for (atom.args[0..i], columns[0..i]) |previous, previous_symbolic| {
+                            if (previous == arg and (symbolic or previous_symbolic)) tests = true;
+                        }
+                    }
+                    break :blk tests or an.guarded[relation];
+                },
+            },
+            // A definition gives its variable the value's dependency; it
+            // never decides whether a row holds.
+            .bind => |b| blk: {
+                if (an.term(b.value)) an.mark(&an.variables[b.variable]);
+                break :blk false;
+            },
+            .cmp => |c| an.term(c.lhs) or an.term(c.rhs),
+            .conj => |c| blk: {
+                var any = false;
+                for (c.items) |item| any = an.formula(item) or any;
+                break :blk any;
+            },
+            .disj => |pair| blk: {
+                const lhs = an.formula(pair.lhs);
+                const rhs = an.formula(pair.rhs);
+                break :blk lhs or rhs;
+            },
+            .neg => |n| an.formula(n.inner),
+            .exists => |q| an.formula(q.body),
+            .forall => |q| blk: {
+                const body = an.formula(q.body);
+                break :blk body or an.guarded[q.relation];
+            },
+            // A guarded input is an error (`membershipError`), not a guard of
+            // the result: the aggregate's rows are its groups.
+            .reduce => |r| blk: {
+                if (r.input) |input| _ = an.formula(input);
+                // Decision-valued locals only identify (and are dropped,
+                // `Air.dropDecisionIdentities`): the value decides.
+                for (r.aggregates) |agg| for (agg.arguments, 0..) |arg, i| {
+                    const value = agg.kind != .count and i == agg.arguments.len - 1;
+                    const local = std.mem.indexOfScalar(Ref, r.locals, arg) != null;
+                    if ((value or !local) and an.term(arg)) an.mark(&an.variables[agg.result]);
+                };
+                break :blk if (r.post) |post| an.formula(post) else false;
+            },
+        };
+        an.guards[f.ref()] = guard;
+        return guard;
+    }
+
+    fn guardOf(an: *const Analysis, f: *const Core.Formula) bool {
+        return an.guards[f.ref()];
+    }
+
+    /// The first aggregate (in source order) whose contributions are selected
+    /// by decision values, explained at the condition that selects them.
+    /// Reported before any nested unsupported comparison: the user needs to
+    /// change membership, not just its operator.
+    fn membershipError(an: *const Analysis, scratch: Allocator, owned: Allocator, declarations: []const Core.Declaration) Allocator.Error!?Air.Diagnostic {
+        var first: ?Core.Reduce = null;
+        for (declarations) |declaration| if (declaration.body) |body| an.findMembership(body, &first);
+        const r = first orelse return null;
+        const cause = an.membershipCause(r.input.?);
+        const kind = if (r.aggregates.len > 0) @tagName(r.aggregates[0].kind) else "the aggregate";
+        var notes: std.ArrayList(Air.Diagnostic.Note) = .empty;
+        const inst = an.air.instructions[cause];
+        if (inst.data == .call) {
+            const callee = inst.data.call.relation;
+            const name = Air.displayName(an.air.relations[callee].name);
+            try notes.append(owned, .{
+                .location = inst.location,
+                .message = if (an.air.relations[callee].kind == .variable)
+                    try std.fmt.allocPrint(owned, "'{s}' is a decision", .{name})
+                else
+                    try std.fmt.allocPrint(owned, "'{s}' is decision-dependent", .{name}),
+            });
+            try notes.appendSlice(owned, try an.air.decisionChain(owned, scratch, callee));
+        } else try notes.append(owned, .{ .location = inst.location, .message = "this condition is decision-dependent" });
+        return .{
+            .tag = .stage,
+            .location = if (r.aggregates.len > 0) r.aggregates[0].location else an.air.instructions[r.ref].location,
+            .message = try std.fmt.allocPrint(owned, "the filter of this {s} decides which contributions it has, so it must be data (known before solving), but it is decision-dependent", .{kind}),
+            .notes = notes.items,
+            .help = "Keep an aggregate's range and filter data. To count selected items, sum a binary decision over a fixed range instead of filtering on selected = 1; for a weighted total, sum data_weight * selected. State conditions on decision values in a `require`.",
+        };
+    }
+
+    fn findMembership(an: *const Analysis, f: *const Core.Formula, first: *?Core.Reduce) void {
+        switch (f.*) {
+            .tt, .ff, .bound, .atom, .bind, .cmp => {},
+            .conj => |c| for (c.items) |item| an.findMembership(item, first),
+            .disj => |pair| {
+                an.findMembership(pair.lhs, first);
+                an.findMembership(pair.rhs, first);
+            },
+            .neg => |n| an.findMembership(n.inner, first),
+            .exists => |q| an.findMembership(q.body, first),
+            .forall => |q| an.findMembership(q.body, first),
+            .reduce => |r| {
+                if (r.input) |input| {
+                    if (an.guardOf(input) and (first.* == null or r.ref < first.*.?.ref)) first.* = r;
+                    an.findMembership(input, first);
+                }
+                if (r.post) |post| an.findMembership(post, first);
+            },
+        }
+    }
+
+    /// Follow conjunctions and quantifiers to the first guarded condition.
+    fn membershipCause(an: *const Analysis, root: *const Core.Formula) Ref {
+        var f = root;
+        while (true) {
+            switch (f.*) {
+                .conj => |c| f = for (c.items) |item| {
+                    if (an.guardOf(item)) break item;
+                } else return f.ref(),
+                .exists => |q| f = q.body,
+                .forall => |q| f = q.body,
+                else => return f.ref(),
+            }
+        }
+    }
+
+    /// The first construct (in source order) HiGHS cannot model.
+    fn modelError(an: *const Analysis, owned: Allocator, declarations: []const Core.Declaration) Allocator.Error!?Air.Diagnostic {
+        var found: ?Air.Diagnostic = null;
+        for (declarations) |declaration| if (declaration.body) |body| try an.formulaErrors(owned, body, false, &found);
+        return found;
+    }
+
+    fn report(found: *?Air.Diagnostic, location: Air.Location, message: []const u8) void {
+        reportTag(found, .nonlinear, location, message);
+    }
+
+    fn reportTag(found: *?Air.Diagnostic, tag: Air.Diagnostic.Tag, location: Air.Location, message: []const u8) void {
+        if (found.*) |previous| if (previous.location.start <= location.start) return;
+        found.* = .{ .tag = tag, .location = location, .message = message };
+    }
+
+    /// Where a reducer's groups come from must be written: from the
+    /// bindings of the enclosing formula (one result per binding, empty
+    /// groups included), or from its own rows with `by`.
+    fn groupErrors(an: *const Analysis, owned: Allocator, r: Core.Reduce, found: *?Air.Diagnostic) Allocator.Error!void {
+        if (r.aggregates.len == 0) return;
+        const location = r.aggregates[0].location;
+        const kind = @tagName(r.aggregates[0].kind);
+        for (r.unbound) |g| {
+            if (std.mem.indexOfScalar(Ref, r.by, g) != null) continue;
+            const variable = an.variableName(g);
+            reportTag(found, .invalid_aggregate, location, try std.fmt.allocPrint(owned, "{s} reads '{s}', but nothing outside it binds '{s}'; bind it outside (e.g. with a domain relation) for one result per value, or add `by {s}` for the values its rows have", .{ kind, variable, variable, variable }));
+        }
+        for (r.by) |g| {
+            if (std.mem.indexOfScalar(Ref, r.unbound, g) != null) continue;
+            const variable = an.variableName(g);
+            reportTag(found, .invalid_aggregate, location, try std.fmt.allocPrint(owned, "'{s}' is bound outside {s}, so its groups already come from there; drop it from `by`", .{ variable, kind }));
+        }
+    }
+
+    fn variableName(an: *const Analysis, ref: Ref) []const u8 {
+        return switch (an.air.instructions[ref].data) {
+            .arg, .variable => |text| text,
+            else => "?",
+        };
+    }
+
+    /// Whether the value `ref` reads variable `v`.
+    fn reads(an: *const Analysis, ref: Ref, v: Ref) bool {
+        if (ref == v) return true;
+        return switch (an.air.instructions[ref].data) {
+            .add, .subtract, .multiply, .divide, .remainder => |pair| an.reads(pair.lhs, v) or an.reads(pair.rhs, v),
+            .string_match => |m| an.reads(m.lhs, v) or an.reads(m.rhs, v),
+            .math => |m| an.reads(m.input, v),
+            .convert => |c| an.reads(c.input, v),
+            .builtin => |b| for (b.inputs) |input| {
+                if (an.reads(input, v)) break true;
+            } else false,
+            else => false,
+        };
+    }
+
+    /// `negated`: whether `f` stands under an odd number of negations, so
+    /// its comparisons are complemented when it is lowered.
+    fn formulaErrors(an: *const Analysis, owned: Allocator, f: *const Core.Formula, negated: bool, found: *?Air.Diagnostic) Allocator.Error!void {
+        const location = an.air.instructions[f.ref()].location;
+        switch (f.*) {
+            .tt, .ff => {},
+            .atom => |atom| for (atom.args) |arg| an.termErrors(arg, found),
+            .bind => |b| an.termErrors(b.value, found),
+            .bound => |b| an.termErrors(b.endpoint, found),
+            .cmp => |c| {
+                an.termErrors(c.lhs, found);
+                an.termErrors(c.rhs, found);
+                // The comparison as lowered: complemented under negation
+                // (`<=` becomes `>`, `=` becomes `!=`). Strict comparisons
+                // and `!=` are exact only over integer decisions.
+                const strict = switch (c.op) {
+                    .less, .greater, .not_equal => true,
+                    .equal, .less_equal, .greater_equal => false,
+                } != negated;
+                const reals = an.reals.?;
+                if (strict and (reals.term(c.lhs) or reals.term(c.rhs))) report(found, location, if (negated)
+                    "negated, this comparison of continuous decisions is strict (<, >, !=), which has no LP/MIP form; state the other side with a margin (e.g. `x >= c + 1.0`), or make the decisions integer"
+                else
+                    "a strict comparison (<, >, !=) of continuous decisions has no LP/MIP form; use <= or >= (with a margin if needed), or make the decisions integer");
+            },
+            .conj => |c| for (c.items) |item| try an.formulaErrors(owned, item, negated, found),
+            .disj => |pair| {
+                try an.formulaErrors(owned, pair.lhs, negated, found);
+                try an.formulaErrors(owned, pair.rhs, negated, found);
+            },
+            .neg => |n| try an.formulaErrors(owned, n.inner, !negated, found),
+            .exists => |q| try an.formulaErrors(owned, q.body, negated, found),
+            // `forall x in r { φ }` is `not exists x { r(x) and not φ }`:
+            // `φ` keeps its polarity.
+            .forall => |q| try an.formulaErrors(owned, q.body, negated, found),
+            .reduce => |r| {
+                try an.groupErrors(owned, r, found);
+                for (r.aggregates) |agg| {
+                    for (agg.arguments) |arg| an.termErrors(arg, found);
+                    if (an.aggregateError(agg, r.locals)) |e| reportTag(found, e.tag, agg.location, e.message);
+                    // A decision-valued local is not part of a contribution's
+                    // identity (`Air.dropDecisionIdentities`): rows that differ
+                    // only in it would merge unless the value tells them apart.
+                    const value: ?Ref = if (agg.kind == .count) null else agg.arguments[agg.arguments.len - 1];
+                    for (r.locals) |local| {
+                        if (!an.variables[local] or (value != null and an.reads(value.?, local))) continue;
+                        reportTag(found, .stage, an.air.instructions[local].location, "this variable is decision-dependent, so it cannot tell contributions apart; use it in the value, or write `_` where it is bound");
+                    }
+                }
+                if (r.input) |input| try an.hiddenKeys(owned, input, r, found);
+                if (r.input) |input| try an.formulaErrors(owned, input, false, found);
+                if (r.post) |post| try an.formulaErrors(owned, post, negated, found);
+            },
+        }
+    }
+
+    /// A decision value is no part of a contribution's identity
+    /// (`Air.dropDecisionIdentities`): the data that selects it is. So every
+    /// key of a call that reads a decision value inside the reducer `r` must
+    /// be a constant, a group, or listed after `for`. A key quantified inside
+    /// (`u(_, x)`, an inner `exists`) would merge the values of its rows
+    /// before the solve, and add each distinct value once after it.
+    fn hiddenKeys(an: *const Analysis, owned: Allocator, f: *const Core.Formula, r: Core.Reduce, found: *?Air.Diagnostic) Allocator.Error!void {
+        switch (f.*) {
+            .tt, .ff, .bind, .cmp, .bound, .reduce => {},
+            .conj => |c| for (c.items) |item| try an.hiddenKeys(owned, item, r, found),
+            .disj => |pair| {
+                try an.hiddenKeys(owned, pair.lhs, r, found);
+                try an.hiddenKeys(owned, pair.rhs, r, found);
+            },
+            .neg => |n| try an.hiddenKeys(owned, n.inner, r, found),
+            .exists => |q| try an.hiddenKeys(owned, q.body, r, found),
+            .forall => |q| try an.hiddenKeys(owned, q.body, r, found),
+            .atom => |atom| {
+                const relation = switch (atom.source) {
+                    .relation => |id| id,
+                    .external => return,
+                };
+                const symbolic = an.columns[relation];
+                const reads_decision = for (atom.args, symbolic) |arg, column| {
+                    if (column and an.term(arg)) break true;
+                } else false;
+                if (!reads_decision) return;
+                for (atom.args, symbolic) |arg, column| {
+                    if (column) continue;
+                    const name = switch (an.air.instructions[arg].data) {
+                        .arg, .variable => |name| name,
+                        else => continue,
+                    };
+                    if (std.mem.indexOfScalar(Ref, r.locals, arg) != null or std.mem.indexOfScalar(Ref, r.groups, arg) != null) continue;
+                    const location = an.air.instructions[arg].location;
+                    const relation_name = an.air.relations[relation].name;
+                    const message = if (name.len == 0 or name[0] == '_' or name[0] == '$')
+                        try std.fmt.allocPrint(owned, "this key selects a value of decision '{s}', but the aggregate does not list it: values of different keys would count as one contribution. Name it and list it after `for`", .{relation_name})
+                    else
+                        try std.fmt.allocPrint(owned, "'{s}' selects a value of decision '{s}', but the aggregate does not list it: values of different '{s}' would count as one contribution. List '{s}' after `for`", .{ name, relation_name, name, name });
+                    reportTag(found, .invalid_aggregate, location, message);
+                }
+            },
+        }
+    }
+
+    fn termErrors(an: *const Analysis, ref: Ref, found: *?Air.Diagnostic) void {
+        const inst = an.air.instructions[ref];
+        const message: ?[]const u8 = switch (inst.data) {
+            .multiply => |b| if (an.term(b.lhs) and an.term(b.rhs)) "multiplying two decision-dependent values is not linear; LP/MIP backends accept linear requirements only" else null,
+            .divide => |b| if (an.term(b.rhs)) "dividing by a decision-dependent value is not linear; LP/MIP backends accept linear requirements only" else if (an.term(b.lhs) and !inst.result_kind.scalar.isFloat()) "truncating integer division of a decision-dependent value is not linear; divide reals, or make the quotient an integer decision" else null,
+            .remainder => |b| if (an.term(b.lhs) or an.term(b.rhs)) "a remainder of a decision-dependent value is not linear; LP/MIP backends accept linear requirements only" else null,
+            .math => |m| if (an.term(m.input)) "a math function of a decision-dependent value is not linear; LP/MIP backends accept linear requirements only" else null,
+            .convert => |c| if (an.term(c.input)) "converting a decision-dependent value to another number type is not linear; declare the decision with the type you need" else null,
+            .builtin => |b| for (b.inputs) |input| {
+                if (an.term(input)) break switch (b.function) {
+                    .abs => "the absolute value of a decision-dependent value is linear only as a lower bound's other side: write `x >= std::math::abs[...]`",
+                    .max => "the larger of decision-dependent values is linear only as a lower bound's other side: write `x >= std::math::max[a, b]`",
+                    .min => "the smaller of decision-dependent values is linear only as an upper bound's other side: write `x <= std::math::min[a, b]`",
+                    else => "this std:: function of a decision-dependent value is not linear; LP/MIP backends accept linear requirements only",
+                };
+            } else null,
+            else => null,
+        };
+        if (message) |text| report(found, inst.location, text);
+        switch (inst.data) {
+            .add, .subtract, .multiply, .divide, .remainder => |pair| {
+                an.termErrors(pair.lhs, found);
+                an.termErrors(pair.rhs, found);
+            },
+            .string_match => |s| {
+                an.termErrors(s.lhs, found);
+                an.termErrors(s.rhs, found);
+            },
+            .math => |m| an.termErrors(m.input, found),
+            .convert => |c| an.termErrors(c.input, found),
+            .builtin => |b| for (b.inputs) |input| an.termErrors(input, found),
+            else => {},
+        }
+    }
+
+    /// A decision-valued local does not identify contributions: it is
+    /// dropped from the identity (`Air.analyze`), as the data locals that
+    /// select it determine it.
+    fn aggregateError(an: *const Analysis, agg: Air.Aggregate, locals: []const Ref) ?struct { tag: Air.Diagnostic.Tag, message: []const u8 } {
+        if (agg.kind.dataOnly()) for (agg.arguments) |arg| {
+            if (an.term(arg)) return .{ .tag = .stage, .message = "a statistic (argmin, argmax, median, quantile, stddev, stringAgg) reads data only, but this value is decision-dependent" };
+        };
+        // `count` has no value: every argument identifies.
+        const identity = if (agg.kind == .count) agg.arguments.len else agg.arguments.len - 1;
+        for (agg.arguments[0..identity]) |arg| {
+            if (an.term(arg) and std.mem.indexOfScalar(Ref, locals, arg) == null) return .{ .tag = .stage, .message = "the `for` variables of an aggregate name its contributions, so they must be data, but this one is decision-dependent" };
+        }
+        if (agg.kind != .count and an.term(agg.arguments[identity]) and agg.kind != .sum and agg.kind != .avg) return .{ .tag = .nonlinear, .message = switch (agg.kind) {
+            .max => "a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element",
+            .min => "a min of decision-dependent values is linear only as a requirement's whole constraint, bounded from below: `require r { forall ... { x <= min { ... } } }`, one constraint per element",
+            else => "of the aggregates, only sum and avg of decision-dependent values are linear; LP/MIP backends accept linear requirements only",
+        } };
+        return null;
+    }
+};

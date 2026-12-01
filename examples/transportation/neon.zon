@@ -1,0 +1,10 @@
+.{
+    .name = "transportation",
+    .description = "Ship pallets from warehouses to stores at minimum cost.",
+    .model = "src/model.neon",
+    .solver = .highs,
+    .profiles = .{
+        .{ .name = "quick", .description = "Short time limit for development.", .solver_options = .{"time_limit=10"} },
+        .{ .name = "peak", .description = "What-if: peak demand, an extra shift, a closed road, and a toll.", .include = .{"src/scenarios/peak.neon"} },
+    },
+}

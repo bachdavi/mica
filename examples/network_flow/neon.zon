@@ -1,0 +1,13 @@
+.{
+    .name = "network_flow",
+    .description = "capacitated network flow problem",
+    .model = "src/model.neon",
+    .objective = null, // Select automatically when there is one objective.
+    .solver = .highs, // .highs or .gurobi
+    .solver_options = .{
+         "time_limit=60", // HiGHS; use "TimeLimit=60" for Gurobi.
+    },
+    .strict = true,
+    .keep_runs = null, // Delete the oldest runs beyond this many.
+    .progress = false,
+}

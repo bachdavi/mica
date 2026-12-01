@@ -1,0 +1,7 @@
+id,hourly_cost,zone,arch,cpu,memory,gpus,disk
+eu-small-x86,1.0,eu-west,x86_64,16,64,0,0
+eu-small-arm,0.8,eu-west,arm64,16,64,0,0
+eu-large-x86,3.0,eu-west,x86_64,64,256,0,2000
+eu-gpu,6.0,eu-west,x86_64,32,192,4,0
+us-large-x86,2.6,us-east,x86_64,64,256,0,1000
+us-gpu,5.5,us-east,x86_64,32,128,2,0

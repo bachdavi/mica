@@ -1,0 +1,1903 @@
+# Neon language reference
+
+Neon describes relational data and optimization problems. Definitions derive
+relations; decisions introduce unknown values; requirements constrain them;
+objectives select what to minimize or maximize; outputs report the solution.
+
+This reference ships with the installed binary. Print it with
+`neon docs --full`; `neon docs` prints the short quick
+reference. Commands below assume `neon` is on PATH.
+
+## A complete first model
+
+Run `neon init`, then replace `src/model.neon` with:
+
+```neon
+use std::sum;
+
+def item { 0..3 }
+var amount(k: i64) -> (value: integer) { item(k) and value >= 2 }
+
+minimize total { sum { amount[k] for k } }
+
+output amounts(k, value) { k in item and value = amount[k] }
+```
+
+```sh
+neon build        # check the model without solving it
+neon build run    # solve it and print its outputs
+```
+
+There are three integer decisions, each optimally 2, with objective 6; the
+run prints them as the `amounts` table (see "Outputs").
+The lower bound belongs in the `var` body: it is passed directly as a solver
+variable bound, without creating a separate constraint row.
+Each run prints an ID and saves artifacts under `.neon/runs/<run-id>` in
+the project directory (see "Project settings"): `results.db`, `inputs.db` (a
+snapshot of the input tables the model reads), `model.neon`, `metadata.json`,
+the solver options that differ from the defaults in `solver.options`, and the
+solver log (`highs.log`, or `gurobi.log` with Gurobi). Metadata records the
+input databases and CSV files by name and absolute path. Models with parse, analysis, or
+objective errors are reported without saving a run; later failures are saved,
+possibly without results. `neon build` reports those errors without
+solving; `--profile <name>` applies a profile as `build run` would.
+`neon runs` lists saved runs (ID, start time in UTC, profile,
+status, objective, elapsed time, model files), oldest first, so the latest is
+last; `--status` and `--profile` filter it, and `neon runs <id|latest>`
+shows one run's settings, outcome, and files; `--jsonl` prints one JSON
+object (the saved metadata) per run. `neon clean` deletes all
+runs, `--failed` the failed ones, and `--keep <n>` all but the newest n.
+`neon eval` explores the latest run without solving again (see "Evaluating
+a saved run"); `--run <id|path>` selects another run or results database. Its assignment checks validate a saved
+assignment and its diagnosis explains infeasibility; neither proves optimality.
+
+## Project settings
+
+`neon build` and `neon build run` read their settings from `neon.zon`, found in the current
+directory or the nearest parent: that directory is the project directory, so
+commands work from any subdirectory. Paths in `neon.zon` are relative to it.
+`neon init` writes
+a commented starter. Without `neon.zon`, `neon build run` solves `src/model.neon` with
+HiGHS and no external data. `neon config [--profile <name>]` prints the
+effective settings, and `neon config --help` describes each one.
+
+```zig
+.{
+    .name = "shipping",
+    .model = "src/model.neon",
+    .external = .{
+        .duckdb = .{
+            .{ .name = "inputs", .path = "data/inputs.duckdb" },
+            .{ .name = "costs", .path = "data/costs.duckdb" },
+        },
+        .csv = .{ .{ .name = "demand", .path = "data/demand.csv" } },
+    },
+    .objective = "plan::shippingCost",
+    .solver = .highs, // or .gurobi
+    .solver_options = .{"time_limit=60"},
+    .solver_files = .{ .model = .lp, .solution = true },
+    .strict = true,
+    .keep_runs = 50,
+    .profiles = .{
+        .{ .name = "quick", .solver_options = .{"time_limit=5"} },
+        .{ .name = "what_if", .include = .{"src/what_if.neon"} },
+    },
+}
+```
+
+- `name`, `description` (optional): identify the problem in run summaries and
+  saved run metadata.
+- `model` (default `src/model.neon`): the root file of the model; the files
+  it names with `module data;` are part of it (see "Model files and
+  modules"). `include`: more root files, such as a what-if.
+- `external`: every external source the model reads (see "External data"):
+  `duckdb` lists DuckDB databases, opened read-only, and `csv` CSV files.
+- `objective`: the objective to solve, fully qualified; required when the
+  model has several.
+- `solver`: `.gurobi` solves with an installed, licensed Gurobi (found through
+  `GUROBI_HOME` or the default install directory) instead of HiGHS.
+- `solver_options`: backend options as `name=value`, applied in order, e.g.
+  `time_limit=60` or `mip_rel_gap=0.01` for HiGHS, `TimeLimit=60` or
+  `MIPGap=0.01` for Gurobi. A feasible solution found at such a limit still
+  exits 0.
+- `solver_files`: besides the log, also save the model as the solver received
+  it (`.mps` or `.lp`, as `highs.lp` etc.) and the solver's solution file
+  (`highs.sol`).
+- `strict` (default `true`): problems that change what the model means are
+  errors; `false` makes them warnings. They are operations without a result
+  for some rows (*Partial operations*), failing checks, and values that are
+  not keys of their entity.
+- `keep_runs` (default `null`, keep all): after each run, delete the oldest
+  runs beyond this many.
+- `progress` (default `false`): draw live progress on standard error while
+  `neon build run` and `neon eval` work. Every run records its progress
+  regardless, as JSON lines in `spans.jsonl` in its run directory
+  (`eval_spans.jsonl` for evaluations), one begin and one end event per step, so `tail -f` shows what a
+  long run is doing.
+- `profiles`: named overrides, selected with `neon build run --profile quick`.
+  Each may set `description`, `model`, `include` (replacing the list),
+  `external` (each of `duckdb` and `csv`
+  replacing its list), `objective`, `solver`, `solver_options` (appended to
+  the base options when the solver is unchanged), `solver_files`, `strict`,
+  `keep_runs`, and `progress`.
+
+## Model files and modules
+
+A model may span several files, and each file is a module, as a module is
+in Rust. `module data;` makes the file `data.neon` the module `data`:
+beside a root file (`src/model.neon` names `src/data.neon`), and for the file
+`x.neon` in the directory `x` (`src/data.neon` names `src/data/inputs.neon`,
+the module `data::inputs`). Inside a module block the file is in that
+module's directory: `module plan { module extra; }` is
+`src/plan/extra.neon`. The model is its root file and every file named this
+way; each file is named once, so the files form a tree.
+
+```neon
+// src/model.neon
+module data;                 // src/data.neon: the module data
+
+module plan {
+    use data::item;
+    // ...
+}
+```
+
+```neon
+// src/data.neon: its declarations are data::item, ...
+def item { 1; 2; 3 }
+```
+
+- Every file names every declaration of the model, by its path
+  (`data::item`) or as a name an enclosing module declares (inside
+  `data::inputs`, `item` is `data::item`). Files may read each other.
+- `use` serves its own file (`use data::item;` in `model.neon` does not
+  reach `data.neon`).
+- A module belongs to one file: the file's own module is declared only
+  there, so `module data { ... }` or `def data::x` elsewhere is an error.
+  A relation's definitions, literal rows included, are therefore in one
+  file.
+
+A what-if is a root file of its own that a profile adds with `include` (see
+"What-ifs"). The run saves all files combined as `model.neon`: each after a
+`// file: <path>` line, a file's text inside its module
+(`module data { // file: src/data.neon`); diagnostics and source excerpts
+name the original file and line.
+
+## Syntax and scalar types
+
+- `//` starts a line comment.
+- Names are case-sensitive. Module qualification uses `::`.
+- Keywords are reserved and never names (of relations, variables, columns, or
+  modules): `def var require check minimize maximize output module
+  use entity insert remove update key as by and or not implies exists
+  forall in for where else true false`. Neither are the type names `u8 u32
+  u64 u128 i32 i64 f32 f64 string bool binary integer real`, `std`, or `_`.
+  Every other word is a name, wherever it stands.
+- A variable (head parameter, decision column, `forall`/`exists`/`for`
+  variable) may have the name of a relation. Within its scope the name means
+  the variable, and the relation stays reachable with brackets or a call
+  (`day[]`, `day(x)`); outside it, the name alone reads the relation (see
+  *Reading a value*). So `def day(day: i64) { day in 0..7 }`,
+  `for week in week` and `count = count { ... }` are valid. A name that no
+  scope declares but that names a unary relation reads that relation, rather
+  than failing as an undeclared variable.
+- By convention entities are UpperCamelCase (`Plant`), relations declared
+  with `def`, `var`, `require`, `check`, `minimize`, `maximize`, and `output`
+  are lowerCamelCase (`meetDemand`), as are standard library functions
+  (`std::numeric::toF64`), and variables, head parameters, and entity fields
+  are snake_case (`max_units`). Modules are lowercase.
+- Integer literals such as `3` take any numeric type that represents them
+  exactly and default to `i64`; decimal literals such as `3.0` default to
+  `f64` and may be `f32`. Strings use double quotes, e.g. `"Harbor"`; Boolean
+  values are `true` and `false`.
+- Scalar types are `u8`, `u32`, `u64`, `u128`, `i32`, `i64`, `f32`, `f64`,
+  `string`, and `bool`. Types are inferred from literals, external references,
+  builtins, and decision declarations. Head parameters must state their type,
+  e.g. `def edge(a: u64, b: u64, w: f64) { ... }`; a column computed from
+  decisions is an `f64` (see *Columns computed from decisions*); quantified (`exists`,
+  `forall`) variables are inferred. Nothing calls an output, `insert`, or
+  `remove` (see *Outputs* and *What-ifs*), so their heads may omit types:
+  `output large(k, v) { amount(k, v) and v > 2.0 }`.
+- Arithmetic uses `+`, `-`, `*`, `/`, `%` and parentheses. Multiplication,
+  division and remainder bind more tightly than addition/subtraction. Integer
+  division truncates toward zero; it is not a way to obtain a real result. `%`
+  is the matching integer remainder, with the dividend's sign (`-7 % 3 = -1`),
+  so `a = (a / b) * b + a % b`; it takes integers only. Integers are checked and floats stay
+  finite; see *Partial operations* below for overflow and division by zero.
+- Comparisons are `=`, `!=`, `<`, `<=`, `>`, `>=`. Equality is a relational
+  condition, not an imperative assignment. Scalar arithmetic/comparisons require
+  compatible types; integer and real values are not implicitly coerced.
+- Logic uses `and`, `or`, and `not`; use parentheses for explicit grouping.
+- Mathematical and conversion builtins are relational calls with an output
+  argument, **not** scalar functions nested inside arithmetic.
+
+## Relations and finite domains
+
+`def name(column: type, ...) { body }` defines a relation. Every head
+parameter states its type, e.g. `def edge(a: u64, b: u64, w: f64)`;
+`neon fmt --add-types` adds the inferred types to an older model. Head parameters are the
+exported columns. Explicit `exists` variables are local to their scope, and
+so are the `for` variables of an aggregate. A variable cannot shadow another: a
+name declared in an enclosing scope (a head parameter, an outer `exists`, a
+decision column) cannot be declared again inside it, so `exists p { ... }` or
+`sum { u for p, u where ... }` in a definition whose head has `p` is an error.
+Separate scopes side by side may reuse a name. A variable may take the name
+of a relation, which it then hides in its scope (see *Syntax and scalar
+types*). Data
+tables such as `worker` and `eligible` below are literal rows, described after
+this example.
+
+```neon
+def worker { 1; 2; 3 }
+// (w, task)
+def eligible {
+    (1, 101);
+    (2, 101);
+    (3, 102)
+}
+def available(w: i64, task: i64) {
+    worker(w) and eligible(w, task)
+}
+def eligibleWorker(w: i64) {
+    exists task { eligible(w, task) }
+}
+def idle(w: i64) { worker(w) and not eligible(w, _) }
+```
+
+`w in worker` says the same as `worker(w)`, and `(w, task) in eligible` as
+`eligible(w, task)`: `in` binds every column of a relation, or a range (`d in
+0..7`). For a relation with keys it binds the keys alone, whatever the other
+columns hold (see *Keys*). Its left side takes terms, as a call's arguments
+do: `w + 1 in worker`, `(w, 3) in eligible`; it binds like a comparison, so
+`not w + 1 in worker` negates the membership. A quantifier's or an aggregate's
+`in` declares variables instead and takes names only.
+
+`_` as a relation or table argument matches any value. Each `_` is a fresh
+variable quantified around its own call, so `eligible(w, _)` means
+`exists task { eligible(w, task) }` and `not eligible(w, _)` means no task at
+all. `_` cannot be a head parameter, a quantified variable, or appear in
+comparisons and arithmetic.
+
+`..` as an argument stands for all columns the other arguments leave over,
+each a `_`: with `route(w, s, cost, cap)`, `route(w, ..)` is
+`route(w, _, _, _)` and `route(w, .., cap)` is `route(w, _, _, cap)`. A call
+has at most one `..`, anywhere among its arguments, and it may stand for no
+column. It works in calls of relations, in table references, and in `remove`
+and `update` heads (`remove route(w, s, ..) { ... }`), not in `insert` heads
+or calls of `std` functions.
+
+A nonempty definition body is a predicate or literal rows. Small data tables
+are written as literal rows; rows are separated by semicolons (a trailing one
+is allowed), single-column rows need no parentheses, and a range is a row of
+integers:
+
+```neon
+def price(item: i64, cost: f64) {
+    (1, 5.0);
+    (2, 7.5);
+    (3, 8.0);
+}
+def item { 1; 2; 3 }
+def week { 0..7 }
+```
+
+Rows contain literals only, all rows must have the same arity, and each column
+needs one type. With a head, the head names and types the columns; without
+one, arity and types come from the rows, and columns are positional (shown as
+`k0`, `k1`, ... in `neon eval --list`). Such a table's numeric columns are what
+its rows say, whatever reads them: a column with a decimal literal (`35.0`)
+holds reals, one of integer literals (`35`) integers, never reals. So data
+that meets decision values is written with a decimal point, and using an
+integer column as a real is a type error at the use. Only the width is
+inferred (`i64` and `f64` unless a use needs `u8`, `f32`, ...). A row definition is one more clause of
+its relation, so `def item { 4 }` adds a row to an existing `item`.
+`def name { }` is an error (no arity); larger data belongs in a CSV file or
+DuckDB (see "External data").
+`def index(i: i64) { i in 0..3 }` enumerates the half-open range 0, 1, 2.
+Literals also work in calls, comparisons, and arithmetic. Scalar expressions
+cannot stand alone as predicates, and predicates cannot be scalar operands.
+Minus is always a separate token: `-1` and `- 1` have the same meaning.
+Quantifiers use braces only. Brackets after a relation's name always hold
+keys (`cost[w, s]`); named scalars are a keyed relation read by name:
+`def param(key name: string, value: f64) { ("rate", 0.02) }`, `param["rate"]`.
+
+### Keys
+
+`key` before head parameters marks the columns that identify a row: the
+relation has at most one row per value of them. A key may span several
+columns:
+
+```neon
+def route(key from: string, key to: string, cost: f64) {
+    ("north", "berlin", 4.0);
+    ("north", "hamburg", 2.0);
+    ("south", "berlin", 3.0)
+}
+```
+
+Two different rows with the same key fail the run, naming the relation, how
+many keys have several rows, and one of them, so conflicting rows in a CSV
+file do not go unnoticed (a literal row repeated exactly is one row: relations
+are sets; a CSV line repeated exactly is an error, see "External data"). Every keyed relation is checked, even one nothing reads. Every head of a relation
+that marks keys marks the same columns. Keys are marked on `def` heads (and
+entities, below), and they make rows changeable by key with `update` (see
+*Changing relations*).
+
+Keys also say how a relation is read. `route["north", "berlin"]` is the cost
+of that row (see *Reading a value*), and `(from, to) in route` ranges over
+its keys: `forall (from, to) in route { ... }`, or as a formula in a body. A
+decision's keys are the columns before its `->`, and an entity's its key
+field, so `in` and brackets work on them as well.
+
+### Entities
+
+An entity is a relation with key fields, and the type of its keys:
+
+```neon
+module source {
+    entity Plant { key id: string, region: string, capacity: f64 }
+    entity Store { key id: string, demand: f64 }
+
+    def Plant { ("north", "hh", 120.0); ("south", "by", 90.0) }
+    def Store { ("berlin", 70.0); ("hamburg", 50.0) }
+    def route(key p: Plant, key s: Store, cost: f64) {
+        ("north", "berlin", 4.0);
+        ("south", "hamburg", 3.0)
+    }
+}
+```
+
+- `Plant` is the relation `Plant(id, region, capacity)`, keyed by `id`.
+  Definitions of `Plant` (literal rows, CSV, DuckDB) add its rows; without
+  any, it is empty. Its fields name its columns and give their types, so its
+  definitions need no head types:
+  `def Plant(id, region, capacity) { @"csv://plants"(id, region, capacity) }`.
+- `Plant` is also a type: `p: Plant` is a plant's key, a `string` that only
+  plant keys and literals can be. A column stated as `string` never takes
+  plant keys, and plant keys and store keys never mix, so swapping the
+  arguments of `route(p, s, _)` is a type error. An entity's own definitions
+  may state its key's scalar type (`def Plant(id: string, ...)`).
+- A head parameter typed by an entity ranges over its keys: `def big(p:
+  Plant) { p.capacity > 100.0 }` means `p in Plant and p.capacity > 100.0`,
+  and the same holds in the heads of `var` and `output`. So `p` needs no
+  other range, and a body that binds it otherwise keeps only plant keys.
+  Rows of data are the exception: literal rows, a body reading external
+  data, and the entity's own definitions keep every value, and a run reports
+  those that are no key (below).
+- `p.capacity` reads a field of the plant with key `p`. It joins `Plant`:
+  `stock <= p.capacity` means `exists c { Plant(p, _, c) and stock <= c }`,
+  quantified around the comparison or call containing it, as a read is. So
+  a field requires its row where it is read and nowhere else:
+  `not (p.capacity > 5.0)` holds for a `p` without a row, as
+  `not Plant(p, _, _)` does, and in `s = "west" or p.capacity > 100.0` only
+  the second branch needs the row.
+  For a default instead, write `p.capacity else 0.0`: the field where `p` has
+  a row, else 0. The default binds as tightly as the field, so
+  `p.capacity else 0.0 > 5.0` compares the defaulted capacity, also at the
+  end of an aggregate's body (`min { c for p where site(p) and c =
+  p.capacity else 0.0 }` reads 0 for a site without a row), as an
+  aggregate's own default follows its braces. Fields typed by
+  another entity chain: `s.plant.region`. Which entity is `p`'s type; a
+  field name that only one entity has also works on a value without one.
+- `s as Plant` gives a `string` the type `Plant`, checking that it is a
+  plant key: a value that is not a key of `Plant` has no result, like a
+  division by zero (*Partial operations*), and a run reports it, e.g.
+  `1 value cast to 'source::Plant' is not a key of it, e.g. "nrth"` (an error
+  unless `.strict = false`). Conditions in the same conjunction guard the
+  cast, so `kind = "plant" and p = id as Plant` reports only plant rows;
+  one that reads the cast's result does not. Use `as` where a value must be
+  a key, such as a column holding keys of different entities, told apart
+  by another column. Where a value may not be a key, test it with `in`
+  instead: `p in Plant` holds for keys only and reports nothing. In a
+  definition of `Plant`'s own rows, `as Plant` makes keys and is not
+  checked. `p as string` is the reverse and always holds; a key of one
+  entity never converts to another's directly (`p as string as Store`).
+  A cast of a value already of type `Plant` is the value itself.
+- A plant key is any value of the key's type: the type tells kinds of keys
+  apart, and a run checks that the keys exist. Values in a `Plant` column of
+  data (literal rows or external data) that are not keys of `Plant` fail the
+  run, e.g. `2 values in column 1 of 'route' are not keys of 'source::Plant',
+  e.g. "nort"` (a warning with `.strict = false`). A literal compared for
+  equality with a plant key, or passed as one, that is no plant key gets a
+  warning, such as `p = "nort"`: it matches nothing.
+- The type is checked and then erased: plant keys are strings at run time,
+  in outputs and in saved runs.
+- An entity type is named like a relation from the current module: in the
+  entity's module, or brought into scope with `use source::Plant;`.
+
+An entity may state checks of its rows after its fields, with the fields
+in scope as variables:
+
+```neon
+entity Machine {
+    key id: string,
+    cpu: f64,
+    memory: f64,
+    check positiveCpu { cpu > 0.0 }
+    check enoughMemory { memory >= cpu }
+}
+```
+
+`check positiveCpu { cpu > 0.0 }` is the check `forall id in Machine { exists
+cpu, memory { Machine(id, cpu, memory) and cpu > 0.0 } }` of the entity's
+module (*Checks*): it has an instance per key and reports a failing one by
+its key, `check positiveCpu fails for id = "m3"`. Its body is any check
+formula and may quantify over other rows too.
+
+#### Composite keys
+
+An entity may have several key fields, listed one after another. A key is
+then the tuple of their values, and a variable of the entity is one key:
+
+```neon
+module shop {
+    entity Order { key id: string, due: f64 }
+    entity Op { key order: Order, key step: i64, hours: f64 }
+
+    def Order { ("A17", 6.0) }
+    def Op { ("A17", 1, 3.0); ("A17", 2, 1.5) }
+    def next(key j: Op, n: Op) { n.order = j.order and n.step = j.step + 1 }
+    def first(j: Op) { j in Op and not exists i in Op { i < j and i.order = j.order } }
+    def ends(j: Op, at: f64) { exists n in Op { (j, n) in next and at = j.hours + n.hours } }
+}
+```
+
+- `j: Op` in a head is one parameter of two columns, `j.order` and
+  `j.step` (the names outputs show). Rows and external data give them one
+  by one: a row of `next` has four values.
+- A variable holds a key when its head states it (`j: Op`, which also
+  ranges it over the keys of `Op`) or `in` ranges it over keys of `Op`:
+  `forall j in Op`, `exists (i, k) in pair`, `for j in next`. Any other variable is one value, and passing it where a
+  key belongs is an arity error.
+- A key passes whole: `start[j]`, `next(j, n)`, `j in next`; `_` stands for
+  a whole key where the arguments are fewer than the columns, as in
+  `next(j, _)`. A key of another entity in its place is a type error.
+- `j.order` and `j.step` are its parts, read without a join; `j.hours`
+  reads its row; `j.order.due` chains.
+- `j = k` compares every part, `j != k` holds when one differs, and `<`,
+  `<=`, `>`, `>=` order keys by their parts in turn.
+- `(o, s) in Op` binds the parts separately; `(o, s) as Op` builds a key
+  from them, checked like any cast. A key never converts to another
+  entity's.
+- `next[j]` reads a key when the value of `next` is one.
+- A field holds a key of an entity with one key field; a field cannot hold
+  a key of an entity with a composite key.
+- Values in data that are not keys fail the run as for one key, e.g.
+  `1 value in columns 1 to 2 of 'window' is not a key of 'Op', e.g.
+  ("B04", 3)`.
+
+### Relational semantics
+
+Relations have **set semantics**: duplicate tuples do not count as extra rows.
+`and` joins on shared variables; unrelated variables form a Cartesian product.
+`or` unions satisfying tuples. Existential quantification projects away local
+variables. Multiple definitions of the same relation contribute a union.
+
+Conjunctions are declarative, not statement sequences: the planner can reorder
+them to bind inputs before using them. A constraint such as `x > 0` alone does
+not enumerate an infinite numeric domain. Exported variables must be finitely
+bound by data, ranges, equalities, or calls whose inputs can be supplied.
+
+`not` tests absence of matching witnesses. Its free variables must already have
+a finite domain from the surrounding positive formula:
+
+```neon
+def worker { 1; 2; 3 }
+def absent { 2 }
+def present(w: i64) { worker(w) and not absent(w) }
+```
+
+### Defaults for missing rows
+
+`and` keeps only keys that every call has a row for. A call argument written
+`v else d` takes the call's value where the call has a row for its other
+arguments, and `d` where it has none, so the key is kept:
+
+```neon
+def site { "a"; "b"; "c" }
+// (site, cost); "b" has no row
+def fixedRaw {
+    ("a", 10.0);
+    ("c", 3.0)
+}
+def fixed(s: string, c: f64) { site(s) and fixedRaw(s, c else 0.0) }
+```
+
+`fixed` has a row for each site, 0 for `b`. The call means
+`fixedRaw(s, c) or (not fixedRaw(s, _) and c = 0.0)`: its other arguments
+must be bound around it, as under `not`, and the value before `else` is a
+variable. Several arguments can have defaults; they apply together. Defaults
+also combine decision-dependent totals that exist only for some keys, e.g.
+`exists a, b { base(p, a) and extra(p, b else 0.0) and t = a + b }` keeps the
+periods without an `extra` row (see *Columns computed from decisions*).
+
+### Partial operations
+
+An operation without a result — integer overflow, division (or `%`) by zero, a
+non-finite float, an inexact conversion, an aggregate total out of range — is
+a relation without that tuple: the row that needs the value is not in the
+result, a comparison with that value does not hold (so its negation does),
+and a requirement whose body needs it is not satisfied.
+
+```neon
+def cap { (1, 8.0); (2, 0.0) }
+def load { (1, 4.0); (2, 3.0) }
+def ratio(i: i64, r: f64) { exists l, c { load(i, l) and cap(i, c) and r = l / c } }   // only i = 1
+def safe(i: i64, r: f64) { exists l, c { load(i, l) and cap(i, c) and c != 0.0 and r = l / c } }
+```
+
+`neon build run` warns at each operation that had no result for some rows, with the
+count and relation, so missing rows are never silent; they are errors unless
+`neon.zon` sets `.strict = false`. Outputs and `neon eval` report them the
+same way: the tables are still printed, without those rows, and in strict
+mode the command fails. A condition in the same conjunction guards an operation wherever
+it is written: `safe` causes no warning. A condition that reads the value (or
+a value computed from it) does not guard it, even where it fails only because
+the value is missing: `r = l / c and (big(r) or small(r))` warns for `c = 0.0`.
+Where only such a condition supplies what the operation reads, its calls
+still limit the rows: in `((a(x) and z > 1) or b(x)) and z = 6 / x` the
+division is computed for the `x` of `a` and `b`, and warns if one is 0.
+Both branches of `or` and every witness of `exists` are evaluated, so
+`c = 0.0 or l / c > 1.0` does warn.
+
+Universal quantification ranges over a unary finite relation, over the keys
+of an entity, or over the rows a `where` formula selects:
+
+```neon
+def worker { 1; 2 }
+def trained { 1; 2 }
+def shift { (1, 8.0); (2, 6.5) }
+def ready() { forall w in worker {trained(w)} }
+def short() { forall w, hours where shift(w, hours) { hours <= 8.0 } }
+```
+
+With an entity `Job`, `forall j in Job { j.cpu > 0.0 }` ranges over its keys;
+so do `exists j in Job { ... }` and `j in Job`.
+
+`forall`, `exists` and the `for` of an aggregate name their variables the same
+way, with one binder:
+
+- `x, y`: the variables alone.
+- `x in rel`, or `(a, b) in rel` for several: the variables with their
+  domain, the keys or columns of `rel` as for the formula `in`.
+- `where formula` after either: a filter, as in `forall w in worker where
+  w > 1 { trained(w) }` or `exists (w, hours) in shift where hours > 7.0 {
+  trained(w) }`.
+
+What ranges variables that have no `in` differs, as the three mean different
+things. A `forall` states its domain, so `forall x { ... }` is an error:
+its body is a claim about the instances, not a source of them. The body of
+an `exists` ranges its variables, and the value of an aggregate does (see
+*Aggregates*), each with what it calls and reads.
+
+Pure-data recursion is supported where the planner can schedule it; recursive
+definitions involving decisions and recursion through negation are
+unsupported. Recursion ends because its rules only recombine values that
+exist. A recursive rule that computes a head column from its own rows makes
+new values instead, and need not end, so the same rule must hold each such
+column to a relation or range outside the recursion: with `def day { 0..10 }`,
+`def n(i: i64) { exists j { n(j) and i = j + 1 and day(i) } }` counts to 9,
+and without `day(i)` it is an error. A comparison such as `i < 10` is not
+enough. A computed column may stay open when the rounds are counted: the
+relation calls only itself, once per recursive rule, and every recursive rule
+steps one held column by a positive constant in one direction. So
+`dist(m, h0, c0) and edge(m, n, w) and h = h0 + 1 and hop(h) and c = c0 + w`
+sums weights along paths of at most as many hops as `hop` allows. For example, a positive transitive closure can be written as:
+
+```neon
+// (a, b)
+def edge {
+    (1, 2);
+    (2, 3)
+}
+def reachable(a: i64,b: i64) { edge(a,b) }
+def reachable(a: i64,b: i64) {
+    exists c { reachable(a,c) and edge(c,b) }
+}
+```
+
+## Modules and `use`
+
+```neon
+module source {
+    def item { 0..3 }
+}
+module plan {
+    use source::item;
+    use std::math::{floor, sqrt};
+    def rounded(k: i64, n: f64) {
+        item(k) and exists r { sqrt(k, r) and floor(r, n) }
+    }
+}
+```
+
+`use` follows Rust: a path brings its last segment into scope
+(`use source::item;`, `use std::sum;`), `as` renames it
+(`use std::math::sqrt as root;`), and braces group several paths under
+one prefix, nested if needed (`use std::{count, sum, math::floor};`). A
+path may end in a module, whose members are then named through it
+(`use std::math;` reads `math::sqrt`). `neon fmt` sorts the names in
+braces and drops braces around a single path. Qualified calls such as
+`source::item(k)` or `std::math::sqrt(k,r)` work without `use`. A `use` serves the file it is written in (in the module it is
+written in, and those nested there), never another file. A module nested in another cannot be named like a top-level one:
+inside `plan`, `def data::item { ... }` would declare `plan::data::item` and
+hide the module `data`, so it is an error. Rows are added to a relation in
+its own module. Use qualified objective names, e.g. `.objective = "plan::shippingCost"`.
+
+## External data
+
+Every external source a model reads is listed under `external` in
+`neon.zon`, each with a name and a path: DuckDB databases under `duckdb`,
+opened read-only, and CSV files under `csv`. A reference names its source
+with a scheme, `@"duckdb://<database>.<table>"` (or
+`<database>.<schema>.<table>`) or `@"csv://<name>"`, and lists the source's
+columns **by position**, one argument per column: a term reads the column,
+and a bare `_` skips it. `..` skips all columns the other arguments leave
+over, so `@"csv://orders"(id, qty, ..)` reads the first two columns of a
+source with any number of columns; columns after a `..` count from the end.
+A column takes the type of its term, usually a head
+parameter, so the reference itself states no types.
+
+```neon
+def worker(w: string, hours: f64) {
+    @"duckdb://inputs.workers"(w, _, hours)
+}
+def rate(w: string, cost: f64) {
+    @"duckdb://costs.finance.rates"(w, cost)
+}
+def demand(store: string, units: i64) {
+    @"csv://demand"(store, _, units)
+}
+```
+
+The reference must list exactly as many columns as the source has; column
+names do not matter. A term is a variable or a literal, so
+`@"csv://demand"(s, _, 0)` keeps rows whose third column is 0. A column read
+into an `exists` variable gets its type from how the variable is used, e.g.
+`exists u { @"csv://demand"(s, _, u) and u > 0.0 }`; a CSV column whose type
+nothing determines is an error, while a DuckDB column reads as its own type.
+Analysis checks every reference against its source, so a model that reads
+external data needs it configured to check or run. Each run snapshots the
+columns it reads into `inputs.db`; `neon eval` reads only those.
+
+With exactly one database, `duckdb://table` and `duckdb://schema.table` read
+from it too; with several, every reference names its database. A DuckDB
+column reads as its own type or one that holds every value of it (e.g.
+`INTEGER` as `i32`, `i64`, or `f64`): `TINYINT`, `SMALLINT`, and `INTEGER` are
+`i32`, `BIGINT` `i64`, `UTINYINT` `u8`, `USMALLINT` and `UINTEGER` `u32`,
+`UBIGINT` `u64`, `UHUGEINT` `u128`, `FLOAT` `f32`, `DOUBLE` `f64`, `VARCHAR`
+`string`, and `BOOLEAN` `bool`. Types such as `DECIMAL`, dates, nested values,
+and `HUGEINT` are not currently scalar inputs; prepare supported columns
+explicitly. NULL and non-finite source values are rejected, not silently
+treated as zero or omitted. So is a table with rows that repeat another
+exactly: relations are sets, so the repeats would count once. Give such
+rows a column that tells them apart, or read a view that combines them.
+
+A CSV file starts with a header row; every later row has as many fields.
+Fields are separated by commas; double quotes enclose fields with commas,
+line breaks, or `""` (a quote). Blank lines are skipped. Each read cell is
+parsed as its declared type: integers and floats in decimal (finite),
+booleans as `true` or `false` (any case), strings as UTF-8. Spaces and tabs
+around an unquoted field are not part of it (`A, B` holds the key `B`); quote
+a field to keep them. Numbers and booleans must not be empty. A cell that does
+not parse fails the run, naming the file, line, and column. So do two mistakes
+that would otherwise change results silently: a first line that reads as data
+(a file without a header would lose that row), and a line that repeats an
+earlier one (relations are sets, so it would count once; add a column that
+tells such rows apart, e.g. a line number).
+
+References are positional, but the source's column names are checked against
+the variables: a variable named after another column of its source (`store`
+reading the column named `qty` while another column is named `store`) is an
+error, since the columns are then in a different order than the reference
+assumes. Names compare without case and separators.
+
+## Decisions
+
+```neon
+// (w, s)
+def route {
+    (1, 101);
+    (1, 102);
+    (2, 101)
+}
+var used(w: i64,s: i64) -> (selected: binary) { route(w,s) }
+var shipment(w: i64,s: i64) -> (pallets: integer) { route(w,s) and pallets >= 0 }
+var makespan -> (time: real) { time >= 0.0 }
+```
+
+Keys appear in the first parameter list; named, typed decision values appear
+in a separate list after `->`. A decision without keys has no parameter list:
+`var makespan -> (time: real)` (`var makespan() -> ...` is a syntax error:
+a decision without keys has no parentheses). A `def` without columns, a
+condition, keeps them: `def ready() { ... }`.
+Each decision must have its own type annotation;
+suffix types and arrows inside the key list are not supported. `shipment[w, s]`
+reads the value for a key (see *Reading a value*); a call lists all its
+columns, e.g. `shipment(w,s,pallets)`.
+
+- `binary`: integer-valued 0 or 1; arithmetic type `f64`.
+- `integer`: integer-valued, free lower/upper bounds unless constrained; type `f64`.
+- `real`: continuous, free lower/upper bounds unless constrained; type `f64`.
+
+All decisions are real-valued in arithmetic, so binary, integer, and real
+decisions can appear together with real coefficients. Integrality is a solver
+property of each variable. Integer-typed data still requires an explicit
+`std::numeric::toF64` conversion when combined with decisions.
+
+There is one variable per declaration, distinct key tuple, and decision-column
+ordinal. A declaration can have several decision columns:
+
+```neon
+def worker { 1; 2 }
+var staffing(w: i64) -> (overtime: integer, enabled: binary) { worker(w) and overtime >= 0 }
+```
+
+### Variable bounds: declare them in `var`
+
+**Declare individual variable bounds in the `var` body, rather than in separate
+requirements.** This is the standard, efficient way to express lower bounds,
+upper bounds, and fixed values. They are passed directly as variable bounds to
+the HiGHS and Gurobi APIs, avoiding extra constraint rows and matrix coefficients
+during grounding and solving.
+
+Use `=`, `<=`, or `>=`, with constants or data-dependent limits:
+
+```neon
+var shipment(w: string, s: string) -> (pallets: integer) {
+    (w, s) in routeCapacity and pallets >= 1 and pallets <= routeCapacity[w, s]
+}
+var makespan -> (time: real) { time >= 0.0 }
+var fixed -> (value: integer) { value = 3 }
+```
+
+Either side may name the decision; the other must be a numeric data expression.
+Bounds may be joined with `and` and nested in `exists`, but not placed under
+`or` or `not` (an error). The bounds of a key intersect, including the
+implicit binary bounds. Contradictory bounds make the model infeasible. A
+bound's limit must be one per key: with two rows of `cap` for `k`,
+`v <= cap[k]` says `v` is below one of them, which is no
+bound, so the run fails as it does for a requirement. Mark the data's `key`,
+or say which applies: `v <= min { l for l where cap(k, l) }`.
+The body of a `var` selects its keys from its data, as a `def` body selects
+its rows: data calls bind keys, and every part that reads no decision narrows
+them. So `cap[k] > 0.0` declares decisions only for keys
+with positive capacity, and a bound `v <= cap[k]` drops
+keys without a `cap` row. To keep those keys, give the read a default
+(`v <= cap[k] else 5.0`) or put their bound in a `require`. A requirement is
+different: it states its instances apart from its constraint (see
+*Requirements and objectives*). A bound whose value
+has no result (`v <= 10.0 / c` where `c = 0`) is a partial operation (see
+*Partial operations*). Use `require` for comparisons between decisions or
+limits on aggregates (such as capacity shared across several shipments).
+Domain keys must be concrete data. Their scalar types survive into saved results.
+
+### Reading a value
+
+`name[keys]` is the value of the row of `name` with these keys, a term:
+
+```neon
+use std::sum;
+
+def route(key w: i64, key s: i64, cost: f64, cap: f64) { (1, 101, 2.5, 8.0); (2, 101, 3.0, 4.0) }
+def demand(key s: i64, units: f64) { (101, 6.0) }
+def fee(f: f64) { f = 1.5 }
+var shipment(w: i64, s: i64) -> (pallets: real) {
+    (w, s) in route and pallets >= 0.0 and pallets <= route[w, s].cap
+}
+require meet {
+    forall s in demand { sum { shipment[w, s] for w } >= demand[s] }
+}
+minimize cost { fee + sum { route[w, s].cost * shipment[w, s] for w, s } }
+```
+
+- The keys are the columns before `->` of a decision, the `key` columns of a
+  relation, and the key of an entity; the brackets take one term per key, in
+  order. A relation without keys and one column (a `def` such as `fee`, a
+  decision without keys, an objective) has one value, read by its name alone:
+  `fee`, `plan::total`. `fee[]` is the same; `neon fmt`
+  writes it `fee`. Such a relation has no key columns, so it has at most one
+  row, like a key of none: a run fails when one read this way has several
+  (`def fee { 1.5; 2.0 }`), as for a duplicate key. So every read has at most
+  one value. To combine the rows of a relation, call it: `exists a, b { x(a)
+  and y(b) and t = a + b }`. A bare name of a relation with keys is an error (``'machine'
+  has 1 key column: read its value with `machine[...]` ``), and an entity's name
+  is no value. A relation with several columns and no `key` cannot be read
+  this way (mark its keys, or call it).
+- With one value column the read is that value (`demand[s]`,
+  `shipment[w, s]`); with several, `.name` selects one by its head name
+  (`route[w, s].cost`). `.name` selects the one value column too
+  (`demand[s].quantity`, `shipment[w, s].pallets` for a decision). Any other
+  name reads a field of the entity the value is a key of (`owner[k].region`);
+  a value column of that name wins over the field.
+- A read joins the comparison or call that reads it, like a call that
+  binds a fresh variable: `demand[s] > 5.0` is `exists d { demand(s, d) and
+  d > 5.0 }`. So without a row there is no value and that comparison does
+  not hold, and its negation does: `not demand[s] > 5.0` holds for an `s`
+  without a row (it is `not exists d { ... }`), which `demand[s] <= 5.0`
+  does not. So `not`, `or` and `implies` follow the usual laws: `a implies
+  b` is `not a or b`, and `not (a and b)` is `not a or not b`. Like that
+  call, a read ranges its keys: `def large(s: string) { demand[s] > 5.0 }`
+  has the stores that pass, and `sum { shipment[w, s] for w }` adds the
+  shipments that exist. Under `not` it ranges nothing, as a call does: bind
+  `s` around it (`s in store and not demand[s] > 5.0`).
+- `demand[s] else 0.0` is the value where the row exists, else the default.
+  It has a value for every `s`, so it ranges nothing: bind `s` around it
+  (`s in store and d = demand[s] else 0.0`, `for s in store`).
+- The call form, `demand(s, d)`, names the value with a variable and reads
+  relations without keys (`for w, s, c where route(w, s, c, _)`). `(w, s) in
+  route` ranges over keys alone.
+- A read of the relation a recursive rule defines is not allowed (a read
+  needs the relation complete, like `not`); call it.
+- `std` functions are read the same way, their inputs in the brackets:
+  `std::math::sqrt[x]`, `std::numeric::toF64[n]`.
+
+### Columns computed from decisions
+
+A column computed from decisions is an `f64` like any other in its head, but
+until the solve it is an affine expression over decision variables, not a
+number. Analysis infers which columns these are:
+
+```neon
+use std::sum;
+
+def route(key w: i64, key s: i64, cost: f64) { (1, 101, 2.5); (1, 102, 4.0); (2, 101, 3.0) }
+def demand(key s: i64, units: f64) { (101, 6.0); (102, 2.0) }
+var shipment(w: i64, s: i64) -> (pallets: real) { (w, s) in route and pallets >= 0.0 }
+def received(key s: i64, total: f64) {
+    s in demand and total = sum { shipment[w, s] for w }
+}
+require meet { forall s in demand { received[s] >= demand[s] } }
+minimize cost { sum { route[w, s] * shipment[w, s] for w, s } }
+```
+
+- Such a column is an `f64`, whatever the kind of the decisions it reads
+  (`binary`, `integer`, `real`). Only value columns of `def` heads can be
+  computed from decisions; keys, including every `var` key and the keys of a
+  requirement's instances, are data. An objective has no head: its one column, `value`, is
+  computed from decisions. Decision columns keep their
+  `binary`/`integer`/`real` declaration.
+- Declaring such a column with another type is a type error:
+  `incompatible scalar types: i64 and f64; a decision value is an f64, and so
+  is a column computed from one: ...`.
+- Before the solve such a column is not data. Use it in arithmetic, in a `require`, or in
+  an objective; it cannot be a key, select rows, or be matched against another
+  value (see *Requirements and objectives* and *Solver support*).
+- A helper whose head its body does not bind, such as
+  `def double(a: f64, b: f64) { b = 2.0 * a }`, is expanded at each call and
+  may receive data or decision values.
+- After the solve every column is data: queries read `model::received(s,
+  total)` with the solved values.
+
+## Requirements and objectives
+
+`require name { ... }` creates named constraints on decisions. A requirement
+first says which instances it has, then what each instance must satisfy.
+`minimize name { value }` and `maximize name { value }` create objectives. An
+objective is one number, so it has no head and its body is that value: a
+term, usually an aggregate, as in `minimize hours { sum { ... } }` below. Where
+the value combines several relations, it reads each by name:
+
+```neon
+use std::sum;
+
+def price(key k: i64, c: f64) { (1, 2.0); (2, 3.0) }
+var buy(k: i64) -> (x: integer) { k in price and x >= 1 }
+def spend(t: f64) { t = sum { price[k] * buy[k] for k } }
+def units(t: f64) { t = sum { buy[k] for k } }
+minimize weighted { spend + 0.5 * units }
+```
+
+An objective takes no `for` or `where`: a value that needs a formula is a
+`def` of one column, read by its name. Read back, an objective is a
+relation of one column, `value`.
+
+```neon
+use std::sum;
+
+def machine(key m: string, hours: f64) { ("A", 40.0); ("B", 20.0) }
+def recipe(key p: string, key m: string, rate: f64) {
+    ("widget", "A", 2.0); ("widget", "B", 3.0); ("gizmo", "A", 5.0)
+}
+def demand(key p: string, units: f64) { ("widget", 15.0); ("gizmo", 4.0) }
+var make(p: string, m: string) -> (units: real) { (p, m) in recipe and units >= 0.0 }
+
+require capacity {
+    forall m in machine {
+        sum { recipe[p, m] * make[p, m] for p } <= machine[m]
+    }
+}
+require meetDemand {
+    forall p, need where demand(p, need) and need > 0.0 {
+        sum { make[p, m] for m } >= need
+    }
+}
+require total { sum { make[p, m] for p, m } <= 25.0 }
+minimize hours { sum { recipe[p, m] * make[p, m] for p, m } }
+```
+
+`capacity` has one instance per machine, with the key `m`. `meetDemand` has
+one instance per row of `demand` with a positive need, with the keys `p` and
+`need`. `total` has exactly one instance and no keys.
+
+The **selecting part** names the instances and their keys. It is a `forall`,
+written in one of two ways (either may end in a filter, `forall x in rel
+where formula { body }`):
+
+- `forall x in rel { body }`: `x` ranges over the keys of `rel` (an entity,
+  a decision, a relation with a `key` column), or over a one-column relation
+  or a range. With several keys the variables stand in parentheses: `forall
+  (p, m) in recipe { ... }`. A relation without keys binds every column,
+  `forall (a, b) in pair { ... }`.
+- `forall x, y where formula { body }`: the `forall` variables are the keys,
+  in order, and `formula` selects their values.
+
+A requirement or a check has no head: `require name(k: string) { ... }` is an
+error.
+
+A requirement has one instance per distinct binding of its keys that
+satisfies the selecting part.
+
+The selecting part reads data, and must give every key a finite range, as a
+`def` body does for its head. It never reads decision values. It may range
+over the keys of a decision by calling it with `_` in every decision column:
+`forall p, m where make(p, m, _) { exists u { make(p, m, u) and u <= 12.0 } }`
+has one instance per key of `make`, as has `forall (p, m) in make { make[p,
+m] <= 12.0 }`.
+
+The **body** (inside the braces of the `forall`) is the constraint. It must
+read a decision; to validate data, write a `check`. Variables bound in the
+selecting part are in scope in the body, so `meetDemand` uses `need` without
+reading `demand` again, and `capacity` reads `machine[m]` for its key. A
+variable the `forall` binds is part of the instance's key, so `meetDemand`'s
+instances are named by `p` and `need`; range over the keys alone (`forall p
+in demand`) for instances named by `p`.
+
+Data read in the body does not select. An instance whose body reads a row
+that does not exist is a false instance: no assignment satisfies it, the run
+warns that the model is infeasible before solving, and `solution::diagnosis`
+reports the instance as a constant contradiction. This is usually a data
+problem worth seeing: a machine without a capacity row, or a key without a
+matching decision. To leave instances out on purpose, say so in the selecting
+part (`forall m, cap where machine(m, cap) and cap > 0.0 { ... }`); to give
+missing data a value, give the read a default (`limit[m] else 0.0`).
+
+`forall`s may nest in one chain, and the keys are their variables in order:
+`forall m in machine { forall h where shift(m, h) { ... } }` has the keys `m`
+and `h`. A condition before a nested `forall`, or before the constraint,
+narrows the selection: `forall m in machine { machine[m] > 0.0 implies ...
+}` has no instance for a machine without hours. A requirement has one chain:
+`forall ... { ... } and forall ... { ... }` is an error, so declare two
+requirements. A requirement with no chain, such as `total`, has exactly one
+instance.
+
+A run warns about a requirement whose selecting part selects no instance at
+all, since it then constrains nothing.
+
+### Checks
+
+`check name { formula }` is an integrity constraint on data: a formula that
+must be true. To say it of each row, quantify: `forall` names the rows the
+check is about (its instances) and its body is what each must satisfy.
+
+```neon
+def machine(key m: string, hours: f64) { ("A", 40.0); ("B", 20.0) }
+def rate(key p: string, r: f64) { ("widget", 2.0); ("refund", -1.0) }
+
+check positiveCapacity { forall m in machine { machine[m] > 0.0 } }
+check knownRate { forall p, r where rate(p, r) and p != "refund" { r >= 0.0 } }
+check anyMachine { exists m { m in machine } }
+```
+
+A check of each row of an entity can also stand in the entity, with its
+fields as variables (*Entities*).
+
+A requirement states its instances with the same `forall`; its body
+constrains decisions, while a check's body reads only data. `a implies b` is
+`not a or b`. Leading a `forall`'s body it narrows the instances instead,
+which holds for the same data (in a requirement, an antecedent that reads
+decision values is part of the constraint instead, see *Logic over
+decisions*): `forall m, h where machine(m, h) { h < 24.0
+implies h > 0.0 }` has an instance for each machine under 24 hours, and
+every variable the `forall`s quantify names the instance. A check that joins
+several formulas with `and` is checked formula by formula, each with its own
+instances: `forall m, h where machine(m, h) { h > 0.0 } and forall p, r where
+rate(p, r) { r >= 0.0 }` reports the failing machines and the failing rates.
+A `forall` anywhere else in the formula (under `or`, `not` or `exists`) is
+only true or false.
+
+The instances are listed, so the ranges, filters and antecedents must give
+every quantified variable a finite range, as a `def` body does for its head:
+`forall x where x > 5 { ... }` is an error, `forall x where p(x) and x > 5
+{ ... }` is not.
+
+A run reports the failing instances (with `("B", 0.0)` instead:
+`check positiveCapacity fails for m = "B"`) as errors before solving
+(warnings with `.strict = false`); a check that quantifies nothing just
+fails. An operation without a result (`1 / x` at `x = 0`) fails the
+comparison that reads it, so the instance fails too, and is reported with the
+operation. A check cannot read decisions. Keys (duplicate keys) and entity-typed data
+columns (values that are not keys of their entity) are checked the same way.
+
+Requirement names and keys identify instances in the `solution` relations
+(`solution::<requirement>::status`, `inConflict`, and the others).
+Predicates on decision values are not ordinary data filters: their affine constraints are
+collected into constraint sets and imposed by requirement roots.
+
+An objective must ground to exactly one scalar. With several objectives,
+`neon build run` requires `.objective = "module::name"` in `neon.zon` (or a
+profile); it does not combine priorities
+or weights. With no objective it solves for feasibility.
+
+Select a requirement's instances from the complete source relation. For
+example, a store with no eligible shipping route must still have a demand
+constraint: write `forall s in demand { ... }` and put the
+join with the routes in the body, inside the aggregate that sums the
+shipments. Selecting from the route matches instead would leave such a store
+without a constraint.
+
+### Solver support
+
+The solver backends (HiGHS, Gurobi) accept affine LP/MIP expressions, constant
+coefficients, conjunctions, equality, and non-strict inequalities; `or`,
+`not` and `implies` over these in a requirement's body become binary
+decisions (*Logic over decisions*). General decision products, division by
+decisions, strict inequalities of continuous decisions, conditional
+objectives, and decision-dependent nonlinear math are unsupported.
+Data-only math can compute coefficients before solving. A read's default is no
+such disjunction: whether the row exists is data, also for a decision's keys,
+so `(make[p] else 0.0) + inflow[p] = demand[p] else 0.0` is one constraint per
+instance, with `=` as with `<=` and `>=`.
+
+A bound by the largest, the smallest, or the absolute value of decision
+values is linear from one side, and written directly:
+
+```neon
+use std::math::abs;
+use std::{max, sum};
+
+def machine(key m: string, target: f64) { ("A", 4.0); ("B", 2.0) }
+var load(m: string) -> (hours: real) { m in machine and hours >= 1.0 }
+var peak -> (hours: real);
+var off(m: string) -> (amount: real) { m in machine }
+require highest { peak >= max { load[m] for m } }
+require deviation { forall m in machine { off[m] >= abs[load[m] - machine[m]] } }
+minimize spread { peak + sum { off[m] for m } }
+```
+
+- As the whole constraint of a requirement, `x >= max { value for k }` is
+  one constraint `x >= value` per element, and `x <= min { ... }` likewise.
+  The `for` variables join the instance keys (here `highest` has one instance
+  per `m`), and what ranges them is the selecting part: the keys the value
+  reads, or the aggregate's `in` and `where`. So list only keys after `for` and
+  read decision values in the value. With no
+  element there is no instance. The other direction (`x <= max { ... }`), an
+  equation, and a max inside a larger formula are not linear and are errors.
+- `x >= std::math::abs[e]` is `x >= e and x >= -e`, `x >= std::math::max[a,
+  b]` is `x >= a and x >= b`, and `x <= std::math::min[a, b]` is `x <= a and
+  x <= b`, wherever they stand. Minimizing `x` (or what it bounds) makes the
+  bound tight.
+
+#### Logic over decisions
+
+A requirement's body may combine comparisons of decision values with `or`,
+`not` and `implies`, and an `exists` may have several witnesses (a decision
+close to one of several levels). Each instance then holds when one of its
+alternatives does:
+
+```neon
+use std::sum;
+
+def job(key j: string, dur: f64) { ("cut", 3.0); ("weld", 2.0); ("paint", 4.0) }
+def site(key w: string, cap: f64) { ("north", 10.0); ("south", 8.0) }
+var start(j: string) -> (s: real) { j in job and s >= 0.0 and s <= 50.0 }
+var open(w: string) -> (o: binary) { w in site }
+var ship(w: string) -> (q: real) { w in site and q >= 0.0 and q <= site[w] }
+var level -> (n: integer) { n >= 0 and n <= 10 }
+// One job after the other, either way round.
+require apart {
+    forall i, j where i in job and j in job and i < j {
+        start[i] + job[i] <= start[j] or start[j] + job[j] <= start[i]
+    }
+}
+// No shipping from a closed site.
+require link { forall w in site { open[w] >= 1 or ship[w] <= 0.0 } }
+// A decision antecedent: part of the constraint, not of the selection.
+require gate { forall w in site { open[w] >= 1 implies level <= 5 } }
+require skip { level != 4 and not (level > 8) }
+minimize cost { sum { start[j] for j } + sum { open[w] for w } - level }
+```
+
+The solver gets one binary indicator per alternative and a row that one of
+them is on; each row of an alternative is relaxed by a big-M term that
+switches it off when its indicator is off. An alternative that fixes one
+binary decision (`open[w] >= 1`) uses that decision as its indicator. `M` is
+how far the row can be violated within the decisions' bounds (tightened by
+what the other requirements imply), so:
+
+- every decision an alternative constrains needs finite bounds, declared in
+  its `var` or implied by other requirements; otherwise grounding fails with
+  an unbounded alternative. A run warns when `M` exceeds 10^6, where the
+  relaxation gets weak and numerically fragile; tighter bounds help.
+- negation complements comparisons (`not (x <= c)` is `x > c`, `not (x =
+  c)` is `x != c`), and a strict comparison or `!=` is exact only over
+  integer decisions with integral coefficients, where `x < c` is `x <= c -
+  1`. Over continuous decisions it is an error: state the other side with a
+  margin, e.g. `x >= c + 0.01`.
+- rows every alternative shares are stated once, duplicate alternatives and
+  alternatives that contain another are dropped, and an alternative the
+  bounds already imply makes its instance hold.
+
+Gurobi also gets alternatives with a large `M` as indicator constraints,
+which hold exactly when the indicator is on. `neon eval` checks a saved
+solution against the alternatives as stated, not only their relaxed rows.
+Objectives and aggregate contributions still cannot depend on comparisons of
+decision values, and a `def` cannot compare them: put the logic in the
+requirement's body.
+
+AIR rejects unsupported decision-dependent arithmetic and Boolean operations.
+The planner also checks relational eligibility, and grounding validates witness
+agreement where source schemas cannot prove uniqueness. Unsupported models
+report an error; there is no general expression-graph fallback.
+
+Grounding produces a sparse solver model: one column per decision value and
+one row per grounded comparison. Repeated coefficients are combined and zero
+coefficients are removed. Constraint constants move into row bounds; objectives
+retain their offsets. Names, source mappings, and typed keys are kept beside
+the matrix and saved with the run.
+
+Infeasibility reports retain requirement names, keys, and source information.
+
+## Outputs
+
+`output name(column, ...) { predicate }` declares what a run reports. After the
+last solve finishes, `neon build run` evaluates every output, prints each as a
+table titled with its full name, and saves it as
+`.neon/runs/<run-id>/outputs/<name>.csv` (`::` becomes `.` in the file name).
+
+Inside an output, every decision reads as its solved value, an ordinary `f64`,
+so the model's definitions apply directly: a column computed from decisions
+is a number, and an objective a one-value relation. The `solution`
+relations (see *Evaluating a saved run*) are in scope too.
+
+```neon
+use std::sum;
+
+def item { (1, 2.0); (2, 3.0); (3, 4.0) }
+var take(k: i64) -> (x: binary) { item(k, _) }
+def weight(w: f64) { w = sum { x for k, x where take(k, x) } }
+require limit { exists w { weight(w) and w <= 2.0 } }
+maximize value { sum { c * x for k, c, x where item(k, c) and take(k, x) } }
+
+module report {
+    output taken(k, earned) { exists c { take(k, 1.0) and item(k, c) and earned = c } }
+    output totals(weight, value) { weight(weight) and value(value) }
+    output status(s) { solution::status(s) }
+}
+```
+
+- Outputs are results: nothing in the model calls them. Move a shared part
+  into a `def`. `neon eval` may read them, e.g. `neon eval report::taken`.
+- Head types are optional; an output reading external data directly states
+  the types of those columns, e.g. `output named(k: i64, name: string) { ... }`.
+- Outputs are evaluated whatever the outcome. Without a saved assignment
+  (infeasible, failed, time limit without a solution) decisions have no rows,
+  while `solution::status`, `solution::diagnosis`, and
+  `solution::<requirement>::inConflict` explain why.
+- `neon build` checks outputs with the rest of the model, before any data is
+  solved, so a mistake in an output never costs a solve.
+- A run snapshots the input tables its outputs read along with those its
+  model reads, so `neon eval` over the run sees the same data.
+
+## Standard library
+
+### `std::math`
+
+Every builtin is a relation whose last argument is its output, which must be
+a variable in a call. Read as a term, its inputs stand in brackets and the
+output is the value: `std::math::sqrt[x]` in place of `exists y {
+std::math::sqrt(x, y) and ... y ... }`, `pi`, `max[a, b]`. The tables list
+the call form. These take one input of any numeric type; their output is
+`f64`:
+
+| Relation | Meaning |
+|---|---|
+| `sin(x,y)`, `cos(x,y)`, `tan(x,y)` | Trigonometry; x in radians |
+| `asin(x,y)`, `acos(x,y)`, `atan(x,y)` | Inverse trigonometry; result in radians |
+| `sqrt(x,y)` | Square root |
+| `exp(x,y)`, `ln(x,y)`, `log10(x,y)` | Exponential, natural and base-10 logarithm |
+| `floor(x,y)`, `ceil(x,y)` | Round down, round up |
+| `round(x,y)` | Round to the nearest integer; halves away from zero |
+| `trunc(x,y)` | Round toward zero |
+| `degreesToRadians(x,y)`, `radiansToDegrees(x,y)` | Angle conversion |
+| `pi(y)` | Bind y to pi |
+
+These take several inputs:
+
+| Relation | Meaning |
+|---|---|
+| `abs(x,y)` | Absolute value; same type as x |
+| `min(a,b,y)`, `max(a,b,y)` | The smaller or larger of a and b (numbers or strings of one type) |
+| `pow(x,e,y)` | x to the power e; `f64` |
+| `atan2(a,b,y)` | Angle of the point (b, a) in radians; `f64` |
+
+Results remain real-valued: `round(2.5,y)` binds `y` to `3.0`, not to an
+`i64`; convert with `std::numeric`. An input outside the domain or a
+non-finite result has no output (*Partial operations*): `sqrt(-1.0, y)` holds
+for no `y` and `abs` of the least `i64` has none. Composite formulas are written
+from these, as the great-circle distance below (the haversine formula).
+
+```neon
+def roundedDistance(cost: i64) {
+    cost = std::numeric::toI64[std::math::round[std::math::sqrt[10.0]]]
+}
+// (depot, latitude, longitude)
+def depot {
+    ("paris", 48.8566, 2.3522);
+    ("london", 51.5074, -0.1278)
+}
+use std::math::{sin, cos, asin, sqrt, pi};
+// Great-circle distance in km of points in degrees (Earth radius 6371 km).
+def greatCircle(la: f64, oa: f64, lb: f64, ob: f64, km: f64) {
+    depot(_, la, oa) and depot(_, lb, ob) and
+    exists h {
+        h = sin[(lb - la) * pi / 360.0] * sin[(lb - la) * pi / 360.0] +
+            cos[la * pi / 180.0] * cos[lb * pi / 180.0] *
+            sin[(ob - oa) * pi / 360.0] * sin[(ob - oa) * pi / 360.0] and
+        km = 2.0 * 6371.0 * asin[sqrt[h]]
+    }
+}
+def roadKm(a: string, b: string, km: f64) {
+    exists la, oa, lb, ob, direct {
+        depot(a, la, oa) and depot(b, lb, ob) and a != b and
+        greatCircle(la, oa, lb, ob, direct) and km = 1.3 * direct
+    }
+}
+```
+
+### `std::numeric`
+
+```neon
+use std::numeric::{toF64, toI64, toU64};
+def converted(signed: i64, unsigned: u64, real_value: f64) {
+    toI64(3.0, signed) and
+    toU64(signed, unsigned) and
+    toF64(unsigned, real_value)
+}
+```
+
+These are **checked, exact representation conversions**, not rounding functions.
+Inputs must be numeric; the second argument must be a variable of the target
+type. Only data/constant conversions are supported, not decision-dependent ones.
+There is one conversion per numeric type: `toU8`, `toU32`, `toU64`,
+`toU128`, `toI32`, `toI64`, `toF32`, and `toF64`.
+
+| Conversion | Valid when |
+|---|---|
+| integer → integer | Within the target range |
+| float → integer | Finite, integral, and within the target range |
+| integer → float | Exactly representable in the target |
+| `f64 → f32` | Exactly representable as an `f32` |
+| Same numeric type | Identity (floating input must be finite) |
+
+An invalid conversion has no output (*Partial operations*); `neon build run` warns with
+the builtin's source location and the number of rows, and strict mode (the
+default) rejects it. For example, `toI64(1.5,n)` holds for no `n`: choose rounding
+explicitly first. `toF64(9007199254740993,x)` holds for no `x` because it
+would lose precision; some larger even integers, such as 9007199254740994,
+remain exactly representable.
+
+Rounded distances remain real-valued and can be multiplied directly by binary
+decisions. This complete model has objective 3:
+
+```neon
+use std::math::{floor, sqrt};
+def cost(c: f64) {
+    exists distance {
+        sqrt(10.0, distance) and floor(distance+0.5, c)
+    }
+}
+var used -> (selected: binary);
+require choose { used = 1 }
+minimize total { cost * used }
+```
+
+### Aggregates
+
+An aggregate is a term, `name { value for binder [by groups] } [else default]`.
+The aggregates are `sum`, `count`, `min`, `max`, `avg`, `argmin`, `argmax`,
+`median`, `quantile`, `stddev` and `stringAgg`, in the module
+`std`. Like any other name, a file brings the ones it reads into scope,
+`use std::{sum, count};` (at the top level or in a
+module), or writes them qualified, `std::sum { ... }`. A
+`use` serves its own file only. Without one, `sum { ... }` is an error:
+`the aggregate 'sum' is not in scope`, with the help ``Add `use
+std::sum;` ``.
+
+`sum { value for x, y }` is the sum of `value` over
+every assignment of `x, y` that has a value: the rows the value reads range
+the `for` variables, so `sum { recipe[p, m] * make[p, m] for p }` adds every
+`p` with both rows, and a `p` without one contributes nothing. The `for`
+takes the binder of the quantifiers:
+
+- `for x in rel` (or `for (a, b) in rel`) gives the variables a domain. A
+  value that reads nothing with them needs it, as does a read with a
+  default, which has a value everywhere: `count { for k in item }`,
+  `sum { cost[k] else 0.0 for k in item }`.
+- `where body` filters, or ranges the variables with any formula:
+  `sum { load[d] for d where d >= first and d <= last }`,
+  `sum { cost for item, cost where price(item, cost) }` (the call names the
+  value of a relation without keys).
+
+`count { for x, y where body }` counts the assignments. A `for` variable that
+nothing ranges is an error. Each distinct assignment of the `for`
+variables contributes once. A variable whose value depends on a decision does
+not tell contributions apart: the data variables that select it determine it.
+So every key of a call that reads a decision value inside an aggregate is a
+constant, a group, or listed after `for`: `sum { x for i, x where usage(i, x) }`,
+not `sum { x for x where usage(_, x) }`, which is an error (a hidden key would
+merge the values of its rows).
+
+In the `where` filter of a `forall` or `exists`, `{` opens the quantifier's
+body, so `name {` there is no aggregate: parenthesize one,
+`forall d in Depot where (sum { demand[c] for c where serves(d, c) }) > 0.0 { ... }`.
+Everywhere else (the body, brackets, call arguments, an aggregate's own
+filter) aggregates need no parentheses.
+
+| Aggregate | Result |
+|---|---|
+| `sum { value for ... }` | Sum; same numeric type as value |
+| `count { for ... }` | Number of assignments; `u64` |
+| `min { value for ... }` | Minimum; same numeric type |
+| `max { value for ... }` | Maximum; same numeric type |
+| `avg { value for ... }` | Average; `f64` |
+
+```neon
+use std::{count, sum};
+
+// (item, cost)
+def price {
+    (1, 5);
+    (2, 5);
+    (3, 8)
+}
+def total(t: i64) {
+    t = sum { cost for item, cost where price(item, cost) }
+}
+def itemCount(n: u64) {
+    n = count { for item where price(item, _) }
+}
+```
+
+The total is 18: items 1 and 2 cost the same, but they are different
+assignments of `item, cost`. To add each distinct cost once, leave the item
+out: `sum { cost for cost where price(_, cost) }` is 13.
+
+Variables the value or the body reads that are not listed after `for` are
+bound outside the aggregate (the aggregate's reads do not range them): they are its groups, one result per binding the enclosing formula
+supplies. A group without contributions sums and counts to 0; its minimum,
+maximum and average have no value unless `else` gives one:
+
+```neon
+use std::min;
+
+def price { (1, 5); (2, 5); (3, 8) }
+// (item, tag)
+def tag {
+    (1, "a");
+    (3, "a");
+    (2, "b")
+}
+def tags(g: string) { g = "a" or g = "b" or g = "c" }
+def cheapest(g: string, c: i64) {
+    tags(g) and c = min { cost for item, cost where tag(item, g) and price(item, cost) } else 0
+}
+```
+
+`cheapest` is 5 for `a` and `b`, and 0 for `c`, which has no items: `else`
+applies to groups without contributions. It follows the braces, as a read's
+follows its brackets, and binds as tightly: `min { ... } else 0 + 1` adds 1
+to the defaulted minimum. An `else` inside the braces belongs to the field
+or read before it, a default per contribution: `min { c for s, c where
+site(s) and c = cap[s] else 0 }` is 0 if one site has no `cap` row. Like
+any `else`, an aggregate's gives a value where there is nothing to read: no
+row for a read or a field, no contribution for an aggregate, so
+`sum { ... } else 1.0` is 1 for an empty group, not 0.
+
+A group variable must be bound outside the aggregate, or listed after `by`.
+With `by`, the groups are the values the body's rows have, so every
+group has a contribution (and `else` does not apply):
+
+```neon
+use std::sum;
+
+def price { (1, 5); (2, 5); (3, 8) }
+def tag { (1, "a"); (3, "a"); (2, "b") }
+def perTag(g: string, t: i64) {
+    t = sum { cost for item, cost where tag(item, g) and price(item, cost) by g }
+}
+```
+
+`perTag` has rows for `a` (13) and `b` (5) only. Bind groups outside when every
+member of a domain needs a result, as requirements and flow balances usually
+do (`fac(f) and q = sum { ... }`); use `by` for "per value that occurs", as
+reports usually do. A `by` variable bound outside the aggregate is an
+error, as is a group variable bound by neither.
+
+An aggregate is computed around the innermost comparison or call that reads it,
+and `x = sum { ... }` defines `x`. Where a call already binds `x` to a decision
+value (`total(t) and t = sum { ... }` with `t` a decision or a column
+computed from decisions), the equation compares the two, as a requirement's constraint.
+`count` is a `u64` whatever reads it: declare its column `u64`, or convert it
+with `std::numeric::toI64`. Aggregates cannot appear under `not`, `or`, or
+`forall`. A total out of range (integer overflow, a non-finite float) has no
+value, so its group has no row.
+
+#### Statistics
+
+These aggregates summarize data; no decision may reach their arguments. Like
+`min`, a group without contributions has no value unless `else` gives one.
+
+| Aggregate | Result |
+|---|---|
+| `argmin { result, criterion for ... }` | `result` of the contribution with the least `criterion` (ties: the least `result`); type of `result` |
+| `argmax { result, criterion for ... }` | `result` of the contribution with the greatest `criterion` (ties: the least `result`) |
+| `median { value for ... }` | Median; `f64` |
+| `quantile { value, p for ... }` | Quantile `p`, a constant in [0, 1], interpolated linearly between ranks; `f64` |
+| `stddev { value for ... }` | Sample standard deviation (divisor n - 1); `f64`; none for one contribution |
+| `stringAgg { value, separator for ... }` | The string values in ascending order joined by the constant `separator` |
+
+`median`, `quantile` and `stddev` compute in `f64`, over the values in
+ascending order, so the result does not depend on the order of the data. Each contribution
+counts once, as for `sum`: a value shared by two assignments counts twice.
+
+```neon
+use std::{argmin, median, stringAgg};
+
+// (lane, carrier, cost)
+def quote {
+    ("north", "fast", 7.0);
+    ("north", "cheap", 5.0);
+    ("south", "fast", 6.0);
+    ("south", "slow", 6.0)
+}
+def lane(l: string) { quote(l, _, _) }
+def summary(l: string, best: string, typical: f64, carriers: string) {
+    lane(l) and
+    best = argmin { c, cost for c, cost where quote(l, c, cost) } and
+    typical = median { cost for c, cost where quote(l, c, cost) } and
+    carriers = stringAgg { c, ", " for c where quote(l, c, _) }
+}
+```
+
+`best` is `cheap` for `north`, and `fast` for `south`, where `fast` and
+`slow` tie and `fast` is the lesser. A rank needs no aggregate of its own:
+`r = count { for o where lane(o) and o < l } + 1` numbers lanes in order, and
+`min { o for o where lane(o) and o > l }` is the next one.
+
+### `std::string`
+
+These are two-input predicates, not calls with an output argument:
+
+| Relation | Meaning |
+|---|---|
+| `contains(text, fragment)` | Text contains fragment |
+| `startsWith(text, prefix)` | Text starts with prefix |
+| `endsWith(text, suffix)` | Text ends with suffix |
+| `like(text, pattern)` | SQL LIKE matching (`%` any sequence, `_` one character) |
+
+These compute a value into their last argument. Lengths and positions count
+characters (Unicode code points) from 0:
+
+| Relation | Meaning |
+|---|---|
+| `length(text, n)` | Number of characters; `i64` |
+| `lower(text, s)`, `upper(text, s)` | ASCII letters in lower or upper case |
+| `trim(text, s)` | Without leading and trailing ASCII whitespace |
+| `concat(a, b, ..., s)` | Two or more strings joined |
+| `substring(text, start, count, s)` | `count` characters from `start`, fewer at the end; none if `start` is past the end |
+| `replace(text, from, to, s)` | Every occurrence of `from` replaced by `to` |
+| `splitPart(text, separator, i, s)` | Part `i` of `text` split at `separator`; none past the last part |
+| `parseI64(text, n)`, `parseF64(text, x)` | The number written in `text` (digits, sign, point, exponent; no spaces) |
+| `toString(value, s)` | Any value written as text: `3`, `2.5`, `true` |
+
+```neon
+use std::string::{lower, parseI64, splitPart, trim};
+// (id, text)
+def label {
+    (1, "North depot");
+    (2, "South depot")
+}
+def northern(id: i64) {
+    exists text { label(id,text) and std::string::startsWith(text,"North") }
+}
+// (row, raw code, raw quantity)
+def raw {
+    (1, " DC-North ", "12");
+    (2, "dc-south", "n/a")
+}
+def cleaned(row: i64, region: string, quantity: i64) {
+    exists code, text, trimmed {
+        raw(row, code, text) and trim(code, trimmed) and
+        exists low { lower(trimmed, low) and splitPart(low, "-", 1, region) } and
+        parseI64(text, quantity)
+    }
+}
+```
+
+`cleaned` has a row for 1 only: `"n/a"` is not a number, so row 2 has no
+quantity (*Partial operations*).
+
+### `std::date`
+
+A date is an `i64` day number: days since 1970-01-01, for years 1 to 9999.
+Day numbers add and compare as integers (`d + 7`, `d1 - d0`, `d < cutoff`).
+
+| Relation | Meaning |
+|---|---|
+| `parseDate(text, d)` | The date written `YYYY-MM-DD`; none for an invalid date |
+| `formatDate(d, text)` | The date as `YYYY-MM-DD` |
+| `makeDate(year, month, day, d)` | The date of a year, month and day |
+| `year(d, y)`, `month(d, m)`, `day(d, n)` | Calendar parts |
+| `weekday(d, w)` | ISO weekday: 1 for Monday to 7 for Sunday |
+| `dayOfYear(d, n)` | 1 to 366 |
+| `isoWeek(d, w)`, `isoYear(d, y)` | ISO 8601 week (1 to 53) and the year it belongs to |
+
+```neon
+use std::date::{isoWeek, parseDate, weekday};
+// (order, placed)
+def orderDate {
+    (1, "2026-11-27");
+    (2, "2026-11-30")
+}
+def weekly(order: i64, week: i64, weekend: bool) {
+    exists text, d, w {
+        orderDate(order, text) and parseDate(text, d) and
+        isoWeek(d, week) and weekday(d, w) and
+        ((w >= 6 and weekend = true) or (w < 6 and weekend = false))
+    }
+}
+```
+
+## Diagnostics
+
+```sh
+neon build               # parse, analyze, and plan with the project settings
+neon fmt --check         # the project's model and its file modules
+neon fmt a.neon b.neon   # these files; --stdin formats stdin to stdout
+```
+
+`neon build` and `neon build run` report parser, analyzer, and catalog
+errors and a missing or ambiguous objective before solving; `neon build`
+stops there. While
+grounding it warns about operations without a result for some rows
+(*Partial operations*; errors unless `.strict = false`) and about requirement instances
+that hold for no assignment, such as a bound on an empty sum or a body that
+reads a data row that does not exist: those make the model infeasible before
+solving. For investigating neon itself,
+`neon build --dump air` prints the analyzed IR and `--dump plan` the
+relational plan.
+
+Parser, analyzer, and catalog diagnostics show source excerpts and underlined
+tokens, with terminal color when available (`NO_COLOR` disables color).
+Stdout carries command data; diagnostics go to stderr.
+
+Saved artifacts contain typed variable keys, affine rows and coefficients, named
+roots, solver outcome, primal assignments when available, and source provenance.
+Everything about a saved run is read with `neon eval`.
+
+### Evaluating a saved run
+
+The model's outputs answer the questions known in advance; `neon eval`
+answers the rest without solving again. It evaluates Neon over a saved run
+with the same rules as outputs, but the run's model is in scope under the
+`model` module: `model::plan::make`, `model::source::machine`, and the
+model's own outputs, such as `model::report::taken`. Solve results live under
+`solution`. Declare one or more outputs; parameter names become column
+headers. Expression names never collide with the model's, but expressions may
+not declare anything into `model` or `solution`, and may not declare decisions
+or requirements.
+
+```sh
+neon eval                              # overview: status, objective, counts, next steps
+neon eval --list [prefix...]           # every relation: typed columns, row count, meaning
+neon eval --describe amount            # one relation: meaning, rows, definition, first rows
+neon eval amount solution::diagnosis   # print whole relations by name
+neon eval --expr 'output result(k: i64, v: f64) { model::amount(k, v) and v > 2.0 }'
+neon eval --run <run-id> --jsonl --file report.neon
+```
+
+```neon
+// Over a run of the complete model in the quick reference (`neon docs`).
+// Declared in the model itself, these would print with every run.
+use std::sum;
+
+def made(p: string, units: f64) {
+    units = sum { u for m, u where model::plan::make(p, m, u) by p }
+}
+output large(p: string, units: f64) { made(p, units) and units > 10.0 }
+output binding(m: string) { solution::plan::capacity::status(m, "binding") }
+output hours(h: f64) { model::plan::totalHours(h) }
+```
+
+Relation names on the command line may omit `model::`. `--list` prints each
+relation's typed columns, row count, and meaning, and says why an empty relation
+is empty (e.g. no saved assignment, no LP duals); `--list plan::` filters by
+prefix, and `--jsonl` gives structured output. In the `solution` relations below,
+`<requirement>` and `<decision>` are model names without the `model::` prefix,
+e.g. `solution::plan::capacity::status`, and `keys...` are the declaration's own
+parameters.
+
+| Relation | Meaning |
+|---|---|
+| `solution::status(status)` | Solver status, e.g. `"optimal"`, `"infeasible"`. |
+| `solution::objective(value)` | Saved value of the selected objective; no row if none. |
+| `solution::metric(name, value)` | Recorded solver metrics: `best_bound`, `mip_gap`, `solve_seconds`, `simplex_iterations`, `ipm_iterations`, `crossover_iterations`, `pdlp_iterations`, `mip_nodes`; the final check `verification_violations` (rows, bounds and integrality violated beyond the assignment-check tolerances) and, for LPs, `verification_dual_violations` (only those available). |
+| `solution::<requirement>::status(keys..., status)` | `"violated"`, `"binding"`, or `"slack"` per instance, with the assignment-check tolerances (absolute 1e-6, relative 1e-9); violated wins over binding. |
+| `solution::<requirement>::slack(keys..., slack)` | Tightest normalized slack over the instance's comparisons; negative when violated, about 0 for satisfied equalities. |
+| `solution::<requirement>::comparison(keys..., index, activity, bound, limit)` | Each grounded comparison of the instance (`index` from 0): its activity and one row per finite bound (`bound` is `"lower"` or `"upper"`), in normalized units. |
+| `solution::<requirement>::shadowPrice(keys..., price)` | LP dual of the instance's comparison, for instances with exactly one comparison. |
+| `solution::<decision>::reducedCost(keys..., columns...)` | LP reduced cost of each decision column. |
+| `solution::<decision>::contribution(objective, keys..., columns...)` | Objective coefficient times saved value of each decision column, per objective name. |
+| `solution::<requirement>::inConflict(keys...)` | Instance takes part in the diagnosed conflict. |
+| `solution::certificate(name, keys, bound, limit, multiplier)` | The LP infeasibility proof: each comparison bound with its weight; the weighted sum of these comparisons is a contradiction. |
+| `solution::diagnosis(line, text)` | The infeasibility diagnosis as text: the derivation or certificate, source excerpts, and next steps. |
+| `solution::iis(kind, name, keys, bound)` | A minimal conflicting set of the LP relaxation: requirement comparison bounds and decision bounds (`kind` is `"requirement"` or `"decision"`). Computed only when queried; the reduction stops after 10 s with a note. |
+| `solution::checks(name, failures)` | Assignment checks of a run with a saved assignment, the same checks that verify every solve: `decisions` (bounds, integrality), `requirements` (violated instances), `objective` (recomputed value differs from the saved one). |
+| `solution::invalidDecision(name, keys, column, value, problem)` | Decision values outside their bounds or not integral (`problem` is `"bounds"` or `"integrality"`; integrality within 1e-5). |
+| `solution::disconnected(name, keys, column)` | Decision columns the solve cannot depend on: no constraint path to the selected objective (so also every column in no comparison and no objective), or, for feasibility models, in no comparison (computed when queried). |
+| `solution::constant(name, keys, satisfied)` | Grounded comparisons without decisions, and whether they hold. |
+| `solution::emptyRequirement(name, keys)` | Requirement instances without comparisons. |
+| `solution::source(name, kind, line, text)` | First source line of every declaration in the saved model. |
+| `solution::domainChange(change, kind, name, keys, column)` | With `--baseline <run>`: decision columns, requirement instances, and objectives `"added"` or `"removed"` since that run, matched by kind, name, typed keys, and decision column (0 for requirements and objectives). |
+
+#### Checking input data
+
+The model's data relations are available too, so check input data here rather
+than in the source files: join, filter, negate, and aggregate them under `model::`, with the model's own names
+and types. They work on infeasible runs, where they often find several data
+problems while a conflict diagnosis reports one.
+
+```neon
+// The model's input relations, e.g.
+//   def source::machine(m: string, hours: f64)               { @"duckdb://machines"(m, hours) }
+//   def source::recipe(p: string, m: string, rate: f64)      { @"duckdb://recipes"(p, m, rate) }
+//   def source::demand(p: string, units: f64)                { @"csv://demand"(p, units) }
+
+use std::{min, sum};
+
+// Recipes that cannot produce even one unit on their machine.
+output tooSlow(product: string, machine: string, rate: f64, hours: f64) {
+    model::source::recipe(product, machine, rate) and
+    model::source::machine(machine, hours) and rate > hours
+}
+// Demand that no recipe can serve.
+output noRecipe(product: string, units: f64) {
+    model::source::demand(product, units) and not model::source::recipe(product, _, _)
+}
+// Hours needed at each product's fastest rate versus hours available.
+def fastest(p: string, rate: f64) { rate = min { r for m, r where model::source::recipe(p, m, r) by p } }
+def needed(p: string, hours: f64) { exists units, rate { model::source::demand(p, units) and fastest(p, rate) and hours = units * rate } }
+output totals(needed: f64, available: f64) {
+    needed = sum { h for p, h where needed(p, h) } and
+    available = sum { h for m, h where model::source::machine(m, h) }
+}
+```
+
+#### Common questions
+
+Whole relations need no Neon: `neon eval amount`,
+`neon eval solution::plan::capacity::status`, `neon eval solution::diagnosis`. For filters, joins, and aggregates pass outputs to
+`neon eval --expr '...'`, or declare them in the model:
+
+The `amount` queries use the first model in this reference; `plan::capacity`
+queries use the complete model in the quick reference.
+
+| Question | Expression |
+|---|---|
+| Nonzero decisions | `output result(k: i64, value: f64) { model::amount(k, value) and value > 0.0 }` |
+| Instance counts of one requirement by status | `output result(status: string, n: u64) { n = std::count { for k where solution::plan::capacity::status(k, status) by status } }` |
+| Violated instances of one requirement | `output result(k: string, slack: f64) { solution::plan::capacity::status(k, "violated") and solution::plan::capacity::slack(k, slack) }` |
+| Binding instances of one requirement | `output result(k: string) { solution::plan::capacity::status(k, "binding") }` |
+| Per-comparison activity and bounds | `output result(k: string, i: i64, activity: f64, bound: string, limit: f64) { solution::plan::capacity::comparison(k, i, activity, bound, limit) }` |
+| Objective contributions | `output result(k: i64, c: f64) { solution::amount::contribution("total", k, c) }` |
+| LP shadow prices / reduced costs | `output result(k: string, p: f64) { solution::plan::capacity::shadowPrice(k, p) }`, `solution::plan::make::reducedCost(p, m, r)` |
+
+`_` is handy for unused columns: `solution::plan::capacity::comparison(k, _, activity, _, _)`.
+Counts across all requirements (violated, binding, slack) are in the overview
+`neon eval` prints and in `solution::checks`.
+Status and slack relations have no rows without a saved assignment; LP
+relations have no rows for MIPs or runs without saved duals. Conflict
+relations have rows only for infeasible runs. Requirements themselves are not
+relations after solving; use their `solution` relations. Outputs and `neon
+eval` read the run's snapshot of its input tables (`inputs.db`), not the input
+database as it is now. `--jsonl` prints one object per row; `--csv` a single table.
+
+### What-ifs
+
+A what-if is another run: put the change in its own file, add it to the model
+with a profile, and compare with the original run.
+
+```neon
+// src/what_if.neon: at most 9 widgets on machine A (the quick reference's model).
+module what_if {
+    use plan::make;
+    require fewerWidgetsOnA { exists u { make("widget", "A", u) and u <= 9.0 } }
+}
+```
+
+The file is a root file beside the model: its declarations are top-level, and
+it names the model's (`plan::make`). Its requirement is
+`what_if::fewerWidgetsOnA`, with no keys and so exactly one instance; a what-if objective is selected like any other, e.g.
+`.objective = "what_if::cost"` in its profile.
+
+```zig
+// neon.zon
+.profiles = .{ .{ .name = "what_if", .include = .{"src/what_if.neon"} } },
+```
+
+```sh
+neon build run --profile what_if
+neon eval --baseline <original-run-id> solution::domainChange
+neon eval --run <original-run-id> model::plan::totalHours
+```
+
+#### Changing relations
+
+A what-if changes the model's relations with `insert`, `remove` and `update`
+declarations, named after the relation they change:
+
+```neon
+// src/what_if.neon: machine B is down, gizmo demand drops to 1, and every
+// demand of more than 5 grows by 10% (the quick reference's model).
+module what_if {
+    use source::{demand, machine, recipe};
+
+    remove machine(m, _) { m = "B" }
+    remove recipe(_, m, _) { m = "B" }
+    update demand(p, q) { p = "gizmo" and q = 1.0 }
+    update demand(p, q) { exists old { demand(p, old) and old > 5.0 and q = 1.1 * old } }
+}
+```
+
+- `update` replaces rows of a relation with a key (see *Keys*): its head
+  lists the relation's columns, key columns pick the row, `_` keeps a
+  column's value (`..` keeps the columns it stands for:
+  `update route(w, s, .., cap)` changes only `cap`), and the body gives the
+  others. It only replaces rows the
+  relation has; it never adds one. Two updates giving a key different rows
+  fail the run like any duplicate key.
+- `remove` removes the rows of the relation its body matches, and `insert`
+  adds rows. To replace a row of a relation without a key, remove it and
+  insert the new one.
+- A `remove` or `update` that matches no row of its relation changes nothing
+  (a misspelled key, usually): a run warns at the declaration.
+- The changed relation becomes `(rows \ removed \ updated) ∪ updates ∪
+  inserts`, and every reference to it, in the model too, sees the change.
+- The body of a change reads the relation it changes unchanged, so changes
+  may be relative to the current rows (`old` above). It may read any other
+  relation, aggregates included, and sees other changed relations with their
+  changes, but not what is computed from the relation it changes, nor
+  decisions. Nothing can call a change.
+- The name is resolved like a call: a qualified name or one brought in by `use`.
+  Columns and types come from that relation: heads need no types, and `_` in
+  a `remove` or `update` head matches any value.
+- A change applies after the relation's fixed point: its own rules read it
+  unchanged, every other declaration reads it changed. So changing a derived
+  relation changes what reads it, but not how it is computed: removing
+  `reach(1, 3)` from a transitive closure keeps `reach(1, 4)`, and inserting
+  `reach(9, 1)` does not add `reach(9, 2)`. To have a change flow through a
+  computation, change the relation it is computed from (`edge`). A change to
+  a recursive relation gets a warning saying so.
+- Decisions, requirements, objectives and outputs cannot change.
+- Several declarations, in one file or several, may change the same relation;
+  all of them apply.
+- An expression for `neon eval` may declare them too: it then evaluates the
+  saved model over the changed relations, with the decisions at the values the
+  run saved.
+
+To replace whole input files instead, a profile that sets `.external.csv` (or
+`.external.duckdb`) to other files replaces that list, and the model reads them
+unchanged. `--baseline` fills `solution::domainChange` with the decision
+columns, requirement instances, and objectives added or removed since the
+baseline, matched by kind, qualified name, typed keys, and decision column, not
+by run-local IDs. A renamed declaration is reported as removed and added. This
+compares membership, not coefficients.
+
+### Structure and assignment checks
+
+`disconnected` lists decision columns with no constraint path to the selected
+objective (algebraic, not a proof of causal influence), which includes those
+in no comparison and no objective; for feasibility models it lists the
+columns in no comparison; `constant` lists comparisons without
+decisions; `emptyRequirement` lists requirement instances without comparisons.
+These are structural facts, not modelling errors, and are available on
+infeasible runs.
+
+The overview `neon eval` prints is the place to confirm that a requirement
+has the instances you expect: its count per declaration is the number of
+distinct key bindings the requirement's selecting part selects. A false entry of `constant` is a false
+instance, for example one whose body reads a data row that does not exist.
+
+`solution::checks` recomputes a saved assignment: decision values outside their
+bounds, non-integral, or missing (`decisions`, detailed in
+`solution::invalidDecision`), violated requirement instances
+(`requirements`), and a recomputed selected objective that differs from the
+saved one (`objective`). A requirement instance is binding if any of its
+comparisons is binding; violations take precedence.
+
+### Solver results and sensitivity
+
+`solution::status` is the solver status; a feasible incumbent after a limit is
+distinguished from solver-reported optimality within tolerances.
+`solution::metric` has the best bound, relative MIP gap (a fraction), solver
+time (excluding compilation, grounding, and saving), and iteration and node
+counts, only those available. Optimal continuous-LP runs also save shadow prices
+per comparison and reduced costs per decision, with HiGHS's minimize/maximize
+sign convention. Shadow prices refer to normalized row bounds, not arbitrary
+source-data changes; they are local sensitivities, and allowable ranges are not
+computed. Integer and mixed-integer solves have no duals.
+
+### Infeasibility diagnosis
+
+When a solve is infeasible, `neon build run` diagnoses it once and saves the result; only
+cheap, bounded steps run:
+
+1. **Constant contradictions**: comparisons without decisions that are false,
+   and instances whose body reads a data row or a decision key that does not
+   exist. The run already warns about these while grounding.
+2. **Bound propagation**: decision bounds are propagated through requirements,
+   rounding integer and binary decisions, and each reduction is reported against
+   its named requirement, e.g. a binary forced to 0 because its coefficient
+   exceeds the row's limit. Milliseconds even on large models.
+3. **LP certificate**: if propagation proves nothing, one solve of the LP
+   relaxation (up to 10 s) yields a Farkas certificate: weights for
+   comparisons whose weighted sum is a contradiction. The diagnosis sums it
+   per declaration, e.g. "`demand` [lower]: 2000 instances, bounds sum to 2000,
+   needed at least; `supply` [upper]: 100 instances, bounds sum to 1000,
+   allowed at most", which usually points straight at the data to check.
+   `solution::certificate` lists every comparison and weight. The certificate
+   is a proof, not necessarily a minimal conflict.
+
+If the LP relaxation is feasible, only integrality makes the model infeasible;
+the diagnosis says so and stops. `solution::<requirement>::inConflict` holds the
+instances found by whichever step succeeded, and `solution::diagnosis` renders
+the derivation, source excerpts, and next steps.
+
+A certificate can be large. `neon eval solution::iis` reduces the LP
+relaxation's conflict to an irreducible subset on request; it re-solves the LP
+per candidate and stops after 10 s with the subset found so far, which is then
+not necessarily irreducible.
+
+Finding a repair is a modelling decision, so it is not automatic: soften the
+requirements that may give (next section) and run the softened model as a
+what-if.
+
+### Soft requirements
+
+A requirement becomes soft with a nonnegative slack decision that absorbs the
+violation and is penalized in the objective. Copy the model and change the
+requirement, here `meetDemand` in the complete model of the quick reference
+(`neon docs`), inside its `plan` module:
+
+```neon
+var unmet(p: string) -> (units: real) { p in demand and units >= 0.0 }
+require meetDemand {
+    forall p in demand {
+        sum { make[p, m] for m } + unmet[p] >= demand[p]
+    }
+}
+def hours(t: f64) {
+    t = sum { recipe[p, m] * make[p, m] for p, m }
+}
+def shortfall(t: f64) { t = sum { unmet[p] for p } }
+minimize hoursWithShortfall { hours + 1000.0 * shortfall }
+```
+
+The softened model replaces the objective `totalHours`, because an objective
+cannot be called; `hours` computes the same sum as a relation. The weight (here
+1000 per unit) says how much worse a unit of unmet demand is than an hour of
+machine time; soften several requirements with different weights to
+rank what may give. `neon eval model::plan::unmet` then shows how far
+each instance falls short, and `--baseline` compares the softened run's
+instances with the original.

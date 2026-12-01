@@ -1,0 +1,177 @@
+//! Independent frontend phases over the same relational workload. Fixture
+//! generation (and parsing for the analysis benchmark) is outside the timer.
+//! Each phase runs once on a large program, including result teardown. Reports
+//! source MiB/s and a consumed checksum. Fixed source-byte targets keep each
+//! phase near 500 ms; ordinary tests use a small source instead. Analysis
+//! and planning compile with every optimization as `run` does (in benchmark
+//! mode; `optimize=0` compiles without, as do ordinary tests).
+const std = @import("std");
+const Bench = @import("Bench.zig");
+const Tokenizer = @import("../language/Tokenizer.zig");
+const Ast = @import("../language/Ast.zig");
+const Air = @import("../language/Air.zig");
+const Plan = @import("../planning/Plan.zig");
+const Format = @import("../language/format.zig");
+const profile = @import("../diagnostics/profile.zig");
+const test_options = @import("test_options");
+
+const Phase = enum { tokenize, parse, analyze, format, plan };
+
+fn fixture(gpa: std.mem.Allocator, target_bytes: usize) ![:0]u8 {
+    var source: std.Io.Writer.Allocating = .init(gpa);
+    defer source.deinit();
+    var i: usize = 0;
+    while (source.written().len < target_bytes) : (i += 1) {
+        try source.writer.print("module model{d} {{\n", .{i});
+        try source.writer.writeAll(
+            \\use std::{sum};
+            \\def items(id: i64, cost: i64) { (id = 1 and cost =  10) or (id = 2 and cost =  20) or (id = 3 and cost =  20) }
+            \\def blocked(id: i64) { id = 2 }
+            \\def eligible(id: i64, cost: i64) { items(id, cost) and not blocked(id) }
+            \\def adjust(cost: i64, result: i64) { result = cost * 2 + 1 }
+            \\def adjusted(id: i64, cost: i64) {
+            \\    exists raw { eligible(id, raw) and adjust(raw, cost) }
+            \\}
+            \\def total(value: i64) {
+            \\    value = sum { cost for id, cost where adjusted(id, cost) }
+            \\}
+            \\def worker(w: i64) { @"duckdb://workers"(w, _) }
+            \\var assignment(w: i64) -> (selected: binary, hours: integer) { worker(w) }
+            \\var budget -> (value: integer);
+            \\require capacity { forall w where
+            \\    worker(w) { exists selected, hours, value {
+            \\        assignment(w, selected, hours) and budget(value) and hours <= value
+            \\    }
+            \\} }
+            \\minimize limit { budget[] }
+            \\}
+            \\
+        );
+    }
+    return gpa.dupeSentinel(u8, source.written(), 0);
+}
+
+fn measure(comptime phase: Phase, source: [:0]const u8, tree: ?*const Ast, air: ?*const Air, optimize: bool) !u64 {
+    const gpa = std.testing.allocator;
+    switch (phase) {
+        .tokenize => {
+            var lexer = Tokenizer.init(source);
+            var checksum: u64 = 0;
+            while (true) {
+                const token = lexer.next();
+                if (token.tag == .invalid) return error.InvalidBenchmarkSource;
+                checksum +%= token.loc.end + @backingInt(token.tag);
+                if (token.tag == .eof) break;
+            }
+            return checksum;
+        },
+        .parse => {
+            var parsed = try Ast.parse(gpa, source);
+            defer parsed.deinit(gpa);
+            try std.testing.expectEqual(@as(usize, 0), parsed.errors.items.len);
+            return parsed.nodes.len + parsed.tokens.items.len;
+        },
+        .analyze => {
+            var analyzed = try Air.analyzeWithOptions(gpa, tree.?, .{ .optimize = optimize });
+            defer analyzed.deinit();
+            try std.testing.expectEqual(@as(usize, 0), analyzed.diagnostics.len);
+            return analyzed.instructions.len + analyzed.relations.len + analyzed.definitions.len;
+        },
+        .plan => {
+            var planned = try Plan.init(gpa, air.?);
+            defer planned.deinit();
+            return planned.graph.operators.len + planned.rules.len + planned.stages.len;
+        },
+        .format => {
+            var diagnostics: std.Io.Writer.Allocating = .init(gpa);
+            defer diagnostics.deinit();
+            const formatted = try Format.format(gpa, source, "benchmark", &diagnostics.writer);
+            defer gpa.free(formatted);
+            return std.hash.Wyhash.hash(0, formatted);
+        },
+    }
+}
+
+fn run(comptime phase: Phase, comptime location: std.builtin.SourceLocation) !void {
+    var bench = Bench.init(location);
+    defer bench.deinit();
+    const target_bytes: usize = if (test_options.benchmark) switch (phase) {
+        .tokenize => 250 * 1024 * 1024,
+        .parse => 45 * 1024 * 1024,
+        .analyze => 18 * 1024 * 1024,
+        .format => 34 * 1024 * 1024,
+        .plan => 27 * 1024 * 1024,
+    } else 1024;
+    const source = try fixture(std.testing.allocator, target_bytes);
+    defer std.testing.allocator.free(source);
+    // Only analysis needs a prebuilt AST. In particular, tokenization must not
+    // allocate an AST for its much larger source fixture.
+    var tree: ?Ast = null;
+    defer if (tree) |*parsed| parsed.deinit(std.testing.allocator);
+    if (phase == .analyze or phase == .plan) {
+        tree = try Ast.parse(std.testing.allocator, source);
+        try std.testing.expectEqual(@as(usize, 0), tree.?.errors.items.len);
+    }
+    const optimize = (phase == .analyze or phase == .plan) and bench.parameter("optimize", 0, 1) == 1;
+    var air: ?Air = null;
+    defer if (air) |*analyzed| analyzed.deinit();
+    if (phase == .plan) {
+        air = try Air.analyzeWithOptions(std.testing.allocator, &tree.?, .{ .optimize = optimize });
+        try std.testing.expectEqual(@as(usize, 0), air.?.diagnostics.len);
+    }
+    profile.clearProfile();
+    bench.start();
+    const checksum = measure(phase, source, if (tree) |*parsed| parsed else null, if (air) |*analyzed| analyzed else null, optimize) catch |err| {
+        _ = bench.stop();
+        return err;
+    };
+    const elapsed = bench.stop();
+    bench.report("bytes={d}, checksum={d}", .{ source.len, checksum });
+    bench.timing(@tagName(phase), elapsed);
+    const mib = @as(f64, @floatFromInt(source.len)) / (1024.0 * 1024.0);
+    const seconds = @as(f64, @floatFromInt(@max(elapsed, 1))) / std.time.ns_per_s;
+    bench.report("throughput: {d:.2} MiB/s (source bytes)", .{mib / seconds});
+    if (test_options.benchmark) profile.report();
+}
+
+// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
+//     bytes=262144252, checksum=10662011304146475
+//     tokenize: 543.158 ms
+//     throughput: 460.27 MiB/s (source bytes)
+test "benchmark: compiler tokenize" {
+    try run(.tokenize, @src());
+}
+
+// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
+//     bytes=47186756, checksum=26432987
+//     parse: 512.169 ms
+//     throughput: 87.86 MiB/s (source bytes)
+test "benchmark: compiler parse" {
+    try run(.parse, @src());
+}
+
+// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
+//     optimize=1
+//     bytes=18874618, checksum=806896
+//     analyze: 637.634 ms
+//     throughput: 28.23 MiB/s (source bytes)
+test "benchmark: compiler analyze" {
+    try run(.analyze, @src());
+}
+
+// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
+//     bytes=35651636, checksum=14930954164305082323
+//     format: 476.804 ms
+//     throughput: 71.31 MiB/s (source bytes)
+test "benchmark: compiler format" {
+    try run(.format, @src());
+}
+
+// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
+//     optimize=1
+//     bytes=28312286, checksum=1013886
+//     plan: 212.873 ms
+//     throughput: 126.84 MiB/s (source bytes)
+test "benchmark: compiler plan" {
+    try run(.plan, @src());
+}

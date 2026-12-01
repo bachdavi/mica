@@ -1,0 +1,9 @@
+id,team,zone,arch,cpu,memory,gpus,disk
+api,platform,eu-west,any,4,8,0,0
+web,frontend,any,arm64,6,12,0,0
+etl,data,any,any,24,96,0,800
+train,ml,eu-west,any,16,64,2,0
+infer,ml,any,any,8,32,1,0
+cache,platform,any,any,2,48,0,0
+batch,data,us-east,any,12,24,0,0
+search,platform,any,x86_64,10,40,0,0

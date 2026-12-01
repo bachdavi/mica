@@ -1,0 +1,1792 @@
+//! Core: AIR elaborated into the core calculus of `semantics/Neon/Syntax.lean`.
+//! It is the single elaboration both the planner (`Plan`) and the Lean oracle
+//! export (`testing/core_export.zig`) consume, so they cannot disagree about:
+//!
+//! - definitions and tests: an equality `v = e` *defines* `v` (`bind`) when
+//!   nothing else in its scope binds `v` (no enclosing scope, no positive
+//!   call, no aggregate result or `by` group its body binds, no
+//!   earlier definition) and `e` does not read `v`; otherwise it *tests*
+//!   (`cmp`);
+//! - decision bounds of a `var` body (`bound`, a comparison of a decision
+//!   column with a data value);
+//! - anchoring: a reduce whose groups the rest of its conjunction (or an
+//!   enclosing scope) does not bind is unanchored, so only groups with
+//!   contributions exist (Lean conjoins `not not exists locals { body }`);
+//! - key domains of `var` declarations (`Formula.instDom`): the
+//!   decision-independent calls connected to the keys and the comparisons
+//!   and definitions among keys, else also the keys of `var` calls.
+//!   A requirement or `check` states its instances instead: its domain is
+//!   the call of its `{name}$domain` relation in its body (`true` when it
+//!   has no `forall`/`implies` chain, so one instance). Data its body reads
+//!   besides that call selects nothing.
+//!
+//! Terms stay AIR instructions (`Air.Ref`): variables, constants and
+//! expressions are shared with AIR, and every formula node keeps the AIR
+//! instruction it comes from (its location, and the identity the planner
+//! uses for computed columns). Encodings only Lean needs (fresh variables for
+//! constant decision arguments, `forall` as `not exists`, quantifying a
+//! requirement's non-key variables, quantifier nesting) are left to the
+//! serializer.
+//!
+//! Lifetimes: everything lives in the Core's arena; AIR is borrowed and must
+//! outlive the Core.
+const std = @import("std");
+const assert = std.debug.assert;
+const Air = @import("Air.zig");
+const Ast = @import("Ast.zig");
+const types = @import("../types.zig");
+const snaptest = @import("../testing/snaptest.zig");
+const Allocator = std.mem.Allocator;
+const Ref = Air.Ref;
+const Core = @This();
+
+arena: std.heap.ArenaAllocator,
+air: *const Air,
+/// One per AIR definition, in order.
+declarations: []const Declaration,
+/// Per relation: whether it depends on decisions (a `var` relation, or one
+/// whose definitions call such a relation; `Program.data` is the negation).
+decision_relations: []const bool,
+
+pub const Comparison = enum { equal, not_equal, less, less_equal, greater, greater_equal };
+
+pub const Atom = struct {
+    pub const Source = union(enum) { relation: Air.RelationId, external: Ref };
+    ref: Ref,
+    source: Source,
+    /// Variables and constants.
+    args: []const Ref,
+};
+
+pub const Bind = struct { ref: Ref, variable: Ref, value: Ref };
+pub const Cmp = struct { ref: Ref, op: Comparison, lhs: Ref, rhs: Ref };
+/// A decision bound of a `var` body: AIR writes `column >= endpoint` as the
+/// equality `variable = endpoint` of a fresh bound variable.
+pub const Bound = struct {
+    ref: Ref,
+    decision: usize,
+    side: @FieldType(Air.Definition.Bound, "side"),
+    variable: Ref,
+    column: Ref,
+    endpoint: Ref,
+};
+pub const Reduce = struct {
+    ref: Ref,
+    locals: []const Ref,
+    groups: []const Ref,
+    input: ?*const Formula,
+    post: ?*const Formula,
+    aggregates: []const Air.Aggregate,
+    /// Whether the enclosing scope or another conjunct binds every group.
+    anchored: bool,
+    /// The groups neither binds: their groups come from the input's rows.
+    unbound: []const Ref,
+    /// The `by` variables (`Air`): the groups meant to be unbound.
+    by: []const Ref,
+};
+
+pub const Formula = union(enum) {
+    tt: Ref,
+    ff: Ref,
+    atom: Atom,
+    bind: Bind,
+    cmp: Cmp,
+    bound: Bound,
+    conj: struct { ref: Ref, items: []const *const Formula },
+    disj: struct { ref: Ref, lhs: *const Formula, rhs: *const Formula },
+    neg: struct { ref: Ref, inner: *const Formula },
+    exists: struct { ref: Ref, variables: []const Ref, body: *const Formula },
+    forall: struct { ref: Ref, variable: Ref, relation: Air.RelationId, body: *const Formula },
+    reduce: Reduce,
+
+    /// The AIR instruction the formula comes from.
+    pub fn ref(f: *const Formula) Ref {
+        return switch (f.*) {
+            inline else => |data| if (@TypeOf(data) == Ref) data else data.ref,
+        };
+    }
+};
+
+/// The instances of a requirement or `check`, or the keys of a `var`
+/// declaration.
+pub const Domain = union(enum) {
+    /// Not a requirement, `check` or `var` declaration.
+    none,
+    /// Only for a `var` body: an `or` where its domain is read
+    /// (`Formula.dom` is none). The planner then takes the keys from the
+    /// body's rows.
+    unsupported,
+    /// For a requirement or `check`: the call of its `{name}$domain`
+    /// relation, a conjunct of its body, or `true` when it states no
+    /// instances. For a `var` declaration: a formula of calls (of data
+    /// relations, and possibly of `var` relations, read at their keys only),
+    /// `exists`, and comparisons and definitions among keys.
+    formula: *const Formula,
+};
+
+pub const Declaration = struct {
+    definition: Air.Definition,
+    /// Null for facts (rows, ranges, `empty` and `unit` bodies of relations).
+    body: ?*const Formula,
+    domain: Domain = .none,
+};
+
+pub fn deinit(core: *Core) void {
+    core.arena.deinit();
+    core.* = undefined;
+}
+
+/// Elaborate `air`, which must have no diagnostics.
+pub fn elaborate(gpa: Allocator, air: *const Air) Allocator.Error!Core {
+    assert(air.diagnostics.len == 0);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const decision_relations = try decisionRelations(a, air);
+    const declarations = try a.alloc(Declaration, air.definitions.len);
+    for (air.definitions, declarations) |d, *dest| {
+        const relation = air.relations[d.relation];
+        const facts = relation.kind == .relation and switch (air.instructions[d.body].data) {
+            .facts, .empty, .unit => true,
+            else => false,
+        };
+        if (facts) {
+            dest.* = .{ .definition = d, .body = null };
+            continue;
+        }
+        var e: Elaborator = .{ .a = a, .air = air };
+        if (relation.kind == .variable) {
+            e.bounds = d.bounds;
+            e.columns = d.parameters[@min(relation.key_count, d.parameters.len)..];
+        }
+        const body = try e.formula(d.body, &.{});
+        const keys: ?[]const Ref = switch (relation.kind) {
+            .requirement => d.parameters,
+            .variable => d.parameters[0..@min(relation.key_count, d.parameters.len)],
+            else => null,
+        };
+        dest.* = .{
+            .definition = d,
+            .body = body,
+            .domain = if (relation.kind == .requirement) try checkDomain(a, air, body) else if (keys) |k| try instanceDomain(a, air, decision_relations, k, body) else .none,
+        };
+    }
+    return .{ .arena = arena, .air = air, .declarations = declarations, .decision_relations = decision_relations };
+}
+
+/// Relations that read decisions (`Air.Relation.reads_decisions`).
+fn decisionRelations(a: Allocator, air: *const Air) Allocator.Error![]const bool {
+    const result = try a.alloc(bool, air.relations.len);
+    for (result, air.relations) |*dest, relation| dest.* = relation.reads_decisions;
+    return result;
+}
+
+const Elaborator = struct {
+    a: Allocator,
+    air: *const Air,
+    /// The `var` declaration being elaborated: its bounds and decision columns.
+    bounds: []const Air.Definition.Bound = &.{},
+    columns: []const Ref = &.{},
+
+    fn isVariable(e: *const Elaborator, ref: Ref) bool {
+        return switch (e.air.instructions[ref].data) {
+            .arg, .variable => true,
+            else => false,
+        };
+    }
+
+    fn new(e: *Elaborator, f: Formula) Allocator.Error!*const Formula {
+        const result = try e.a.create(Formula);
+        result.* = f;
+        return result;
+    }
+
+    /// Variables a conjunct binds by itself: arguments of positive calls,
+    /// aggregate results, variables bound on both sides of `or`. With
+    /// `groups`, also the groups an aggregate's own body binds (its anchor
+    /// binds them): they make an equality a test, but do not anchor.
+    fn binds(e: *Elaborator, ref: Ref, out: *std.ArrayList(Ref), groups: bool) Allocator.Error!void {
+        switch (e.air.instructions[ref].data) {
+            .call => |call| for (call.arguments) |arg| if (e.isVariable(arg)) try out.append(e.a, arg),
+            .external => |ext| for (ext.arguments) |arg| if (e.isVariable(arg)) try out.append(e.a, arg),
+            .logical_and => |pair| {
+                try e.binds(pair.lhs, out, groups);
+                try e.binds(pair.rhs, out, groups);
+            },
+            .exists => |q| {
+                var inner: std.ArrayList(Ref) = .empty;
+                try e.binds(q.body, &inner, groups);
+                for (inner.items) |v| if (std.mem.indexOfScalar(Ref, q.variables, v) == null) try out.append(e.a, v);
+            },
+            .logical_or => |pair| {
+                // A side binds a variable also when one of its conjuncts
+                // defines it: `r[k] else d` is `r(k, v) or (not exists
+                // r(k, _) and v = d)`, which gives `v` a value either way.
+                var left: std.ArrayList(Ref) = .empty;
+                var right: std.ArrayList(Ref) = .empty;
+                try e.binds(pair.lhs, &left, groups);
+                try e.equated(pair.lhs, &left);
+                try e.binds(pair.rhs, &right, groups);
+                try e.equated(pair.rhs, &right);
+                for (left.items) |v| if (std.mem.indexOfScalar(Ref, right.items, v) != null) try out.append(e.a, v);
+            },
+            .reduce => |r| {
+                for (r.aggregates) |agg| try out.append(e.a, agg.result);
+                // Its `by` groups, when its own body binds them: the
+                // anchor binds them positively. Any other group is bound
+                // outside (`decisions` rejects one that is not), so an
+                // equality on it defines it.
+                if (groups) if (r.input) |input| {
+                    var inner: std.ArrayList(Ref) = .empty;
+                    try e.binds(input, &inner, true);
+                    for (inner.items) |v| if (std.mem.indexOfScalar(Ref, r.by, v) != null) try out.append(e.a, v);
+                };
+            },
+            else => {},
+        }
+    }
+
+    /// Variables an equality among the conjuncts of `ref` (through `and`
+    /// and `exists`) defines or tests: `v = e` where `e` does not read `v`.
+    /// Either way `v` has a value where `ref` holds.
+    fn equated(e: *Elaborator, ref: Ref, out: *std.ArrayList(Ref)) Allocator.Error!void {
+        switch (e.air.instructions[ref].data) {
+            .equal => |pair| for ([_]Ref{ pair.lhs, pair.rhs }) |side| {
+                if (e.isVariable(side) and !e.reads(if (side == pair.lhs) pair.rhs else pair.lhs, side)) try out.append(e.a, side);
+            },
+            .logical_and => |pair| {
+                try e.equated(pair.lhs, out);
+                try e.equated(pair.rhs, out);
+            },
+            .exists => |q| {
+                var inner: std.ArrayList(Ref) = .empty;
+                try e.equated(q.body, &inner);
+                for (inner.items) |v| if (std.mem.indexOfScalar(Ref, q.variables, v) == null) try out.append(e.a, v);
+            },
+            else => {},
+        }
+    }
+
+    fn flatten(e: *Elaborator, ref: Ref, out: *std.ArrayList(Ref)) Allocator.Error!void {
+        switch (e.air.instructions[ref].data) {
+            .logical_and => |pair| {
+                try e.flatten(pair.lhs, out);
+                try e.flatten(pair.rhs, out);
+            },
+            else => try out.append(e.a, ref),
+        }
+    }
+
+    /// Whether the value `ref` reads variable `v`.
+    fn reads(e: *Elaborator, ref: Ref, v: Ref) bool {
+        if (ref == v) return true;
+        return switch (e.air.instructions[ref].data) {
+            .add, .subtract, .multiply, .divide, .remainder => |pair| e.reads(pair.lhs, v) or e.reads(pair.rhs, v),
+            .math => |math| e.reads(math.input, v),
+            .convert => |convert| e.reads(convert.input, v),
+            .builtin => |b| for (b.inputs) |input| {
+                if (e.reads(input, v)) break true;
+            } else false,
+            .string_match => |m| e.reads(m.lhs, v) or e.reads(m.rhs, v),
+            else => false,
+        };
+    }
+
+    /// Elaborate the formula `ref`, whose enclosing scopes bind `context`.
+    fn formula(e: *Elaborator, ref: Ref, context: []const Ref) Allocator.Error!*const Formula {
+        // A single conjunct that is not an equality or a reduce needs no
+        // scope analysis: what it binds, it binds inside (`binds`), where an
+        // equality defines what the other side of a disjunction binds.
+        switch (e.air.instructions[ref].data) {
+            .logical_and, .equal, .reduce => {},
+            else => return e.atomic(ref, context),
+        }
+        var conjuncts: std.ArrayList(Ref) = .empty;
+        try e.flatten(ref, &conjuncts);
+        // What each conjunct binds, and what the whole scope binds.
+        const bound = try e.a.alloc([]const Ref, conjuncts.items.len);
+        var scope: std.ArrayList(Ref) = .empty;
+        try scope.appendSlice(e.a, context);
+        // `tests`: the scope plus groups aggregates bind themselves, which
+        // make an equality on them a test but do not anchor.
+        var tests: std.ArrayList(Ref) = .empty;
+        for (conjuncts.items, bound) |c, *dest| {
+            var list: std.ArrayList(Ref) = .empty;
+            try e.binds(c, &list, false);
+            dest.* = list.items;
+            try scope.appendSlice(e.a, list.items);
+            try e.binds(c, &tests, true);
+        }
+        try tests.appendSlice(e.a, scope.items);
+        // Equalities define variables nothing else binds, first one wins.
+        const defines = try e.a.alloc(?Ref, conjuncts.items.len);
+        for (conjuncts.items, defines) |c, *dest| {
+            dest.* = null;
+            const pair = switch (e.air.instructions[c].data) {
+                .equal => |pair| pair,
+                else => continue,
+            };
+            if (e.boundOf(c) != null) continue;
+            for ([_]Ref{ pair.lhs, pair.rhs }) |side| {
+                if (!e.isVariable(side) or std.mem.indexOfScalar(Ref, tests.items, side) != null) continue;
+                // `x = x + 1` (or `x = x`) cannot define `x`.
+                if (e.reads(if (side == pair.lhs) pair.rhs else pair.lhs, side)) continue;
+                dest.* = side;
+                try scope.append(e.a, side);
+                try tests.append(e.a, side);
+                break;
+            }
+        }
+        const items = try e.a.alloc(*const Formula, conjuncts.items.len);
+        for (conjuncts.items, defines, items, 0..) |c, defined, *item, i| {
+            item.* = if (defined) |v| blk: {
+                const pair = e.air.instructions[c].data.equal;
+                break :blk try e.new(.{ .bind = .{ .ref = c, .variable = v, .value = if (v == pair.lhs) pair.rhs else pair.lhs } });
+            } else if (e.boundOf(c)) |b| blk: {
+                const pair = e.air.instructions[c].data.equal;
+                break :blk try e.new(.{ .bound = .{
+                    .ref = c,
+                    .decision = b.decision,
+                    .side = b.side,
+                    .variable = b.value,
+                    .column = e.columns[b.decision],
+                    .endpoint = if (b.value == pair.lhs) pair.rhs else pair.lhs,
+                } });
+            } else switch (e.air.instructions[c].data) {
+                .reduce => |r| blk: {
+                    // Groups bound by the context or another conjunct anchor.
+                    // A variable defined from this reduce's results exists
+                    // only per group, so it cannot bind a group.
+                    var derived: std.ArrayList(Ref) = .empty;
+                    for (r.aggregates) |agg| try derived.append(e.a, agg.result);
+                    var grew = true;
+                    while (grew) {
+                        grew = false;
+                        for (conjuncts.items, defines) |other, d| {
+                            const v = d orelse continue;
+                            if (std.mem.indexOfScalar(Ref, derived.items, v) != null) continue;
+                            const pair = e.air.instructions[other].data.equal;
+                            const value = if (v == pair.lhs) pair.rhs else pair.lhs;
+                            const reads_result = for (derived.items) |source| {
+                                if (e.reads(value, source)) break true;
+                            } else false;
+                            if (!reads_result) continue;
+                            try derived.append(e.a, v);
+                            grew = true;
+                        }
+                    }
+                    var others: std.ArrayList(Ref) = .empty;
+                    try others.appendSlice(e.a, context);
+                    for (bound, defines, 0..) |list, d, j| if (j != i) {
+                        try others.appendSlice(e.a, list);
+                        if (d) |v| if (std.mem.indexOfScalar(Ref, derived.items, v) == null) try others.append(e.a, v);
+                    };
+                    var unbound: std.ArrayList(Ref) = .empty;
+                    for (r.groups) |g| {
+                        if (std.mem.indexOfScalar(Ref, others.items, g) == null) try unbound.append(e.a, g);
+                    }
+                    const anchored = unbound.items.len == 0;
+                    var inner: std.ArrayList(Ref) = .empty;
+                    try inner.appendSlice(e.a, scope.items);
+                    try inner.appendSlice(e.a, r.groups);
+                    break :blk try e.new(.{ .reduce = .{
+                        .ref = c,
+                        .locals = r.locals,
+                        .groups = r.groups,
+                        .input = if (r.input) |input| try e.formula(input, scope.items) else null,
+                        .post = if (r.post) |post| try e.formula(post, inner.items) else null,
+                        .aggregates = r.aggregates,
+                        .anchored = anchored,
+                        .unbound = unbound.items,
+                        .by = r.by,
+                    } });
+                },
+                // As a single conjunct: in the scope of the others.
+                else => if (bound[i].len == 0) try e.atomic(c, scope.items) else blk: {
+                    var others: std.ArrayList(Ref) = .empty;
+                    try others.appendSlice(e.a, context);
+                    for (bound, defines, 0..) |list, d, j| {
+                        if (j != i) try others.appendSlice(e.a, list);
+                        if (d) |v| try others.append(e.a, v);
+                    }
+                    break :blk try e.atomic(c, others.items);
+                },
+            };
+        }
+        if (items.len == 1) return items[0];
+        return e.new(.{ .conj = .{ .ref = ref, .items = items } });
+    }
+
+    /// The decision bound conjunct `c` (`$bound = endpoint`) states, if any.
+    fn boundOf(e: *const Elaborator, c: Ref) ?Air.Definition.Bound {
+        const pair = switch (e.air.instructions[c].data) {
+            .equal => |pair| pair,
+            else => return null,
+        };
+        for (e.bounds) |b| if (b.value == pair.lhs or b.value == pair.rhs) return b;
+        return null;
+    }
+
+    /// A conjunct other than a defining equality, a bound, or a reduce.
+    fn atomic(e: *Elaborator, ref: Ref, scope: []const Ref) Allocator.Error!*const Formula {
+        return switch (e.air.instructions[ref].data) {
+            .call => |call| e.new(.{ .atom = .{ .ref = ref, .source = .{ .relation = call.relation }, .args = call.arguments } }),
+            .external => |ext| e.new(.{ .atom = .{ .ref = ref, .source = .{ .external = ref }, .args = ext.arguments } }),
+            inline .equal, .not_equal, .less, .less_equal, .greater, .greater_equal => |pair, tag| e.new(.{ .cmp = .{
+                .ref = ref,
+                .op = @field(Comparison, @tagName(tag)),
+                .lhs = pair.lhs,
+                .rhs = pair.rhs,
+            } }),
+            .logical_or => |pair| e.new(.{ .disj = .{ .ref = ref, .lhs = try e.formula(pair.lhs, scope), .rhs = try e.formula(pair.rhs, scope) } }),
+            .logical_not => |inner| e.new(.{ .neg = .{ .ref = ref, .inner = try e.formula(inner, scope) } }),
+            .exists => |q| e.new(.{ .exists = .{ .ref = ref, .variables = q.variables, .body = try e.formula(q.body, scope) } }),
+            .forall => |q| blk: {
+                var inner: std.ArrayList(Ref) = .empty;
+                try inner.appendSlice(e.a, scope);
+                try inner.append(e.a, q.variable);
+                break :blk e.new(.{ .forall = .{ .ref = ref, .variable = q.variable, .relation = q.relation, .body = try e.formula(q.body, inner.items) } });
+            },
+            .unit => e.new(.{ .tt = ref }),
+            .empty => e.new(.{ .ff = ref }),
+            // Analysis admits nothing else as a formula.
+            else => unreachable,
+        };
+    }
+};
+
+/// Variables of the AIR value `ref`, appended to `out`.
+pub fn termVariables(air: *const Air, a: Allocator, ref: Ref, out: *std.ArrayList(Ref)) Allocator.Error!void {
+    switch (air.instructions[ref].data) {
+        .arg, .variable => try out.append(a, ref),
+        .add, .subtract, .multiply, .divide, .remainder => |pair| {
+            try termVariables(air, a, pair.lhs, out);
+            try termVariables(air, a, pair.rhs, out);
+        },
+        .math => |m| try termVariables(air, a, m.input, out),
+        .convert => |c| try termVariables(air, a, c.input, out),
+        .builtin => |b| for (b.inputs) |input| try termVariables(air, a, input, out),
+        .string_match => |s| {
+            try termVariables(air, a, s.lhs, out);
+            try termVariables(air, a, s.rhs, out);
+        },
+        else => {},
+    }
+}
+
+/// The variables among `args` (call arguments).
+fn argVariables(air: *const Air, a: Allocator, args: []const Ref, out: *std.ArrayList(Ref)) Allocator.Error!void {
+    for (args) |arg| switch (air.instructions[arg].data) {
+        .arg, .variable => try out.append(a, arg),
+        else => {},
+    };
+}
+
+/// The port of `Formula.instDom` (`semantics/Neon/Syntax.lean`).
+const Domains = struct {
+    a: Allocator,
+    air: *const Air,
+    decision_relations: []const bool,
+    keys: []const Ref,
+    /// `Formula.selecting`: the variables whose comparisons and definitions
+    /// the domain keeps.
+    selecting: []const Ref = &.{},
+
+    fn selects(d: *const Domains, v: Ref) bool {
+        return std.mem.indexOfScalar(Ref, d.selecting, v) != null;
+    }
+
+    /// Whether every free variable of `f` is selecting (constants select).
+    fn selectsAll(d: *const Domains, f: *const Formula) Allocator.Error!bool {
+        var vars: std.ArrayList(Ref) = .empty;
+        try freeVariables(d.air, d.a, f, &vars);
+        for (vars.items) |v| if (!d.selects(v)) return false;
+        return true;
+    }
+
+    /// Whether `f` reads no decision: every relation it calls is data.
+    fn dataOnly(d: *const Domains, f: *const Formula) bool {
+        return switch (f.*) {
+            .tt, .ff, .cmp, .bind => true,
+            .bound => false,
+            .atom => |atom| d.data(atom),
+            .conj => |c| for (c.items) |item| {
+                if (!d.dataOnly(item)) break false;
+            } else true,
+            .disj => |o| d.dataOnly(o.lhs) and d.dataOnly(o.rhs),
+            .neg => |n| d.dataOnly(n.inner),
+            .exists => |q| d.dataOnly(q.body),
+            .forall => |q| !d.decision_relations[q.relation] and d.dataOnly(q.body),
+            .reduce => |r| (if (r.input) |input| d.dataOnly(input) else true) and (if (r.post) |post| d.dataOnly(post) else true),
+        };
+    }
+
+    /// `Formula.pureCmp`: comparisons combined by `and`, `or` and `not`.
+    /// A bound is a comparison of its column, as Lean reads it.
+    fn pureCmp(f: *const Formula) bool {
+        return switch (f.*) {
+            .cmp, .bound => true,
+            .conj => |c| for (c.items) |item| {
+                if (!pureCmp(item)) break false;
+            } else true,
+            .disj => |o| pureCmp(o.lhs) and pureCmp(o.rhs),
+            .neg => |n| pureCmp(n.inner),
+            else => false,
+        };
+    }
+
+    /// `Formula.free`: the free variables of `f`, aggregate results included.
+    fn freeVariables(air: *const Air, a: Allocator, f: *const Formula, out: *std.ArrayList(Ref)) Allocator.Error!void {
+        switch (f.*) {
+            .tt, .ff => {},
+            .atom => |atom| try argVariables(air, a, atom.args, out),
+            .bind => |b| {
+                try out.append(a, b.variable);
+                try termVariables(air, a, b.value, out);
+            },
+            .cmp, .bound => try formulaVariables(air, a, f, out),
+            .conj => |c| for (c.items) |item| try freeVariables(air, a, item, out),
+            .disj => |o| {
+                try freeVariables(air, a, o.lhs, out);
+                try freeVariables(air, a, o.rhs, out);
+            },
+            .neg => |n| try freeVariables(air, a, n.inner, out),
+            .exists => |q| {
+                var inner: std.ArrayList(Ref) = .empty;
+                try freeVariables(air, a, q.body, &inner);
+                for (inner.items) |v| if (std.mem.indexOfScalar(Ref, q.variables, v) == null) try out.append(a, v);
+            },
+            .forall => |q| {
+                var inner: std.ArrayList(Ref) = .empty;
+                try freeVariables(air, a, q.body, &inner);
+                for (inner.items) |v| if (v != q.variable) try out.append(a, v);
+            },
+            .reduce => |r| {
+                var inner: std.ArrayList(Ref) = .empty;
+                if (r.input) |input| try freeVariables(air, a, input, &inner);
+                for (r.aggregates) |agg| for (agg.arguments) |arg| try termVariables(air, a, arg, &inner);
+                for (inner.items) |v| if (std.mem.indexOfScalar(Ref, r.locals, v) == null) try out.append(a, v);
+                for (r.aggregates) |agg| try out.append(a, agg.result);
+                if (r.post) |post| try freeVariables(air, a, post, out);
+            },
+        }
+    }
+
+    /// The variables of a combination of comparisons (`pureCmp`).
+    fn formulaVariables(air: *const Air, a: Allocator, f: *const Formula, out: *std.ArrayList(Ref)) Allocator.Error!void {
+        switch (f.*) {
+            .cmp => |c| {
+                try termVariables(air, a, c.lhs, out);
+                try termVariables(air, a, c.rhs, out);
+            },
+            .bound => |b| {
+                try out.append(a, b.column);
+                try termVariables(air, a, b.endpoint, out);
+            },
+            .conj => |c| for (c.items) |item| try formulaVariables(air, a, item, out),
+            .disj => |o| {
+                try formulaVariables(air, a, o.lhs, out);
+                try formulaVariables(air, a, o.rhs, out);
+            },
+            .neg => |n| try formulaVariables(air, a, n.inner, out),
+            else => {},
+        }
+    }
+
+    /// `Formula.dataVars`: arguments of the decision-independent calls in
+    /// the positive scope of `and` and `exists`, and the key columns of `var`
+    /// calls with `var_keys`. AIR variables are unique, so scopes need no care.
+    fn dataVariables(d: *const Domains, f: *const Formula, var_keys: bool, out: *std.ArrayList(Ref)) Allocator.Error!void {
+        switch (f.*) {
+            .atom => |atom| {
+                if (d.data(atom)) return argVariables(d.air, d.a, atom.args, out);
+                if (var_keys and d.varCall(atom)) return argVariables(d.air, d.a, atom.args[0..d.air.relations[atom.source.relation].key_count], out);
+            },
+            .conj => |c| for (c.items) |item| try d.dataVariables(item, var_keys, out),
+            .exists => |q| try d.dataVariables(q.body, var_keys, out),
+            else => {},
+        }
+    }
+
+    /// `Formula.defined`: variables `f` defines from `bound` ones in the
+    /// positive scope of `and` and `exists`: `x = e` with every variable of
+    /// `e` bound, and the results of an aggregate of data whose outer
+    /// variables are bound. AIR variables are unique, so scopes need no care.
+    fn definedVariables(d: *const Domains, f: *const Formula, bound: []const Ref, out: *std.ArrayList(Ref)) Allocator.Error!void {
+        switch (f.*) {
+            .bind => |b| {
+                var vars: std.ArrayList(Ref) = .empty;
+                try termVariables(d.air, d.a, b.value, &vars);
+                for (vars.items) |v| if (std.mem.indexOfScalar(Ref, bound, v) == null) return;
+                try out.append(d.a, b.variable);
+            },
+            .conj => |c| for (c.items) |item| try d.definedVariables(item, bound, out),
+            .exists => |q| try d.definedVariables(q.body, bound, out),
+            .reduce => |r| {
+                if (!d.dataOnly(f)) return;
+                var free: std.ArrayList(Ref) = .empty;
+                try freeVariables(d.air, d.a, f, &free);
+                outer: for (free.items) |v| {
+                    if (std.mem.indexOfScalar(Ref, bound, v) != null) continue;
+                    for (r.aggregates) |agg| if (agg.result == v) continue :outer;
+                    return;
+                }
+                for (r.aggregates) |agg| try out.append(d.a, agg.result);
+            },
+            else => {},
+        }
+    }
+
+    /// `Formula.selecting`: the keys, the data variables, and variables
+    /// defined from them, transitively (`j = k + 1 and i = 2 * j` selects by
+    /// `i` too). Lean bounds the rounds by the number of definitions; a round
+    /// that adds nothing is the same fixpoint.
+    fn selectingVariables(d: *const Domains, body: *const Formula, var_keys: bool) Allocator.Error![]const Ref {
+        var bound: std.ArrayList(Ref) = .empty;
+        try bound.appendSlice(d.a, d.keys);
+        try d.dataVariables(body, var_keys, &bound);
+        var defined: std.ArrayList(Ref) = .empty;
+        while (true) {
+            defined.clearRetainingCapacity();
+            try d.definedVariables(body, bound.items, &defined);
+            const before = bound.items.len;
+            for (defined.items) |v| if (std.mem.indexOfScalar(Ref, bound.items, v) == null) try bound.append(d.a, v);
+            if (bound.items.len == before) break;
+        }
+        return bound.items;
+    }
+
+    fn new(d: *const Domains, f: Formula) Allocator.Error!*const Formula {
+        const result = try d.a.create(Formula);
+        result.* = f;
+        return result;
+    }
+
+    fn tt(d: *const Domains, ref: Ref) Allocator.Error!*const Formula {
+        return d.new(.{ .tt = ref });
+    }
+
+    /// Whether `atom` calls a decision-independent relation (`data r`).
+    fn data(d: *const Domains, atom: Atom) bool {
+        return switch (atom.source) {
+            .external => true,
+            .relation => |r| !d.decision_relations[r],
+        };
+    }
+
+    /// Whether `atom` calls a `var` relation (`varKeys r` is some).
+    fn varCall(d: *const Domains, atom: Atom) bool {
+        return switch (atom.source) {
+            .external => false,
+            .relation => |r| d.air.relations[r].kind == .variable,
+        };
+    }
+
+    /// `Formula.dom`: null for `or` in the domain's scope.
+    fn dom(d: *const Domains, f: *const Formula, var_keys: bool) Allocator.Error!?*const Formula {
+        switch (f.*) {
+            .conj => |c| {
+                var items: std.ArrayList(*const Formula) = .empty;
+                for (c.items) |item| {
+                    const next = try d.dom(item, var_keys) orelse return null;
+                    if (next.* != .tt) try items.append(d.a, next);
+                }
+                return switch (items.items.len) {
+                    0 => try d.tt(c.ref),
+                    1 => items.items[0],
+                    else => try d.new(.{ .conj = .{ .ref = c.ref, .items = items.items } }),
+                };
+            },
+            .exists => |q| {
+                const body = try d.dom(q.body, var_keys) orelse return null;
+                if (body.* == .tt) return body;
+                return try d.new(.{ .exists = .{ .ref = q.ref, .variables = q.variables, .body = body } });
+            },
+            .atom => |atom| {
+                if (d.data(atom) or (var_keys and d.varCall(atom))) return f;
+                return try d.tt(atom.ref);
+            },
+            .cmp => |c| {
+                var vars: std.ArrayList(Ref) = .empty;
+                try termVariables(d.air, d.a, c.lhs, &vars);
+                try termVariables(d.air, d.a, c.rhs, &vars);
+                for (vars.items) |v| if (!d.selects(v)) return try d.tt(c.ref);
+                return f;
+            },
+            .bind => |b| {
+                var vars: std.ArrayList(Ref) = .empty;
+                try vars.append(d.a, b.variable);
+                try termVariables(d.air, d.a, b.value, &vars);
+                for (vars.items) |v| if (!d.selects(v)) return try d.tt(b.ref);
+                return f;
+            },
+            // `Formula.pureCmp`: a combination of comparisons is read like
+            // one comparison.
+            // Any part that reads no decision selects, when its variables
+            // do: a combination of comparisons, a negated call, an
+            // aggregate of data, `forall` over data.
+            .disj => |o| {
+                if (d.dataOnly(f) and try d.selectsAll(f)) return f;
+                return if (pureCmp(f)) try d.tt(o.ref) else null;
+            },
+            .neg => |n| return if (d.dataOnly(n.inner) and try d.selectsAll(n.inner)) f else try d.tt(n.ref),
+            .forall, .reduce => return if (d.dataOnly(f) and try d.selectsAll(f)) f else try d.tt(f.ref()),
+            .tt, .ff, .bound => return try d.tt(f.ref()),
+        }
+    }
+
+    /// `Formula.callVars`: the call arguments a domain binds (a `var` call
+    /// binds its keys only), outside the `exists` that binds them.
+    fn callVariables(d: *const Domains, f: *const Formula, out: *std.ArrayList(Ref)) Allocator.Error!void {
+        switch (f.*) {
+            .atom => |atom| {
+                const args = if (d.varCall(atom)) atom.args[0..d.air.relations[atom.source.relation].key_count] else atom.args;
+                try argVariables(d.air, d.a, args, out);
+            },
+            .conj => |c| for (c.items) |item| try d.callVariables(item, out),
+            .exists => |q| {
+                var inner: std.ArrayList(Ref) = .empty;
+                try d.callVariables(q.body, &inner);
+                for (inner.items) |v| if (std.mem.indexOfScalar(Ref, q.variables, v) == null) try out.append(d.a, v);
+            },
+            else => {},
+        }
+    }
+
+    /// `Formula.aliasVars`: variables defined from `bound` ones.
+    fn aliasVariables(d: *const Domains, f: *const Formula, bound: []const Ref, out: *std.ArrayList(Ref)) Allocator.Error!void {
+        switch (f.*) {
+            .bind => |b| {
+                var vars: std.ArrayList(Ref) = .empty;
+                try termVariables(d.air, d.a, b.value, &vars);
+                for (vars.items) |v| if (std.mem.indexOfScalar(Ref, bound, v) == null) return;
+                try out.append(d.a, b.variable);
+            },
+            .conj => |c| for (c.items) |item| try d.aliasVariables(item, bound, out),
+            .exists => |q| {
+                var inner: std.ArrayList(Ref) = .empty;
+                try d.aliasVariables(q.body, bound, &inner);
+                for (inner.items) |v| if (std.mem.indexOfScalar(Ref, q.variables, v) == null) try out.append(d.a, v);
+            },
+            else => {},
+        }
+    }
+
+    /// `Formula.bindsKeys`.
+    fn bindsKeys(d: *const Domains, candidate: *const Formula) Allocator.Error!bool {
+        var bound: std.ArrayList(Ref) = .empty;
+        try d.callVariables(candidate, &bound);
+        var aliases: std.ArrayList(Ref) = .empty;
+        try d.aliasVariables(candidate, bound.items, &aliases);
+        for (d.keys) |k| {
+            if (std.mem.indexOfScalar(Ref, bound.items, k) == null and std.mem.indexOfScalar(Ref, aliases.items, k) == null) return false;
+        }
+        return true;
+    }
+
+    /// `Formula.domain`: comparisons and definitions on data select
+    /// instances, and data calls that share no variable with the keys too,
+    /// as in a `def` (it is not pruned).
+    fn domain(d: *Domains, body: *const Formula, var_keys: bool) Allocator.Error!?*const Formula {
+        d.selecting = try d.selectingVariables(body, var_keys);
+        return d.dom(body, var_keys);
+    }
+};
+
+/// `Formula.instDom`: the data domain when it binds every key, else the
+/// domain with the keys of `var` calls.
+fn instanceDomain(a: Allocator, air: *const Air, decision_relations: []const bool, keys: []const Ref, body: *const Formula) Allocator.Error!Domain {
+    var d: Domains = .{ .a = a, .air = air, .decision_relations = decision_relations, .keys = keys };
+    // A body that is one data call binding every key is its own domain.
+    if (body.* == .atom and d.data(body.atom)) {
+        const all = for (keys) |k| {
+            if (std.mem.indexOfScalar(Ref, body.atom.args, k) == null) break false;
+        } else true;
+        if (all) return .{ .formula = body };
+    }
+    const data = try d.domain(body, false) orelse return .unsupported;
+    if (try d.bindsKeys(data)) return .{ .formula = data };
+    const with_vars = try d.domain(body, true) orelse return .unsupported;
+    return .{ .formula = with_vars };
+}
+
+/// A requirement or check states its domain: the call of its instances
+/// (`Air.Relation.instances`) in its body. One that does not quantify has
+/// the one empty instance.
+fn checkDomain(a: Allocator, air: *const Air, body: *const Formula) Allocator.Error!Domain {
+    if (instancesCall(air, body)) |call| return .{ .formula = call };
+    const all = try a.create(Formula);
+    all.* = .{ .tt = body.ref() };
+    return .{ .formula = all };
+}
+
+fn instancesCall(air: *const Air, f: *const Formula) ?*const Formula {
+    switch (f.*) {
+        .atom => |atom| return switch (atom.source) {
+            .relation => |r| if (air.relations[r].instances) f else null,
+            .external => null,
+        },
+        .conj => |c| {
+            for (c.items) |item| if (instancesCall(air, item)) |call| return call;
+            return null;
+        },
+        .exists => |q| return instancesCall(air, q.body),
+        else => return null,
+    }
+}
+
+/// Whether a `var` call in a domain binds only its keys there (its decision
+/// columns are quantified away).
+pub fn keyCall(core: *const Core, atom: Atom) bool {
+    return switch (atom.source) {
+        .external => false,
+        .relation => |r| core.air.relations[r].kind == .variable,
+    };
+}
+
+// Rendering, for tests and debugging: one declaration per paragraph, with
+// variable names (scopes may shadow them) and `:=` for definitions.
+
+pub fn render(core: *const Core, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    for (core.declarations, 0..) |declaration, i| {
+        if (i != 0) try w.writeAll("\n");
+        try core.renderDeclaration(declaration, w);
+    }
+}
+
+pub fn renderAlloc(core: *const Core, gpa: Allocator) Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    core.render(&out.writer) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn renderDeclaration(core: *const Core, declaration: Declaration, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    const d = declaration.definition;
+    const relation = core.air.relations[d.relation];
+    try w.print("{s} {s}(", .{ switch (relation.kind) {
+        .relation => "def",
+        .variable => "var",
+        .requirement => "require",
+        .minimize => "minimize",
+        .maximize => "maximize",
+    }, relation.name });
+    const keys = if (relation.kind == .variable) @min(relation.key_count, d.parameters.len) else d.parameters.len;
+    for (d.parameters[0..keys], 0..) |param, i| {
+        if (i != 0) try w.writeAll(", ");
+        try w.print("{s}: {s}", .{ core.name(param), core.air.instructions[param].result_kind.name() });
+    }
+    try w.writeAll(")");
+    if (relation.kind == .variable) {
+        try w.writeAll(" -> (");
+        for (d.parameters[keys..], 0..) |param, i| {
+            if (i != 0) try w.writeAll(", ");
+            try w.print("{s}: {s}", .{ core.name(param), if (i < relation.decisions.len) @tagName(relation.decisions[i]) else "real" });
+        }
+        try w.writeAll(")");
+    }
+    try w.writeAll("\n");
+    const body = declaration.body orelse return w.writeAll("  facts\n");
+    try w.writeAll("  body: ");
+    try core.renderFormula(body, w, false);
+    try w.writeAll("\n");
+    switch (declaration.domain) {
+        .none => {},
+        .unsupported => try w.writeAll("  domain: unsupported (or)\n"),
+        .formula => |f| {
+            try w.writeAll("  domain: ");
+            try core.renderFormula(f, w, true);
+            try w.writeAll("\n");
+        },
+    }
+}
+
+fn name(core: *const Core, ref: Ref) []const u8 {
+    return switch (core.air.instructions[ref].data) {
+        .arg, .variable => |text| text,
+        else => "?",
+    };
+}
+
+fn renderNames(core: *const Core, refs: []const Ref, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    for (refs, 0..) |ref, i| {
+        if (i != 0) try w.writeAll(", ");
+        try w.writeAll(core.name(ref));
+    }
+}
+
+fn renderFormula(core: *const Core, f: *const Formula, w: *std.Io.Writer, domain: bool) std.Io.Writer.Error!void {
+    switch (f.*) {
+        .tt => try w.writeAll("true"),
+        .ff => try w.writeAll("false"),
+        .atom => |atom| {
+            const keys = if (domain and core.keyCall(atom)) core.air.relations[atom.source.relation].key_count else atom.args.len;
+            switch (atom.source) {
+                .relation => |r| try w.writeAll(core.air.relations[r].name),
+                .external => |ref| try w.print("@\"{s}\"", .{core.air.instructions[ref].data.external.table}),
+            }
+            try w.writeAll("(");
+            for (atom.args, 0..) |arg, i| {
+                if (i != 0) try w.writeAll(", ");
+                if (i >= keys) try w.writeAll("_") else try core.renderTerm(arg, w);
+            }
+            try w.writeAll(")");
+        },
+        .bind => |b| {
+            try w.print("{s} := ", .{core.name(b.variable)});
+            try core.renderTerm(b.value, w);
+        },
+        .cmp => |c| {
+            try core.renderTerm(c.lhs, w);
+            try w.print(" {s} ", .{comparisonSymbol(c.op)});
+            try core.renderTerm(c.rhs, w);
+        },
+        .bound => |b| {
+            try w.print("bound {s} {s} ", .{ core.name(b.column), switch (b.side) {
+                .lower => ">=",
+                .upper => "<=",
+                .fixed => "=",
+            } });
+            try core.renderTerm(b.endpoint, w);
+        },
+        .conj => |c| for (c.items, 0..) |item, i| {
+            if (i != 0) try w.writeAll(" and ");
+            try core.renderFormula(item, w, domain);
+        },
+        .disj => |pair| {
+            try w.writeAll("(");
+            try core.renderFormula(pair.lhs, w, domain);
+            try w.writeAll(" or ");
+            try core.renderFormula(pair.rhs, w, domain);
+            try w.writeAll(")");
+        },
+        .neg => |n| {
+            try w.writeAll("not (");
+            try core.renderFormula(n.inner, w, domain);
+            try w.writeAll(")");
+        },
+        .exists => |q| {
+            try w.writeAll("exists ");
+            try core.renderNames(q.variables, w);
+            try w.writeAll(" { ");
+            try core.renderFormula(q.body, w, domain);
+            try w.writeAll(" }");
+        },
+        .forall => |q| {
+            try w.print("forall {s} in {s} {{ ", .{ core.name(q.variable), core.air.relations[q.relation].name });
+            try core.renderFormula(q.body, w, domain);
+            try w.writeAll(" }");
+        },
+        .reduce => |r| {
+            try w.writeAll("reduce");
+            if (!r.anchored) try w.writeAll(" unanchored");
+            if (r.groups.len != 0) {
+                try w.writeAll(" by ");
+                try core.renderNames(r.groups, w);
+            }
+            try w.writeAll(" { ");
+            if (r.input) |input| try core.renderFormula(input, w, domain) else try w.writeAll("true");
+            try w.writeAll(" } ");
+            for (r.aggregates, 0..) |agg, i| {
+                if (i != 0) try w.writeAll(", ");
+                try w.print("{s}(", .{@tagName(agg.kind)});
+                for (agg.arguments, 0..) |arg, j| {
+                    if (j != 0) try w.writeAll(", ");
+                    try core.renderTerm(arg, w);
+                }
+                try w.print(") -> {s}", .{core.name(agg.result)});
+            }
+            if (r.post) |post| {
+                try w.writeAll(" then { ");
+                try core.renderFormula(post, w, domain);
+                try w.writeAll(" }");
+            }
+        },
+    }
+}
+
+fn comparisonSymbol(op: Comparison) []const u8 {
+    return switch (op) {
+        .equal => "=",
+        .not_equal => "!=",
+        .less => "<",
+        .less_equal => "<=",
+        .greater => ">",
+        .greater_equal => ">=",
+    };
+}
+
+fn renderTerm(core: *const Core, ref: Ref, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    switch (core.air.instructions[ref].data) {
+        .arg, .variable => |text| try w.writeAll(text),
+        .constant => |value| switch (value) {
+            .string => |s| try w.print("\"{s}\"", .{s}),
+            .bool => |b| try w.print("{}", .{b}),
+            inline .f32, .f64 => |x| try w.print("{d}", .{x}),
+            inline else => |n| try w.print("{d}", .{n}),
+        },
+        inline .add, .subtract, .multiply, .divide, .remainder => |pair, tag| {
+            try w.writeAll("(");
+            try core.renderTerm(pair.lhs, w);
+            try w.writeAll(switch (tag) {
+                .add => " + ",
+                .subtract => " - ",
+                .multiply => " * ",
+                .divide => " / ",
+                .remainder => " % ",
+                else => unreachable,
+            });
+            try core.renderTerm(pair.rhs, w);
+            try w.writeAll(")");
+        },
+        .math => |m| {
+            try w.print("{s}(", .{types.stdName(m.function)});
+            try core.renderTerm(m.input, w);
+            try w.writeAll(")");
+        },
+        .convert => |c| {
+            try w.print("{s}(", .{types.stdName(c.function)});
+            try core.renderTerm(c.input, w);
+            try w.writeAll(")");
+        },
+        .builtin => |b| {
+            try w.print("{s}(", .{types.stdName(b.function)});
+            for (b.inputs, 0..) |input, i| {
+                if (i != 0) try w.writeAll(", ");
+                try core.renderTerm(input, w);
+            }
+            try w.writeAll(")");
+        },
+        .string_match => |s| {
+            try w.print("{s}(", .{types.stdName(s.function)});
+            try core.renderTerm(s.lhs, w);
+            try w.writeAll(", ");
+            try core.renderTerm(s.rhs, w);
+            try w.writeAll(")");
+        },
+        else => try w.print("%{d}", .{ref}),
+    }
+}
+
+fn renderSource(source: [:0]const u8) ![]u8 {
+    const gpa = std.testing.allocator;
+    var tree = try Ast.parse(gpa, source);
+    defer tree.deinit(gpa);
+    var air = try Air.analyze(gpa, &tree);
+    defer air.deinit();
+    try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
+    var core = try elaborate(gpa, &air);
+    defer core.deinit();
+    return core.renderAlloc(gpa);
+}
+
+test "equalities define unless something else binds the variable" {
+    try snaptest.snapOwned(@src(),
+        \\def t(k0: i64, k1: i64)
+        \\  facts
+        \\
+        \\def defined(x: i64, y: i64)
+        \\  body: exists _ { t(x, _) } and y := (x + 1)
+        \\
+        \\def tested(x: i64, y: i64)
+        \\  body: t(x, y) and y = (x + 1)
+        \\
+        \\def self(x: i64)
+        \\  body: exists _ { t(x, _) } and x = (x * 1)
+        \\
+    , renderSource(
+        \\def t { (1, 2) }
+        \\def defined(x: i64, y: i64) { t(x, _) and y = x + 1 }
+        \\def tested(x: i64, y: i64) { t(x, y) and y = x + 1 }
+        \\def self(x: i64) { t(x, _) and x = x * 1 }
+    ));
+}
+
+test "a group bound only by the aggregate's own body makes an equality a test" {
+    try snaptest.snapOwned(@src(),
+        \\def t1(k0: i64, k1: i32)
+        \\  facts
+        \\
+        \\def t2(k0: i64, k1: i64, k2: f64)
+        \\  facts
+        \\
+        \\def r3(x1: i32, x3: f64)
+        \\  body: exists x0, x5 { t1(x0, x1) and x3 = sqrt((x0 - 8)) and reduce unanchored by x1, x3 { exists _ { t2(_, x4, x3) } and t1(0, x1) } max(x4, 7) -> x5 }
+        \\
+    , renderSource(
+        \\use std::{max};
+        \\def t1 { (7, 7) }
+        \\def t2 { (1, 0, 2.5); (7, 2, 1.5) }
+        \\def r3(x1: i32, x3: f64) { exists x0, x5 { t1(x0, x1) and std::math::sqrt((x0 - 8), x3) and x5 = max { 7 for x4 where t2(_, x4, x3) and t1(0, x1) by x3 } } }
+    ));
+}
+
+test "an objective is its value, a term" {
+    try snaptest.snapOwned(@src(),
+        \\def price(k0: i64, k1: f64)
+        \\  facts
+        \\
+        \\def ok(k0: bool)
+        \\  facts
+        \\
+        \\var buy(k: i64) -> (x: integer)
+        \\  body: exists _ { price(k, _) }
+        \\  domain: exists _ { price(k, _) }
+        \\
+        \\def spend(t: f64)
+        \\  body: reduce { price(k, c) and buy(k, x) } sum(k, c, (c * x)) -> t
+        \\
+        \\minimize direct(value: f64)
+        \\  body: reduce { buy(k, x) } sum(k, x) -> value
+        \\
+        \\minimize scaled(value: f64)
+        \\  body: exists @sum { reduce { buy(k, x) } sum(k, x) -> @sum and value := ((2 * @sum) + 1) }
+        \\
+        \\def first(value: f64)
+        \\  body: price(1, value)
+        \\
+        \\def zero(value: f64)
+        \\  body: ok(true) and value := 0
+        \\
+        \\minimize mixed(value: f64)
+        \\  body: exists $read, $read { spend($read) and first($read) and value := ($read + $read) }
+        \\
+        \\minimize constant(value: f64)
+        \\  body: exists $read { zero($read) and value := $read }
+        \\
+    , renderSource(
+        \\use std::{sum};
+        \\def price { (1, 2.0); (2, 3.0) }
+        \\def ok { true }
+        \\var buy(k: i64) -> (x: integer) { price(k, _) }
+        \\def spend(t: f64) { t = sum { c * x for k, c, x where price(k, c) and buy(k, x) } }
+        \\minimize direct { sum { x for k, x where buy(k, x) } }
+        \\minimize scaled { 2.0 * sum { x for k, x where buy(k, x) } + 1.0 }
+        \\def first(value: f64) { price(1, value) }
+        \\def zero(value: f64) { ok(true) and value = 0.0 }
+        \\minimize mixed { spend[] + first[] }
+        \\minimize constant { zero[] }
+    ));
+}
+
+test "aggregates are anchored by their enclosing conjunction or not" {
+    try snaptest.snapOwned(@src(),
+        \\def edge(k0: u32, k1: u32)
+        \\  facts
+        \\
+        \\def total(g: u32, t: u32)
+        \\  body: reduce unanchored by g { edge(k, y) and edge(k, g) } sum(k, y, (y - 2)) -> t
+        \\
+        \\def anchored(k: u32, g: u32, t: u32)
+        \\  body: exists _ { edge(k, _) } and reduce unanchored by k, g { edge(k, y) and edge(k, g) } sum(y, (y - 2)) -> t
+        \\
+        \\def big(g: u32)
+        \\  body: exists t { total(g, t) and t > 1 }
+        \\
+    , renderSource(
+        \\use std::{sum};
+        \\def edge { (2, 1); (3, 3); (3, 4) }
+        \\def total(g: u32, t: u32) { t = sum { y - 2 for k, y where edge(k, y) and edge(k, g) by g } }
+        \\def anchored(k: u32, g: u32, t: u32) { edge(k, _) and t = sum { y - 2 for y where edge(k, y) and edge(k, g) by g } }
+        \\def big(g: u32) { exists t { total(g, t) and t > 1 } }
+    ));
+}
+
+test "a defaulted read defines its value on both sides of its disjunction, so an equation on it tests" {
+    try snaptest.snapOwned(@src(),
+        \\def r(k: i64, v: f64)
+        \\  facts
+        \\
+        \\def d(k0: i64)
+        \\  facts
+        \\
+        \\def equation(k: i64)
+        \\  body: exists $read { (r(k, $read) or not (exists _ { r(k, _) }) and $read := 0) and d(k) and $read = 2 }
+        \\
+        \\def inequality(k: i64)
+        \\  body: exists $read { (r(k, $read) or not (exists _ { r(k, _) }) and $read := 0) and d(k) and $read <= 2 }
+        \\
+        \\def either(k: i64, v: f64)
+        \\  body: d(k) and (v := 1 or v := 2) and v = 2
+        \\
+    , renderSource(
+        \\def r(key k: i64, v: f64) { (1, 2.0) }
+        \\def d { 1; 2 }
+        \\def equation(k: i64) { d(k) and r[k] else 0.0 = 2.0 }
+        \\def inequality(k: i64) { d(k) and r[k] else 0.0 <= 2.0 }
+        \\def either(k: i64, v: f64) { d(k) and (v = 1.0 or v = 2.0) and v = 2.0 }
+    ));
+}
+
+test "var bodies keep bounds apart from the keys' domain" {
+    try snaptest.snapOwned(@src(),
+        \\def cap(k0: i64, k1: f64)
+        \\  facts
+        \\
+        \\var x(k: i64) -> (v: integer)
+        \\  body: exists c { cap(k, c) and bound v <= c and bound v >= 0 and c > 0 }
+        \\  domain: exists c { cap(k, c) and c > 0 }
+        \\
+        \\var fixed() -> (v: real)
+        \\  body: bound v = 3
+        \\  domain: true
+        \\
+    , renderSource(
+        \\def cap { (1, 3.0); (2, 0.0) }
+        \\var x(k: i64) -> (v: integer) { exists c { cap(k, c) and v <= c and v >= 0.0 and c > 0.0 } }
+        \\var fixed -> (v: real) { v = 3.0 }
+    ));
+}
+
+test "calls that bind no key select too, as in a def" {
+    try snaptest.snapOwned(@src(),
+        \\def r2(k0: i64)
+        \\  facts
+        \\
+        \\def r3()
+        \\  body: r2(8)
+        \\
+        \\var q(x: i64) -> (v: integer)
+        \\  body: r3() and r2(x)
+        \\  domain: r3() and r2(x)
+        \\
+        \\var p(x: i64) -> (v: integer)
+        \\  body: r2(x) and r2(8)
+        \\  domain: r2(x) and r2(8)
+        \\
+    , renderSource(
+        \\def r2 { 9; 5 }
+        \\def r3() { r2(8) }
+        \\var q(x: i64) -> (v: integer) { r3() and r2(x) }
+        \\var p(x: i64) -> (v: integer) { r2(x) and r2(8) }
+    ));
+}
+
+test "calls, definitions, equalities and comparisons among data connect a call to the keys" {
+    try snaptest.snapOwned(@src(),
+        \\def t3(k0: f64, k1: f64, k2: u32)
+        \\  facts
+        \\
+        \\def r6(k0: f64)
+        \\  facts
+        \\
+        \\def e(k0: f64)
+        \\  facts
+        \\
+        \\def t(k0: i64)
+        \\  facts
+        \\
+        \\def s(k0: i64)
+        \\  facts
+        \\
+        \\var q1(x16: u32) -> (v0: real)
+        \\  body: exists x14, x15, x18 { t3(x14, x15, x16) and r6(x18) and e(x18) and (x15 / x18) >= 0 }
+        \\  domain: exists x14, x15, x18 { t3(x14, x15, x16) and r6(x18) and e(x18) and (x15 / x18) >= 0 }
+        \\
+        \\var q(k: i64) -> (v: real)
+        \\  body: exists y { t(k) and y = (k + 1) and s(y) }
+        \\  domain: exists y { t(k) and y = (k + 1) and s(y) }
+        \\
+        \\var p(k: i64) -> (v: real)
+        \\  body: exists y { t(k) and s(y) and (y - 1) = k }
+        \\  domain: exists y { t(k) and s(y) and (y - 1) = k }
+        \\
+    , renderSource(
+        \\def t3 { (2.5, 0.0, 9) }
+        \\def r6 { 2.0 }
+        \\def e { 1.0 }
+        \\def t { 1; 2; 3 }
+        \\def s { 3; 4 }
+        \\var q1(x16: u32) -> (v0: real) { exists x14, x15, x18 { t3(x14, x15, x16) and r6(x18) and e(x18) and (x15 / x18) >= 0.0 } }
+        \\var q(k: i64) -> (v: real) { exists y { t(k) and y = k + 1 and s(y) } }
+        \\var p(k: i64) -> (v: real) { exists y { t(k) and s(y) and y - 1 = k } }
+    ));
+}
+
+test "comparisons on data select a var's keys" {
+    try snaptest.snapOwned(@src(),
+        \\def t(k0: i64)
+        \\  facts
+        \\
+        \\def label(k0: i64, k1: string)
+        \\  facts
+        \\
+        \\var none(x: i64) -> (v: binary)
+        \\  body: t(x) and x > (10 / 0)
+        \\  domain: t(x) and x > (10 / 0)
+        \\
+        \\var asserted(x: i64) -> (v: binary)
+        \\  body: t(x) and (10 / 0) > 1
+        \\  domain: t(x) and (10 / 0) > 1
+        \\
+        \\var labelled(x: i64) -> (v: binary)
+        \\  body: exists l { t(x) and label(x, l) and l = "a" }
+        \\  domain: exists l { t(x) and label(x, l) and l = "a" }
+        \\
+        \\var either(x: i64) -> (v: real)
+        \\  body: t(x) and (x = 8 or x = 9) and bound v >= 1
+        \\  domain: t(x) and (x = 8 or x = 9)
+        \\
+    , renderSource(
+        \\def t { 8; 9 }
+        \\def label { (8, "a") }
+        \\var none(x: i64) -> (v: binary) { t(x) and x > 10 / 0 }
+        \\var asserted(x: i64) -> (v: binary) { t(x) and 10 / 0 > 1 }
+        \\var labelled(x: i64) -> (v: binary) { exists l { t(x) and label(x, l) and l = "a" } }
+        \\var either(x: i64) -> (v: real) { t(x) and (x = 8 or x = 9) and v >= 1.0 }
+    ));
+}
+
+test "negation, forall and aggregates on data filter a var's keys" {
+    try snaptest.snapOwned(@src(),
+        \\def t(k0: i64)
+        \\  facts
+        \\
+        \\def bad(k0: i64)
+        \\  facts
+        \\
+        \\def w(k0: i64, k1: f64)
+        \\  facts
+        \\
+        \\var x(k: i64) -> (v: real)
+        \\  body: exists s { t(k) and not (bad(k)) and forall j in t { j > 0 } and reduce by k { w(k, y) } sum(y, y) -> s and bound v <= s }
+        \\  domain: exists s { t(k) and not (bad(k)) and forall j in t { j > 0 } and reduce by k { w(k, y) } sum(y, y) -> s }
+        \\
+    , renderSource(
+        \\use std::{sum};
+        \\def t { 1; 2 }
+        \\def bad { 2 }
+        \\def w { (1, 5.0); (2, 6.0) }
+        \\var x(k: i64) -> (v: real) { exists s { t(k) and not bad(k) and (forall j in t { j > 0 }) and s = sum { y for y where w(k, y) } and v <= s } }
+    ));
+}
+
+test "a requirement's domain is the call of its stated instances; body data does not select" {
+    try snaptest.snapOwned(@src(),
+        \\def t(k0: i64)
+        \\  facts
+        \\
+        \\def label(k0: i64, k1: string)
+        \\  facts
+        \\
+        \\var r(x: i64) -> (v: binary)
+        \\  body: t(x)
+        \\  domain: t(x)
+        \\
+        \\def headed$domain(x: i64)
+        \\  body: t(x) and x > 8
+        \\
+        \\require headed(x: i64)
+        \\  body: headed$domain(x) and exists l, v { label(x, l) and l = "a" and r(x, v) and v >= 1 }
+        \\  domain: headed$domain(x)
+        \\
+        \\def ranged$domain(x: i64)
+        \\  body: t(x)
+        \\
+        \\require ranged(x: i64)
+        \\  body: ranged$domain(x) and exists v { r(x, v) and v >= 1 }
+        \\  domain: ranged$domain(x)
+        \\
+        \\def nested$domain(x: i64, l: string)
+        \\  body: t(x) and label(x, l)
+        \\
+        \\require nested(x: i64, l: string)
+        \\  body: nested$domain(x, l) and exists v { r(x, v) and v >= 1 }
+        \\  domain: nested$domain(x, l)
+        \\
+        \\def keysFromDecisions$domain(x: i64)
+        \\  body: exists _ { r(x, _) }
+        \\
+        \\require keysFromDecisions(x: i64)
+        \\  body: keysFromDecisions$domain(x) and exists v { r(x, v) and v >= 1 }
+        \\  domain: keysFromDecisions$domain(x)
+        \\
+        \\require single()
+        \\  body: exists v { r(8, v) and v >= 1 }
+        \\  domain: true
+        \\
+    , renderSource(
+        \\def t { 8; 9 }
+        \\def label { (8, "a") }
+        \\var r(x: i64) -> (v: binary) { t(x) }
+        \\require headed { forall x where t(x) and x > 8 { exists l, v { label(x, l) and l = "a" and r(x, v) and v >= 1 } } }
+        \\require ranged { forall x in t { exists v { r(x, v) and v >= 1 } } }
+        \\require nested { forall x where t(x) { forall l where label(x, l) { exists v { r(x, v) and v >= 1 } } } }
+        \\require keysFromDecisions { forall x where r(x, _) { exists v { r(x, v) and v >= 1 } } }
+        \\require single { exists v { r(8, v) and v >= 1 } }
+    ));
+}
+
+test "a cast to an entity is checked; its report holds the values reaching it that are not keys" {
+    // The guard `kind = "plant"` keeps "b" out of `plants`' report; the field
+    // read of `big` and the decision read of `r` do not guard their casts.
+    // A cast of a value already of the entity is the identity.
+    try snaptest.snapOwned(@src(),
+        \\def Plant(id: string, cap: f64)
+        \\  facts
+        \\
+        \\def site(id: string, kind: string)
+        \\  facts
+        \\
+        \\def plants(p: string)
+        \\  body: exists id { exists $cast { $cast = id and Plant$as0($cast) and site(id, "plant") and p := $cast } }
+        \\
+        \\def big(id: string)
+        \\  body: exists $cast, $field { $cast = id and Plant$as1($cast) and Plant($cast, $field) and site(id, "plant") and $field > 6 }
+        \\
+        \\def same(p: string)
+        \\  body: exists $cast { $cast := p and exists _ { Plant(p, _) } and p = $cast }
+        \\
+        \\var x(p: string) -> (v: real)
+        \\  body: exists _ { Plant(p, _) }
+        \\  domain: exists _ { Plant(p, _) }
+        \\
+        \\def r$domain(id: string)
+        \\  body: site(id, "plant")
+        \\
+        \\require r(id: string)
+        \\  body: r$domain(id) and exists $cast, $read { $cast = id and Plant$as3($cast) and x($cast, $read) and $read <= 1 }
+        \\  domain: r$domain(id)
+        \\
+        \\def Plant$as0($key: string)
+        \\  body: exists $other { Plant($key, $other) }
+        \\
+        \\def Plant$as1($key: string)
+        \\  body: exists $other { Plant($key, $other) }
+        \\
+        \\def Plant$as3($key: string)
+        \\  body: exists $other { Plant($key, $other) }
+        \\
+        \\def Plant$as0$missing($value: string)
+        \\  body: exists id { site(id, "plant") and $value := id and not (Plant$as0($value)) }
+        \\
+        \\def Plant$as1$missing($value: string)
+        \\  body: exists id { site(id, "plant") and $value := id and not (Plant$as1($value)) }
+        \\
+        \\def Plant$as3$missing($value: string)
+        \\  body: exists id { r$domain(id) and $value := id and not (Plant$as3($value)) }
+        \\
+    , renderSource(
+        \\entity Plant { key id: string, cap: f64 }
+        \\def site(key id: string, kind: string) { ("a", "plant"); ("b", "store") }
+        \\def plants(p: Plant) { exists id { site(id, "plant") and p = id as Plant } }
+        \\def big(id: string) { site(id, "plant") and (id as Plant).cap > 6.0 }
+        \\def same(p: Plant) { Plant(p, _) and p = p as Plant }
+        \\var x(p: Plant) -> (v: real) { Plant(p, _) }
+        \\require r { forall id where site(id, "plant") { x[id as Plant] <= 1.0 } }
+    ));
+}
+
+test "a key of an entity with a composite key is one variable per key column" {
+    // `j: Op` is the columns `j.order, j.step`; a call, a read, `in`, a
+    // field and a comparison take them all; `(o, s) as Op` builds one.
+    try snaptest.snapOwned(@src(),
+        \\def Order(id: string, due: f64)
+        \\  facts
+        \\
+        \\def Op(order: string, step: i64, hours: f64)
+        \\  facts
+        \\
+        \\def next(j.order: string, j.step: i64, n.order: string, n.step: i64)
+        \\  body: exists $cast, $cast { $cast = j.order and $cast = (j.step + 1) and Op$as0($cast, $cast) and exists $other { Op(j.order, j.step, $other) } and n.order := $cast and n.step := $cast }
+        \\
+        \\def pair(i.order: string, i.step: i64, k.order: string, k.step: i64)
+        \\  body: exists $field, $field { Op(i.order, i.step, $field) and Op(k.order, k.step, $field) and exists $other { Op(i.order, i.step, $other) } and exists $other { Op(k.order, k.step, $other) } and (i.order < k.order or i.order = k.order and i.step < k.step) and $field = $field }
+        \\
+        \\def due(j.order: string, j.step: i64, d: f64)
+        \\  body: exists $read, $read, $field { next(j.order, j.step, $read, $read) and Order($read, $field) and exists $other, $other { next(j.order, j.step, $other, $other) } and d := $field }
+        \\
+        \\def Op$as0($key: string, $key: i64)
+        \\  body: exists $other { Op($key, $key, $other) }
+        \\
+        \\def Op$as0$missing($value: string, $value: i64)
+        \\  body: exists j.step, j.order { exists $other { Op(j.order, j.step, $other) } and $value := j.order and $value := (j.step + 1) and not (Op$as0($value, $value)) }
+        \\
+    , renderSource(
+        \\entity Order { key id: string, due: f64 }
+        \\entity Op { key order: Order, key step: i64, hours: f64 }
+        \\def next(key j: Op, n: Op) { j in Op and n = (j.order, j.step + 1) as Op }
+        \\def pair(i: Op, k: Op) { i in Op and k in Op and i < k and i.hours = k.hours }
+        \\def due(j: Op, d: f64) { j in next and d = next[j].order.due }
+    ));
+}
+
+test "a read is the value of the row with its keys, joined to the formula around it" {
+    try snaptest.snapOwned(@src(),
+        \\def Site(id: string, cap: f64)
+        \\  facts
+        \\
+        \\def Site(k0: string, k1: f64)
+        \\  facts
+        \\
+        \\def price(s: string, cost: f64, tax: f64)
+        \\  facts
+        \\
+        \\def base(v: f64)
+        \\  body: v := 1
+        \\
+        \\var x(s: string) -> (v: real)
+        \\  body: exists $read { exists _ { price(s, $read, _) } and Site$keys(s) and bound v <= $read }
+        \\  domain: exists $read { exists _ { price(s, $read, _) } and Site$keys(s) }
+        \\
+        \\def total(s: string, t: f64)
+        \\  body: exists $read, $read, $read { x(s, $read) and exists _ { price(s, _, $read) } and base($read) and Site$keys(s) and t := (($read * $read) + $read) }
+        \\
+        \\def cheap(s: string)
+        \\  body: Site$keys(s) and not (exists $read { exists _ { price(s, $read, _) } and $read > 3 })
+        \\
+        \\def filled(s: string, c: f64)
+        \\  body: exists $cast, $read { $cast := s and (exists _ { price($cast, _, $read) } or not (exists _, _ { price($cast, _, _) }) and $read := 0) and Site$keys(s) and c := $read }
+        \\
+        \\def root(s: string, r: f64)
+        \\  body: exists $field, $field { Site(s, $field) and Site(s, $field) and Site$keys(s) and r := (sqrt($field) + max($field, 1)) }
+        \\
+        \\def r$domain(s: string)
+        \\  body: Site$keys(s)
+        \\
+        \\require r(s: string)
+        \\  body: r$domain(s) and exists $read, $field { total(s, $read) and Site(s, $field) and $read <= $field }
+        \\  domain: r$domain(s)
+        \\
+        \\def Site$keys($key: string)
+        \\  body: exists $other { Site($key, $other) }
+        \\
+    , renderSource(
+        \\entity Site { key id: string, cap: f64 }
+        \\def Site { ("n", 4.0) }
+        \\def price(key s: Site, cost: f64, tax: f64) { ("n", 2.0, 0.5) }
+        \\def base(v: f64) { v = 1.0 }
+        \\var x(s: Site) -> (v: real) { s in Site and v <= price[s].cost }
+        \\def total(key s: Site, t: f64) { s in Site and t = x[s] * price[s].tax + base[] }
+        \\def cheap(s: Site) { s in Site and not price[s].cost > 3.0 }
+        \\def filled(s: Site, c: f64) { s in Site and c = price[s as Site].tax else 0.0 }
+        \\def root(s: Site, r: f64) { s in Site and r = std::math::sqrt[s.cap] + std::math::max[s.cap, 1.0] }
+        \\require r { forall s in Site { total[s] <= s.cap } }
+    ));
+}
+
+test "`in` binds every column of a relation, or its keys" {
+    try snaptest.snapOwned(@src(),
+        \\def $range102($value: i64)
+        \\  facts
+        \\
+        \\def pair(k0: i64, k1: i64)
+        \\  facts
+        \\
+        \\def cost(a: i64, b: i64, c: f64)
+        \\  facts
+        \\
+        \\var x(a: i64, b: i64) -> (v: real)
+        \\  body: exists $other { cost(a, b, $other) }
+        \\  domain: exists $other { cost(a, b, $other) }
+        \\
+        \\def both(a: i64, b: i64)
+        \\  body: pair(a, b) and exists $other { cost(a, b, $other) } and exists $other { x(a, b, $other) }
+        \\
+        \\def positive$domain(a: i64, b: i64)
+        \\  body: exists $other { cost(a, b, $other) }
+        \\
+        \\require positive(a: i64, b: i64)
+        \\  body: positive$domain(a, b) and exists $read { cost(a, b, $read) and $read > 0 }
+        \\  domain: positive$domain(a, b)
+        \\
+        \\def nested$domain(a: i64, b: i64, c: i64)
+        \\  body: $range102(a) and pair(b, c)
+        \\
+        \\require nested(a: i64, b: i64, c: i64)
+        \\  body: nested$domain(a, b, c) and (a != b or c > 0)
+        \\  domain: nested$domain(a, b, c)
+        \\
+        \\def r$domain(a: i64, b: i64)
+        \\  body: exists $other { x(a, b, $other) }
+        \\
+        \\require r(a: i64, b: i64)
+        \\  body: r$domain(a, b) and exists $read, $read { x(a, b, $read) and cost(a, b, $read) and $read >= $read }
+        \\  domain: r$domain(a, b)
+        \\
+    , renderSource(
+        \\def pair { (1, 2) }
+        \\def cost(key a: i64, key b: i64, c: f64) { (1, 2, 0.5) }
+        \\var x(a: i64, b: i64) -> (v: real) { (a, b) in cost }
+        \\def both(a: i64, b: i64) { (a, b) in pair and (a, b) in cost and (a, b) in x }
+        \\check positive { forall (a, b) in cost { cost[a, b] > 0.0 } }
+        \\check nested { forall a in 1..3 { forall (b, c) in pair { a != b or c > 0 } } }
+        \\require r { forall (a, b) in x { x[a, b] >= cost[a, b] } }
+    ));
+}
+
+test "a max or min bounding a requirement is one constraint per element; abs, max and min of two bound by parts" {
+    try snaptest.snapOwned(@src(),
+        \\def $range81($value: i64)
+        \\  facts
+        \\
+        \\def item(i: i64, w: f64)
+        \\  facts
+        \\
+        \\var x(i: i64) -> (v: real)
+        \\  body: exists $other { item(i, $other) }
+        \\  domain: exists $other { item(i, $other) }
+        \\
+        \\var peak() -> (v: real)
+        \\  body: true
+        \\  domain: true
+        \\
+        \\def top$domain(i: i64)
+        \\  body: exists $other { item(i, $other) }
+        \\
+        \\require top(i: i64)
+        \\  body: top$domain(i) and exists $read, $read, $read { peak($read) and item(i, $read) and x(i, $read) and $read >= ($read * $read) }
+        \\  domain: top$domain(i)
+        \\
+        \\def bottom$domain(k: i64, i: i64)
+        \\  body: $range81(k) and exists $other { item(i, $other) } and i != k
+        \\
+        \\require bottom(k: i64, i: i64)
+        \\  body: bottom$domain(k, i) and exists $read, $read { peak($read) and x(i, $read) and $read <= $read }
+        \\  domain: bottom$domain(k, i)
+        \\
+        \\def near$domain(i: i64)
+        \\  body: exists $other { item(i, $other) }
+        \\
+        \\require near(i: i64)
+        \\  body: near$domain(i) and exists $read, $read, $read { peak($read) and x(i, $read) and item(i, $read) and $read >= ($read - $read) and $read >= (0 - ($read - $read)) }
+        \\  domain: near$domain(i)
+        \\
+        \\def under$domain(i: i64)
+        \\  body: exists $other { item(i, $other) }
+        \\
+        \\require under(i: i64)
+        \\  body: under$domain(i) and exists $read, $read, $read { x(i, $read) and item(i, $read) and peak($read) and $read <= $read and $read <= $read }
+        \\  domain: under$domain(i)
+        \\
+        \\def data(m: f64)
+        \\  body: reduce { item(i, w) } max(i, w, w) -> m
+        \\
+    , renderSource(
+        \\use std::{min, max};
+        \\def item(key i: i64, w: f64) { (1, 2.0); (2, 3.0) }
+        \\var x(i: i64) -> (v: real) { i in item }
+        \\var peak -> (v: real);
+        \\require top { peak[] >= max { item[i] * x[i] for i where i in item } }
+        \\require bottom { forall k in 1..3 { min { x[i] for i where i in item and i != k } >= peak[] } }
+        \\require near { forall i in item { peak[] >= std::math::abs[x[i] - item[i]] } }
+        \\require under { forall i in item { x[i] <= std::math::min[item[i], peak[]] } }
+        \\def data(m: f64) { m = max { w for i, w where item(i, w) } }
+    ));
+}
+
+test "a change reads the rows it changes by key" {
+    try snaptest.snapOwned(@src(),
+        \\def d$base(k: i64, v: f64)
+        \\  facts
+        \\
+        \\def update$0(k: i64, v: f64)
+        \\  body: exists $other { d$base(k, $other) } and exists $read { d$base(k, $read) and k > 1 and v := (1.1 * $read) }
+        \\
+        \\def d(k: i64, v: f64)
+        \\  body: (d$base(k, v) and not (exists $other { update$0(k, $other) }) or update$0(k, v) and exists $other { d$base(k, $other) })
+        \\
+    , renderSource(
+        \\def d(key k: i64, v: f64) { (1, 2.0); (2, 3.0) }
+        \\update d(k, v) { k > 1 and v = 1.1 * d[k] }
+    ));
+}
+
+test "a head parameter typed by an entity ranges over its keys where nothing else binds it" {
+    // `next` gains a call of `Op` per parameter, and `total` one of `Plant`:
+    // its `p` is read only inside the aggregate, which needs it bound
+    // outside. The field read of `big` and the call of `named` bind their
+    // parameters already, and `site` is literal rows, kept as data (its
+    // `"c"` is reported).
+    try snaptest.snapOwned(@src(),
+        \\def Plant(id: string, cap: f64)
+        \\  facts
+        \\
+        \\def Op(plant: string, step: i64)
+        \\  facts
+        \\
+        \\def Plant(k0: string, k1: f64)
+        \\  facts
+        \\
+        \\def Op(k0: string, k1: i64)
+        \\  facts
+        \\
+        \\def big(p: string)
+        \\  body: exists $field { Plant(p, $field) and $field > 5 }
+        \\
+        \\def next(j.plant: string, j.step: i64, n.plant: string, n.step: i64)
+        \\  body: Op(n.plant, n.step) and Op(j.plant, j.step) and n.plant = j.plant and n.step = (j.step + 1)
+        \\
+        \\def site(s: string)
+        \\  facts
+        \\
+        \\def named(p: string)
+        \\  body: site(p)
+        \\
+        \\def total(p: string, t: f64)
+        \\  body: exists $other { Plant(p, $other) } and reduce by p { Plant(p, c) } sum(c, c) -> t
+        \\
+    , renderSource(
+        \\entity Plant { key id: string, cap: f64 }
+        \\entity Op { key plant: Plant, key step: i64 }
+        \\def Plant { ("a", 9.0); ("b", 1.0) }
+        \\def Op { ("a", 1); ("a", 2) }
+        \\def big(p: Plant) { p.cap > 5.0 }
+        \\def next(key j: Op, n: Op) { n.plant = j.plant and n.step = j.step + 1 }
+        \\def site(s: Plant) { "a"; "c" }
+        \\def named(p: Plant) { site(p) }
+        \\def total(p: Plant, t: f64) { t = std::sum { c for c where Plant(p, c) } }
+    ));
+}
+
+test "a check in an entity is a check of each row, with the fields as variables" {
+    try snaptest.snapOwned(@src(),
+        \\def Machine(id: string, cpu: f64, memory: f64)
+        \\  facts
+        \\
+        \\def Op(machine: string, step: i64)
+        \\  facts
+        \\
+        \\def Machine::positiveCpu$domain(id: string)
+        \\  body: Machine$keys(id)
+        \\
+        \\require Machine::positiveCpu(id: string)
+        \\  body: Machine::positiveCpu$domain(id) and exists cpu, memory { Machine(id, cpu, memory) and cpu > 0 }
+        \\  domain: Machine::positiveCpu$domain(id)
+        \\
+        \\def Machine::enoughMemory$domain(id: string)
+        \\  body: Machine$keys(id)
+        \\
+        \\require Machine::enoughMemory(id: string)
+        \\  body: Machine::enoughMemory$domain(id) and exists cpu, memory { Machine(id, cpu, memory) and memory >= cpu }
+        \\  domain: Machine::enoughMemory$domain(id)
+        \\
+        \\def Op::firstStep$domain(machine: string, step: i64)
+        \\  body: Op(machine, step)
+        \\
+        \\require Op::firstStep(machine: string, step: i64)
+        \\  body: Op::firstStep$domain(machine, step) and step >= 1
+        \\  domain: Op::firstStep$domain(machine, step)
+        \\
+        \\def Machine(k0: string, k1: f64, k2: f64)
+        \\  facts
+        \\
+        \\def Op(k0: string, k1: i64)
+        \\  facts
+        \\
+        \\def Machine$keys($key: string)
+        \\  body: exists $other, $other { Machine($key, $other, $other) }
+        \\
+    , renderSource(
+        \\entity Machine {
+        \\    key id: string,
+        \\    cpu: f64,
+        \\    memory: f64,
+        \\    check positiveCpu { cpu > 0.0 }
+        \\    check enoughMemory { memory >= cpu }
+        \\}
+        \\entity Op { key machine: Machine, key step: i64, check firstStep { step >= 1 } }
+        \\def Machine { ("a", 2.0, 4.0) }
+        \\def Op { ("a", 1) }
+    ));
+}

@@ -1,0 +1,1383 @@
+//! Syntax-only, deterministic formatting. Comments and literal spellings survive.
+const std = @import("std");
+const Ast = @import("Ast.zig");
+const Tokenizer = @import("Tokenizer.zig");
+const snaptest = @import("../testing/snaptest.zig");
+const Air = @import("Air.zig");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+
+/// A reducer whose closing `}` would land past this column is laid out over
+/// several lines.
+const max_reducer_width = 100;
+
+const Printer = struct {
+    gpa: Allocator,
+    output: std.ArrayList(u8) = .empty,
+    indent: usize = 0,
+
+    fn trim(p: *Printer) void {
+        while (p.output.items.len > 0 and p.output.items[p.output.items.len - 1] == ' ') p.output.items.len -= 1;
+    }
+    fn newline(p: *Printer) !void {
+        p.trim();
+        if (p.output.items.len > 0 and p.output.items[p.output.items.len - 1] != '\n') try p.output.append(p.gpa, '\n');
+    }
+    fn space(p: *Printer) !void {
+        if (p.output.items.len > 0 and std.mem.indexOfScalar(u8, " \n", p.output.items[p.output.items.len - 1]) == null) try p.output.append(p.gpa, ' ');
+    }
+    fn write(p: *Printer, text: []const u8) !void {
+        if (text.len == 0) return;
+        if (p.output.items.len == 0 or p.output.items[p.output.items.len - 1] == '\n') try p.output.appendNTimes(p.gpa, ' ', p.indent * 4);
+        try p.output.appendSlice(p.gpa, text);
+    }
+    fn blankLine(p: *Printer) !void {
+        if (p.output.items.len == 0) return;
+        try p.newline();
+        if (!std.mem.endsWith(u8, p.output.items, "\n\n")) try p.output.append(p.gpa, '\n');
+    }
+    fn trivia(p: *Printer, text: []const u8, preserve_blank: bool) !void {
+        var offset: usize = 0;
+        while (std.mem.indexOfPos(u8, text, offset, "//")) |start| {
+            var end = start;
+            while (end < text.len and text[end] != '\n' and text[end] != '\r') end += 1;
+            const inline_comment = std.mem.indexOfAny(u8, text[offset..start], "\r\n") == null and p.output.items.len > 0;
+            if (inline_comment) {
+                if (p.output.items[p.output.items.len - 1] == '\n') p.output.items.len -= 1;
+                try p.space();
+            } else if (preserve_blank and hasBlankLine(text[offset..start])) try p.blankLine() else try p.newline();
+            try p.write(std.mem.trimEnd(u8, text[start..end], " \t"));
+            try p.newline();
+            offset = end;
+        }
+        if (preserve_blank and hasBlankLine(text[offset..])) try p.blankLine();
+    }
+};
+
+fn hasBlankLine(text: []const u8) bool {
+    var lines: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\r') {
+            if (i + 1 < text.len and text[i + 1] == '\n') i += 1;
+            lines += 1;
+        } else if (text[i] == '\n') lines += 1;
+        if (lines >= 2) return true;
+    }
+    return false;
+}
+
+pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostics: *std.Io.Writer) ![]u8 {
+    var tree = try Ast.parse(gpa, source);
+    defer tree.deinit(gpa);
+    if (tree.errors.items.len != 0) {
+        for (tree.errors.items) |err| {
+            const location = tree.tokenLocation(err.token);
+            try diagnostics.print("{s}:{d}:{d}: ", .{ path, location.line + 1, location.column + 1 });
+            try tree.renderError(err, diagnostics);
+            try diagnostics.writeByte('\n');
+        }
+        return error.InvalidSource;
+    }
+    var p: Printer = .{ .gpa = gpa };
+    errdefer p.output.deinit(gpa);
+    // `fields`: an entity's fields, one per line with trailing commas.
+    // `spaced`: on one line, with a space inside each brace.
+    const Block = struct { list: bool, empty: bool, fields: bool = false, spaced: bool = false };
+    var entity_header = false;
+    var blocks: std.ArrayList(Block) = .empty;
+    defer blocks.deinit(gpa);
+    var bracket_depth: usize = 0;
+    var using = false;
+    var previous: Tokenizer.Token.Tag = .eof;
+    var external_name = false;
+    var paren_depth: usize = 0;
+    var end: usize = 0;
+    // Everything the loop below carries from token to token, apart from the
+    // stacks: restoring it (and truncating the stacks) rewinds the formatter.
+    const State = struct { token: usize, output: usize, indent: usize, blocks: usize, bracket_depth: usize, paren_depth: usize, end: usize, using: bool, external_name: bool, previous: Tokenizer.Token.Tag };
+    // One entry per open reducer (`sum {`). Its braces count as parentheses
+    // (`paren_depth`), not as a block: `parens` and `blocks` are the depths
+    // just inside its `{`, `indent` the indentation around it.
+    // A reducer is first written on one line (`broken` false). If that line
+    // gets a line break or grows past `max_reducer_width`, the formatter
+    // rewinds to `start` and lays the outermost such reducer out broken:
+    //     sum {
+    //         value
+    //         for variables
+    //         where
+    //             predicate and
+    //             predicate
+    //         by variables
+    //     } else default
+    const Reducer = struct { parens: usize, blocks: usize, indent: usize, broken: bool, start: State };
+    var reducers: std.ArrayList(Reducer) = .empty;
+    defer reducers.deinit(gpa);
+    // The token of the `{` that must open a broken reducer, set by a rewind.
+    var break_at: ?usize = null;
+    // Marks the `by` of every reducer.
+    const group_token = try gpa.alloc(bool, tree.tokens.items.len);
+    defer gpa.free(group_token);
+    @memset(group_token, false);
+    // Marks the `{` and `}` of every reducer.
+    const reducer_brace = try gpa.alloc(bool, tree.tokens.items.len);
+    defer gpa.free(reducer_brace);
+    @memset(reducer_brace, false);
+    for (tree.nodes.items(.tag), tree.nodes.items(.data), tree.nodes.items(.main_token)) |node_tag, data, main_token| {
+        if (node_tag != .reducer) continue;
+        reducer_brace[aggregateBrace(&tree, main_token)] = true;
+        reducer_brace[data.reducer.end] = true;
+    }
+    // Marks the brackets of every read without keys, `total[]`, written
+    // `total`: one form for a read of a relation without keys.
+    const empty_read = try gpa.alloc(bool, tree.tokens.items.len);
+    defer gpa.free(empty_read);
+    @memset(empty_read, false);
+    for (tree.nodes.items(.tag), tree.nodes.items(.data)) |node_tag, data| {
+        if (node_tag != .read or data.call.arguments.start != data.call.arguments.end) continue;
+        // A bare name ends in its last segment.
+        const close = data.call.end;
+        if (tree.tokens.items[close].tag != .bracket_close) continue;
+        assert(tree.tokens.items[close - 1].tag == .bracket_open);
+        // A comment between the brackets is kept, and so are they.
+        if (std.mem.indexOf(u8, source[tree.tokens.items[close - 1].loc.end..tree.tokens.items[close].loc.start], "//") != null) continue;
+        empty_read[close - 1] = true;
+        empty_read[close] = true;
+    }
+    // Marks the `else` of every defaulted call argument (`c else 0.0`), of
+    // a read, a field or a reducer after its braces, and the `where` of a
+    // quantifier; other `where` tokens are inside reducers. Also marks every `and` and `or` that stays on its line.
+    const argument_else = try gpa.alloc(bool, tree.tokens.items.len);
+    defer gpa.free(argument_else);
+    @memset(argument_else, false);
+    // Marks the `(` and `)` of every parenthesized group laid out over
+    // several lines: one that holds a block or a comment. Its lines after
+    // the first are indented, so the group reads as one operand:
+    //     (p(x) or
+    //         exists y {
+    //             q(x, y)
+    //         }) and
+    //     r(x)
+    // Any other group stays on its line, connectives included.
+    const broken_group = try gpa.alloc(bool, tree.tokens.items.len);
+    defer gpa.free(broken_group);
+    @memset(broken_group, false);
+    for (tree.nodes.items(.tag), tree.nodes.items(.data), tree.nodes.items(.main_token)) |node_tag, data, main_token| {
+        // A quantifier's braces are a group too: those are a block.
+        if (node_tag == .grouped and tree.tokens.items[main_token].tag == .paren_open) {
+            const tokens = tree.tokens.items;
+            var depth: usize = 0;
+            var broken = false;
+            var connective = false;
+            var close: usize = main_token;
+            while (true) : (close += 1) {
+                switch (tokens[close].tag) {
+                    .paren_open, .bracket_open => depth += 1,
+                    .brace_open => {
+                        depth += 1;
+                        broken = broken or !reducer_brace[close];
+                    },
+                    .paren_close, .bracket_close, .brace_close => depth -= 1,
+                    .keyword_and, .keyword_or => connective = connective or depth == 1,
+                    else => {},
+                }
+                if (depth == 0) break;
+                broken = broken or std.mem.indexOf(u8, source[tokens[close].loc.end..tokens[close + 1].loc.start], "//") != null;
+            }
+            if (broken and connective) {
+                broken_group[main_token] = true;
+                broken_group[close] = true;
+            } else if (!broken) {
+                depth = 0;
+                for (main_token..close) |token| switch (tokens[token].tag) {
+                    .paren_open, .bracket_open, .brace_open => depth += 1,
+                    .paren_close, .bracket_close, .brace_close => depth -= 1,
+                    .keyword_and, .keyword_or => if (depth == 1) {
+                        argument_else[token] = true;
+                    },
+                    else => {},
+                };
+            }
+        }
+        if (node_tag == .reducer) {
+            if (data.reducer.groups != 0) group_token[tree.firstToken(data.reducer.groups) - 1] = true;
+            // `min { ... } else 0.0`: the default after the braces.
+            if (data.reducer.default != 0 and tree.firstToken(data.reducer.default) > data.reducer.end) argument_else[data.reducer.end + 1] = true;
+        }
+        if (node_tag == .defaulted or node_tag == .field_default) argument_else[main_token] = true;
+        // Its filter stays on the line of the quantifier, connectives included.
+        if ((node_tag == .forall or node_tag == .exists) and data.forall.filter != 0) {
+            const first = tree.firstToken(data.forall.filter);
+            argument_else[first - 1] = true;
+            for (first..tree.lastToken(data.forall.filter) + 1) |token| switch (tree.tokens.items[token].tag) {
+                .keyword_and, .keyword_or => argument_else[token] = true,
+                else => {},
+            };
+        }
+    }
+    // Every ``use`` with a tree and no comment inside, written canonically
+    // (`useTree`): its text and its `;`.
+    const Use = struct { token: usize, text: []const u8, semicolon: usize };
+    var uses: std.ArrayList(Use) = .empty;
+    defer {
+        for (uses.items) |entry| gpa.free(entry.text);
+        uses.deinit(gpa);
+    }
+    for (tree.nodes.items(.tag), tree.nodes.items(.data), tree.nodes.items(.main_token)) |node_tag, data, main_token| {
+        if (node_tag != .use_decl) continue;
+        const semicolon = data.use_decl.end;
+        if (std.mem.indexOf(u8, source[tree.tokens.items[main_token].loc.end..tree.tokens.items[semicolon].loc.start], "//") != null) continue;
+        var text: std.ArrayList(u8) = .empty;
+        errdefer text.deinit(gpa);
+        try useTree(gpa, &tree, data.use_decl.tree, &text);
+        try uses.append(gpa, .{ .token = main_token, .text = try text.toOwnedSlice(gpa), .semicolon = semicolon });
+    }
+    if (uses.items.len > 1) for (uses.items[1..], uses.items[0 .. uses.items.len - 1]) |entry, before| assert(before.token < entry.token);
+    var next_use: usize = 0;
+    const multiline = try multilineLists(gpa, &tree);
+    defer gpa.free(multiline);
+    const short_checks = try shortEntityChecks(gpa, &tree);
+    defer gpa.free(short_checks);
+    var i: usize = 0;
+    while (i < tree.tokens.items.len) {
+        const token = tree.tokens.items[i];
+        const start: State = .{ .token = i, .output = p.output.items.len, .indent = p.indent, .blocks = blocks.items.len, .bracket_depth = bracket_depth, .paren_depth = paren_depth, .end = end, .using = using, .external_name = external_name, .previous = previous };
+        // These keywords start declarations, as `def` does.
+        const check_keyword = switch (token.tag) {
+            .keyword_check, .keyword_entity, .keyword_insert, .keyword_remove, .keyword_update => true,
+            else => false,
+        };
+        const declaration = check_keyword or bracket_depth == 0 and switch (token.tag) {
+            .keyword_def, .keyword_var, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_output, .keyword_module, .keyword_use => true,
+            else => false,
+        };
+        if (empty_read[i]) {
+            try p.trivia(source[end..token.loc.start], false);
+            end = token.loc.end;
+            i += 1;
+            continue;
+        }
+        try p.trivia(source[end..token.loc.start], declaration);
+        end = token.loc.end;
+        const tag = token.tag;
+        const text = source[token.loc.start..token.loc.end];
+        switch (tag) {
+            .eof => break,
+            .keyword_def, .keyword_var, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_output, .keyword_module, .keyword_use => {
+                // `uses` are in token order, as the tokens are visited.
+                while (next_use < uses.items.len and uses.items[next_use].token < i) next_use += 1;
+                const canonical: ?Use = if (tag == .keyword_use and bracket_depth == 0 and next_use < uses.items.len and uses.items[next_use].token == i) uses.items[next_use] else null;
+                if (canonical) |entry| {
+                    try p.newline();
+                    try p.write("use ");
+                    try p.write(entry.text);
+                    previous = .identifier;
+                    end = tree.tokens.items[entry.semicolon - 1].loc.end;
+                    i = entry.semicolon;
+                    continue;
+                }
+                if (bracket_depth > 0) {
+                    try p.write(text);
+                } else {
+                    try p.newline();
+                    try p.write(text);
+                    try p.space();
+                    using = tag == .keyword_use;
+                }
+            },
+            .brace_open => if (reducer_brace[i]) {
+                try p.space();
+                try p.write(text);
+                paren_depth += 1;
+                const broken = break_at == i;
+                if (broken) break_at = null;
+                try reducers.append(gpa, .{ .parens = paren_depth, .blocks = blocks.items.len, .indent = p.indent, .broken = broken, .start = start });
+                if (broken) {
+                    p.indent += 1;
+                    try p.newline();
+                } else try p.space();
+            } else {
+                const list = using and previous == .double_colon;
+                const empty = i + 1 < tree.tokens.items.len and tree.tokens.items[i + 1].tag == .brace_close and std.mem.indexOf(u8, source[token.loc.end..tree.tokens.items[i + 1].loc.start], "//") == null;
+                if (!list) try p.space();
+                try p.write("{");
+                // Entity fields: on one line, or one per line after a
+                // trailing comma, as in Zig.
+                const fields = entity_header;
+                entity_header = false;
+                // A check of one condition in an entity: on one line, if
+                // it fits.
+                const short = short_checks[i] != 0 and lineWidth(p.output.items) + 2 + short_checks[i] + 2 <= max_reducer_width;
+                const spaced = (fields and !multiline[i]) or short;
+                try blocks.append(gpa, .{ .list = list or spaced, .empty = empty, .fields = fields, .spaced = spaced });
+                if (spaced) {
+                    try p.space();
+                } else if (!list and !empty) {
+                    p.indent += 1;
+                    try p.newline();
+                }
+            },
+            .brace_close => if (reducer_brace[i]) {
+                const reducer = reducers.items[reducers.items.len - 1];
+                assert(reducer.parens == paren_depth);
+                if (reducer.broken) {
+                    p.indent = reducer.indent;
+                    try p.newline();
+                } else try p.space();
+                try p.write(text);
+                paren_depth -= 1;
+            } else {
+                const block = blocks.pop().?;
+                if (!block.list and !block.empty) {
+                    p.indent -= 1;
+                    try p.newline();
+                }
+                p.trim();
+                if (block.spaced) try p.space();
+                try p.write("}");
+            },
+            .bracket_open => {
+                p.trim();
+                try p.write(text);
+                bracket_depth += 1;
+            },
+            .bracket_close => {
+                p.trim();
+                try p.write(text);
+                bracket_depth -= 1;
+            },
+            // A `..` argument (the remaining columns) keeps the space after
+            // its comma; a range's `..` joins its endpoints.
+            .range => if (previous == .comma or previous == .paren_open) try p.write(text) else {
+                p.trim();
+                try p.write(text);
+            },
+            .double_colon, .period => {
+                p.trim();
+                try p.write(text);
+            },
+            .colon => {
+                p.trim();
+                try p.write(text);
+                try p.space();
+            },
+            .comma => {
+                p.trim();
+                try p.write(text);
+                if (multiline[i]) try p.newline() else try p.space();
+            },
+            .semicolon => {
+                p.trim();
+                try p.write(text);
+                try p.newline();
+                using = false;
+            },
+            .paren_open => {
+                if (previous != .identifier and previous != .bracket_close and previous != .bracket_open and previous != .paren_open and previous != .paren_close and !external_name) try p.space();
+                try p.write(text);
+                paren_depth += 1;
+                if (broken_group[i]) p.indent += 1;
+                if (multiline[i]) {
+                    p.indent += 1;
+                    try p.newline();
+                }
+            },
+            .paren_close => {
+                if (multiline[i] or broken_group[i]) p.indent -= 1;
+                p.trim();
+                try p.write(text);
+                paren_depth -|= 1;
+            },
+            .keyword_for, .keyword_where, .keyword_else => if (argument_else[i]) {
+                try p.space();
+                try p.write(text);
+                try p.space();
+            } else {
+                // Other than a default's `else` and a quantifier's `where`,
+                // these keywords occur in reducers only.
+                const reducer = reducers.items[reducers.items.len - 1];
+                if (reducer.broken) {
+                    p.indent = reducer.indent + 1;
+                    try p.newline();
+                } else try p.space();
+                try p.write(text);
+                if (reducer.broken and tag == .keyword_where) {
+                    p.indent += 1;
+                    try p.newline();
+                } else try p.space();
+            },
+            .minus => if (unaryContext(previous)) {
+                // A sign stays attached to its operand: `(-1, 2)`, `x = -1`.
+                if (previous != .paren_open and previous != .bracket_open) try p.space();
+                try p.write(text);
+            } else {
+                try p.space();
+                try p.write(text);
+                try p.space();
+            },
+            .equal, .not_equal, .less, .less_equal, .greater, .greater_equal, .plus, .star, .slash, .percent => {
+                try p.space();
+                try p.write(text);
+                try p.space();
+            },
+            .arrow => {
+                if (previous != .paren_open) try p.space();
+                try p.write(text);
+                try p.space();
+            },
+            .keyword_and, .keyword_or => {
+                // Directly in a reducer (not in a block of its predicate) the
+                // connective stays on the line, unless the reducer is broken
+                // and the connective is not in parentheses.
+                const in_reducer = reducers.items.len > 0 and reducers.items[reducers.items.len - 1].blocks == blocks.items.len;
+                const stays = argument_else[i] or (in_reducer and (!reducers.items[reducers.items.len - 1].broken or reducers.items[reducers.items.len - 1].parens != paren_depth));
+                if (bracket_depth > 0) {
+                    try p.write(text);
+                } else if (stays) {
+                    try p.space();
+                    try p.write(text);
+                    try p.space();
+                } else {
+                    try p.space();
+                    try p.write(text);
+                    try p.newline();
+                }
+            },
+            else => if (check_keyword) {
+                // The fields before an entity's checks end in a comma.
+                if (tag == .keyword_check and blocks.items.len > 0 and blocks.items[blocks.items.len - 1].fields and previous == .identifier) {
+                    p.trim();
+                    try p.write(",");
+                }
+                try p.newline();
+                try p.write(text);
+                try p.space();
+                entity_header = tag == .keyword_entity;
+            } else {
+                if (group_token[i] and reducers.items[reducers.items.len - 1].broken) {
+                    p.indent = reducers.items[reducers.items.len - 1].indent + 1;
+                    try p.newline();
+                }
+                if (p.output.items.len > 0) {
+                    const last = p.output.items[p.output.items.len - 1];
+                    if (std.ascii.isAlphanumeric(last) or std.mem.indexOfScalar(u8, "_\"})]", last) != null) try p.space();
+                }
+                try p.write(text);
+            },
+        }
+        external_name = tag == .string and previous == .at;
+        previous = tag;
+        // Reducers still on one line are the innermost ones and share the
+        // current line, so they overflow together: break the outermost.
+        var flat = reducers.items.len;
+        while (flat > 0 and !reducers.items[flat - 1].broken) flat -= 1;
+        if (flat < reducers.items.len) {
+            const rewind = reducers.items[flat].start;
+            const line = if (std.mem.lastIndexOfScalar(u8, p.output.items, '\n')) |newline| newline + 1 else 0;
+            if (line > rewind.output or p.output.items.len - line > max_reducer_width) {
+                p.output.items.len = rewind.output;
+                p.indent = rewind.indent;
+                blocks.items.len = rewind.blocks;
+                reducers.items.len = flat;
+                bracket_depth = rewind.bracket_depth;
+                paren_depth = rewind.paren_depth;
+                end = rewind.end;
+                using = rewind.using;
+                external_name = rewind.external_name;
+                previous = rewind.previous;
+                break_at = rewind.token;
+                i = rewind.token;
+                continue;
+            }
+        }
+        if (tag == .brace_close and reducer_brace[i]) _ = reducers.pop();
+        i += 1;
+    }
+    try p.newline();
+    return p.output.toOwnedSlice(gpa);
+}
+
+/// The `use` tree `index` as `neon fmt` writes it: the trees in a group
+/// sorted by their text, and a group of one tree written without braces
+/// (`std::{sum}` is `std::sum`). Appends to `out`.
+fn useTree(gpa: Allocator, tree: *const Ast, index: Ast.Node.Index, out: *std.ArrayList(u8)) Allocator.Error!void {
+    const data = tree.nodeData(index).use_tree;
+    const path = data.path;
+    if (tree.nodeTag(path) == .identifier) {
+        try out.appendSlice(gpa, tree.tokenSlice(tree.nodeMainToken(path)));
+    } else for (tree.span(tree.nodeData(path).extra_range), 0..) |segment, i| {
+        if (i != 0) try out.appendSlice(gpa, "::");
+        try out.appendSlice(gpa, tree.tokenSlice(tree.nodeMainToken(segment)));
+    }
+    const items = tree.span(data.items);
+    if (items.len == 0) {
+        if (data.alias != 0) {
+            try out.appendSlice(gpa, " as ");
+            try out.appendSlice(gpa, tree.tokenSlice(tree.nodeMainToken(data.alias)));
+        }
+        return;
+    }
+    try out.appendSlice(gpa, "::");
+    if (items.len == 1) return useTree(gpa, tree, items[0], out);
+    const texts = try gpa.alloc([]u8, items.len);
+    defer gpa.free(texts);
+    var written: usize = 0;
+    defer for (texts[0..written]) |text| gpa.free(text);
+    for (items, texts) |item, *text| {
+        var one: std.ArrayList(u8) = .empty;
+        errdefer one.deinit(gpa);
+        try useTree(gpa, tree, item, &one);
+        text.* = try one.toOwnedSlice(gpa);
+        written += 1;
+    }
+    std.mem.sort([]u8, texts, {}, struct {
+        fn less(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.less);
+    try out.append(gpa, '{');
+    for (texts, 0..) |text, i| {
+        if (i != 0) try out.appendSlice(gpa, ", ");
+        try out.appendSlice(gpa, text);
+    }
+    try out.append(gpa, '}');
+}
+
+/// The `{` of the aggregate whose name starts at token `main`.
+fn aggregateBrace(tree: *const Ast, main: Ast.TokenIndex) usize {
+    var i: usize = main + 1;
+    while (tree.tokens.items[i].tag == .double_colon) i += 2;
+    assert(tree.tokens.items[i].tag == .brace_open);
+    return i;
+}
+
+/// A minus after these tokens negates its operand rather than subtracting.
+fn unaryContext(previous: Tokenizer.Token.Tag) bool {
+    return switch (previous) {
+        .eof, .paren_open, .bracket_open, .brace_open, .comma, .semicolon, .colon, .range, .equal, .not_equal, .less, .less_equal, .greater, .greater_equal, .plus, .minus, .star, .slash, .percent, .keyword_and, .keyword_or, .keyword_not => true,
+        else => false,
+    };
+}
+
+pub const Options = struct {
+    pub const help =
+        \\NAME
+        \\    neon fmt - format Neon source
+        \\
+        \\SYNOPSIS
+        \\    neon fmt [--check] [--add-types] [<file>...]
+        \\    neon fmt [--check] [--add-types] --stdin
+        \\
+        \\DESCRIPTION
+        \\    Format source files in place, or read source from standard input.
+        \\    Without files, format the project's model (neon.zon) and every
+        \\    file it uses.
+        \\
+        \\OPTIONS
+        \\    --check
+        \\        Check formatting without rewriting files.
+        \\
+        \\    --stdin
+        \\        Read standard input and write formatted source to standard output.
+        \\
+        \\    --add-types
+        \\        Instead of formatting, add the inferred type to every head
+        \\        parameter without one, e.g. `def p(x)` becomes `def p(x: i64)`.
+        \\        Each file is analyzed on its own; parameters whose type comes
+        \\        from an external table or an imported file are left as they are.
+        \\
+        \\    --
+        \\        Treat remaining arguments as file names.
+        \\
+    ;
+    check: bool = false,
+    stdin: bool = false,
+    @"add-types": bool = false,
+    @"--": void = {},
+    paths: []const []const u8 = &.{},
+};
+
+pub fn run(gpa: Allocator, io: std.Io, options: Options, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    const check = options.check;
+    const stdin = options.stdin;
+    if ((stdin and options.paths.len != 0) or (!stdin and options.paths.len == 0)) {
+        try err.writeAll(Options.help);
+        return 2;
+    }
+    if (stdin) {
+        var buffer: [4096]u8 = undefined;
+        var reader = std.Io.File.stdin().reader(io, &buffer);
+        const source = try reader.interface.allocRemainingAlignedSentinel(gpa, .unlimited, .of(u8), 0);
+        defer gpa.free(source);
+        const result = rewrite(gpa, options, source, "<stdin>", err) catch |e| {
+            if (e == error.InvalidSource) return 1;
+            return e;
+        };
+        defer gpa.free(result);
+        if (check) return @intFromBool(!std.mem.eql(u8, source, result));
+        try out.writeAll(result);
+        return 0;
+    }
+    var status: u8 = 0;
+    for (options.paths) |path| {
+        formatFile(gpa, io, options, path, out, err) catch |e| {
+            if (e == error.OutOfMemory) return e;
+            if (e != error.InvalidSource and e != error.Unformatted) try err.print("{s}: {s}\n", .{ path, @errorName(e) });
+            status = 1;
+        };
+    }
+    return status;
+}
+
+fn rewrite(gpa: Allocator, options: Options, source: [:0]const u8, path: []const u8, diagnostics: *std.Io.Writer) ![]u8 {
+    return if (options.@"add-types") addTypes(gpa, source, path, diagnostics) else format(gpa, source, path, diagnostics);
+}
+
+/// `source` with `: <type>` after every head parameter that has no type, as
+/// analysis infers it.
+/// Nothing else changes. Caller owns the result.
+pub fn addTypes(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostics: *std.Io.Writer) ![]u8 {
+    var tree = try Ast.parseWithOptions(gpa, source, .{ .require_parameter_types = false });
+    defer tree.deinit(gpa);
+    if (tree.errors.items.len != 0) {
+        for (tree.errors.items) |err| {
+            const location = tree.tokenLocation(err.token);
+            try diagnostics.print("{s}:{d}:{d}: ", .{ path, location.line + 1, location.column + 1 });
+            try tree.renderError(err, diagnostics);
+            try diagnostics.writeByte('\n');
+        }
+        return error.InvalidSource;
+    }
+    var air = try Air.analyzeWithOptions(gpa, &tree, .{ .require_types = false });
+    defer air.deinit();
+    if (air.diagnostics.len != 0) {
+        for (air.diagnostics) |d| try diagnostics.print("{s}:{d}:{d}: {s}\n", .{ path, d.location.line + 1, d.location.column + 1, d.message });
+        return error.InvalidSource;
+    }
+    const Insertion = struct { offset: usize, ty: []const u8 };
+    var insertions: std.ArrayList(Insertion) = .empty;
+    defer insertions.deinit(gpa);
+    for (air.definitions) |definition| {
+        const relation = air.relations[definition.relation];
+        // The instances of a check or requirement repeat its columns; its
+        // own definition annotates them.
+        if (relation.instances) continue;
+        const columns = relation.columns;
+        for (definition.parameters, columns[0..definition.parameters.len]) |ref, ty| {
+            const inst = air.instructions[ref];
+            // `_` in a `remove` head takes no type.
+            if (inst.data != .arg or ty == .unknown or std.mem.eql(u8, inst.data.arg, "_")) continue;
+            const location = inst.location;
+            // Headless rows name their columns k0, k1, ... at the `def` token.
+            if (!std.mem.eql(u8, source[location.start..location.end], inst.data.arg)) continue;
+            // The columns of a check or requirement are its head, then the
+            // variables of its `forall`s, which take no type: a head
+            // parameter follows `(`.
+            if (relation.kind == .requirement) {
+                var before = location.start;
+                while (before > 0 and (std.ascii.isAlphanumeric(source[before - 1]) or std.ascii.isWhitespace(source[before - 1]) or source[before - 1] == '_' or source[before - 1] == ',' or source[before - 1] == ':')) before -= 1;
+                if (before == 0 or source[before - 1] != '(') continue;
+            }
+            var next = location.end;
+            while (next < source.len and std.ascii.isWhitespace(source[next])) next += 1;
+            if (next < source.len and source[next] == ':') continue;
+            try insertions.append(gpa, .{ .offset = location.end, .ty = @tagName(ty) });
+        }
+    }
+    std.mem.sort(Insertion, insertions.items, {}, struct {
+        fn lessThan(_: void, a: Insertion, b: Insertion) bool {
+            return a.offset < b.offset;
+        }
+    }.lessThan);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var start: usize = 0;
+    for (insertions.items) |insertion| {
+        try out.appendSlice(gpa, source[start..insertion.offset]);
+        try out.print(gpa, ": {s}", .{insertion.ty});
+        start = insertion.offset;
+    }
+    try out.appendSlice(gpa, source[start..]);
+    return out.toOwnedSlice(gpa);
+}
+
+/// Columns of the current (last) line of `output`.
+fn lineWidth(output: []const u8) usize {
+    const start = if (std.mem.lastIndexOfScalar(u8, output, '\n')) |newline| newline + 1 else 0;
+    return output.len - start;
+}
+
+/// Per token: for the `{` of a check directly in an entity whose body is
+/// one condition (no braces, `and`, `or` or comment), the width of the body
+/// on one line; 0 for every other token. Owned by the caller.
+fn shortEntityChecks(gpa: Allocator, tree: *const Ast) Allocator.Error![]usize {
+    const tokens = tree.tokens.items;
+    const widths = try gpa.alloc(usize, tokens.len);
+    @memset(widths, 0);
+    var open: std.ArrayList(usize) = .empty;
+    defer open.deinit(gpa);
+    for (tokens, 0..) |token, i| switch (token.tag) {
+        .paren_open, .brace_open, .bracket_open => try open.append(gpa, i),
+        .paren_close, .brace_close, .bracket_close => _ = open.pop(),
+        .keyword_check => {
+            const start = open.getLastOrNull() orelse continue;
+            if (start < 2 or tokens[start - 2].tag != .keyword_entity) continue;
+            var brace = i + 1;
+            while (brace < tokens.len and tokens[brace].tag != .brace_open) brace += 1;
+            var width: usize = 0;
+            var close = brace + 1;
+            const short = while (close < tokens.len) : (close += 1) {
+                switch (tokens[close].tag) {
+                    .brace_close => break true,
+                    .brace_open, .keyword_and, .keyword_or, .eof => break false,
+                    else => {},
+                }
+                if (std.mem.indexOf(u8, tree.source[tokens[close - 1].loc.end..tokens[close].loc.start], "//") != null) break false;
+                if (width != 0) width += 1;
+                width += tokens[close].loc.end - tokens[close].loc.start;
+            } else false;
+            if (short and width != 0 and std.mem.indexOf(u8, tree.source[tokens[close - 1].loc.end..tokens[close].loc.start], "//") == null) widths[brace] = width;
+        },
+        else => {},
+    };
+    return widths;
+}
+
+/// Per token: whether a `(` or an entity's `{` (and its closing token and
+/// the commas directly inside) lays out one item per line, as in Zig: when a
+/// comma precedes the closing token, or for an entity with checks. Owned by
+/// the caller.
+fn multilineLists(gpa: Allocator, tree: *const Ast) Allocator.Error![]bool {
+    const tokens = tree.tokens.items;
+    const multiline = try gpa.alloc(bool, tokens.len);
+    errdefer gpa.free(multiline);
+    @memset(multiline, false);
+    var open: std.ArrayList(usize) = .empty;
+    defer open.deinit(gpa);
+    for (tokens, 0..) |token, i| switch (token.tag) {
+        .paren_open, .brace_open => try open.append(gpa, i),
+        .paren_close, .brace_close => {
+            const start = open.pop() orelse continue;
+            const entity = token.tag == .brace_close and start >= 2 and tokens[start - 2].tag == .keyword_entity;
+            const list = token.tag == .paren_close or entity;
+            if (list and i > 0 and tokens[i - 1].tag == .comma) multiline[start] = true;
+            multiline[i] = multiline[start];
+        },
+        // A check directly in an entity's braces.
+        .keyword_check => if (open.getLastOrNull()) |start| {
+            if (start >= 2 and tokens[start - 2].tag == .keyword_entity) multiline[start] = true;
+        },
+        else => {},
+    };
+    // Commas directly inside a multiline list break their line.
+    open.clearRetainingCapacity();
+    for (tokens, 0..) |token, i| switch (token.tag) {
+        .paren_open, .brace_open, .bracket_open => try open.append(gpa, i),
+        .paren_close, .brace_close, .bracket_close => _ = open.pop(),
+        .comma => if (open.getLastOrNull()) |start| {
+            multiline[i] = multiline[start];
+        },
+        else => {},
+    };
+    return multiline;
+}
+
+fn formatFile(gpa: Allocator, io: std.Io, options: Options, path: []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !void {
+    const check = options.check;
+    const source = try std.Io.Dir.cwd().readFileAllocOptions(io, path, gpa, .unlimited, .of(u8), 0);
+    defer gpa.free(source);
+    const result = try rewrite(gpa, options, source, path, err);
+    defer gpa.free(result);
+    if (std.mem.eql(u8, source, result)) return;
+    if (check) {
+        try out.print("{s}\n", .{path});
+        return error.Unformatted;
+    }
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const stat = try file.stat(io);
+    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .permissions = stat.permissions });
+    defer atomic.deinit(io);
+    try atomic.file.writePositionalAll(io, result, 0);
+    try atomic.replace(io);
+    try out.print("{s}\n", .{path});
+}
+
+test "formatter preserves comments and literals and is idempotent" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const formatted = try format(gpa, "use std::{sum}; // hello\nmodule app{def p(x: i64){ x = 1 or x = 2 } def out(s: i64){s = sum { x for x where x in 1..3 }}} // end\n", "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\use std::sum; // hello
+        \\module app {
+        \\    def p(x: i64) {
+        \\        x = 1 or
+        \\        x = 2
+        \\    }
+        \\    def out(s: i64) {
+        \\        s = sum { x for x where x in 1..3 }
+        \\    }
+        \\} // end
+        \\
+    ).diff(formatted);
+    const source = try gpa.dupeSentinel(u8, formatted, 0);
+    defer gpa.free(source);
+    const again = try format(gpa, source, "test", &err.writer);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(formatted, again);
+}
+
+test "uses are written canonically: groups sorted, one path without braces" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const formatted = try format(gpa,
+        \\use std::{sum,count , math::{sqrt as root}};
+        \\use std::{max};
+        \\module plan { use source::{b, A, a, c::{y, x}}; }
+        \\
+    , "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\use std::{count, math::sqrt as root, sum};
+        \\use std::max;
+        \\module plan {
+        \\    use source::{A, a, b, c::{x, y}};
+        \\}
+        \\
+    ).diff(formatted);
+    const source = try gpa.dupeSentinel(u8, formatted, 0);
+    defer gpa.free(source);
+    const again = try format(gpa, source, "test", &err.writer);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(formatted, again);
+}
+
+test "reducers that do not fit on a line break at their clauses" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const formatted = try format(gpa, "use std::{sum, count, max}; def cost(p: i64, total: f64) { total = sum { fixed * a + opening * o for m, fixed, opening, a, o where modeCosts(m, p, fixed, opening) and modeActive(m, p, a) and (modeOpened(m, p, o) or modeClosed(m, p, o)) by p } else 0 and p > 1 }\n" ++
+        "def short(n: i64) { n = count { for x where q(x) and x > 1 } + sum { x for x where q(x) by x } else 0 }\n" ++
+        "def nested(n: i64) { n = 2 * sum { x * max { y for y where r(x, y) } for x where exists z { r(x, z) and z > 0 } } + 1 }\n" ++
+        "def comment(n: i64) { n = sum { x for x where q(x) // every x\n } }\n", "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\use std::{count, max, sum};
+        \\def cost(p: i64, total: f64) {
+        \\    total = sum {
+        \\        fixed * a + opening * o
+        \\        for m, fixed, opening, a, o
+        \\        where
+        \\            modeCosts(m, p, fixed, opening) and
+        \\            modeActive(m, p, a) and
+        \\            (modeOpened(m, p, o) or modeClosed(m, p, o))
+        \\        by p
+        \\    } else 0 and
+        \\    p > 1
+        \\}
+        \\def short(n: i64) {
+        \\    n = count { for x where q(x) and x > 1 } + sum { x for x where q(x) by x } else 0
+        \\}
+        \\def nested(n: i64) {
+        \\    n = 2 * sum {
+        \\        x * max { y for y where r(x, y) }
+        \\        for x
+        \\        where
+        \\            exists z {
+        \\                r(x, z) and
+        \\                z > 0
+        \\            }
+        \\    } + 1
+        \\}
+        \\def comment(n: i64) {
+        \\    n = sum {
+        \\        x
+        \\        for x
+        \\        where
+        \\            q(x) // every x
+        \\    }
+        \\}
+        \\
+    ).diff(formatted);
+    const source = try gpa.dupeSentinel(u8, formatted, 0);
+    defer gpa.free(source);
+    const again = try format(gpa, source, "test", &err.writer);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(formatted, again);
+}
+
+test "binders: a domain and a filter stay with their variables" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const formatted = try format(gpa, "use std::{sum, min}; def f(t: f64) { t = sum { r[k]   for k } and t = sum { r[k] for k in d where k > 1 and k < 5 } and t = sum { p[a, b] for (a,b) in p } and t = min { r[k] for k } else 0.0 }\n" ++
+        "check c { exists (a, b) in p where a > 1 and b > 1 { p[a, b] > 2.5 and a > 0 } }\n" ++
+        "check d { forall k in d where k < 3 and k > 0 { r[k] > 1.0 } }\n" ++
+        "def long(total: f64) { total = sum { assigned[nurse, day, shift] * weight[nurse, day, shift] * penalty[nurse, shift] * scale[] for nurse, day, shift } and total = sum { assigned[nurse, day, shift] * weight[nurse, day, shift] * penalty[nurse, shift] for day in horizon where day > 1 and day < 4 } else 0.0 }\n", "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\use std::{min, sum};
+        \\def f(t: f64) {
+        \\    t = sum { r[k] for k } and
+        \\    t = sum { r[k] for k in d where k > 1 and k < 5 } and
+        \\    t = sum { p[a, b] for (a, b) in p } and
+        \\    t = min { r[k] for k } else 0.0
+        \\}
+        \\check c {
+        \\    exists (a, b) in p where a > 1 and b > 1 {
+        \\        p[a, b] > 2.5 and
+        \\        a > 0
+        \\    }
+        \\}
+        \\check d {
+        \\    forall k in d where k < 3 and k > 0 {
+        \\        r[k] > 1.0
+        \\    }
+        \\}
+        \\def long(total: f64) {
+        \\    total = sum {
+        \\        assigned[nurse, day, shift] * weight[nurse, day, shift] * penalty[nurse, shift] * scale
+        \\        for nurse, day, shift
+        \\    } and
+        \\    total = sum {
+        \\        assigned[nurse, day, shift] * weight[nurse, day, shift] * penalty[nurse, shift]
+        \\        for day in horizon
+        \\        where
+        \\            day > 1 and
+        \\            day < 4
+        \\    } else 0.0
+        \\}
+        \\
+    ).diff(formatted);
+}
+
+test "a call argument's else is spaced like an operator, inside and outside reducers" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const formatted = try format(gpa, "use std::{sum}; def f(k: i64, c: f64) { s(k) and a(k,c   else   0.0) and c = sum { x for x where b(k, x else 1.0) } else 2.0 }\n", "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\use std::sum;
+        \\def f(k: i64, c: f64) {
+        \\    s(k) and
+        \\    a(k, c else 0.0) and
+        \\    c = sum { x for x where b(k, x else 1.0) } else 2.0
+        \\}
+        \\
+    ).diff(formatted);
+}
+
+test "terms before `in` and a reducer's else after its braces" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const source = "use std::{sum, min}; def f(k: i64, t: f64) { 1 in d and k+1 in d and (k,1) in u and (k) in d and not k in r and t = min { r[j] for j }   else   0.0 }\n" ++
+        "def long(node: i64, total: f64) { total = sum { assigned[node, day, shift] * weight[node, day, shift] * penalty[node, shift] for day, shift } else 0.0 }\n";
+    const formatted = try format(gpa, source, "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\use std::{min, sum};
+        \\def f(k: i64, t: f64) {
+        \\    1 in d and
+        \\    k + 1 in d and
+        \\    (k, 1) in u and
+        \\    (k) in d and
+        \\    not k in r and
+        \\    t = min { r[j] for j } else 0.0
+        \\}
+        \\def long(node: i64, total: f64) {
+        \\    total = sum {
+        \\        assigned[node, day, shift] * weight[node, day, shift] * penalty[node, shift]
+        \\        for day, shift
+        \\    } else 0.0
+        \\}
+        \\
+    ).diff(formatted);
+    const reformat = try gpa.dupeSentinel(u8, formatted, 0);
+    defer gpa.free(reformat);
+    const again = try format(gpa, reformat, "test", &err.writer);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(formatted, again);
+}
+
+test "a parenthesized group stays on its line, or is indented around a block" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const formatted = try format(gpa,
+        \\def f(k: i64) {
+        \\    s(k) and (k = 1 or
+        \\    (k = 2 and t(k))) and (t(k) or exists j { u(k, j) and j > 0 }) and
+        \\    (exists j { u(k, j) }) and (k > 3 or // high
+        \\    k < 0)
+        \\}
+        \\
+    , "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\def f(k: i64) {
+        \\    s(k) and
+        \\    (k = 1 or (k = 2 and t(k))) and
+        \\    (t(k) or
+        \\        exists j {
+        \\            u(k, j) and
+        \\            j > 0
+        \\        }) and
+        \\    (exists j {
+        \\        u(k, j)
+        \\    }) and
+        \\    (k > 3 or // high
+        \\        k < 0)
+        \\}
+        \\
+    ).diff(formatted);
+    const source = try gpa.dupeSentinel(u8, formatted, 0);
+    defer gpa.free(source);
+    const again = try format(gpa, source, "test", &err.writer);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(formatted, again);
+}
+
+test "`..` arguments keep their comma's space; ranges stay joined" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const formatted = try format(gpa, "def f(k: i64) { r(k,..) and r(..,k) and r(  ..  ) and k in 1..3 }\nremove r(k ,..) { k = 1 }\n", "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\def f(k: i64) {
+        \\    r(k, ..) and
+        \\    r(.., k) and
+        \\    r(..) and
+        \\    k in 1..3
+        \\}
+        \\remove r(k, ..) {
+        \\    k = 1
+        \\}
+        \\
+    ).diff(formatted);
+}
+
+test "formatter handles decisions requirements objectives and external columns" {
+    const gpa = std.testing.allocator;
+    var diagnostics: std.Io.Writer.Allocating = .init(gpa);
+    defer diagnostics.deinit();
+    const formatted = try format(gpa, "// model\nmodule app{def worker(w:string){@\"duckdb://sql.workers\"(_,w)} " ++
+        "var staffing(w:string) -> (hours:integer,active:binary){worker(w)} var finish -> (value: real); " ++
+        "require nonnegative {exists x{finish(x) and x>=0.0}} " ++
+        "require staffed { forall w where worker(w) { exists h,a{staffing(w,h,a) and h>=a}} } " ++
+        "require worked{forall w in worker{exists h{staffing(w,h,_) and h>=1.0}}} " ++
+        "minimize time { finish[] } maximize capacity { 1 }}", "model", &diagnostics.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\// model
+        \\module app {
+        \\    def worker(w: string) {
+        \\        @"duckdb://sql.workers"(_, w)
+        \\    }
+        \\    var staffing(w: string) -> (hours: integer, active: binary) {
+        \\        worker(w)
+        \\    }
+        \\    var finish -> (value: real);
+        \\    require nonnegative {
+        \\        exists x {
+        \\            finish(x) and
+        \\            x >= 0.0
+        \\        }
+        \\    }
+        \\    require staffed {
+        \\        forall w where worker(w) {
+        \\            exists h, a {
+        \\                staffing(w, h, a) and
+        \\                h >= a
+        \\            }
+        \\        }
+        \\    }
+        \\    require worked {
+        \\        forall w in worker {
+        \\            exists h {
+        \\                staffing(w, h, _) and
+        \\                h >= 1.0
+        \\            }
+        \\        }
+        \\    }
+        \\    minimize time {
+        \\        finish
+        \\    }
+        \\    maximize capacity {
+        \\        1
+        \\    }
+        \\}
+        \\
+    ).diff(formatted);
+    const source = try gpa.dupeSentinel(u8, formatted, 0);
+    defer gpa.free(source);
+    const again = try format(gpa, source, "model", &diagnostics.writer);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(formatted, again);
+    var tree = try Ast.parse(gpa, source);
+    defer tree.deinit(gpa);
+    var air = try Air.analyze(gpa, &tree);
+    defer air.deinit();
+    try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
+}
+
+test "arithmetic formatting preserves semantics and is idempotent" {
+    const gpa = std.testing.allocator;
+    const source = "def out(x: i64,y: i64,z: i64){x in -2..3 and y=-(x+1)*2/3 and z=x--1}";
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const formatted = try format(gpa, source, "test", &err.writer);
+    defer gpa.free(formatted);
+    const text = try gpa.dupeSentinel(u8, formatted, 0);
+    defer gpa.free(text);
+    const again = try format(gpa, text, "test", &err.writer);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(formatted, again);
+    var before_tree = try Ast.parse(gpa, source);
+    defer before_tree.deinit(gpa);
+    var before = try Air.analyze(gpa, &before_tree);
+    defer before.deinit();
+    try std.testing.expectEqual(@as(usize, 0), before.diagnostics.len);
+    const expected = try before.renderAlloc(gpa);
+    defer gpa.free(expected);
+    var after_tree = try Ast.parse(gpa, text);
+    defer after_tree.deinit(gpa);
+    var after = try Air.analyze(gpa, &after_tree);
+    defer after.deinit();
+    try std.testing.expectEqual(@as(usize, 0), after.diagnostics.len);
+    const actual = try after.renderAlloc(gpa);
+    defer gpa.free(actual);
+    // Formatting changes source locations, but must preserve every IR operation.
+    var expected_lines = std.mem.splitScalar(u8, expected, '\n');
+    var actual_lines = std.mem.splitScalar(u8, actual, '\n');
+    while (expected_lines.next()) |line| {
+        const actual_line = actual_lines.next() orelse return error.TestUnexpectedResult;
+        const end = std.mem.indexOf(u8, line, " // ") orelse line.len;
+        const actual_end = std.mem.indexOf(u8, actual_line, " // ") orelse actual_line.len;
+        try std.testing.expectEqualStrings(line[0..end], actual_line[0..actual_end]);
+    }
+    try std.testing.expect(actual_lines.next() == null);
+}
+
+test "headless literal rows format one row per line" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const formatted = try format(gpa, "def prices{(1,5.0);(2,-7.5);} def week{0..7} def p(x: i64){x=-1}", "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\def prices {
+        \\    (1, 5.0);
+        \\    (2, -7.5);
+        \\}
+        \\def week {
+        \\    0..7
+        \\}
+        \\def p(x: i64) {
+        \\    x = -1
+        \\}
+        \\
+    ).diff(formatted);
+}
+
+test "a single literal row after a head needs no semicolon" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const formatted = try format(gpa, "def one(x: i64){1} def neg(x: i64){-1} def pair(a: i64,b: i64){(1,2)} def grouped(x: i64){(1)} def trailing(a: i64,b: i64){(1,2,);(3,4)}", "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\def one(x: i64) {
+        \\    1
+        \\}
+        \\def neg(x: i64) {
+        \\    -1
+        \\}
+        \\def pair(a: i64, b: i64) {
+        \\    (1, 2)
+        \\}
+        \\def grouped(x: i64) {
+        \\    (1)
+        \\}
+        \\def trailing(a: i64, b: i64) {
+        \\    (
+        \\        1,
+        \\        2,
+        \\    );
+        \\    (3, 4)
+        \\}
+        \\
+    ).diff(formatted);
+}
+
+test "a trailing comma lays a list out one item per line, as in Zig" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const source = "use std::{sum}; entity Plant{key id: string,capacity: f64} entity Store{key id: string,demand: f64,} def route(key p: Plant,key s: Store,cost: f64,){(\"a\",\"b\",1.0)} def r(p: Plant){route(p,_,c,) and c > sum { v for v where q(v,) }} update route(p,s,c){p=\"a\" and c=2.0}";
+    const formatted = try format(gpa, source, "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\use std::sum;
+        \\entity Plant { key id: string, capacity: f64 }
+        \\entity Store {
+        \\    key id: string,
+        \\    demand: f64,
+        \\}
+        \\def route(
+        \\    key p: Plant,
+        \\    key s: Store,
+        \\    cost: f64,
+        \\) {
+        \\    ("a", "b", 1.0)
+        \\}
+        \\def r(p: Plant) {
+        \\    route(
+        \\        p,
+        \\        _,
+        \\        c,
+        \\    ) and
+        \\    c > sum {
+        \\        v
+        \\        for v
+        \\        where
+        \\            q(
+        \\                v,
+        \\            )
+        \\    }
+        \\}
+        \\update route(p, s, c) {
+        \\    p = "a" and
+        \\    c = 2.0
+        \\}
+        \\
+    ).diff(formatted);
+    const formatted_z = try gpa.dupeSentinel(u8, formatted, 0);
+    defer gpa.free(formatted_z);
+    const again = try format(gpa, formatted_z, "test", &err.writer);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(formatted, again);
+}
+
+test "blank lines separate declarations without detaching comments" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const result = try format(gpa, "def a(x: i64){ x = 1 }\n\n\n// Next definition.\ndef b(x: i64){x=2}\ndef c(x: i64){x=3}\n\nmodule app {\n def p(x: i64){ x = 1 }\r\n \r\n\r\n def q(x: i64){ x = 2 }\n}\n", "test", &err.writer);
+    defer gpa.free(result);
+    try snaptest.snap(@src(),
+        \\def a(x: i64) {
+        \\    x = 1
+        \\}
+        \\
+        \\// Next definition.
+        \\def b(x: i64) {
+        \\    x = 2
+        \\}
+        \\def c(x: i64) {
+        \\    x = 3
+        \\}
+        \\
+        \\module app {
+        \\    def p(x: i64) {
+        \\        x = 1
+        \\    }
+        \\
+        \\    def q(x: i64) {
+        \\        x = 2
+        \\    }
+        \\}
+        \\
+    ).diff(result);
+    const source = try gpa.dupeSentinel(u8, result, 0);
+    defer gpa.free(source);
+    const again = try format(gpa, source, "test", &err.writer);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(result, again);
+}
+
+test "formatter preserves string contents and rejects invalid source" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const source = "def p(s: string){s=\"quotes: \\\" // literal\" or s=\"exists x: (x = 1)\" or q(\"text :and //\",1_000,1.25,true)} // tail\n";
+    const result = try format(gpa, source, "test", &err.writer);
+    defer gpa.free(result);
+    try std.testing.expect(std.mem.indexOf(u8, result, "\"text :and //\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result, "\"quotes: \\\" // literal\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result, "\"exists x: (x = 1)\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result, "1_000, 1.25, true") != null);
+    try std.testing.expect(std.mem.endsWith(u8, result, "} // tail\n"));
+    const again_source = try gpa.dupeSentinel(u8, result, 0);
+    defer gpa.free(again_source);
+    const again = try format(gpa, again_source, "test", &err.writer);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(result, again);
+    try std.testing.expectError(error.InvalidSource, format(gpa, "def p(x: i64) {", "test", &err.writer));
+    try std.testing.expectError(error.InvalidSource, format(gpa, "def p(x: i64) { x = 1_000.0 }", "test", &err.writer));
+}
+
+test "add-types inserts inferred head types and changes nothing else" {
+    const gpa = std.testing.allocator;
+    var diagnostics: std.Io.Writer.Allocating = .init(gpa);
+    defer diagnostics.deinit();
+    const typed = try addTypes(gpa,
+        \\// untyped heads, as written before types were required
+        \\use std::{sum};
+        \\def p(x,  y: u64) { x = 1 and y = 2 }
+        \\var pick(k) -> (v: binary) { p(k, _) }
+        \\def spend(k, s) { exists v { pick(k, v) and s = 2.0 * v } }
+        \\require cap { forall k where pick(k, _) { exists s { spend(k, s) and s <= 1 } } }
+        \\minimize cost { sum { v for k, v where pick(k, v) } }
+        \\def rows { (1, "a") }
+        \\def ext(id) { @"duckdb://t"(id, _) and id > 0 }
+    , "model", &diagnostics.writer);
+    defer gpa.free(typed);
+    try snaptest.snap(@src(),
+        \\// untyped heads, as written before types were required
+        \\use std::{sum};
+        \\def p(x: i64,  y: u64) { x = 1 and y = 2 }
+        \\var pick(k: i64) -> (v: binary) { p(k, _) }
+        \\def spend(k: i64, s: f64) { exists v { pick(k, v) and s = 2.0 * v } }
+        \\require cap { forall k where pick(k, _) { exists s { spend(k, s) and s <= 1 } } }
+        \\minimize cost { sum { v for k, v where pick(k, v) } }
+        \\def rows { (1, "a") }
+        \\def ext(id: i64) { @"duckdb://t"(id, _) and id > 0 }
+    ).diff(typed);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    try std.testing.expectError(error.InvalidSource, addTypes(gpa, "def p(x) { missing(x) }", "model", &diagnostics.writer));
+    try std.testing.expectEqualStrings("model:1:12: unknown relation 'missing'\n", diagnostics.written());
+}
+
+test "an entity with checks lists its fields one per line, and a check of one condition stays on its line" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const formatted = try format(gpa,
+        \\entity Machine { key id: string, cpu: f64, memory: f64
+        \\check positiveCpu {cpu>0.0}
+        \\    check sane { memory >= cpu and cpu < 1000.0 } }
+        \\entity Op { key machine: Machine, key step: i64 }
+        \\
+    , "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\entity Machine {
+        \\    key id: string,
+        \\    cpu: f64,
+        \\    memory: f64,
+        \\    check positiveCpu { cpu > 0.0 }
+        \\    check sane {
+        \\        memory >= cpu and
+        \\        cpu < 1000.0
+        \\    }
+        \\}
+        \\entity Op { key machine: Machine, key step: i64 }
+        \\
+    ).diff(formatted);
+}

@@ -1,0 +1,10 @@
+// The module `source::calendar`. Names of the modules around it need no
+// import: `Nurse` is `source::Nurse`.
+
+def day(day: i64) {
+    day in 0..7
+}
+def unavailable(key nurse: Nurse, key day: i64) {
+    ("Ada", 0);
+    ("Dara", 6)
+}

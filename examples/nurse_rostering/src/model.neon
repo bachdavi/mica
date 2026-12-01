@@ -1,0 +1,118 @@
+// Self-contained, synthetic seven-day nurse-rostering benchmark.
+// Solve: cd examples/nurse_rostering && neon build run
+// Inspect: neon eval plan::assigned
+// What-if: neon build run --profile sick (src/scenarios/sick.neon).
+//
+// Each file is a module, as a module is in Rust:
+//   src/model.neon             this root file: `window` and module plan
+//   src/source.neon            module source: nurses, shifts, demand
+//   src/source/calendar.neon   module source::calendar: days, absences
+//   src/domain.neon            module domain: what the plan may choose
+//   src/scenarios/sick.neon    a what-if root file, added by a profile
+//
+// Days are 0..6; shifts are day and night, each requiring exactly one nurse.
+// No shifts before or after this horizon are assumed; rest/windows are internal.
+// Objective: unwanted shifts + 2 * total absolute deviation from target workloads.
+// Targets sum to the 14 required assignments. All penalties are integer points.
+// Expected optimum: 3 (three unwanted shifts, zero workload deviation).
+// Lower bound: seven nights are required, only Ben prefers nights, and his
+// weekly limit is four. A feasible roster attaining this bound proves optimality.
+// Grounded size: 46 binary assignments, 4 integer deviations, 98 linear rows.
+use std::sum;
+
+// `module source;` makes src/source.neon the module `source`.
+module source;
+module domain;
+
+// Days in a rest window; at most three of them may be worked.
+// `domain` reads it back: files may name each other in cycles.
+def window {
+    4
+}
+
+module plan {
+    // Imports serve this file only, and nest as in Rust.
+    use source::{Nurse, Shift, calendar::day, demand};
+    use domain::{candidate, nextDay, penalty, windowStart};
+    use std::math::abs;
+
+    var assigned(nurse: Nurse, day: i64, shift: Shift) -> (selected: binary) {
+        candidate(nurse, day, shift)
+    }
+    var deviation(nurse: Nurse) -> (points: integer) {
+        // Nonnegativity is a solver variable bound, not a separate constraint.
+        points >= 0
+    }
+
+    // `assigned[nurse, day, shift]` reads a decision's value, and a sum
+    // ranges over the assignments that exist. The groups are anchored to
+    // the source domains, so a group without candidates is 0, not missing:
+    // removing all eligible nurses must not erase demand.
+    def coverage(key day: i64, key shift: Shift, total: f64) {
+        (day, shift) in demand and
+        total = sum { assigned[nurse, day, shift] for nurse }
+    }
+    def dailyLoad(key nurse: Nurse, key day: i64, total: f64) {
+        day(day) and
+        total = sum { assigned[nurse, day, shift] for shift }
+    }
+    def workload(key nurse: Nurse, total: f64) {
+        total = sum { assigned[nurse, day, shift] for day, shift }
+    }
+    def windowLoad(key nurse: Nurse, key first: i64, total: f64) {
+        windowStart(first) and
+        total = sum {
+            assigned[nurse, day, shift]
+            for day, shift
+            where
+                day >= first and
+                day < first + window
+        }
+    }
+
+    // Each requirement states its instances with `forall`, then its
+    // constraint in the braces.
+    require exactCoverage {
+        forall (day, shift) in demand {
+            coverage[day, shift] = demand[day, shift]
+        }
+    }
+    require oneShiftPerDay {
+        forall nurse, day where nurse in Nurse and day(day) {
+            dailyLoad[nurse, day] <= 1
+        }
+    }
+    // A night shift cannot be followed immediately by the next day's day
+    // shift. An assignment that does not exist counts as 0.
+    require restAfterNight {
+        forall nurse, day, next where nurse in Nurse and nextDay(day, next) {
+            (assigned[nurse, day, "night"] else 0.0) + (assigned[nurse, next, "day"] else 0.0) <= 1
+        }
+    }
+    require maxConsecutiveDays {
+        forall nurse, first where nurse in Nurse and windowStart(first) {
+            windowLoad[nurse, first] <= 3
+        }
+    }
+    require weeklyLimit {
+        forall nurse in Nurse {
+            workload[nurse] <= 4
+        }
+    }
+
+    // Minimization makes the bound tight: deviation = |workload - target|.
+    require workloadDeviation {
+        forall nurse in Nurse {
+            deviation[nurse] >= abs[workload[nurse] - nurse.target]
+        }
+    }
+    def preferenceCost(total: f64) {
+        total = sum { penalty[nurse, shift] * assigned[nurse, day, shift] for nurse, day, shift }
+    }
+    def fairnessCost(total: f64) {
+        total = sum { deviation[nurse] for nurse }
+    }
+    minimize rosterCost {
+        preferenceCost + 2 * fairnessCost
+    }
+}

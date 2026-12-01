@@ -1,0 +1,122 @@
+; Each token gets one capture: Zine turns every capture into a CSS class.
+
+(comment) @comment
+
+(string) @string
+
+[
+  (integer)
+  (float)
+] @number
+
+(boolean) @constant
+
+[
+  "def"
+  "var"
+  "require"
+  "check"
+  "minimize"
+  "maximize"
+  "output"
+  "insert"
+  "remove"
+  "update"
+  "entity"
+  "as"
+  "module"
+  "use"
+  "exists"
+  "forall"
+  "in"
+  "for"
+  "where"
+  "by"
+  "else"
+  "and"
+  "or"
+  "implies"
+  "not"
+] @keyword
+
+; `key id: string`: the key marker.
+(key) @keyword
+
+
+(type
+  (identifier) @type)
+
+(module_name
+  (identifier) @type)
+
+; The relation's own name: the last identifier of the path.
+(definition
+  name: (relation_name
+    (identifier) @function .))
+
+
+(decision
+  name: (relation_name
+    (identifier) @function .))
+
+
+(call
+  name: (relation_name
+    (identifier) @function.call .))
+
+
+; `cost[w, s]`: a read names its relation like a call.
+(read
+  name: (relation_name
+    (identifier) @function.call .))
+
+
+; `sum { ... }`, `std::sum { ... }`: the aggregate's own name,
+; the last identifier before `{`. No name is special; any imported one works.
+(aggregate
+  name: (aggregate_name
+    (identifier) @function.builtin .))
+
+(external
+  "@" @function)
+
+(parameter
+  name: (identifier) @variable.parameter)
+
+[
+  "="
+  "!="
+  "<"
+  "<="
+  ">"
+  ">="
+  "+"
+  "-"
+  "*"
+  "/"
+  "%"
+  "->"
+  ".."
+  "."
+] @operator
+
+[
+  "("
+  ")"
+  "{"
+  "}"
+  "["
+  "]"
+] @punctuation.bracket
+
+[
+  ","
+  ";"
+  ":"
+  "::"
+] @punctuation.delimiter
+
+(rest) @punctuation.special
+
+; `d.storage`: the field name.
+(field_access field: (identifier) @property)

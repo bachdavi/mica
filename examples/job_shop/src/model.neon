@@ -1,0 +1,124 @@
+// A small job shop: each order runs through its steps in sequence, a machine
+// does one step at a time, and late orders cost their weight per hour.
+// An operation is identified by its order and its step, so `Op` has a
+// composite key: a variable of it (`j`) is one key of two columns, passed
+// whole (`start[j]`) and read by field (`j.order`, `j.hours`).
+// Solve: cd examples/job_shop && neon build run
+// Expected optimum: 1. A17 finishes half an hour late at weight 2: its
+// mill step waits for B04's, which the mill's maintenance delays.
+use std::sum;
+
+module source {
+    entity Machine { key name: string }
+    entity Order { key id: string, due: f64, weight: f64 }
+    // Step `step` of order `order`.
+    entity Op { key order: Order, key step: i64, machine: Machine, hours: f64 }
+
+    def Machine {
+        "lathe";
+        "mill";
+        "drill"
+    }
+    def Order {
+        ("A17", 5.0, 2.0);
+        ("B04", 6.0, 1.0);
+        ("C22", 7.0, 1.0)
+    }
+    def Op {
+        ("A17", 1, "lathe", 2.0);
+        ("A17", 2, "mill", 1.5);
+        ("A17", 3, "drill", 1.0);
+        ("B04", 1, "mill", 2.0);
+        ("B04", 2, "lathe", 2.0);
+        ("C22", 1, "drill", 1.5);
+        ("C22", 2, "lathe", 1.0);
+        ("C22", 3, "mill", 2.0)
+    }
+    // The plant calendar names machines as plain strings.
+    def maintenance(key machine: string, from: f64, to: f64) {
+        ("mill", 0.0, 1.0)
+    }
+    // Steps a customer asked to start early, by order and step number.
+    def expedite(key order: string, key step: i64) {
+        ("C22", 2)
+    }
+}
+
+module plan {
+    use source::{Machine, Op, Order, expedite, maintenance};
+
+    // The step after `j` in its order. A head typed `Op` ranges over its
+    // keys, so a last step has no row.
+    def next(key j: Op, n: Op) {
+        n.order = j.order and
+        n.step = j.step + 1
+    }
+    // Two steps on one machine, each pair once: `<` orders keys by order,
+    // then by step.
+    def pair(i: Op, k: Op) {
+        i.machine = k.machine and
+        i < k
+    }
+    // `as Machine` checks each name against `Machine`: a name that is no
+    // machine is reported (an error unless `.strict = false`).
+    def down(key m: Machine, from: f64, to: f64) {
+        exists name {
+            maintenance(name, from, to) and
+            m = name as Machine
+        }
+    }
+
+    var start(j: Op) -> (hour: real) {
+        hour >= 0.0 and
+        hour <= 24.0
+    }
+    var late(o: Order) -> (hours: real) {
+        hours >= 0.0
+    }
+
+    require sequence {
+        forall j in next {
+            start[j] + j.hours <= start[next[j]]
+        }
+    }
+    require oneAtATime {
+        forall (i, k) in pair {
+            start[i] + i.hours <= start[k] or
+            start[k] + k.hours <= start[i]
+        }
+    }
+    // A step on a machine under maintenance runs before or after it.
+    require maintained {
+        forall j in Op where down(j.machine, _, _) {
+            start[j] + j.hours <= down[j.machine].from or
+            start[j] >= down[j.machine].to
+        }
+    }
+    // An expedited step starts within two hours. Its key values build an
+    // `Op`, checked like any cast: a pair that is no step is reported.
+    require expedited {
+        forall o, s where expedite(o, s) {
+            start[(o, s) as Op] <= 2.0
+        }
+    }
+    // The last step of an order sets how late it is.
+    require lateness {
+        forall j in Op where not next(j, _) {
+            late[j.order] >= start[j] + j.hours - j.order.due
+        }
+    }
+
+    minimize tardiness {
+        sum { o.weight * late[o] for o in Order }
+    }
+
+    output schedule(j: Op, machine, from, to) {
+        machine = j.machine and
+        from = start[j] and
+        to = from + j.hours
+    }
+    output lateOrders(o: Order, hours) {
+        hours = late[o] and
+        hours > 0.001
+    }
+}
