@@ -158,7 +158,11 @@ pub const Operator = struct {
     /// `unguard` drops the input's hidden guard column (the rows' constraint
     /// sets): a correlated aggregate computes its groups over the unguarded
     /// rows and is joined back to the guarded ones.
-    pub const Project = struct { input: OpId, indices: []const u32, unguard: bool = false };
+    /// `distinct`: rows repeat once the projection drops columns (an
+    /// `exists` quantifying them away); later joins would multiply the
+    /// repeats, so evaluation removes them first, unless the input's
+    /// properties show none (`Properties.distinctOn`). Data streams only.
+    pub const Project = struct { input: OpId, indices: []const u32, unguard: bool = false, distinct: bool = false };
     pub const Union = struct { left: OpId, right: OpId };
     pub const Reduce = struct {
         pub const Aggregate = struct { kind: Air.Aggregate.Kind, arguments: []const Scalar, type: types.Type, parameter: ?types.Value = null };
@@ -1136,6 +1140,18 @@ const Builder = struct {
         return b.add(ref, columns, .{ .project = .{ .input = input, .indices = indices } });
     }
 
+    /// `project`, marked `distinct` when it drops a column of a data stream
+    /// (neither guarded nor symbolic).
+    fn projectDistinct(b: *Builder, ref: Air.Ref, input: OpId, columns: []const Column) Error!OpId {
+        const result = try b.project(ref, input, columns);
+        if (result == input) return result;
+        const op = &b.ops.items[result];
+        if (op.guarded) return result;
+        for (b.ops.items[input].columns) |col| if (col.symbolic) return result;
+        op.data.project.distinct = true;
+        return result;
+    }
+
     /// `witnesses` (lowered from `f` over an input with `input_cols`)
     /// projected on the input columns `f` mentions: the keys on which a
     /// negation matches its input. The other input columns only ride along,
@@ -1618,7 +1634,7 @@ const Builder = struct {
                 for (b.ops.items[body].columns) |col| {
                     if (std.mem.indexOfScalar(Air.Ref, q.variables, col.variable) == null) try columns.append(b.gpa, col);
                 }
-                return b.project(ref, body, columns.items);
+                return b.projectDistinct(ref, body, columns.items);
             },
             .forall => |q| {
                 if (!try b.ready(f, input_cols)) return b.fail(error.UnplannablePredicate, ref, "variables in a 'forall' body must be bound by the surrounding formula first", .{});
@@ -1766,7 +1782,7 @@ const Builder = struct {
                 for (b.ops.items[body].columns) |col| {
                     if (std.mem.indexOfScalar(Air.Ref, q.variables, col.variable) == null) try columns.append(b.gpa, col);
                 }
-                return b.project(ref, body, columns.items);
+                return b.projectDistinct(ref, body, columns.items);
             },
             .neg, .forall => return input,
             .ff => unreachable,
@@ -2341,6 +2357,7 @@ pub fn render(plan: *const Plan, w: *std.Io.Writer) std.Io.Writer.Error!void {
                     .project => |data| {
                         try w.print("%{d}; ", .{data.input});
                         try renderColumns(w, data.indices);
+                        if (data.distinct) try w.writeAll("; distinct");
                     },
                     .union_set => |data| try w.print("%{d}, %{d}", .{ data.left, data.right }),
                     .reduce => |data| {
@@ -2701,7 +2718,7 @@ test "resolves join keys, projects quantified variables, and orders dependencies
         \\    %8 = scan(@1:edge; [c0, c1]) -> [$2:string, $1:string]
         \\    %9 = join(%7, %8; keys=[c1=c0]; right=[c1]) -> [$0:string, $2:string, $1:string]
         \\    %10 = filter(%9; not_equal c2, "none") -> [$0:string, $2:string, $1:string]
-        \\    %11 = project(%10; [c0, c2]) -> [$0:string, $1:string]
+        \\    %11 = project(%10; [c0, c2]; distinct) -> [$0:string, $1:string]
         \\    write @0 <- %11
         \\
     , renderSource(
@@ -2914,7 +2931,7 @@ test "an anchored reduce waits for a group that only candidates bind" {
         \\    %19 = scan(@1:b; [c0]) -> [$21:i64]
         \\    %20 = join(%15, %19; keys=[c0=c0]; right=[]) -> [$21:i64, $22:i64, $23:i64]
         \\    %21 = union_set(%18, %20) -> [$21:i64, $22:i64, $23:i64]
-        \\    %22 = project(%21; [c0]) -> [$21:i64]
+        \\    %22 = project(%21; [c0]; distinct) -> [$21:i64]
         \\    write @3 <- %22
         \\
     , renderSource(
@@ -2989,7 +3006,7 @@ test "join, projection and negation" {
         \\    %10 = filter(%9; equal c0, c2) -> [$13:i64, $15:i64, $14:i64]
         \\    %11 = project(%10; [c0, c2]) -> [$13:i64, $14:i64]
         \\    %12 = anti_join(%9, %11; keys=[c0=c0, c2=c1]) -> [$13:i64, $15:i64, $14:i64]
-        \\    %13 = project(%12; [c0, c2]) -> [$13:i64, $14:i64]
+        \\    %13 = project(%12; [c0, c2]; distinct) -> [$13:i64, $14:i64]
         \\    write @1 <- %13
         \\
     , renderSource(

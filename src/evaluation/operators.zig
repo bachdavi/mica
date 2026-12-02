@@ -36,6 +36,7 @@ const Allocator = std.mem.Allocator;
 const Batch = Relation.Batch;
 const Buffer = kernels.Buffer;
 pub const Reduce = @import("Reduce.zig");
+const Sort = @import("Sort.zig");
 pub const Leapfrog = @import("Leapfrog.zig");
 pub const Error = Relation.DiskIterator.ReadError || Aggregates.Error || Arithmetic.Error || conversion.Error || affine.Error || error{ InvalidMorsel, UnattachedExternalSource, MissingGrounding, AmbiguousDecisionBounds, TooManyAlternatives };
 
@@ -91,6 +92,13 @@ pub const Graph = struct {
     root: *Operator,
     joins: std.ArrayList(*Join) = .empty,
     reductions: std.ArrayList(*Reduce) = .empty,
+    /// The sorts that make projections distinct (`Project.distinct`).
+    sorts: std.ArrayList(*Sort) = .empty,
+    /// Per operator: how many operators of the rule read it (`countUses`).
+    /// The plan is a DAG; an operator read more than once is evaluated once
+    /// into `shared` and scanned by each reader (`openShared`).
+    uses: []const u32 = &.{},
+    shared: []?*Relation = &.{},
     disks: std.ArrayList(*Relation.DiskIterator) = .empty,
     /// Relations that buffer a stream for a leapfrog join (`Leapfrog.Input.buffer`).
     buffers: std.ArrayList(*Relation) = .empty,
@@ -114,6 +122,7 @@ pub const Graph = struct {
         }
         var graph: Graph = .{ .gpa = gpa, .arena = .init(gpa), .plan = plan, .state = state, .options = options, .root = undefined };
         errdefer graph.deinit();
+        try graph.countUses(root);
         graph.root = try graph.open(root);
         return graph;
     }
@@ -124,6 +133,7 @@ pub const Graph = struct {
         for (graph.decisions.items) |decisions| if (decisions.rows) |*rows| rows.deinit(graph.gpa);
         for (graph.scratches.items) |scratch| scratch.deinit();
         for (graph.reductions.items) |reduce| reduce.deinit(graph.gpa);
+        for (graph.sorts.items) |sort| sort.deinit(graph.gpa);
         for (graph.joins.items) |join| {
             if (join.index) |*index| index.deinit(graph.gpa);
             if (join.build) |*relation| relation.deinit(graph.gpa);
@@ -189,10 +199,126 @@ pub const Graph = struct {
         return .{ .program = graph.options.program orelse return error.MissingGrounding, .grounding = graph.options.grounding orelse return error.MissingGrounding };
     }
 
+    /// `uses` of the operators reachable from `root`. A reduce reads its
+    /// input once per aggregate.
+    fn countUses(graph: *Graph, root: Plan.OpId) Error!void {
+        const a = graph.arena.allocator();
+        const uses = try a.alloc(u32, graph.plan.operators.len);
+        @memset(uses, 0);
+        graph.shared = try a.alloc(?*Relation, graph.plan.operators.len);
+        @memset(graph.shared, null);
+        var stack: std.ArrayList(Plan.OpId) = .empty;
+        try stack.append(a, root);
+        uses[root] = 1;
+        while (stack.pop()) |id| {
+            var inputs: [3]Plan.OpId = undefined;
+            var count: usize = 0;
+            var repeat: u32 = 1;
+            switch (graph.plan.get(id).data) {
+                .scan => {},
+                .join => |j| {
+                    inputs[0] = j.left;
+                    inputs[1] = j.right;
+                    count = 2;
+                },
+                .anti_join => |j| {
+                    inputs[0] = j.left;
+                    inputs[1] = j.right;
+                    count = 2;
+                },
+                .union_set => |u| {
+                    inputs[0] = u.left;
+                    inputs[1] = u.right;
+                    count = 2;
+                },
+                .filter, .guard => |f| {
+                    inputs[0] = f.input;
+                    count = 1;
+                },
+                .decisions => |d| {
+                    inputs[0] = d.input;
+                    count = 1;
+                },
+                .extend => |e| {
+                    inputs[0] = e.input;
+                    count = 1;
+                },
+                .project => |p| {
+                    inputs[0] = p.input;
+                    count = 1;
+                },
+                .reduce => |r| {
+                    inputs[0] = r.input;
+                    count = 1;
+                    repeat = @intCast(@max(r.aggregates.len, 1));
+                    if (r.domain) |domain| {
+                        inputs[count] = domain;
+                        count += 1;
+                    }
+                    if (r.members) |members| {
+                        inputs[count] = members;
+                        count += 1;
+                    }
+                },
+            }
+            for (inputs[0..count], 0..) |input, i| {
+                if (uses[input] == 0) try stack.append(a, input);
+                uses[input] += if (i == 0) repeat else 1;
+            }
+        }
+        graph.uses = uses;
+    }
+
+    /// An operator several others read, evaluated once into a relation and
+    /// scanned by each; null for one read once, or one a rescan would not
+    /// save (a scan), or whose rows carry guards or decision values.
+    fn openShared(graph: *Graph, id: Plan.OpId, physical: []const Plan.Column) Error!?*Operator {
+        if (graph.uses.len == 0 or graph.uses[id] < 2) return null;
+        const logical = graph.plan.get(id);
+        if (logical.data == .scan or logical.guarded or physical.len != logical.columns.len) return null;
+        for (logical.columns) |col| if (col.symbolic) return null;
+        if (graph.options.morsel != null) return null;
+        const a = graph.arena.allocator();
+        const relation = graph.shared[id] orelse built: {
+            const types_ = try a.alloc(Relation.Type, physical.len);
+            for (types_, physical) |*ty, col| ty.* = col.type;
+            const rows = try a.create(Relation);
+            rows.* = try Relation.init(graph.gpa, types_);
+            try graph.buffers.append(a, rows);
+            const source = try graph.openFresh(id, physical);
+            while (try source.next(graph)) |batch| try rows.appendBatch(graph.gpa, batch);
+            graph.shared[id] = rows;
+            break :built rows;
+        };
+        const arguments = try a.alloc(Plan.Scalar, physical.len);
+        for (arguments, 0..) |*argument, col| argument.* = .{ .column = @intCast(col) };
+        const node = try a.create(Operator);
+        node.* = .{ .columns = physical, .data = .{ .scan = .{
+            .source = .{ .relation = .{ .relation = relation, .arguments = arguments } },
+            .output = try graph.buffer(physical),
+            .mask = try a.alloc(bool, graph.options.batch_size),
+            .selected = try a.alloc(usize, graph.options.batch_size),
+            .descriptors = try a.alloc(Relation.ColumnSlice, physical.len),
+            .mapping = try a.alloc(usize, physical.len),
+        } } };
+        const scan = &node.data.scan;
+        for (scan.mapping, 0..) |*m, col| m.* = col;
+        scan.identity = true;
+        scan.end = scan.sourceRows();
+        return node;
+    }
+
     fn open(graph: *Graph, id: Plan.OpId) Error!*Operator {
         const a = graph.arena.allocator();
         const logical = graph.plan.get(id);
         const physical = try physicalColumns(a, logical.columns, logical.guarded);
+        if (try graph.openShared(id, physical)) |node| return node;
+        return graph.openFresh(id, physical);
+    }
+
+    fn openFresh(graph: *Graph, id: Plan.OpId, physical: []const Plan.Column) Error!*Operator {
+        const a = graph.arena.allocator();
+        const logical = graph.plan.get(id);
         if (graph.ordersJoins() and graph.regionMember(id)) if (try graph.openRegion(id, physical)) |region| return region;
         const node = try a.create(Operator);
         node.* = .{ .columns = physical, .data = undefined };
@@ -482,12 +608,23 @@ pub const Graph = struct {
             if (!column.symbolic or input[index].symbolic) continue;
             try lifts.append(a, .{ .output = @intCast(i), .forms = try a.alloc(u64, graph.options.batch_size) });
         }
+        const input_op = try graph.open(definition.input);
+        const facts: Properties.Facts = if (graph.options.program) |program| program.properties.operators[definition.input] else .{};
+        const distinct: ?*Sort = if (definition.distinct and lifts.items.len == 0 and physical.len == logical.len and !Properties.distinctOn(facts, definition.indices)) sorted: {
+            const keys = try a.alloc(Plan.Scalar, indices.len);
+            for (keys, indices) |*key, index| key.* = .{ .column = index };
+            const sort = try a.create(Sort);
+            sort.* = try Sort.init(a, input_op, keys, graph.options.batch_size, true, keys.len);
+            try graph.sorts.append(a, sort);
+            break :sorted sort;
+        } else null;
         return .{
-            .input = try graph.open(definition.input),
+            .input = input_op,
             .indices = indices,
             .views = try a.alloc(Relation.ColumnSlice, physical.len),
             .lifts = lifts.items,
             .grounding = if (lifts.items.len == 0) null else (try graph.symbolic()).grounding,
+            .distinct = distinct,
         };
     }
 
@@ -1658,8 +1795,11 @@ pub const Project = struct {
     views: []Relation.ColumnSlice,
     lifts: []const Lift,
     grounding: ?*Grounding,
+    /// The projected rows sorted and deduplicated (`Plan.Operator.Project.distinct`).
+    distinct: ?*Sort = null,
 
     pub fn next(project: *Project, graph: *Graph) Error!?Batch {
+        if (project.distinct) |sort| return sort.next(graph);
         const batch = (try project.input.next(graph)) orelse return null;
         for (project.views, project.indices) |*view, index| view.* = batch.columns[index];
         for (project.lifts) |lift| {
@@ -2524,8 +2664,8 @@ test "joins of relations stored in key order leapfrog; others hash" {
         \\unoptimized:
         \\hash
         \\hash
-        \\3 30 8 250
         \\3 30 7 250
+        \\3 30 8 250
         \\
     ));
     try expectJoins(source, "pair", snaptest.snap(@src(),
@@ -2566,8 +2706,8 @@ test "joins of relations stored in key order leapfrog; others hash" {
         \\3 30 8
         \\unoptimized:
         \\hash
-        \\3 30 8
         \\3 30 7
+        \\3 30 8
         \\
     ));
     try expectJoins(source, "streams", snaptest.snap(@src(),

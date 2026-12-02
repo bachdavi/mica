@@ -13,6 +13,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Plan = @import("../planning/Plan.zig");
+const Air = @import("../language/Air.zig");
 const Database = @import("Database.zig");
 const Relation = @import("../storage/Relation.zig");
 const types = @import("../types.zig");
