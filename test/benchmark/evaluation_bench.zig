@@ -2,17 +2,18 @@
 //! model. Parsing, analysis, and planning are untimed; results are validated
 //! afterwards.
 const std = @import("std");
+const neon = @import("neon");
 const assert = std.debug.assert;
-const Ast = @import("../language/Ast.zig");
-const Air = @import("../language/Air.zig");
-const Plan = @import("../planning/Plan.zig");
-const Database = @import("../evaluation/Database.zig");
-const Evaluator = @import("../evaluation/evaluator.zig");
-const Grounding = @import("../evaluation/Grounding.zig");
-const model_builder = @import("../evaluation/model.zig");
-const Bench = @import("Bench.zig");
+const Ast = neon.Ast;
+const Air = neon.Air;
+const Plan = neon.Plan;
+const Database = neon.Database;
+const Evaluator = neon.evaluator;
+const Grounding = neon.Grounding;
+const model_builder = neon.model_builder;
+const Bench = neon.Bench;
 const options = @import("test_options");
-const profile = @import("../diagnostics/profile.zig");
+const profile = neon.profile;
 
 fn now() i128 {
     return std.Io.Timestamp.now(std.testing.io, .awake).toNanoseconds();
@@ -213,7 +214,7 @@ test "benchmark: grounding a requirement whose domain is a join" {
     try std.testing.expectEqual(count / 2, counts.requirements);
 }
 
-// Run with `zig build test -Doptimize=ReleaseFast -Dtest-filter='benchmark: disjunctions'`; at 200k jobs
+// Run with `zig build bench -Doptimize=ReleaseFast -Dtest-filter='benchmark: disjunctions'`; at 200k jobs
 // (400k disjunctive instances, 1.2M rows) evaluation took about 0.5 s and the
 // solver model build 0.2 s on an Apple Silicon laptop (2026-11-29).
 test "benchmark: disjunctions ground to big-M rows" {

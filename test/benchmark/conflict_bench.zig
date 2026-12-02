@@ -6,12 +6,13 @@
 //!   the propagation trace and its explanation and minimization.
 //! - the on-demand IIS (`solution::iis`) of a smaller transportation LP.
 const std = @import("std");
-const Model = @import("../solver/Model.zig");
-const Propagation = @import("../solver/Propagation.zig");
-const Conflict = @import("../solver/Conflict.zig");
-const Bench = @import("Bench.zig");
-const Highs = @import("../solver/backend/Highs.zig");
-const Iis = @import("../solver/Iis.zig");
+const neon = @import("neon");
+const Model = neon.SolverModel;
+const Propagation = neon.Propagation;
+const Conflict = neon.Conflict;
+const Bench = neon.Bench;
+const Highs = neon.Highs;
+const Iis = neon.Iis;
 
 /// `facilities` supply rows (sum over customers <= 10) and `customers` demand
 /// rows (sum over facilities >= 1); infeasible when customers > 10 * facilities.

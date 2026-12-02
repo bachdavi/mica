@@ -7,7 +7,7 @@ import Neon.BigM
 Reads a core program as JSON from the file given as argument (or stdin) and
 prints the report of
 `Neon.Exec.run` as JSON. The format is written by
-`src/testing/core_export.zig`:
+`test/integration/core_export.zig`:
 
 ```
 program  := {"decls": [decl], "strata": [[rel]]}

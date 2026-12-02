@@ -18,10 +18,11 @@
 //!
 //! Lifetimes: results live in the caller's arena.
 const std = @import("std");
+const neon = @import("neon");
 const assert = std.debug.assert;
-const Ast = @import("../language/Ast.zig");
-const Air = @import("../language/Air.zig");
-const types = @import("../types.zig");
+const Ast = neon.Ast;
+const Air = neon.Air;
+const types = neon.types;
 const core_export = @import("core_export.zig");
 const Allocator = std.mem.Allocator;
 

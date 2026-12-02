@@ -10,22 +10,22 @@
 //! - continuous benchmarking,
 //! - automatic regression detection.
 //!
-//! If you run
-//!     $ ./zig/zig build test
-//! the benchmarks are run in "test" mode which uses small inputs, finishes quickly, and doesn't
-//! print anything to stdout.
+//! Benchmarks live in test/benchmark. If you run
+//!     $ zig build bench -Doptimize=ReleaseFast
+//! they run with large inputs and named results on stderr; narrow them with
+//! -Dtest-filter='benchmark: <name>'.
 //!
 //! If you run
-//!     $ zig build test -Doptimize=ReleaseFast -Dtest-filter='benchmark:'
-//! the benchmarks run with large inputs and named results on stderr.
-//! The `benchmark` in the test name is the secret code to unlock benchmarking code.
+//!     $ zig build bench -Dbench-smoke
+//! the benchmarks are run in "smoke" mode which uses small inputs, finishes quickly, and doesn't
+//! print anything to stdout.
 
 // Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
 //     a=1000
 //     b=2000
 //     hash: 3000
 //     elapsed: 0.000 ms
-test "benchmark: API tutorial" { // `benchmark:` in the name is important!
+test "benchmark: API tutorial" {
     var bench: Bench = .init(@src());
     defer bench.deinit();
 
@@ -33,7 +33,7 @@ test "benchmark: API tutorial" { // `benchmark:` in the name is important!
     // The small value is used in tests, to prevent bitrot.
     // The large value is the canonical when running benchmark "for real".
     // You can pass custom values via env variables:
-    //    $ a=92 zig build test -Dtest-filter='benchmark: API tutorial'
+    //    $ rows=1000 zig build bench -Dtest-filter='benchmark: csv parse'
     const a = bench.parameter("a", 1, 1_000);
     const b = bench.parameter("b", 2, 2_000);
 

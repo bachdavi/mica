@@ -1,6 +1,6 @@
 //! Core: AIR elaborated into the core calculus of `semantics/Neon/Syntax.lean`.
 //! It is the single elaboration both the planner (`Plan`) and the Lean oracle
-//! export (`testing/core_export.zig`) consume, so they cannot disagree about:
+//! export (`test/integration/core_export.zig`) consume, so they cannot disagree about:
 //!
 //! - definitions and tests: an equality `v = e` *defines* `v` (`bind`) when
 //!   nothing else in its scope binds `v` (no enclosing scope, no positive

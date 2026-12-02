@@ -5,6 +5,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("../stdx.zig");
 const builtin = @import("builtin");
+const test_options = @import("test_options");
 const SourceLocation = std.builtin.SourceLocation;
 
 const Snap = struct {
@@ -250,7 +251,8 @@ pub fn snapOwned(comptime location: SourceLocation, comptime expected: []const u
 
 pub fn snap(comptime src: SourceLocation, comptime text: []const u8) Snap {
     return .{
-        .module_path = "src",
+        // The directory of the module root that `src.file` is relative to.
+        .module_path = test_options.source_root,
         .location = src,
         .text = text,
     };

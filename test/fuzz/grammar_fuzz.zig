@@ -57,12 +57,13 @@
 //!
 //! Lifetimes: a program's nodes, names and text live in the arena of `one`.
 const std = @import("std");
+const neon = @import("neon");
 const assert = std.debug.assert;
-const differential = @import("differential.zig");
+const differential = @import("../integration/differential.zig");
 const differential_fuzz = @import("differential_fuzz.zig");
-const snaptest = @import("snaptest.zig");
-const Ast = @import("../language/Ast.zig");
-const Air = @import("../language/Air.zig");
+const snaptest = neon.snaptest;
+const Ast = neon.Ast;
+const Air = neon.Air;
 const Smith = std.testing.Smith;
 const Allocator = std.mem.Allocator;
 

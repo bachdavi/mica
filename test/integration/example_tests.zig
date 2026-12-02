@@ -8,8 +8,9 @@
 //! saved evaluations of an example (`queries/*.neon`) must evaluate over its
 //! last solve listed here, with `neon eval --file`.
 const std = @import("std");
+const neon = @import("neon");
 const assert = std.debug.assert;
-const ProjectConfig = @import("../ProjectConfig.zig");
+const ProjectConfig = neon.ProjectConfig;
 const neon_binary = @import("neon_binary");
 const Allocator = std.mem.Allocator;
 

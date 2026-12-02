@@ -1,7 +1,8 @@
 //! Linear CSR validation microbenchmark, independent of database and solver.
 const std = @import("std");
-const fixture = @import("affine_fixture.zig");
-const Bench = @import("Bench.zig");
+const neon = @import("neon");
+const fixture = neon.affine_fixture;
+const Bench = neon.Bench;
 const options = @import("test_options");
 
 // Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):

@@ -9,15 +9,16 @@
 //! The difference of the two evaluation times is the kernel's cost (plus the
 //! materialization of `result`). Parsing, analysis, and planning are untimed.
 const std = @import("std");
+const neon = @import("neon");
 const assert = std.debug.assert;
-const Ast = @import("../language/Ast.zig");
-const Air = @import("../language/Air.zig");
-const Plan = @import("../planning/Plan.zig");
-const Database = @import("../evaluation/Database.zig");
-const Evaluator = @import("../evaluation/evaluator.zig");
-const Grounding = @import("../evaluation/Grounding.zig");
-const model_builder = @import("../evaluation/model.zig");
-const Bench = @import("Bench.zig");
+const Ast = neon.Ast;
+const Air = neon.Air;
+const Plan = neon.Plan;
+const Database = neon.Database;
+const Evaluator = neon.evaluator;
+const Grounding = neon.Grounding;
+const model_builder = neon.model_builder;
+const Bench = neon.Bench;
 
 fn now() i128 {
     return std.Io.Timestamp.now(std.testing.io, .awake).toNanoseconds();

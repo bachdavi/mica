@@ -691,7 +691,7 @@ test "rationals normalize and round like nearestFloatBits" {
 }
 
 // The randomized comparison of the fast and general paths is
-// `testing/exact_fuzz.zig` (zig build test-fuzz).
+// `test/fuzz/exact_fuzz.zig` (zig build test-fuzz).
 test "dyadic rounding: ties to even and overflow" {
     const gpa = std.testing.allocator;
     var scratch = try Scratch.init(gpa);

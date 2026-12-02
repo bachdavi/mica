@@ -3,10 +3,11 @@
 //! `results.db`) and evaluation streams through `Relation.DiskIterator`.
 //! Fixture generation is untimed; results are validated afterwards.
 const std = @import("std");
+const neon = @import("neon");
 const assert = std.debug.assert;
-const Relation = @import("../storage/Relation.zig");
-const DatabaseFile = @import("../storage/DatabaseFile.zig");
-const Bench = @import("Bench.zig");
+const Relation = neon.Relation;
+const DatabaseFile = neon.DatabaseFile;
+const Bench = neon.Bench;
 
 /// `rows` unordered (i64, string, f64) tuples where every distinct tuple
 /// appears twice; keys are scrambled so sorting does real work. Strings repeat

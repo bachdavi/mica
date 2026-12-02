@@ -6,13 +6,14 @@
 //! and planning compile with every optimization as `run` does (in benchmark
 //! mode; `optimize=0` compiles without, as do ordinary tests).
 const std = @import("std");
-const Bench = @import("Bench.zig");
-const Tokenizer = @import("../language/Tokenizer.zig");
-const Ast = @import("../language/Ast.zig");
-const Air = @import("../language/Air.zig");
-const Plan = @import("../planning/Plan.zig");
-const Format = @import("../language/format.zig");
-const profile = @import("../diagnostics/profile.zig");
+const neon = @import("neon");
+const Bench = neon.Bench;
+const Tokenizer = neon.Tokenizer;
+const Ast = neon.Ast;
+const Air = neon.Air;
+const Plan = neon.Plan;
+const Format = neon.format;
+const profile = neon.profile;
 const test_options = @import("test_options");
 
 const Phase = enum { tokenize, parse, analyze, format, plan };

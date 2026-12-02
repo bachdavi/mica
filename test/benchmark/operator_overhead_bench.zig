@@ -19,13 +19,14 @@
 //! - rounds: a transitive closure over a path of `depth` nodes, so the
 //!   recursive stage runs about `depth` rounds of a few new rows each.
 const std = @import("std");
+const neon = @import("neon");
 const assert = std.debug.assert;
-const Ast = @import("../language/Ast.zig");
-const Air = @import("../language/Air.zig");
-const Plan = @import("../planning/Plan.zig");
-const Database = @import("../evaluation/Database.zig");
-const Evaluator = @import("../evaluation/evaluator.zig");
-const Bench = @import("Bench.zig");
+const Ast = neon.Ast;
+const Air = neon.Air;
+const Plan = neon.Plan;
+const Database = neon.Database;
+const Evaluator = neon.evaluator;
+const Bench = neon.Bench;
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 

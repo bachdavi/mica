@@ -23,11 +23,12 @@
 //! Lifetimes: the core tree and all scratch state live in the caller's arena;
 //! loaded rows too.
 const std = @import("std");
+const neon = @import("neon");
 const assert = std.debug.assert;
-const Air = @import("../language/Air.zig");
-const Core = @import("../language/Core.zig");
-const Calls = @import("../language/Calls.zig");
-const types = @import("../types.zig");
+const Air = neon.Air;
+const Core = neon.Core;
+const Calls = neon.Calls;
+const types = neon.types;
 const Allocator = std.mem.Allocator;
 const Ref = Air.Ref;
 

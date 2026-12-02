@@ -2,7 +2,8 @@
 //! fast paths of addition, multiplication and rounding against the general
 //! paths, over floats of extreme and ordinary exponents.
 const std = @import("std");
-const exact = @import("../evaluation/exact.zig");
+const neon = @import("neon");
+const exact = neon.exact;
 const Rational = exact.Rational;
 const View = exact.View;
 

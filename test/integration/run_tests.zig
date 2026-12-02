@@ -7,31 +7,32 @@
 //! against the Lean oracle; these tests pin concrete solved outcomes,
 //! saved-run relations, and diagnosis text.
 const std = @import("std");
-const c = @import("c");
-const DuckDbLibrary = @import("../connector/DuckDbLibrary.zig");
-const types = @import("../types.zig");
-const Ast = @import("../language/Ast.zig");
-const Air = @import("../language/Air.zig");
-const Plan = @import("../planning/Plan.zig");
-const SolverModel = @import("../solver/Model.zig");
-const Solver = @import("../solver/Solver.zig");
-const Highs = @import("../solver/backend/Highs.zig");
-const Conflict = @import("../solver/Conflict.zig");
-const DuckDbCatalog = @import("../connector/DuckDbCatalog.zig");
-const Inputs = @import("../connector/Inputs.zig");
-const external_sources = @import("../connector/external.zig");
-const DatabaseFile = @import("../storage/DatabaseFile.zig");
-const run_results = @import("../storage/run_results.zig");
-const NativeDatabase = @import("../evaluation/Database.zig");
-const Evaluator = @import("../evaluation/evaluator.zig");
-const Grounding = @import("../evaluation/Grounding.zig");
-const native_model = @import("../evaluation/model.zig");
-const run_query = @import("../query.zig");
-const diagnosis = @import("../solver/diagnosis.zig");
-const source_map = @import("../diagnostics/source_map.zig");
-const snaptest = @import("snaptest.zig");
+const neon = @import("neon");
+const c = neon.c;
+const DuckDbLibrary = neon.DuckDbLibrary;
+const types = neon.types;
+const Ast = neon.Ast;
+const Air = neon.Air;
+const Plan = neon.Plan;
+const SolverModel = neon.SolverModel;
+const Solver = neon.Solver;
+const Highs = neon.Highs;
+const Conflict = neon.Conflict;
+const DuckDbCatalog = neon.DuckDbCatalog;
+const Inputs = neon.Inputs;
+const external_sources = neon.external;
+const DatabaseFile = neon.DatabaseFile;
+const run_results = neon.run_results;
+const NativeDatabase = neon.Database;
+const Evaluator = neon.evaluator;
+const Grounding = neon.Grounding;
+const native_model = neon.model_builder;
+const run_query = neon.query;
+const diagnosis = neon.diagnosis;
+const source_map = neon.source_map;
+const snaptest = neon.snaptest;
 const differential = @import("differential.zig");
-const verify = @import("../solver/verify.zig");
+const verify = neon.verify;
 
 /// An in-memory DuckDB database holding a test's input tables, and every
 /// model compiled against it. Solver models borrow names from their plan, so

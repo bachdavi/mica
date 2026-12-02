@@ -6,24 +6,25 @@
 //! and the query result are known exactly. Table generation and the stages
 //! before the timed one are untimed.
 const std = @import("std");
-const c = @import("c");
-const DuckDbLibrary = @import("../connector/DuckDbLibrary.zig");
-const Ast = @import("../language/Ast.zig");
-const Air = @import("../language/Air.zig");
-const Plan = @import("../planning/Plan.zig");
-const SolverModel = @import("../solver/Model.zig");
-const DuckDbCatalog = @import("../connector/DuckDbCatalog.zig");
-const Inputs = @import("../connector/Inputs.zig");
-const external_sources = @import("../connector/external.zig");
-const DatabaseFile = @import("../storage/DatabaseFile.zig");
-const run_results = @import("../storage/run_results.zig");
-const Database = @import("../evaluation/Database.zig");
-const Evaluator = @import("../evaluation/evaluator.zig");
-const Grounding = @import("../evaluation/Grounding.zig");
-const model_builder = @import("../evaluation/model.zig");
-const source_map = @import("../diagnostics/source_map.zig");
-const query = @import("../query.zig");
-const Bench = @import("Bench.zig");
+const neon = @import("neon");
+const c = neon.c;
+const DuckDbLibrary = neon.DuckDbLibrary;
+const Ast = neon.Ast;
+const Air = neon.Air;
+const Plan = neon.Plan;
+const SolverModel = neon.SolverModel;
+const DuckDbCatalog = neon.DuckDbCatalog;
+const Inputs = neon.Inputs;
+const external_sources = neon.external;
+const DatabaseFile = neon.DatabaseFile;
+const run_results = neon.run_results;
+const Database = neon.Database;
+const Evaluator = neon.evaluator;
+const Grounding = neon.Grounding;
+const model_builder = neon.model_builder;
+const source_map = neon.source_map;
+const query = neon.query;
+const Bench = neon.Bench;
 
 /// Each store is served by `routes_per_store` consecutive warehouses.
 const routes_per_store = 5;

@@ -14,12 +14,13 @@
 //! scattered order read `value`. Every way sums the values it reads, and the
 //! sums must agree. Building the relations is untimed.
 const std = @import("std");
+const neon = @import("neon");
 const assert = std.debug.assert;
-const Relation = @import("../storage/Relation.zig");
-const kernels = @import("../evaluation/kernels.zig");
-const Plan = @import("../planning/Plan.zig");
-const types = @import("../types.zig");
-const Bench = @import("Bench.zig");
+const Relation = neon.Relation;
+const kernels = neon.kernels;
+const Plan = neon.Plan;
+const types = neon.types;
+const Bench = neon.Bench;
 
 const batch_size = 1024;
 

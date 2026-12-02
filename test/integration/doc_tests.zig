@@ -13,12 +13,13 @@
 //! over the snippet's run. Every `zig` block (a `neon.zon` or a part of one)
 //! must parse as project settings.
 const std = @import("std");
+const neon = @import("neon");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const DuckDbLibrary = @import("../connector/DuckDbLibrary.zig");
-const ProjectConfig = @import("../ProjectConfig.zig");
+const DuckDbLibrary = neon.DuckDbLibrary;
+const ProjectConfig = neon.ProjectConfig;
 const neon_binary = @import("neon_binary");
-const snaptest = @import("snaptest.zig");
+const snaptest = neon.snaptest;
 
 const Doc = struct { name: []const u8, text: []const u8 };
 

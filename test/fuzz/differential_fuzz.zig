@@ -31,9 +31,10 @@
 //! Coverage-guided campaign:          zig build test-fuzz-differential --fuzz=10K
 //! Triage a crash: NATIVE_REPLAY=.zig-cache/f/crash FUZZ_SHOW=1 zig build test-fuzz-differential -Dtest-filter='fuzz native replays'
 const std = @import("std");
-const differential = @import("differential.zig");
-const snaptest = @import("snaptest.zig");
-const format = @import("../language/format.zig");
+const neon = @import("neon");
+const differential = @import("../integration/differential.zig");
+const snaptest = neon.snaptest;
+const format = neon.format;
 const Smith = std.testing.Smith;
 
 const strings = [_][]const u8{ "a", "b", "ab", "ba", "c a", "" };

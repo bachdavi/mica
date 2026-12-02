@@ -36,3 +36,21 @@ pub const external = @import("connector/external.zig");
 pub const Inputs = @import("connector/Inputs.zig");
 pub const source_map = @import("diagnostics/source_map.zig");
 pub const query = @import("query.zig");
+pub const Tokenizer = @import("language/Tokenizer.zig");
+pub const Core = @import("language/Core.zig");
+pub const Calls = @import("language/Calls.zig");
+pub const types = @import("types.zig");
+pub const text_table = @import("text_table.zig");
+pub const profile = @import("diagnostics/profile.zig");
+pub const Relation = @import("storage/Relation.zig");
+pub const kernels = @import("evaluation/kernels.zig");
+pub const exact = @import("evaluation/exact.zig");
+pub const Highs = @import("solver/backend/Highs.zig");
+pub const Propagation = @import("solver/Propagation.zig");
+pub const Iis = @import("solver/Iis.zig");
+pub const diagnosis = @import("solver/diagnosis.zig");
+
+// Test support shared by the in-file unit tests and the suites under test/.
+pub const snaptest = @import("testing/snaptest.zig");
+pub const Bench = @import("testing/Bench.zig");
+pub const affine_fixture = @import("testing/affine_fixture.zig");

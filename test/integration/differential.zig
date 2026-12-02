@@ -31,33 +31,34 @@
 //! relation's ID, name and columns (a relation may lose its definitions), so
 //! the oracle's report of the unoptimized program applies to both.
 const std = @import("std");
+const neon = @import("neon");
 const assert = std.debug.assert;
-const DuckDbLibrary = @import("../connector/DuckDbLibrary.zig");
-const Ast = @import("../language/Ast.zig");
-const file_modules = @import("../language/file_modules.zig");
-const SourceSet = @import("../diagnostics/SourceSet.zig");
-const Air = @import("../language/Air.zig");
-const Plan = @import("../planning/Plan.zig");
-const Relation = @import("../storage/Relation.zig");
-const DatabaseFile = @import("../storage/DatabaseFile.zig");
-const NativeDatabase = @import("../evaluation/Database.zig");
-const Evaluator = @import("../evaluation/evaluator.zig");
-const DuckDbCatalog = @import("../connector/DuckDbCatalog.zig");
-const duckdb = @import("../connector/duckdb.zig");
-const Inputs = @import("../connector/Inputs.zig");
-const external_sources = @import("../connector/external.zig");
-const Grounding = @import("../evaluation/Grounding.zig");
-const native_model = @import("../evaluation/model.zig");
-const SolverModel = @import("../solver/Model.zig");
-const types = @import("../types.zig");
+const DuckDbLibrary = neon.DuckDbLibrary;
+const Ast = neon.Ast;
+const file_modules = neon.file_modules;
+const SourceSet = neon.SourceSet;
+const Air = neon.Air;
+const Plan = neon.Plan;
+const Relation = neon.Relation;
+const DatabaseFile = neon.DatabaseFile;
+const NativeDatabase = neon.Database;
+const Evaluator = neon.evaluator;
+const DuckDbCatalog = neon.DuckDbCatalog;
+const duckdb = neon.duckdb_connector;
+const Inputs = neon.Inputs;
+const external_sources = neon.external;
+const Grounding = neon.Grounding;
+const native_model = neon.model_builder;
+const SolverModel = neon.SolverModel;
+const types = neon.types;
 const differential_cases = @import("differential_cases.zig");
 const oracle_check = @import("oracle.zig");
 const core_export = @import("core_export.zig");
-const undefined_rows = @import("../evaluation/undefined.zig");
-const backend = @import("../solver/backend.zig");
-const Solver = @import("../solver/Solver.zig");
-const snaptest = @import("snaptest.zig");
-const text_table = @import("../text_table.zig");
+const undefined_rows = neon.undefined_rows;
+const backend = neon.backend;
+const Solver = neon.Solver;
+const snaptest = neon.snaptest;
+const text_table = neon.text_table;
 
 /// The oracle sums exactly and native evaluation in some order, so floats
 /// compare to 12 significant digits rather than bit for bit.

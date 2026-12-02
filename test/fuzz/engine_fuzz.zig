@@ -34,25 +34,26 @@
 //!   ENGINE_PROGRAM=<dir>/<hash> zig build test-fuzz-engine -Dtest-filter='fuzz engine replays a saved program'
 //! (run the test binary directly to rerun it: `zig build` caches passing runs).
 const std = @import("std");
+const neon = @import("neon");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const Ast = @import("../language/Ast.zig");
-const Air = @import("../language/Air.zig");
-const format = @import("../language/format.zig");
-const Plan = @import("../planning/Plan.zig");
-const NativeDatabase = @import("../evaluation/Database.zig");
-const Evaluator = @import("../evaluation/evaluator.zig");
-const Grounding = @import("../evaluation/Grounding.zig");
-const native_model = @import("../evaluation/model.zig");
-const undefined_rows = @import("../evaluation/undefined.zig");
-const text_table = @import("../text_table.zig");
-const differential = @import("differential.zig");
+const Ast = neon.Ast;
+const Air = neon.Air;
+const format = neon.format;
+const Plan = neon.Plan;
+const NativeDatabase = neon.Database;
+const Evaluator = neon.evaluator;
+const Grounding = neon.Grounding;
+const native_model = neon.model_builder;
+const undefined_rows = neon.undefined_rows;
+const text_table = neon.text_table;
+const differential = @import("../integration/differential.zig");
 const differential_fuzz = @import("differential_fuzz.zig");
 const engine_gen = @import("engine_gen.zig");
-const Inputs = @import("../connector/Inputs.zig");
-const external = @import("../connector/external.zig");
-const DatabaseFile = @import("../storage/DatabaseFile.zig");
-const ProjectConfig = @import("../ProjectConfig.zig");
+const Inputs = neon.Inputs;
+const external = neon.external;
+const DatabaseFile = neon.DatabaseFile;
+const ProjectConfig = neon.ProjectConfig;
 const Smith = std.testing.Smith;
 
 const render_options: text_table.Options = .{ .significant_digits = 12 };

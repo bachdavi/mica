@@ -3,18 +3,19 @@
 //! model construction, solver workspace allocation, HiGHS ingestion, solving
 //! and extraction into a caller-owned result slice.
 const std = @import("std");
-const Ast = @import("../language/Ast.zig");
-const Air = @import("../language/Air.zig");
-const Plan = @import("../planning/Plan.zig");
-const Database = @import("../evaluation/Database.zig");
-const Evaluator = @import("../evaluation/evaluator.zig");
-const Grounding = @import("../evaluation/Grounding.zig");
-const model_builder = @import("../evaluation/model.zig");
-const Highs = @import("../solver/backend/Highs.zig");
-const Bench = @import("Bench.zig");
+const neon = @import("neon");
+const Ast = neon.Ast;
+const Air = neon.Air;
+const Plan = neon.Plan;
+const Database = neon.Database;
+const Evaluator = neon.evaluator;
+const Grounding = neon.Grounding;
+const model_builder = neon.model_builder;
+const Highs = neon.Highs;
+const Bench = neon.Bench;
 const options = @import("test_options");
-const profile = @import("../diagnostics/profile.zig");
-const c = @import("c");
+const profile = neon.profile;
+const c = neon.c;
 
 fn now() i128 {
     return std.Io.Timestamp.now(std.testing.io, .awake).toNanoseconds();

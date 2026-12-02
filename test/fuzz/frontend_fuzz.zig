@@ -8,8 +8,9 @@
 //! Syntax reference: neon.ebnf. The generator exercises a valid subset; seeds
 //! and byte mutation cover the remaining productions and invalid programs.
 const std = @import("std");
-const Ast = @import("Ast.zig");
-const Air = @import("Air.zig");
+const neon = @import("neon");
+const Ast = neon.Ast;
+const Air = neon.Air;
 const Smith = std.testing.Smith;
 
 const seeds = [_][]const u8{
