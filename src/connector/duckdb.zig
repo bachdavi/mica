@@ -1,5 +1,5 @@
 //! DuckDB import connector: reads the columns of a `duckdb://` source as a
-//! set (sorted and deduplicated), matching the set semantics of a Neon scan.
+//! set (sorted and deduplicated), matching the set semantics of a Mica scan.
 //! References are positional: column i of the source is selected by position,
 //! whatever its name, and DuckDB casts it to the declared type. Constant
 //! arguments are matched later by the scan, so one load serves every scan of

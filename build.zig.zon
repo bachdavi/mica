@@ -1,7 +1,7 @@
 .{
-    .name = .neon,
+    .name = .mica,
     .version = "0.1.0",
-    .fingerprint = 0xfcce6dd0fc20615b,
+    .fingerprint = 0xdb6b69c79acc940f,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .highs = .{ .path = "deps/highs" },

@@ -1,5 +1,5 @@
-#ifndef NEON_BINDINGS_H
-#define NEON_BINDINGS_H
+#ifndef MICA_BINDINGS_H
+#define MICA_BINDINGS_H
 
 #include <highs_c_api.h>
 

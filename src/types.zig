@@ -148,7 +148,7 @@ pub const Builtin = enum {
     }
 };
 
-/// The Neon name of a standard library function (`MathFunction`,
+/// The Mica name of a standard library function (`MathFunction`,
 /// `NumericConversion`, `StringFunction`, `Builtin`): its snake_case tag in
 /// lowerCamel case, as relations are named (`to_f64` → `toF64`).
 pub fn stdName(function: anytype) []const u8 {
@@ -157,7 +157,7 @@ pub fn stdName(function: anytype) []const u8 {
     };
 }
 
-/// The standard library function of `Function` that Neon calls `name`.
+/// The standard library function of `Function` that Mica calls `name`.
 pub fn stdFunction(comptime Function: type, name: []const u8) ?Function {
     inline for (comptime std.meta.tags(Function)) |tag| {
         if (std.mem.eql(u8, name, comptime lowerCamel(@tagName(tag)))) return tag;

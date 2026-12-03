@@ -1,4 +1,4 @@
-//! Core: AIR elaborated into the core calculus of `semantics/Neon/Syntax.lean`.
+//! Core: AIR elaborated into the core calculus of `semantics/Mica/Syntax.lean`.
 //! It is the single elaboration both the planner (`Plan`) and the Lean oracle
 //! export (`test/integration/core_export.zig`) consume, so they cannot disagree about:
 //!
@@ -482,7 +482,7 @@ fn argVariables(air: *const Air, a: Allocator, args: []const Ref, out: *std.Arra
     };
 }
 
-/// The port of `Formula.instDom` (`semantics/Neon/Syntax.lean`).
+/// The port of `Formula.instDom` (`semantics/Mica/Syntax.lean`).
 const Domains = struct {
     a: Allocator,
     air: *const Air,

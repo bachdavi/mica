@@ -1,4 +1,4 @@
-//! Exact arithmetic where the semantics is exact (`semantics/Neon`):
+//! Exact arithmetic where the semantics is exact (`semantics/Mica`):
 //! aggregate totals are rationals rounded once to their result type
 //! (`Exec.lean`: `totalD`, `nearestFloatBits`), and affine forms have
 //! rational coefficients (`Symbolic.lean`).

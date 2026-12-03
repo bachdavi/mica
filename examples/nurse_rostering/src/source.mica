@@ -1,0 +1,40 @@
+// The module `source`: what the hospital tells us. Its declarations are
+// `source::Nurse`, `source::demand`, ...
+
+// `module calendar;` here is src/source/calendar.mica, the module
+// `source::calendar`.
+module calendar;
+
+// Nurses and shifts are entities: their names are types, so a nurse is
+// never passed where a shift belongs.
+entity Nurse { key name: string, target: f64 }
+entity Shift { key name: string }
+
+def Nurse {
+    ("Ada", 3);
+    ("Ben", 4);
+    ("Cleo", 4);
+    ("Dara", 3)
+}
+def Shift {
+    "day";
+    "night"
+}
+def demand(key day: i64, key shift: Shift, needed: f64) {
+    calendar::day(day) and
+    Shift(shift) and
+    needed = 1
+}
+
+// Every nurse can cover days; night duty requires an additional qualification.
+def qualified(nurse: Nurse, shift: Shift) {
+    Nurse(nurse, _) and
+    (shift = "day" or (shift = "night" and nurse != "Dara"))
+}
+// One preferred shift per nurse.
+def preferred(key nurse: Nurse, shift: Shift) {
+    ("Ada", "day");
+    ("Ben", "night");
+    ("Cleo", "day");
+    ("Dara", "day")
+}

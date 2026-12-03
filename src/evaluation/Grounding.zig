@@ -19,7 +19,7 @@
 //!   (so 1, `{row 0}`, is false), and sets of several rows are interned with
 //!   `multiple_rows` set. One-row sets, the common case, need no table.
 //! - Coefficients, offsets and bounds are exact rationals (`Number`), as in
-//!   the semantics (`semantics/Neon/Symbolic.lean`): sums and products of
+//!   the semantics (`semantics/Mica/Symbolic.lean`): sums and products of
 //!   forms never round. A number no f64 equals is interned in `rationals`;
 //!   consumers read the nearest f64 with `rounded`.
 //!

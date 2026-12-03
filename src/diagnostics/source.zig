@@ -85,10 +85,10 @@ fn width(text: []const u8, initial: usize) usize {
 test "source diagnostic expands tabs and marks EOF without ANSI when redirected" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try render(&out.writer, "model.neon", "\tbad\r\n", 1, 4, "unknown name", false);
-    try std.testing.expectEqualStrings("model.neon:1:2: error: unknown name\n  |\n1 |     bad\n  |     ^~~\n", out.written());
+    try render(&out.writer, "model.mica", "\tbad\r\n", 1, 4, "unknown name", false);
+    try std.testing.expectEqualStrings("model.mica:1:2: error: unknown name\n  |\n1 |     bad\n  |     ^~~\n", out.written());
     var eof: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer eof.deinit();
-    try render(&eof.writer, "empty.neon", "", 0, 0, "expected declaration", true);
+    try render(&eof.writer, "empty.mica", "", 0, 0, "expected declaration", true);
     try std.testing.expect(std.mem.indexOf(u8, eof.written(), "\x1b[1;31m^") != null);
 }

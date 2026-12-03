@@ -1,4 +1,4 @@
-//! Evaluation kernels, each exercised by a Neon program that applies one
+//! Evaluation kernels, each exercised by a Mica program that applies one
 //! kernel (a math function, an arithmetic operator, a conversion, a
 //! comparison, a string predicate, a row-wise builtin, or an aggregate) to a
 //! generated relation `input`.
@@ -9,16 +9,16 @@
 //! The difference of the two evaluation times is the kernel's cost (plus the
 //! materialization of `result`). Parsing, analysis, and planning are untimed.
 const std = @import("std");
-const neon = @import("neon");
+const mica = @import("mica");
 const assert = std.debug.assert;
-const Ast = neon.Ast;
-const Air = neon.Air;
-const Plan = neon.Plan;
-const Database = neon.Database;
-const Evaluator = neon.evaluator;
-const Grounding = neon.Grounding;
-const model_builder = neon.model_builder;
-const Bench = neon.Bench;
+const Ast = mica.Ast;
+const Air = mica.Air;
+const Plan = mica.Plan;
+const Database = mica.Database;
+const Evaluator = mica.evaluator;
+const Grounding = mica.Grounding;
+const model_builder = mica.model_builder;
+const Bench = mica.Bench;
 
 fn now() i128 {
     return std.Io.Timestamp.now(std.testing.io, .awake).toNanoseconds();

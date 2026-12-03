@@ -157,7 +157,7 @@ const Analysis = struct {
                 .relation => |relation| blk: {
                     // A constant in a decision column, or a variable there
                     // that another argument repeats, tests the decision's
-                    // value (`Neon.Syntax`: such arguments are `cmp` tests).
+                    // value (`Mica.Syntax`: such arguments are `cmp` tests).
                     var tests = false;
                     const columns = an.columns[relation];
                     for (atom.args, columns, 0..) |arg, symbolic, i| {

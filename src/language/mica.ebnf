@@ -1,0 +1,234 @@
+(* Mica concrete syntax. = definition, | alternative, [ ] optional,
+   { } repetition; quoted text is a terminal. EOF is end of source.
+   Types, binding safety, arity, recursion and catalog schemas are checked by
+   Air.zig. Builtins are relations: called with their value as the last
+   argument, or read as a term with their inputs in brackets. Aggregates
+   (std::sum, ...) are terms. *)
+
+program       = { declaration }, EOF ;
+declaration   = module | use | definition | decision | entity ;
+module     = "module", qualified-name, "{", { declaration }, "}"
+              | "module", identifier, ";" ;
+                (* a file: `module data;` is data.mica beside a root
+                   file, or in the directory x for the file x.mica *)
+use           = "use", use-tree, ";" ;
+use-tree      = qualified-name,
+                [ "::", "{", use-tree, { ",", use-tree }, [ "," ], "}"
+                | "as", identifier ] ;
+                (* as in Rust: a path brings its last segment into scope (a relation,
+                   function, aggregate or module), `as` renames it, and a
+                   group brings in each tree under the path before it:
+                   use std::sum; use std::{count, math::sqrt as root}; *)
+definition    = rule-kind, relation-name,
+                ( "(", [ parameters ], ")", "{", [ predicate | rows ], "}"
+                | "{", rows, "}" )
+              | "output", relation-name, "(", [ parameters ], ")",
+                "{", [ predicate ], "}"
+              | objective-kind, relation-name,
+                "{", term, "}"
+                (* an objective is its one value, a term, so it has no head *)
+              | constraint-kind, relation-name, "{", [ implication ], "}" ;
+                (* a check or a requirement has no head and needs a body.
+                   The foralls leading it (and antecedents of `implies`
+                   between them) state its instances; a requirement has one
+                   such chain *)
+implication   = predicate, [ "implies", implication ] ;
+                (* `a implies b` is `not a or b` *)
+rule-kind     = "def" | "insert" | "remove" | "update" ;
+objective-kind = "minimize" | "maximize" ;
+constraint-kind = "require" | "check" ;
+entity        = "entity", qualified-name, "{", parameter, { ",", parameter }, [ "," ],
+                { "check", relation-name, "{", [ implication ], "}" }, "}" ;
+                (* a check of every row, its fields in scope: forall keys in
+                   the entity { exists other fields { entity(fields) and
+                   body } } *)
+decision      = "var", relation-name, [ "(", parameters, ")" ], "->", "(",
+                decision-binding, { ",", decision-binding }, [ "," ], ")",
+                (";" | "{", [ predicate ], "}") ;
+                (* a decision without keys has no parentheses:
+                   var makespan -> (time: real); *)
+decision-binding = identifier, ":", identifier ;
+parameters    = parameter, { ",", parameter }, [ "," ] ;
+parameter     = [ "key" ], identifier, [ ":", identifier ] | rest ;
+                (* untyped only in heads of output, insert, remove, update and
+                   of the definitions of an entity: def Plant(id, region) {...};
+                   rest only in heads of remove and update *)
+variables     = identifier, { ",", identifier } ;
+qualified-name = identifier, { "::", identifier } ;
+relation-name = qualified-name ;
+
+predicate     = conjunction, { "or", conjunction } ;
+conjunction   = negation, { "and", negation } ;
+negation      = "not", negation | predicate-atom ;
+predicate-atom = term, comparison-op, term | call | external | membership
+              | existential | universal | "(", predicate, ")" ;
+comparison-op = "=" | "!=" | "<" | "<=" | ">" | ">=" ;
+call          = relation-name, "(", [ argument, { ",", argument }, [ "," ] ], ")" ;
+argument      = wildcard | rest | term, [ "else", term ] ;
+wildcard      = "_" ;
+rest          = ".." ;
+                (* at most one per list: as many wildcards as the callee has
+                   columns the other arguments leave over, possibly none *)
+external      = "@", string, "(", [ column, { ",", column }, [ "," ] ], ")" ;
+column        = wildcard | rest | term ;
+membership    = ( term | tuple ), "in", domain ;
+tuple         = "(", term, ",", term, { ",", term }, ")" ;
+                (* binds like a comparison: `k + 1 in r` tests the term, as
+                   `r(k + 1)` does; `(a, 1) in r` a tuple of terms. No
+                   trailing comma, as in `variables` *)
+existential   = "exists", binder, quantifier-body ;
+universal     = "forall", binder, quantifier-body ;
+                (* a forall states its domain: its binder has `in` or `where` *)
+binder        = ( variables | ( identifier | "(", variables, ")" ), "in", domain ),
+                [ "where", predicate ] ;
+                (* shared by forall, exists and an aggregate's `for`. `in` binds
+                   every column of a relation (one variable for a unary
+                   relation or a range), or its keys: those of an entity, a
+                   decision, or a relation with `key` columns. `where`
+                   filters. Variables without `in` are ranged by `where`, by
+                   the body of an `exists`, or by the reads of an aggregate's
+                   value. A binder declares names only; `for (k) in r` takes
+                   one in parentheses too. In the `where` of a forall or an
+                   exists, `name {` is no aggregate: `{` starts the body, so
+                   an aggregate there is parenthesized,
+                   `forall d in D where (sum { ... }) > 0.0 { ... }` *)
+domain        = relation-name | literal, "..", literal ;
+quantifier-body = "{", implication, "}" ;
+
+term          = product, { ("+" | "-"), product } ;
+product       = scalar-primary, { ("*" | "/" | "%"), scalar-primary } ;
+scalar-primary = "-", scalar-primary
+              | read, "else", scalar-primary
+              | operand, { field | "as", identifier },
+                [ field, "else", scalar-primary ] ;
+operand       = identifier | unsigned-literal | aggregate | read
+              | "(", term, ")"
+              | tuple, "as", identifier ;
+                (* a tuple only before `as`: the key values of an entity
+                   with a composite key, `(order, 2) as Op` *)
+field         = ".", identifier ;
+read          = relation-name, "[", [ term, { ",", term }, [ "," ] ], "]"
+              | identifier, "::", qualified-name ;
+                (* A bare identifier is a variable or the value of a
+                   relation without keys (`fee`, the same as `fee[]`); a
+                   bare qualified name (`plan::total`) is always the
+                   relation's. `else` follows a read, a field or an
+                   aggregate's braces (`cost[k] else 0.0`, `plan::total
+                   else 0.0`, `d.f else 0.0`, `min { ... } else 0.0`): its
+                   default. Not a bare identifier, which may be a variable
+                   (write `fee[] else 0.0`), nor a parenthesized term or a
+                   cast. A read with a default takes no field after it. *)
+aggregate     = qualified-name, "{", [ term, [ ",", term ] ], "for", binder,
+                [ "by", variables ], "}", [ "else", scalar-primary ] ;
+                (* the name is one of std, in scope by `use` or
+                   qualified: sum, count, min, max, avg, argmin, argmax,
+                   median, quantile, stddev, stringAgg.
+                   The default follows the braces (scalar-primary), as
+                   a read's follows its brackets; `by` takes none. An
+                   `else` inside the braces belongs to the field or read
+                   before it.
+                   count takes no term; argmin { result, criterion for ... },
+                   argmax, quantile { value, p for ... } and
+                   stringAgg { value, separator for ... } take two. *)
+rows          = row, { ";", row }, [ ";" ] ;
+row           = literal | "(", literal, { ",", literal }, [ "," ], ")"
+              | literal, "..", literal ;
+literal       = [ "-" ], (integer | float) | string | "true" | "false" ;
+unsigned-literal = integer | float | string | "true" | "false" ;
+
+identifier    = (letter | "_"), { letter | digit | "_" } ;
+integer       = digit, { [ "_" ], digit } ;
+float         = digits, (fraction, [ exponent ] | exponent) ;
+fraction      = ".", digits ;
+exponent      = ("e" | "E"), [ "+" | "-" ], digits ;
+digits        = digit, { digit } ;
+digit         = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
+letter        = ? ASCII A-Z or a-z ? ;
+string        = '"', { string-byte | escape }, '"' ;
+string-byte   = ? byte >= 0x20 except double quote and backslash ? ;
+escape        = "\", ('"' | "\" | "/" | "b" | "f" | "n" | "r" | "t"
+                        | "u", hex, hex, hex, hex) ;
+hex           = digit | "a" | "b" | "c" | "d" | "e" | "f"
+                      | "A" | "B" | "C" | "D" | "E" | "F" ;
+keyword       = "def" | "var" | "require" | "check" | "minimize" | "maximize"
+              | "output" | "module" | "use" | "entity" | "insert"
+              | "remove" | "update" | "key" | "as" | "by" | "and" | "or"
+              | "not" | "implies" | "exists" | "forall" | "in" | "for"
+              | "where" | "else" | "true" | "false" ;
+
+(* Lexical and semantic notes:
+   - Identifiers exclude keywords; matching is case-sensitive and maximal.
+     Analysis also rejects the type names u8 u32 u64 u128 i32 i64 f32 f64
+     string bool binary integer real, and std, as names. Every other
+     identifier is a name wherever it stands.
+     '_' is lexed as an identifier but denotes a wildcard when used as a whole
+     relation argument; as a whole external column, an unread column. Each occurrence is a fresh variable
+     existentially quantified around its own call: not p(x, _) means
+     not exists y { p(x, y) }. Analysis rejects '_' as a head parameter,
+     quantified variable, or scalar in comparisons and arithmetic.
+   - Space, tab, CR, LF and // comments through CR/LF/EOF separate tokens.
+     An optional UTF-8 BOM is skipped only at byte zero. No block comments.
+   - Minus is always a separate token, except within an exponent or '->'.
+     Negative literals in names/domains accept whitespace: -1 and - 1 agree.
+   - Underscores are allowed only between integer digits. '..' wins over '.'.
+   - Strings use JSON escapes. Unescaped controls/newlines and unknown escapes
+     are lexical errors. Unicode decoding, surrogate pairing, numeric bounds,
+     finite floating-point values and integer range types are analyzer checks.
+   - Precedence, tightest first: postfix .field and as T, unary minus,
+     * / %, + -, comparisons, not, and, or, implies (which nests to the
+     right).
+     Arithmetic and and/or associate left. Comparisons do not chain.
+   - Scalars and predicates are separate syntactic categories. Bare booleans,
+     arithmetic, and literals are not predicates. Use x = true, x = 1, etc.
+     Calls cannot be operands of arithmetic/comparisons or nested arguments;
+     a read (`r[k]`) can.
+   - A body is a predicate or literal rows (`def`, insert, remove and
+     update only). Example: def edge(a: i64, b: i64) { (1, 2); (2, 3) }
+     A single row needs no ';': def one(a: i64, b: i64) { (1, 2) }. A
+     headless body lists at least one row; its rows give the arity.
+     Empty bodies retain empty-relation syntax; analysis still checks types.
+   - Quantifiers use braces only. Brackets after a relation's name hold
+     keys only.
+     A declaration type is an identifier syntactically; analysis
+     recognizes binary/integer/real and enforces decision-type consistency.
+     A `def` without columns keeps its parentheses: def ready() { ... }.
+     A head column computed from decisions is an f64.
+   - `insert r`, `remove r` and `update r` change the relation r (resolved
+     like a call) to (r* \ remove \ updated keys) ∪ update ∪ insert, where
+     r* is r's fixed point: r's own rules and the changes read r unchanged,
+     every other reference reads it changed. Their columns and types are
+     those of r; `_` in a remove or update head is any value (in update, the
+     row's value), and `..` is a `_` for each column the others leave over. `update` needs r to have key columns.
+   - `t.f` reads field f of the entity row whose key is t (a join on the
+     key, within the comparison or call that reads it, so `not t.f > 1.0`
+     holds where t has no row); `t.f else d` is d where t has no row;
+     `t as T` gives t the type T (an entity or a scalar type).
+   - `r[k1, k2]` reads the value of the row of r with these keys, joined
+     like a field: r is a decision (its keys are the columns before `->`),
+     a relation with `key` columns, an entity, or a relation without keys
+     (`total[]`, written `total`). A bare name of a relation with keys is an
+     error; an entity's name is no value. `.name` selects the value column of that head name, one
+     or several: `route[w, s].cap`, needed with several. Otherwise `.name`
+     reads the field of the entity the value is a key of; a value column's
+     own name wins. `r[k] else d` is d where r has no row. A `std`
+     function's brackets hold its inputs: `std::math::sqrt[x]`.
+   - As a requirement's whole constraint, `x >= max { v for k where p }` is
+     one instance `x >= v` per element (`k` joins the instance keys, `p` the
+     selecting part), and `x <= min { ... }` likewise. `x >= abs[e]`,
+     `x >= max[a, b]` and `x <= min[a, b]` (std::math) are the conjunction
+     of their parts.
+   - A variable cannot shadow one of an enclosing scope, nor a nested
+     module a top-level one. A variable may take the name of a
+     relation: in its scope the name is the variable, and the relation is
+     reached as `r[]` or `r(x)`; outside it a bare name reads the relation.
+     A name no scope declares that names a unary relation reads it. A
+     relation read this way (or as `r[]`) has at most one row, checked at
+     run time like a key of no columns.
+     `use`, of std too, serves its own file.
+   - `key` before a head parameter marks a key column: at most one row per key, checked
+     at run time. `entity E { key id: T, ... }` declares the relation E keyed
+     by id and the nominal type E of its key; `rows` are `def` literal rows.
+   - Ranges denote half-open integer domains. Relations have set semantics;
+     an aggregate adds one contribution per assignment of its `for` variables.
+     `count` takes no value.
+*)

@@ -2,7 +2,7 @@
 //! Each aggregate owns an independent ordered cursor. Sort establishes missing
 //! ordering; the fold retains just one tuple and one accumulator per aggregate.
 //!
-//! Empty groups (`neon.md`): sum and count are zero, min/max/avg have
+//! Empty groups (`mica.md`): sum and count are zero, min/max/avg have
 //! no value, and a row without a value is not emitted. Without groups there is
 //! exactly one candidate row. With a `domain`, every distinct group of the
 //! domain (projected onto the group variables) is a candidate too, merged in

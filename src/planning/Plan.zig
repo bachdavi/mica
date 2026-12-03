@@ -101,11 +101,11 @@ pub const Operator = struct {
         /// reads nothing bound outside it), lowered as these operators. Rows
         /// they find without a result are reported only if the left side has
         /// a row: an empty left side is a false conjunct, which guards them
-        /// (`Neon.Reach`; see `evaluation/undefined.zig`).
+        /// (`Mica.Reach`; see `evaluation/undefined.zig`).
         provisional: ?OpRange = null,
         /// A key reads a value computed with a partial operation (or from
         /// one), so an empty side is not a guard of that operation
-        /// (`Neon.Reach`, reached definitions): evaluation still reads the
+        /// (`Mica.Reach`, reached definitions): evaluation still reads the
         /// other side to count its rows without a result.
         partial_keys: bool = false,
     };
@@ -1584,7 +1584,7 @@ const Builder = struct {
                         // pending predicate on those candidates on the next pass.
                         // Calls before computed values: a definition is
                         // computed for the candidates of every pending clause
-                        // (`guardOf`, `semantics/Neon/Syntax.lean`), whatever
+                        // (`guardOf`, `semantics/Mica/Syntax.lean`), whatever
                         // the written order.
                         const old_width = b.ops.items[current].columns.len;
                         for ([_]bool{ false, true }) |comparisons| {
@@ -2047,7 +2047,7 @@ const Builder = struct {
             // binds `x`: it runs once both sides are bound. Defining `x` by it
             // would bind a variable an aggregate passes to that call, and so
             // anchor groups (zero counts and sums) the call does not have
-            // (`semantics/Neon/Syntax.lean`, binding vs. testing).
+            // (`semantics/Mica/Syntax.lean`, binding vs. testing).
             .cmp => |c| return b.boundValue(c.lhs, bound) and b.boundValue(c.rhs, bound),
             .bind, .bound => switch (b.air.instructions[f.ref()].data) {
                 .equal => |pair| {

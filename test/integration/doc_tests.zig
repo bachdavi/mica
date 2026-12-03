@@ -1,32 +1,32 @@
-//! Runs every Neon snippet of the public docs (`neon docs`,
-//! `--full`, and the bundled skill) through the built `neon` binary, each
+//! Runs every Mica snippet of the public docs (`mica docs`,
+//! `--full`, and the bundled skill) through the built `mica` binary, each
 //! in a temporary project, as a reader would.
 //!
-//! Snippets are fenced `neon` blocks, `--expr '...'` arguments in `sh` blocks,
+//! Snippets are fenced `mica` blocks, `--expr '...'` arguments in `sh` blocks,
 //! and inline code that is a whole query (`output ...`) or a whole what-if
 //! (`module what_if { ... }`); inline code counts only when it is a whole
 //! output reading `model::`. A snippet reading `model::` is a query, run with
-//! `neon eval`; any other is a complete model that
-//! `neon build run` must solve, unless a rule in `rules` gives it a context
+//! `mica eval`; any other is a complete model that
+//! `mica build run` must solve, unless a rule in `rules` gives it a context
 //! (files it imports, external data, a reference model to query or extend).
 //! Where the docs state a model's results, `expectations` evaluates them
-//! over the snippet's run. Every `zig` block (a `neon.zon` or a part of one)
+//! over the snippet's run. Every `zig` block (a `mica.zon` or a part of one)
 //! must parse as project settings.
 const std = @import("std");
-const neon = @import("neon");
+const mica = @import("mica");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const DuckDbLibrary = neon.DuckDbLibrary;
-const ProjectConfig = neon.ProjectConfig;
-const neon_binary = @import("neon_binary");
-const snaptest = neon.snaptest;
+const DuckDbLibrary = mica.DuckDbLibrary;
+const ProjectConfig = mica.ProjectConfig;
+const mica_binary = @import("mica_binary");
+const snaptest = mica.snaptest;
 
 const Doc = struct { name: []const u8, text: []const u8 };
 
 const docs = [_]Doc{
-    .{ .name = "neon.md", .text = @embedFile("neon_docs") },
-    .{ .name = "neon_cheatsheet.md", .text = @embedFile("neon_cheatsheet") },
-    .{ .name = "SKILL.md", .text = @embedFile("neon_skill") },
+    .{ .name = "mica.md", .text = @embedFile("mica_docs") },
+    .{ .name = "mica_cheatsheet.md", .text = @embedFile("mica_cheatsheet") },
+    .{ .name = "SKILL.md", .text = @embedFile("mica_skill") },
 };
 
 const Snippet = struct {
@@ -50,8 +50,8 @@ const Reference = enum {
 
     fn doc(which: Reference) []const u8 {
         return switch (which) {
-            .first_model => "neon.md",
-            .quick_reference => "neon_cheatsheet.md",
+            .first_model => "mica.md",
+            .quick_reference => "mica_cheatsheet.md",
         };
     }
 };
@@ -60,18 +60,18 @@ const File = struct { path: []const u8, data: []const u8 };
 const Database = struct { name: []const u8, sql: []const u8 };
 
 const Context = union(enum) {
-    /// A complete model: `neon build run` succeeds.
+    /// A complete model: `mica build run` succeeds.
     model,
     /// A model that assumes these declarations.
     model_with: []const u8,
-    /// A model (`src/model.neon`) importing these project files.
+    /// A model (`src/model.mica`) importing these project files.
     files: []const File,
     /// A model reading these DuckDB databases (`data/<name>.duckdb`, created
     /// by `sql`) and CSV files (`data/<path>.csv` named by `path`).
     external: struct { duckdb: []const Database = &.{}, csv: []const File = &.{} },
-    /// `neon eval --expr` over a run of the reference model.
+    /// `mica eval --expr` over a run of the reference model.
     query: Reference,
-    /// A file importing the reference model as `model.neon`, run with a profile.
+    /// A file importing the reference model as `model.mica`, run with a profile.
     what_if: Reference,
     /// Declarations for the reference model's last module, replacing the
     /// declarations that start with the `replaces` prefixes.
@@ -84,8 +84,8 @@ const Context = union(enum) {
 const Rule = struct { anchor: []const u8, context: Context };
 
 const rules = [_]Rule{
-    .{ .anchor = "module data;                 // src/data.neon", .context = .{ .files = &.{
-        .{ .path = "src/data.neon", .data = "def item { 1; 2 }\n" },
+    .{ .anchor = "module data;                 // src/data.mica", .context = .{ .files = &.{
+        .{ .path = "src/data.mica", .data = "def item { 1; 2 }\n" },
     } } },
     .{ .anchor = "@\"duckdb://inputs.workers\"", .context = .{ .external = .{
         .duckdb = &.{
@@ -110,7 +110,7 @@ const rules = [_]Rule{
 };
 
 /// A result the docs state for the model snippet containing `anchor`:
-/// `neon eval --csv` with `arguments` (relation names or `--expr`) over the
+/// `mica eval --csv` with `arguments` (relation names or `--expr`) over the
 /// snippet's run prints `csv`. Every expectation must apply to a snippet
 /// that runs as a complete model.
 const Expectation = struct { anchor: []const u8, arguments: []const []const u8, csv: []const u8 };
@@ -149,7 +149,7 @@ fn extract(a: Allocator, doc: Doc, snippets: *std.ArrayList(Snippet)) !void {
         offset += line.len + 1;
         if (std.mem.startsWith(u8, line, "```")) {
             if (fence) |open| {
-                if (std.mem.eql(u8, open.language, "neon")) try append(a, snippets, doc, open.line, doc.text[open.start..start]);
+                if (std.mem.eql(u8, open.language, "mica")) try append(a, snippets, doc, open.line, doc.text[open.start..start]);
                 fence = null;
             } else {
                 fence = .{ .language = std.mem.trim(u8, line[3..], " "), .start = @min(offset, doc.text.len), .line = number + 1 };
@@ -184,7 +184,7 @@ fn append(a: Allocator, snippets: *std.ArrayList(Snippet), doc: Doc, line: u32, 
     try snippets.append(a, .{ .doc = doc.name, .line = line, .text = text, .kind = kind });
 }
 
-/// A query, run with `neon eval`, reads the saved model under `model::`;
+/// A query, run with `mica eval`, reads the saved model under `model::`;
 /// a model declares its own outputs without it.
 fn isQuery(text: []const u8) bool {
     return std.mem.indexOf(u8, text, "model::") != null;
@@ -224,7 +224,7 @@ const Project = struct {
         return .{
             .tmp = tmp,
             .path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a),
-            .binary = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, neon_binary.path, a),
+            .binary = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, mica_binary.path, a),
         };
     }
 
@@ -238,7 +238,7 @@ const Project = struct {
         try project.tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = data });
     }
 
-    /// Runs `neon args...` in the project; null on success, else its output.
+    /// Runs `mica args...` in the project; null on success, else its output.
     fn run(project: *Project, a: Allocator, args: []const []const u8) !?[]const u8 {
         return switch (try project.output(a, args)) {
             .stdout => null,
@@ -246,7 +246,7 @@ const Project = struct {
         };
     }
 
-    /// Runs `neon args...` in the project: its standard output on success,
+    /// Runs `mica args...` in the project: its standard output on success,
     /// else everything it printed.
     fn output(project: *Project, a: Allocator, args: []const []const u8) !union(enum) { stdout: []const u8, failed: []const u8 } {
         const argv = try a.alloc([]const u8, args.len + 1);
@@ -254,7 +254,7 @@ const Project = struct {
         @memcpy(argv[1..], args);
         const result = try std.process.run(a, std.testing.io, .{ .argv = argv, .cwd = .{ .path = project.path } });
         if (result.term.success()) return .{ .stdout = result.stdout };
-        return .{ .failed = try std.fmt.allocPrint(a, "$ neon {s}\n{s}{s}", .{ try std.mem.join(a, " ", args), result.stdout, result.stderr }) };
+        return .{ .failed = try std.fmt.allocPrint(a, "$ mica {s}\n{s}{s}", .{ try std.mem.join(a, " ", args), result.stdout, result.stderr }) };
     }
 };
 
@@ -268,7 +268,7 @@ fn checkResults(a: Allocator, project: *Project, snippet: Snippet) !?[]const u8 
         switch (try project.output(a, args)) {
             .failed => |failure| try report.writer.print("{s}\n", .{failure}),
             .stdout => |stdout| if (!std.mem.eql(u8, stdout, expectation.csv)) try report.writer.print(
-                "$ neon {s}\nexpected:\n{s}found:\n{s}\n",
+                "$ mica {s}\nexpected:\n{s}found:\n{s}\n",
                 .{ try std.mem.join(a, " ", args), expectation.csv, stdout },
             ),
         }
@@ -330,8 +330,8 @@ const References = struct {
         if (slot.* == null) {
             var project: Project = try .init(a);
             errdefer project.deinit();
-            try project.write("neon.zon", ".{}\n");
-            try project.write("src/model.neon", reference(snippets, which).text);
+            try project.write("mica.zon", ".{}\n");
+            try project.write("src/model.mica", reference(snippets, which).text);
             if (try project.run(a, &.{ "build", "run" })) |output| {
                 project.deinit();
                 return .{ .failed = output };
@@ -359,16 +359,16 @@ fn runSnippet(a: Allocator, snippets: []const Snippet, references: *References, 
     switch (context) {
         .query => unreachable,
         .model => {
-            try project.write("neon.zon", ".{}\n");
-            try project.write("src/model.neon", snippet.text);
+            try project.write("mica.zon", ".{}\n");
+            try project.write("src/model.mica", snippet.text);
         },
         .model_with => |declarations| {
-            try project.write("neon.zon", ".{}\n");
-            try project.write("src/model.neon", try std.mem.concat(a, u8, &.{ snippet.text, declarations }));
+            try project.write("mica.zon", ".{}\n");
+            try project.write("src/model.mica", try std.mem.concat(a, u8, &.{ snippet.text, declarations }));
         },
         .files => |files| {
-            try project.write("neon.zon", ".{}\n");
-            try project.write("src/model.neon", snippet.text);
+            try project.write("mica.zon", ".{}\n");
+            try project.write("src/model.mica", snippet.text);
             for (files) |file| try project.write(file.path, file.data);
         },
         .external => |sources| {
@@ -387,28 +387,28 @@ fn runSnippet(a: Allocator, snippets: []const Snippet, references: *References, 
                 try config.writer.print(" .{{ .name = \"{s}\", .path = \"{s}\" }},", .{ file.path, path });
             }
             try config.writer.writeAll(" } } }\n");
-            try project.write("neon.zon", config.written());
-            try project.write("src/model.neon", snippet.text);
+            try project.write("mica.zon", config.written());
+            try project.write("src/model.mica", snippet.text);
         },
         .what_if => |which| {
-            try project.write("neon.zon", ".{ .profiles = .{ .{ .name = \"what_if\", .include = .{\"src/what_if.neon\"} } } }\n");
-            try project.write("src/model.neon", reference(snippets, which).text);
-            try project.write("src/what_if.neon", snippet.text);
+            try project.write("mica.zon", ".{ .profiles = .{ .{ .name = \"what_if\", .include = .{\"src/what_if.mica\"} } } }\n");
+            try project.write("src/model.mica", reference(snippets, which).text);
+            try project.write("src/what_if.mica", snippet.text);
             return project.run(a, &.{ "build", "run", "--profile", "what_if" });
         },
         .patch => |patch| {
             const base = try withoutDeclarations(a, reference(snippets, patch.reference).text, patch.replaces);
             // Before the closing brace of the last module.
             const close = std.mem.lastIndexOfScalar(u8, base, '}') orelse return "the reference model has no module";
-            try project.write("neon.zon", ".{}\n");
-            try project.write("src/model.neon", try std.mem.concat(a, u8, &.{ base[0..close], snippet.text, base[close..] }));
+            try project.write("mica.zon", ".{}\n");
+            try project.write("src/model.mica", try std.mem.concat(a, u8, &.{ base[0..close], snippet.text, base[close..] }));
         },
     }
     if (try project.run(a, &.{ "build", "run" })) |failure| return failure;
     return checkResults(a, &project, snippet);
 }
 
-test "every Neon snippet of the docs and the skill runs" {
+test "every Mica snippet of the docs and the skill runs" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -457,8 +457,8 @@ test "a run names the failing instances of each conjunct of a check, beside oper
     const a = arena.allocator();
     var project = try Project.init(a);
     defer project.deinit();
-    try project.write("neon.zon", ".{ .model = \"src/model.neon\" }\n");
-    try project.write("src/model.neon",
+    try project.write("mica.zon", ".{ .model = \"src/model.mica\" }\n");
+    try project.write("src/model.mica",
         \\def p { 0; 1; 2; 3 }
         \\def q { 1; 2 }
         \\check both { forall x in q { x > 1 } and forall y in p { q(y) } and exists z { p(z) and z > 5 } }
@@ -471,29 +471,29 @@ test "a run names the failing instances of each conjunct of a check, beside oper
     var lines = std.mem.splitScalar(u8, failure, '\n');
     while (lines.next()) |line| if (std.mem.indexOf(u8, line, "error: ") != null or std.mem.indexOf(u8, line, "grounding failed") != null) try messages.writer.print("{s}\n", .{line});
     try snaptest.snap(@src(),
-        \\src/model.neon:4:39: error: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float); strict mode makes this an error
-        \\src/model.neon:3:32: error: check both fails for x = 1
-        \\src/model.neon:3:58: error: check both fails for 2 instances, e.g. (y = 0), (y = 3)
-        \\src/model.neon:3:69: error: check both fails
-        \\src/model.neon:4:43: error: check ratio fails for 2 instances, e.g. (x = 0), (x = 3)
-        \\src/model.neon: grounding failed: operations without a result (see above) are errors with .strict = true
+        \\src/model.mica:4:39: error: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float); strict mode makes this an error
+        \\src/model.mica:3:32: error: check both fails for x = 1
+        \\src/model.mica:3:58: error: check both fails for 2 instances, e.g. (y = 0), (y = 3)
+        \\src/model.mica:3:69: error: check both fails
+        \\src/model.mica:4:43: error: check ratio fails for 2 instances, e.g. (x = 0), (x = 3)
+        \\src/model.mica: grounding failed: operations without a result (see above) are errors with .strict = true
         \\
     ).diff(messages.written());
 }
 
-test "snippets are fenced Neon, sh --expr arguments, and inline eval expressions and what-ifs" {
+test "snippets are fenced Mica, sh --expr arguments, and inline eval expressions and what-ifs" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const doc: Doc = .{ .name = "doc.md", .text =
         \\Inline `def x { 1 }` is prose; `output result(k: i64) { model::x(k) }` is a query.
         \\`module w { }` is prose; `module what_if { }` is a what-if.
-        \\```neon
+        \\```mica
         \\def x { 1 }
         \\```
         \\```sh
-        \\neon build run
-        \\neon eval --expr 'output result(k: i64) { model::x(k) }'
+        \\mica build run
+        \\mica eval --expr 'output result(k: i64) { model::x(k) }'
         \\```
         \\```zig
         \\.{ .model = "`output o(k) { k = 1 }`" }
@@ -528,12 +528,12 @@ test "a patch removes whole declarations" {
 }
 
 /// Appends the `zig` blocks of `doc` to `blocks`, each as a whole
-/// `neon.zon`: a block holding only some fields (e.g. `.profiles = ...,`)
+/// `mica.zon`: a block holding only some fields (e.g. `.profiles = ...,`)
 /// is wrapped in `.{ }`. Leading comment lines are dropped.
 const ZonBlock = struct {
     /// 1-based line of the block's first line in its doc.
     line: u32,
-    /// A whole `neon.zon`, owned by the caller's arena.
+    /// A whole `mica.zon`, owned by the caller's arena.
     source: [:0]const u8,
 };
 
@@ -562,7 +562,7 @@ fn zonBlocks(a: Allocator, doc: Doc, blocks: *std.ArrayList(ZonBlock)) !void {
     }
 }
 
-test "every neon.zon block of the docs and the skill parses" {
+test "every mica.zon block of the docs and the skill parses" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -586,7 +586,7 @@ test "every neon.zon block of the docs and the skill parses" {
         }
     }
     if (failures != 0) {
-        std.debug.print("{d} of {d} neon.zon blocks failed:\n\n{s}", .{ failures, count, report.written() });
+        std.debug.print("{d} of {d} mica.zon blocks failed:\n\n{s}", .{ failures, count, report.written() });
         return error.DocZonFailed;
     }
     try std.testing.expect(count != 0);

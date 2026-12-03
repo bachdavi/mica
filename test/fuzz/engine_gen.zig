@@ -1,4 +1,4 @@
-//! Program generator for `engine_fuzz.zig`: random, well-typed Neon programs
+//! Program generator for `engine_fuzz.zig`: random, well-typed Mica programs
 //! built to stress the engine rather than to cover the Lean semantics.
 //!
 //! A program has data tables, derived relations and sometimes a model:
@@ -139,8 +139,8 @@ const Gen = struct {
         return g.print("{s}{d}", .{ prefix, g.next_rel });
     }
 
-    /// A value of `ty`: its Neon literal and its CSV cell.
-    /// A value as a Neon literal and as a CSV cell.
+    /// A value of `ty`: its Mica literal and its CSV cell.
+    /// A value as a Mica literal and as a CSV cell.
     const Literal = struct { lit: []const u8, cell: []const u8 };
 
     fn value(g: *Gen, ty: Ty) !Literal {

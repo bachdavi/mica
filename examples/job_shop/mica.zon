@@ -1,0 +1,6 @@
+.{
+    .name = "job_shop",
+    .description = "Orders run through their steps on shared machines: operations keyed by order and step, checked casts, and late orders weighted by priority.",
+    .model = "src/model.mica",
+    .solver = .highs,
+}

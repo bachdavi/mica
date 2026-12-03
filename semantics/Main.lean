@@ -1,12 +1,12 @@
 import Lean.Data.Json
-import Neon.BigM
+import Mica.BigM
 
 /-!
-# `neon-oracle`
+# `mica-oracle`
 
 Reads a core program as JSON from the file given as argument (or stdin) and
 prints the report of
-`Neon.Exec.run` as JSON. The format is written by
+`Mica.Exec.run` as JSON. The format is written by
 `test/integration/core_export.zig`:
 
 ```
@@ -33,14 +33,14 @@ float    := "f32" | "f64"
 Integers and float bits are decimal strings, so no value passes through a
 JSON number.
 
-Besides the report, the output has a `"model"` (`Neon.Sym.model`): the
+Besides the report, the output has a `"model"` (`Mica.Sym.model`): the
 decisions with the rows of their `var` body, each requirement instance's rows
 (`null` for a false instance), each objective's affine value, and
 declarations outside the supported fragment. Affine forms are `{"const", "terms": [{"rel", "keys", "col",
 "coef"}]}`, rows `{"op", "lhs"}` meaning `lhs op 0`; numbers are the bits of
 the nearest float.
 
-The `"milp"` is the model lowered with big-M (`Neon.Sym.lower`), or
+The `"milp"` is the model lowered with big-M (`Mica.Sym.lower`), or
 `{"error": why}`: the decisions with their kinds, the binary indicators
 `[instance, alternative]`, and rows `{"terms": [{column, "coef"}], "lo",
 "hi"}` meaning `lo ≤ Σ coef·column ≤ hi` (`null`: unbounded). A column is a
@@ -48,7 +48,7 @@ decision `{"rel", "keys", "col"}` or an indicator `{"ind": [instance,
 alternative]}`.
 -/
 
-open Lean Neon
+open Lean Mica
 
 namespace Oracle
 
@@ -108,7 +108,7 @@ def testOf : String → Except String StrTest
   | "contains" => pure .contains | "starts_with" => pure .startsWith | "ends_with" => pure .endsWith | "like" => pure .like
   | s => throw s!"bad string test: {s}"
 
-partial def term (j : Json) : Except String Neon.Term := do
+partial def term (j : Json) : Except String Mica.Term := do
   if let .ok x := j.getObjValAs? String "var" then return .var x
   if let .ok v := field j "const" then return .const (← value v)
   if let .ok b := field j "bin" then

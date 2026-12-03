@@ -19,14 +19,14 @@
 //! - rounds: a transitive closure over a path of `depth` nodes, so the
 //!   recursive stage runs about `depth` rounds of a few new rows each.
 const std = @import("std");
-const neon = @import("neon");
+const mica = @import("mica");
 const assert = std.debug.assert;
-const Ast = neon.Ast;
-const Air = neon.Air;
-const Plan = neon.Plan;
-const Database = neon.Database;
-const Evaluator = neon.evaluator;
-const Bench = neon.Bench;
+const Ast = mica.Ast;
+const Air = mica.Air;
+const Plan = mica.Plan;
+const Database = mica.Database;
+const Evaluator = mica.evaluator;
+const Bench = mica.Bench;
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 

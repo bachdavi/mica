@@ -381,11 +381,11 @@ pub const Options = struct {
     /// which take the entity types the model gives them.
     prelude_start: ?usize = null,
     /// Require every `def` head parameter to state its type, except in an
-    /// entity's definitions; off while `neon fmt --add-types` adds them.
+    /// entity's definitions; off while `mica fmt --add-types` adds them.
     require_types: bool = true,
     /// Run every optimization pass: AIR rewrites (`optimize.zig`), plan
     /// rewrites, and evaluator strategies (join ordering, leapfrog joins,
-    /// fused filters). `neon build run` optimizes; queries do not.
+    /// fused filters). `mica build run` optimizes; queries do not.
     ///
     /// Optimized compilation only preserves what is observable: requirement
     /// instances, the solver model (decisions with kinds and bounds, rows per
@@ -400,7 +400,7 @@ pub const Options = struct {
     optimize: bool = false,
     /// The model's files within the analyzed source (`SourceSet`), borrowed
     /// for the call. Each file is a module (`module data;` adds
-    /// `data.neon`), and every file may name every declaration. With them,
+    /// `data.mica`), and every file may name every declaration. With them,
     /// `use` declarations serve their own file, and each module and each declaration
     /// outside one belongs to one file: below its file's module, a
     /// top-level module of the file, or the file's own module. Null
@@ -894,15 +894,15 @@ test "remainder takes integers only" {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
         if (air.diagnostics.len == 0) try out.writer.writeAll("ok\n");
-        for (air.diagnostics) |d| try SourceDiagnostic.renderDiagnostic(&out.writer, "model.neon", source, d, false);
+        for (air.diagnostics) |d| try SourceDiagnostic.renderDiagnostic(&out.writer, "model.mica", source, d, false);
     }
     try snaptest.snap(@src(),
         \\ok
-        \\model.neon:1:43: error: '%' takes integer operands, found f64
+        \\model.mica:1:43: error: '%' takes integer operands, found f64
         \\  |
         \\1 | def p(x: f64, z: f64) { x = 1.5 and z = x % 2.0 }
         \\  |                                           ^
-        \\model.neon:1:61: error: '%' takes integer operands, found f64
+        \\model.mica:1:61: error: '%' takes integer operands, found f64
         \\  |
         \\1 | var x -> (v: integer); require even { exists v { x(v) and v % 2.0 = 0.0 } }
         \\  |                                                             ^
@@ -931,13 +931,13 @@ test "reducer membership diagnostic explains filter and supported rewrite" {
     try std.testing.expectEqual(@as(usize, 1), air.diagnostics.len);
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try SourceDiagnostic.renderDiagnostic(&out.writer, "model.neon", source, air.diagnostics[0], false);
+    try SourceDiagnostic.renderDiagnostic(&out.writer, "model.mica", source, air.diagnostics[0], false);
     try snaptest.snap(@src(),
-        \\model.neon:3:18: error: the filter of this sum decides which contributions it has, so it must be data (known before solving), but it is decision-dependent
+        \\model.mica:3:18: error: the filter of this sum decides which contributions it has, so it must be data (known before solving), but it is decision-dependent
         \\  |
         \\3 | minimize count { sum { 1 for k, selected where chosen(k, selected) and selected = 1 } }
         \\  |                  ^~~
-        \\model.neon:3:81: note: this condition is decision-dependent
+        \\model.mica:3:81: note: this condition is decision-dependent
         \\  |
         \\3 | minimize count { sum { 1 for k, selected where chosen(k, selected) and selected = 1 } }
         \\  |                                                                                 ^
@@ -1809,7 +1809,7 @@ const Analyzer = struct {
 
     /// What a file owns of the module `path`: below the file's own
     /// module, the module one segment deeper (`data::sub` of
-    /// `data::sub::deep` in `data.neon`), the file's module itself, or,
+    /// `data::sub::deep` in `data.mica`), the file's module itself, or,
     /// for a root file, the top-level module.
     fn ownedModule(path: []const u8, file_module: []const u8) []const u8 {
         var base: usize = 0;
@@ -3240,7 +3240,7 @@ const Analyzer = struct {
         const name = a.tree.tokenSlice(token);
         if (std.mem.eql(u8, name, "_")) return a.fail(.invalid_declaration, token, "'_' stands for any value and cannot be declared", .{});
         if (isPrimitive(name)) return a.fail(.name, token, "'{s}' is a type and cannot be a name; rename this variable", .{name});
-        // Neon has no shadowing: a name means one variable from its
+        // Mica has no shadowing: a name means one variable from its
         // declaration to the end of that scope, nested scopes included.
         for (a.bindings.items, 0..) |binding, i| {
             if (!std.mem.eql(u8, binding.name, name)) continue;
@@ -3957,7 +3957,7 @@ const Analyzer = struct {
             } else untyped: {
                 if (def.kind == .definition and a.require_types and !a.isEntity(named)) {
                     const name = a.tree.tokenSlice(a.tree.nodeMainToken(param));
-                    return a.fail(.syntax_error, a.tree.nodeMainToken(param), "head parameter '{s}' needs a type, e.g. {s}: i64; `neon fmt --add-types` adds inferred ones", .{ name, name });
+                    return a.fail(.syntax_error, a.tree.nodeMainToken(param), "head parameter '{s}' needs a type, e.g. {s}: i64; `mica fmt --add-types` adds inferred ones", .{ name, name });
                 }
                 break :untyped param;
             };
@@ -8189,20 +8189,20 @@ test "aggregates are in scope per file; the same use twice is one" {
     defer out.deinit();
     const cases = [_][]const SourceSet.File{
         &.{
-            .{ .path = "src/model.neon", .text = "use std::sum;\nmodule data;\ndef t(x: f64) { x = sum { v for v in data::r } }\n" },
-            .{ .path = "src/data.neon", .text = "use std::sum;\ndef r { 1.0; 2.0 }\ndef s(x: f64) { x = sum { v for v in r } }\n", .module = "data" },
+            .{ .path = "src/model.mica", .text = "use std::sum;\nmodule data;\ndef t(x: f64) { x = sum { v for v in data::r } }\n" },
+            .{ .path = "src/data.mica", .text = "use std::sum;\ndef r { 1.0; 2.0 }\ndef s(x: f64) { x = sum { v for v in r } }\n", .module = "data" },
         },
         // The root file's `use` does not serve the file of `data`.
         &.{
-            .{ .path = "src/model.neon", .text = "use std::sum;\nmodule data;\ndef t(x: f64) { x = sum { v for v in data::r } }\n" },
-            .{ .path = "src/data.neon", .text = "def r { 1.0; 2.0 }\ndef s(x: f64) { x = sum { v for v in r } }\n", .module = "data" },
+            .{ .path = "src/model.mica", .text = "use std::sum;\nmodule data;\ndef t(x: f64) { x = sum { v for v in data::r } }\n" },
+            .{ .path = "src/data.mica", .text = "def r { 1.0; 2.0 }\ndef s(x: f64) { x = sum { v for v in r } }\n", .module = "data" },
         },
-        &.{.{ .path = "src/model.neon", .text = "use std::sum;\nuse std::sum;\ndef r { 1.0; 2.0 }\ndef t(x: f64) { x = sum { v for v in r } }\n" }},
+        &.{.{ .path = "src/model.mica", .text = "use std::sum;\nuse std::sum;\ndef r { 1.0; 2.0 }\ndef t(x: f64) { x = sum { v for v in r } }\n" }},
     };
     for (cases) |files| try renderFiles(&out.writer, files);
     try snaptest.snap(@src(),
         \\ok
-        \\src/data.neon:2: the aggregate 'sum' is not in scope
+        \\src/data.mica:2: the aggregate 'sum' is not in scope
         \\  help: Add `use std::sum;` to this file, or write std::sum.
         \\ok
         \\
@@ -8223,7 +8223,7 @@ test "use follows Rust: paths, groups, nested groups, renames and modules" {
         "use std::{sum as std};\n",
         "use std::{sum, sum};\n",
     };
-    for (sources) |text| try renderFiles(&out.writer, &.{.{ .path = "src/model.neon", .text = text }});
+    for (sources) |text| try renderFiles(&out.writer, &.{.{ .path = "src/model.mica", .text = text }});
     try snaptest.snap(@src(),
         \\ok
         \\ok
@@ -8231,8 +8231,8 @@ test "use follows Rust: paths, groups, nested groups, renames and modules" {
         \\ok
         \\ok
         \\ok
-        \\src/model.neon:1: `use` names 'std::math::sum', which does not exist
-        \\src/model.neon:1: 'std' is reserved for the standard library; `use` cannot bring it in as a name
+        \\src/model.mica:1: `use` names 'std::math::sum', which does not exist
+        \\src/model.mica:1: 'std' is reserved for the standard library; `use` cannot bring it in as a name
         \\ok
         \\
     ).diff(out.written());
@@ -8256,20 +8256,20 @@ fn renderFiles(out: *std.Io.Writer, files: []const SourceSet.File) !void {
 }
 
 test "files are modules: every file names every declaration, and owns its module" {
-    const model: SourceSet.File = .{ .path = "src/model.neon", .text = "module data;\ndef top { 5 }\n" };
-    const data: SourceSet.File = .{ .path = "src/data.neon", .text = "def item { 1; 2 }\n", .module = "data" };
+    const model: SourceSet.File = .{ .path = "src/model.mica", .text = "module data;\ndef top { 5 }\n" };
+    const data: SourceSet.File = .{ .path = "src/data.mica", .text = "def item { 1; 2 }\n", .module = "data" };
     const cases = [_][]const SourceSet.File{
         // By a `use` and qualified; files may read each other.
-        &.{ .{ .path = "src/model.neon", .text = "module data;\nmodule plan {\n    use data::item;\n    def both(k: i64) { item(k) and data::item(k) }\n}\n" }, .{ .path = data.path, .text = "def item { 1; 2 }\ndef back(k: i64) { plan::both(k) }\n", .module = "data" } },
+        &.{ .{ .path = "src/model.mica", .text = "module data;\nmodule plan {\n    use data::item;\n    def both(k: i64) { item(k) and data::item(k) }\n}\n" }, .{ .path = data.path, .text = "def item { 1; 2 }\ndef back(k: i64) { plan::both(k) }\n", .module = "data" } },
         // A nested file brings in the declarations around it.
-        &.{ model, .{ .path = data.path, .text = "module inputs;\ndef item { 1 }\n", .module = "data" }, .{ .path = "src/data/inputs.neon", .text = "use super::item;\nuse top;\ndef x(k: i64) { item(k) or top(k) }\n", .module = "data::inputs" } },
+        &.{ model, .{ .path = data.path, .text = "module inputs;\ndef item { 1 }\n", .module = "data" }, .{ .path = "src/data/inputs.mica", .text = "use super::item;\nuse top;\ndef x(k: i64) { item(k) or top(k) }\n", .module = "data::inputs" } },
         // A module, and a qualified head into it, belong to one file.
-        &.{ .{ .path = "src/model.neon", .text = "module data;\nmodule data { def extra { 3 } }\n" }, data },
-        &.{ model, data, .{ .path = "src/what_if.neon", .text = "def data::item { 3 }\n" } },
+        &.{ .{ .path = "src/model.mica", .text = "module data;\nmodule data { def extra { 3 } }\n" }, data },
+        &.{ model, data, .{ .path = "src/what_if.mica", .text = "def data::item { 3 }\n" } },
         // So do declarations outside any module of the root files.
-        &.{ model, data, .{ .path = "src/what_if.neon", .text = "def top { 3 }\n" } },
+        &.{ model, data, .{ .path = "src/what_if.mica", .text = "def top { 3 }\n" } },
         // A module in a file cannot hide a top-level one.
-        &.{ .{ .path = "src/model.neon", .text = "module data;\nmodule source { def s { 1 } }\n" }, .{ .path = data.path, .text = "module source { def t { 2 } }\n", .module = "data" } },
+        &.{ .{ .path = "src/model.mica", .text = "module data;\nmodule source { def s { 1 } }\n" }, .{ .path = data.path, .text = "module source { def t { 2 } }\n", .module = "data" } },
     };
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
@@ -8277,79 +8277,79 @@ test "files are modules: every file names every declaration, and owns its module
     try snaptest.snap(@src(),
         \\ok
         \\ok
-        \\src/model.neon:2: 'data' is the module of the file 'src/data.neon', so it is declared there
-        \\  help: Move these declarations into 'src/data.neon', or rename this module.
-        \\src/what_if.neon:1: 'data' is the module of the file 'src/data.neon', so it is declared there
-        \\  help: Move these declarations into 'src/data.neon', or rename this module.
-        \\src/what_if.neon:1: 'top' is declared in 'src/model.neon'; a declaration belongs to one file
-        \\src/data.neon:1: this declares the module 'data::source', which would hide the module 'source' inside 'data'; a name cannot shadow another
+        \\src/model.mica:2: 'data' is the module of the file 'src/data.mica', so it is declared there
+        \\  help: Move these declarations into 'src/data.mica', or rename this module.
+        \\src/what_if.mica:1: 'data' is the module of the file 'src/data.mica', so it is declared there
+        \\  help: Move these declarations into 'src/data.mica', or rename this module.
+        \\src/what_if.mica:1: 'top' is declared in 'src/model.mica'; a declaration belongs to one file
+        \\src/data.mica:1: this declares the module 'data::source', which would hide the module 'source' inside 'data'; a name cannot shadow another
         \\  help: To add to 'source', declare it inside `module source` in the file that owns it; otherwise rename one of the two.
         \\
     ).diff(out.written());
 }
 
 test "a module sees its declarations and its file's `use`; a path starts at `super`, the module, or the root" {
-    const model: SourceSet.File = .{ .path = "src/model.neon", .text = "module data;\ndef top { 5 }\n" };
-    const data: SourceSet.File = .{ .path = "src/data.neon", .text = "module inputs;\nentity Site { key name: string }\ndef item { 1 }\ndef z(k: i64) { inputs::x(k) }\n", .module = "data" };
+    const model: SourceSet.File = .{ .path = "src/model.mica", .text = "module data;\ndef top { 5 }\n" };
+    const data: SourceSet.File = .{ .path = "src/data.mica", .text = "module inputs;\nentity Site { key name: string }\ndef item { 1 }\ndef z(k: i64) { inputs::x(k) }\n", .module = "data" };
     const cases = [_][]const SourceSet.File{
         // `super::` steps out one module per segment, a child module is in
         // scope by name, and other paths start at the root.
-        &.{ model, data, .{ .path = "src/data/inputs.neon", .text = "def x(k: i64) { super::item(k) or data::item(k) or super::super::top(k) }\n", .module = "data::inputs" } },
+        &.{ model, data, .{ .path = "src/data/inputs.mica", .text = "def x(k: i64) { super::item(k) or data::item(k) or super::super::top(k) }\n", .module = "data::inputs" } },
         // The modules around are not searched, for relations and entities.
-        &.{ model, data, .{ .path = "src/data/inputs.neon", .text = "def x(k: i64) { top(k) }\n", .module = "data::inputs" } },
-        &.{ model, data, .{ .path = "src/data/inputs.neon", .text = "def x(k: i64) { k = top }\n", .module = "data::inputs" } },
-        &.{ model, data, .{ .path = "src/data/inputs.neon", .text = "def x(k: i64) { k = 1 }\ndef y(s: Site) { s = \"a\" }\n", .module = "data::inputs" } },
+        &.{ model, data, .{ .path = "src/data/inputs.mica", .text = "def x(k: i64) { top(k) }\n", .module = "data::inputs" } },
+        &.{ model, data, .{ .path = "src/data/inputs.mica", .text = "def x(k: i64) { k = top }\n", .module = "data::inputs" } },
+        &.{ model, data, .{ .path = "src/data/inputs.mica", .text = "def x(k: i64) { k = 1 }\ndef y(s: Site) { s = \"a\" }\n", .module = "data::inputs" } },
         // Nor are those of a file's inline modules; its `use` serves them.
-        &.{.{ .path = "src/model.neon", .text = "def top { 5 }\nmodule plan { def t(k: i64) { top(k) } }\n" }},
-        &.{.{ .path = "src/model.neon", .text = "def top { 5 }\nuse top;\nmodule plan { def t(k: i64) { top(k) } }\n" }},
-        &.{.{ .path = "src/model.neon", .text = "use std::sum;\nmodule plan { def r { 1.0; 2.0 } def t(x: f64) { x = sum { v for v in r } } }\n" }},
+        &.{.{ .path = "src/model.mica", .text = "def top { 5 }\nmodule plan { def t(k: i64) { top(k) } }\n" }},
+        &.{.{ .path = "src/model.mica", .text = "def top { 5 }\nuse top;\nmodule plan { def t(k: i64) { top(k) } }\n" }},
+        &.{.{ .path = "src/model.mica", .text = "use std::sum;\nmodule plan { def r { 1.0; 2.0 } def t(x: f64) { x = sum { v for v in r } } }\n" }},
         // `super` leads nowhere past the root, and is no name.
-        &.{.{ .path = "src/model.neon", .text = "def top { 5 }\ndef t(k: i64) { super::top(k) }\n" }},
-        &.{.{ .path = "src/model.neon", .text = "module super { def a { 1 } }\n" }},
-        &.{.{ .path = "src/model.neon", .text = "module plan { use std::sum as super; }\n" }},
+        &.{.{ .path = "src/model.mica", .text = "def top { 5 }\ndef t(k: i64) { super::top(k) }\n" }},
+        &.{.{ .path = "src/model.mica", .text = "module super { def a { 1 } }\n" }},
+        &.{.{ .path = "src/model.mica", .text = "module plan { use std::sum as super; }\n" }},
     };
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     for (cases) |files| try renderFiles(&out.writer, files);
     try snaptest.snap(@src(),
         \\ok
-        \\src/data/inputs.neon:1: unknown relation 'top'
+        \\src/data/inputs.mica:1: unknown relation 'top'
         \\  help: 'top' is declared in a module around this one; add `use top;` to this file.
-        \\src/data/inputs.neon:1: variable 'top' is not declared; use a head parameter or quantifier
+        \\src/data/inputs.mica:1: variable 'top' is not declared; use a head parameter or quantifier
         \\  help: 'top' is declared in a module around this one; add `use top;` to this file.
-        \\src/data/inputs.neon:2: unknown type 'Site'; expected u8, u32, u64, u128, i32, i64, f32, f64, string, or bool
+        \\src/data/inputs.mica:2: unknown type 'Site'; expected u8, u32, u64, u128, i32, i64, f32, f64, string, or bool
         \\  help: 'Site' is declared in a module around this one; add `use data::Site;` to this file.
-        \\src/model.neon:2: unknown relation 'top'
+        \\src/model.mica:2: unknown relation 'top'
         \\  help: 'top' is declared in a module around this one; add `use top;` to this file.
         \\ok
         \\ok
-        \\src/model.neon:2: unknown relation 'super::top'
-        \\src/model.neon:1: 'super' names the module around this one; rename 'super'
-        \\src/model.neon:1: 'super' names the module around this one; `use` cannot bring it in as a name
+        \\src/model.mica:2: unknown relation 'super::top'
+        \\src/model.mica:1: 'super' names the module around this one; rename 'super'
+        \\src/model.mica:1: 'super' names the module around this one; `use` cannot bring it in as a name
         \\
     ).diff(out.written());
 }
 
 test "insert and remove change relations of other files" {
-    const data: SourceSet.File = .{ .path = "src/data.neon", .module = "data", .text = "def lease { (\"a\", 1.0); (\"b\", 2.0) }\ndef doubled(d: string, c: f64) { exists x { lease(d, x) and c = 2.0 * x } }\ndef edge { (1, 2) }\ndef reach(a: i64, b: i64) { edge(a, b) or exists m { reach(a, m) and edge(m, b) } }\nvar buy(d: string) -> (x: real) { lease(d, _) }\nrequire some { exists x { buy(\"a\", x) and x >= 1.0 } }\n" };
-    const model: SourceSet.File = .{ .path = "src/model.neon", .text = "module data;\n" };
+    const data: SourceSet.File = .{ .path = "src/data.mica", .module = "data", .text = "def lease { (\"a\", 1.0); (\"b\", 2.0) }\ndef doubled(d: string, c: f64) { exists x { lease(d, x) and c = 2.0 * x } }\ndef edge { (1, 2) }\ndef reach(a: i64, b: i64) { edge(a, b) or exists m { reach(a, m) and edge(m, b) } }\nvar buy(d: string) -> (x: real) { lease(d, _) }\nrequire some { exists x { buy(\"a\", x) and x >= 1.0 } }\n" };
+    const model: SourceSet.File = .{ .path = "src/model.mica", .text = "module data;\n" };
     const cases = [_][]const SourceSet.File{
         // Rows, a filter with `_`, untyped heads typed by the target, an
         // brought in name inside a module, and changes from two files.
-        &.{ model, data, .{ .path = "src/what_if.neon", .text = "insert data::lease { (\"c\", 3) }\nmodule w {\n    use data::lease;\n    remove lease(d, _) { d = \"a\" }\n}\n" }, .{ .path = "src/other.neon", .text = "insert data::lease(d, c) { d = \"e\" and c = 5.0 }\n" } },
+        &.{ model, data, .{ .path = "src/what_if.mica", .text = "insert data::lease { (\"c\", 3) }\nmodule w {\n    use data::lease;\n    remove lease(d, _) { d = \"a\" }\n}\n" }, .{ .path = "src/other.mica", .text = "insert data::lease(d, c) { d = \"e\" and c = 5.0 }\n" } },
         // Derived and recursive relations change after their fixed point.
-        &.{ model, data, .{ .path = "src/what_if.neon", .text = "remove data::doubled(d, _) { d = \"a\" }\ninsert data::reach { (5, 6) }\n" } },
+        &.{ model, data, .{ .path = "src/what_if.mica", .text = "remove data::doubled(d, _) { d = \"a\" }\ninsert data::reach { (5, 6) }\n" } },
         // Unknown target, wrong arity and type.
-        &.{ model, data, .{ .path = "src/what_if.neon", .text = "insert data::leases { (\"c\", 3.0) }\n" } },
-        &.{ model, data, .{ .path = "src/what_if.neon", .text = "insert data::lease { (\"c\", 3.0, 1) }\n" } },
-        &.{ model, data, .{ .path = "src/what_if.neon", .text = "remove data::lease(d, c) { d = 1 }\n" } },
+        &.{ model, data, .{ .path = "src/what_if.mica", .text = "insert data::leases { (\"c\", 3.0) }\n" } },
+        &.{ model, data, .{ .path = "src/what_if.mica", .text = "insert data::lease { (\"c\", 3.0, 1) }\n" } },
+        &.{ model, data, .{ .path = "src/what_if.mica", .text = "remove data::lease(d, c) { d = 1 }\n" } },
         // Only relations: not decisions or requirements.
-        &.{ model, data, .{ .path = "src/what_if.neon", .text = "remove data::buy(d, _) { d = \"a\" }\n" } },
-        &.{ model, data, .{ .path = "src/what_if.neon", .text = "remove data::some() { 1 = 1 }\n" } },
+        &.{ model, data, .{ .path = "src/what_if.mica", .text = "remove data::buy(d, _) { d = \"a\" }\n" } },
+        &.{ model, data, .{ .path = "src/what_if.mica", .text = "remove data::some() { 1 = 1 }\n" } },
         // A change reads the relation it changes unchanged, but not what is
         // computed from it.
-        &.{ model, data, .{ .path = "src/what_if.neon", .text = "remove data::lease(d, _) { exists c { data::doubled(d, c) and c > 3.0 } }\n" } },
-        &.{ model, data, .{ .path = "src/what_if.neon", .text = "insert data::reach(a, b) { data::reach(b, a) }\n" } },
+        &.{ model, data, .{ .path = "src/what_if.mica", .text = "remove data::lease(d, _) { exists c { data::doubled(d, c) and c > 3.0 } }\n" } },
+        &.{ model, data, .{ .path = "src/what_if.mica", .text = "insert data::reach(a, b) { data::reach(b, a) }\n" } },
     };
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
@@ -8357,12 +8357,12 @@ test "insert and remove change relations of other files" {
     try snaptest.snap(@src(),
         \\ok
         \\ok
-        \\src/what_if.neon:1: unknown relation 'data::leases'
-        \\src/what_if.neon:1: expected 2 columns, found 3
-        \\src/what_if.neon:1: incompatible scalar types: string and numeric
-        \\src/what_if.neon:1: insert, remove and update change relations declared with 'def'; 'data::buy' is a decision
-        \\src/what_if.neon:1: insert, remove and update change relations declared with 'def'; 'data::some' is a requirement
-        \\src/what_if.neon:1: a change to 'data::lease' cannot read what is computed from 'data::lease'
+        \\src/what_if.mica:1: unknown relation 'data::leases'
+        \\src/what_if.mica:1: expected 2 columns, found 3
+        \\src/what_if.mica:1: incompatible scalar types: string and numeric
+        \\src/what_if.mica:1: insert, remove and update change relations declared with 'def'; 'data::buy' is a decision
+        \\src/what_if.mica:1: insert, remove and update change relations declared with 'def'; 'data::some' is a requirement
+        \\src/what_if.mica:1: a change to 'data::lease' cannot read what is computed from 'data::lease'
         \\  help: A change may read the relation it changes itself, which it sees unchanged.
         \\ok
         \\
@@ -8389,7 +8389,7 @@ test "keys, entities, and updates: diagnostics" {
         \\4: change: 1:53: a change takes its key from the relation it changes; drop `key`
         \\5: entity: 1:1: entity 'E' marks no key field, e.g. `key id: string`
         \\6: entity: 1:43: the key fields of entity 'E' are not adjacent; list them one after another
-        \\7: syntax_error: 1:33: head parameter 'cost' needs a type, e.g. cost: i64; `neon fmt --add-types` adds inferred ones
+        \\7: syntax_error: 1:33: head parameter 'cost' needs a type, e.g. cost: i64; `mica fmt --add-types` adds inferred ones
         \\8: type_mismatch: 1:96: incompatible types: E and F
         \\9: type_mismatch: 1:95: incompatible types: string and E
         \\

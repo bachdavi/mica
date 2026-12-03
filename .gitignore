@@ -1,9 +1,9 @@
 /.zig-cache
 /zig-out
 /zig-pkg
-/.neon
+/.mica
 *.duckdb
 *.duckdb.wal
 .envrc
 /.claude
-/examples/*/.neon
+/examples/*/.mica

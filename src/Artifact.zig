@@ -1,4 +1,4 @@
-//! CLI run storage under `.neon/runs`, rooted at the working directory
+//! CLI run storage under `.mica/runs`, rooted at the working directory
 //! (the project directory) unless a function takes a `dir`. Strings are owned
 //! by the caller's run-lifetime allocator.
 const std = @import("std");
@@ -19,7 +19,7 @@ metadata: Metadata,
 const Metadata = struct {
     format_version: u32 = 1,
     run_id: []const u8,
-    /// `name` and selected profile from `neon.zon`, when present.
+    /// `name` and selected profile from `mica.zon`, when present.
     project: ?[]const u8 = null,
     profile: ?[]const u8 = null,
     created_unix_ms: i64,
@@ -81,15 +81,15 @@ fn absoluteSources(a: std.mem.Allocator, io: std.Io, sources: anytype) ![]@TypeO
     return result;
 }
 
-/// `source` is the combined model text (see `SourceSet`), saved as `model.neon`.
+/// `source` is the combined model text (see `SourceSet`), saved as `model.mica`.
 pub fn create(a: std.mem.Allocator, io: std.Io, source_paths: []const []const u8, source: []const u8, settings: Settings) !Artifact {
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, ".neon/runs");
+    try cwd.createDirPath(io, ".mica/runs");
     const timestamp = now(io);
     var sequence: usize = 0;
     while (true) : (sequence += 1) {
         const id = try std.fmt.allocPrint(a, "{d}-{d}", .{ timestamp, sequence });
-        const directory = try std.fmt.allocPrint(a, ".neon/runs/{s}", .{id});
+        const directory = try std.fmt.allocPrint(a, ".mica/runs/{s}", .{id});
         cwd.createDir(io, directory, .default_dir) catch |e| switch (e) {
             error.PathAlreadyExists => continue,
             else => return e,
@@ -117,7 +117,7 @@ pub fn create(a: std.mem.Allocator, io: std.Io, source_paths: []const []const u8
                 .objective = settings.objective,
             },
         };
-        try artifact.write("model.neon", source);
+        try artifact.write("model.mica", source);
         try artifact.save();
         return artifact;
     }
@@ -194,12 +194,12 @@ pub fn resolve(a: std.mem.Allocator, io: std.Io, value: []const u8) ![]const u8 
     if (isPath(value)) return value;
     if (value.len == 0) return error.InvalidRunId;
     for (value) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-') return error.InvalidRunId;
-    const result = try std.fmt.allocPrint(a, ".neon/runs/{s}/" ++ results_file, .{value});
+    const result = try std.fmt.allocPrint(a, ".mica/runs/{s}/" ++ results_file, .{value});
     try std.Io.Dir.cwd().access(io, result, .{});
     return result;
 }
 
-const runs_directory = ".neon/runs";
+const runs_directory = ".mica/runs";
 
 /// Fields of `metadata.json` that `runs` shows; others are ignored so older
 /// runs still list.
@@ -223,7 +223,7 @@ const Summary = struct {
     elapsed_ms: ?i64 = null,
 };
 
-/// A saved run; `name` is its directory under `.neon/runs`.
+/// A saved run; `name` is its directory under `.mica/runs`.
 const Listed = struct { name: []const u8, timestamp: u64, sequence: u64, summary: Summary };
 
 /// Every run under `dir`, oldest first. Directories without readable metadata
@@ -268,7 +268,7 @@ pub const Filter = struct {
     }
 };
 
-/// Prints the runs in `.neon/runs` that match `filter`, oldest first so
+/// Prints the runs in `.mica/runs` that match `filter`, oldest first so
 /// the latest (the default for query) is last: ID, start time (UTC), profile,
 /// status, objective, elapsed time, and model files. Strings live in `a` (an
 /// arena).
@@ -282,7 +282,7 @@ pub fn list(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writ
         }
         return;
     }
-    if (matching.items.len == 0) return out.writeAll(if (filter.status != null or filter.profile != null) "No matching runs in .neon/runs.\n" else "No saved runs in .neon/runs.\n");
+    if (matching.items.len == 0) return out.writeAll(if (filter.status != null or filter.profile != null) "No matching runs in .mica/runs.\n" else "No saved runs in .mica/runs.\n");
     const root = dir.realPathFileAlloc(io, ".", a) catch "";
     const header = [_][]const u8{ "run", "started (UTC)", "profile", "status", "objective", "time", "model" };
     const rows = try a.alloc([header.len][]const u8, matching.items.len);
@@ -380,7 +380,7 @@ pub fn show(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writ
     try out.writeByte('\n');
 }
 
-/// Settings neon itself sets so the solver writes its log into the run.
+/// Settings mica itself sets so the solver writes its log into the run.
 fn isOutputSetting(line: []const u8) bool {
     for ([_][]const u8{ "log_file", "log_to_console", "output_flag", "LogFile", "LogToConsole", "OutputFlag" }) |name| {
         if (std.mem.startsWith(u8, line, name) and line.len > name.len and (line[name.len] == ' ' or line[name.len] == '=')) return true;
@@ -422,7 +422,7 @@ pub const Cleanup = struct {
 };
 
 /// Deletes runs under `dir`; returns how many. Without `failed` or `keep`,
-/// deletes all of `.neon/runs`, including unreadable entries.
+/// deletes all of `.mica/runs`, including unreadable entries.
 pub fn clean(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, cleanup: Cleanup) !usize {
     const runs = try collect(a, io, dir);
     if (!cleanup.failed and cleanup.keep == null) {
@@ -458,7 +458,7 @@ const results_file = "results.db";
 
 /// Returns an owned path to the newest timestamp/sequence run with results.
 pub fn latest(a: std.mem.Allocator, io: std.Io) ![]const u8 {
-    var runs = std.Io.Dir.cwd().openDir(io, ".neon/runs", .{ .iterate = true }) catch |err| switch (err) {
+    var runs = std.Io.Dir.cwd().openDir(io, ".mica/runs", .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return error.NoSavedRuns,
         else => return err,
     };
@@ -480,7 +480,7 @@ pub fn latest(a: std.mem.Allocator, io: std.Io) ![]const u8 {
             error.FileNotFound => continue,
             else => return err,
         };
-        const path = try std.fmt.allocPrint(a, ".neon/runs/{s}", .{relative});
+        const path = try std.fmt.allocPrint(a, ".mica/runs/{s}", .{relative});
         if (best) |previous| a.free(previous);
         best = path;
         best_time = timestamp;
@@ -510,7 +510,7 @@ test "runs list, filter, show, and clean" {
     try writeRun(io, tmp.dir, "1000-0",
         \\{"run_id":"1000-0","created_unix_ms":1000,"status":"optimal","objective":"plan::cost","objective_value":12.5,"elapsed_ms":40,
         \\ "solver":"HiGHS","solver_version":"1.15.1","solver_options":"log_file = x\ntime_limit = 60\n","strict":false,
-        \\ "source_paths":["/elsewhere/model.neon"],"input_databases":[{"name":"inputs","path":"/data/in.duckdb"}],
+        \\ "source_paths":["/elsewhere/model.mica"],"input_databases":[{"name":"inputs","path":"/data/in.duckdb"}],
         \\ "input_csv":[{"name":"demand","path":"/data/demand.csv"}]}
     );
     try writeRun(io, tmp.dir, "2000-0", "{\"created_unix_ms\":2000,\"profile\":\"quick\",\"status\":\"failed\",\"stage\":\"grounding\",\"failure\":\"bad data\"}");
@@ -535,14 +535,14 @@ test "runs list, filter, show, and clean" {
     try list(a, io, tmp.dir, &out.writer, false, .{});
     try snaptest.snap(@src(),
         \\run     started (UTC)        profile  status              objective          time   model
-        \\1000-0  1970-01-01 00:00:01  -        optimal             plan::cost = 12.5  40 ms  /elsewhere/model.neon
+        \\1000-0  1970-01-01 00:00:01  -        optimal             plan::cost = 12.5  40 ms  /elsewhere/model.mica
         \\2000-0  1970-01-01 00:00:02  quick    failed (grounding)  -                  -
         \\2000-1  1970-01-01 00:00:02  quick    infeasible          -                  -
         \\3000-0  1970-01-01 00:00:03  -        optimal             -                  -
         \\run     started (UTC)        profile  status              objective  time  model
         \\2000-0  1970-01-01 00:00:02  quick    failed (grounding)  -          -
         \\2000-1  1970-01-01 00:00:02  quick    infeasible          -          -
-        \\No matching runs in .neon/runs.
+        \\No matching runs in .mica/runs.
         \\run        1000-0
         \\status     optimal
         \\started    1970-01-01 00:00:01 UTC (40 ms)
@@ -550,23 +550,23 @@ test "runs list, filter, show, and clean" {
         \\solver     HiGHS 1.15.1
         \\options    time_limit = 60
         \\strict     false
-        \\models     /elsewhere/model.neon
+        \\models     /elsewhere/model.mica
         \\databases  inputs  /data/in.duckdb
         \\csv        demand  /data/demand.csv
-        \\directory  .neon/runs/1000-0
+        \\directory  .mica/runs/1000-0
         \\files      highs.log metadata.json results.db
         \\run        3000-0
         \\status     optimal
         \\started    1970-01-01 00:00:03 UTC
         \\objective  feasibility
-        \\directory  .neon/runs/3000-0
+        \\directory  .mica/runs/3000-0
         \\files      highs.log metadata.json results.db
         \\deleted failed: 1
         \\deleted beyond 1: 2
         \\run     started (UTC)        profile  status   objective  time  model
         \\3000-0  1970-01-01 00:00:03  -        optimal  -          -
         \\deleted all: 1
-        \\No saved runs in .neon/runs.
+        \\No saved runs in .mica/runs.
         \\
     ).diff(out.written());
 }

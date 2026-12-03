@@ -202,7 +202,7 @@ fn expectDeclaration(p: *Parse) Error!Node.Index {
     const main = p.tok_i;
     if (p.eatToken(.keyword_module) != null) {
         const name = try p.expectQualifiedName();
-        // `module data;`: the module is the file `data.neon`.
+        // `module data;`: the module is the file `data.mica`.
         if (p.tokenTag(p.tok_i) == .semicolon) {
             const segments = p.nodes.items(.data)[name].extra_range;
             if (segments.end - segments.start != 1) return p.failMsg(.{ .tag = .file_module_qualified, .token = main + 1 });

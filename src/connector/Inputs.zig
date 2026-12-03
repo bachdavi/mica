@@ -1,4 +1,4 @@
-//! The project's external sources, as `neon.zon` lists them: DuckDB
+//! The project's external sources, as `mica.zon` lists them: DuckDB
 //! databases (`.databases`, read as `duckdb://<database>.<table>`) and CSV
 //! files (`.csv`, read as `csv://<name>`). Serves as the catalog for analysis,
 //! routing each reference by its scheme, and snapshots every source a plan
@@ -71,7 +71,7 @@ fn lookup(context: *anyopaque, scratch: Allocator, table: []const u8) Allocator.
         },
         .run => return .{ .failure = .{
             .kind = .invalid_name,
-            .message = try std.fmt.allocPrint(scratch, "'{s}' names a view of a saved run, which only `neon eval` expressions read", .{table}),
+            .message = try std.fmt.allocPrint(scratch, "'{s}' names a view of a saved run, which only `mica eval` expressions read", .{table}),
         } },
     }
 }
@@ -249,11 +249,11 @@ test "inputs route references by scheme and check arity and types" {
         \\type_mismatch: column 1 of 'duckdb://items' (id) is INTEGER, which does not read as u8
         \\unsupported_column_type: column 4 of 'duckdb://items' (unsupported) has unsupported source type DECIMAL
         \\uninferred_type: cannot infer the type of column 2 of 'csv://demand'; bind it to a head parameter or compare it with a typed value
-        \\unknown_table: no CSV source 'absent'; list it under .csv in neon.zon
+        \\unknown_table: no CSV source 'absent'; list it under .csv in mica.zon
         \\catalog_error: /missing.csv): FileNotFound
         \\invalid_literal: external source 'items' needs a scheme: duckdb://<database>.<table> or csv://<name>
-        \\invalid_literal: 'run://summary' names a view of a saved run, which only `neon eval` expressions read
-        \\unknown_table: 'duckdb://items' reads a DuckDB table, but neon.zon lists no databases
+        \\invalid_literal: 'run://summary' names a view of a saved run, which only `mica eval` expressions read
+        \\unknown_table: 'duckdb://items' reads a DuckDB table, but mica.zon lists no databases
         \\
     ).diff(out.written());
 }

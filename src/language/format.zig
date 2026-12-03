@@ -497,7 +497,7 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
     return p.output.toOwnedSlice(gpa);
 }
 
-/// The `use` tree `index` as `neon fmt` writes it: the trees in a group
+/// The `use` tree `index` as `mica fmt` writes it: the trees in a group
 /// sorted by their text, and a group of one tree written without braces
 /// (`std::{sum}` is `std::sum`). Appends to `out`.
 fn useTree(gpa: Allocator, tree: *const Ast, index: Ast.Node.Index, out: *std.ArrayList(u8)) Allocator.Error!void {
@@ -562,15 +562,15 @@ fn unaryContext(previous: Tokenizer.Token.Tag) bool {
 pub const Options = struct {
     pub const help =
         \\NAME
-        \\    neon fmt - format Neon source
+        \\    mica fmt - format Mica source
         \\
         \\SYNOPSIS
-        \\    neon fmt [--check] [--add-types] [<file>...]
-        \\    neon fmt [--check] [--add-types] --stdin
+        \\    mica fmt [--check] [--add-types] [<file>...]
+        \\    mica fmt [--check] [--add-types] --stdin
         \\
         \\DESCRIPTION
         \\    Format source files in place, or read source from standard input.
-        \\    Without files, format the project's model (neon.zon) and every
+        \\    Without files, format the project's model (mica.zon) and every
         \\    file it uses.
         \\
         \\OPTIONS

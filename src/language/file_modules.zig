@@ -1,14 +1,14 @@
-//! File modules: as Rust's `mod data;`, `module data;` in a Neon file
-//! makes the file `data.neon` the module `data` of that file. `load`
+//! File modules: as Rust's `mod data;`, `module data;` in a Mica file
+//! makes the file `data.mica` the module `data` of that file. `load`
 //! reads the root files and every file they name this way, transitively, so
 //! the commands that analyze a model see all of it as one `SourceSet`.
 //!
 //! Where the file is: a root file's modules are beside it
-//! (`src/model.neon` names `src/data.neon`), and the modules of the file
-//! `x.neon` are in the directory `x` (`src/data.neon` names
-//! `src/data/inputs.neon`, the module `data::inputs`). Inside an inline
+//! (`src/model.mica` names `src/data.mica`), and the modules of the file
+//! `x.mica` are in the directory `x` (`src/data.mica` names
+//! `src/data/inputs.mica`, the module `data::inputs`). Inside an inline
 //! module, the file is in its directory too: `module plan { module
-//! extra; }` in `src/model.neon` is `src/plan/extra.neon`, `plan::extra`.
+//! extra; }` in `src/model.mica` is `src/plan/extra.mica`, `plan::extra`.
 //!
 //! Each file is part of the model once: it is named by one declaration, and
 //! the files form a tree under the roots. References between them may form
@@ -43,7 +43,7 @@ pub const Diagnostic = struct {
 };
 
 /// Files in depth-first preorder: each root, then the files it names, before
-/// the next root. Paths are normalized (`./a/../b.neon` becomes `b.neon`) and
+/// the next root. Paths are normalized (`./a/../b.mica` becomes `b.mica`) and
 /// stay relative when the roots are.
 pub fn load(arena: Allocator, io: std.Io, dir: std.Io.Dir, roots: []const []const u8, diagnostic: *Diagnostic) ![]SourceSet.File {
     assert(roots.len != 0);
@@ -162,7 +162,7 @@ const Loader = struct {
         }
         const prefix = if (module.len == 0) inline_path.items else if (inline_path.items.len == 0) module else try std.fmt.allocPrint(self.arena, "{s}::{s}", .{ module, inline_path.items });
         const child = if (prefix.len == 0) name else try std.fmt.allocPrint(self.arena, "{s}::{s}", .{ prefix, name });
-        const file_name = try std.fmt.allocPrint(self.arena, "{s}.neon", .{name});
+        const file_name = try std.fmt.allocPrint(self.arena, "{s}.mica", .{name});
         const child_path = try std.fs.path.resolveAlloc(self.arena, &.{ inline_directory.items, file_name });
         const child_directory = try std.fs.path.resolveAlloc(self.arena, &.{ inline_directory.items, name });
         try self.visit(child_path, child, child_directory, site);
@@ -181,24 +181,24 @@ test "file modules load as a tree, beside a root and in a file's directory" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "src/data");
     try tmp.dir.createDirPath(io, "src/plan");
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/model.neon", .data = "module data;\nmodule plan { module extra; def a { 1 } }\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/data.neon", .data = "module inputs; // in src/data\ndef d { 2 }\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/data/inputs.neon", .data = "def x { \"module y;\" }\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/plan/extra.neon", .data = "def e { 3 }\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/what_if.neon", .data = "require extra { 1 = 1 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/model.mica", .data = "module data;\nmodule plan { module extra; def a { 1 } }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/data.mica", .data = "module inputs; // in src/data\ndef d { 2 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/data/inputs.mica", .data = "def x { \"module y;\" }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/plan/extra.mica", .data = "def e { 3 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/what_if.mica", .data = "require extra { 1 = 1 }\n" });
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var diagnostic: Diagnostic = .{};
-    const files = try load(arena.allocator(), io, tmp.dir, &.{ "src/model.neon", "src/what_if.neon", "./src/model.neon" }, &diagnostic);
+    const files = try load(arena.allocator(), io, tmp.dir, &.{ "src/model.mica", "src/what_if.mica", "./src/model.mica" }, &diagnostic);
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     for (files) |file| try out.writer.print("{s} is '{s}'\n", .{ file.path, file.module });
     try snaptest.snap(@src(),
-        \\src/model.neon is ''
-        \\src/data.neon is 'data'
-        \\src/data/inputs.neon is 'data::inputs'
-        \\src/plan/extra.neon is 'plan::extra'
-        \\src/what_if.neon is ''
+        \\src/model.mica is ''
+        \\src/data.mica is 'data'
+        \\src/data/inputs.mica is 'data::inputs'
+        \\src/plan/extra.mica is 'plan::extra'
+        \\src/what_if.mica is ''
         \\
     ).diff(out.written());
 }
@@ -207,25 +207,25 @@ test "load failures point at the declaration" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.neon", .data = "def a { 1 }\nmodule missing;\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "twice.neon", .data = "module once;\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "once.neon", .data = "def z { 1 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data = "def a { 1 }\nmodule missing;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "twice.mica", .data = "module once;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "once.mica", .data = "def z { 1 }\n" });
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    for ([_][]const []const u8{ &.{"model.neon"}, &.{ "twice.neon", "once.neon" }, &.{"absent.neon"} }) |roots| {
+    for ([_][]const []const u8{ &.{"model.mica"}, &.{ "twice.mica", "once.mica" }, &.{"absent.mica"} }) |roots| {
         var diagnostic: Diagnostic = .{};
         try std.testing.expectError(error.LoadFailed, load(arena.allocator(), io, tmp.dir, roots, &diagnostic));
         try diagnostic.render(&out.writer, false);
     }
     try snaptest.snap(@src(),
-        \\model.neon:2:8: error: cannot read 'missing.neon', the file of module 'missing': FileNotFound
+        \\model.mica:2:8: error: cannot read 'missing.mica', the file of module 'missing': FileNotFound
         \\  |
         \\2 | module missing;
         \\  |        ^~~~~~~
-        \\once.neon: the file of module 'once' cannot also be a root file of the model
-        \\absent.neon: FileNotFound
+        \\once.mica: the file of module 'once' cannot also be a root file of the model
+        \\absent.mica: FileNotFound
         \\
     ).diff(out.written());
 }

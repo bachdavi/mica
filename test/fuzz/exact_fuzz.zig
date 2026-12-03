@@ -2,12 +2,12 @@
 //! fast paths of addition, multiplication and rounding against the general
 //! paths, over floats of extreme and ordinary exponents.
 const std = @import("std");
-const neon = @import("neon");
-const exact = neon.exact;
+const mica = @import("mica");
+const exact = mica.exact;
 const Rational = exact.Rational;
 const View = exact.View;
 
-test "fuzz neon dyadic fast paths agree with the general paths" {
+test "fuzz mica dyadic fast paths agree with the general paths" {
     const gpa = std.testing.allocator;
     var scratch = try exact.Scratch.init(gpa);
     defer scratch.deinit();

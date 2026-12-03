@@ -1,6 +1,6 @@
-//! Project settings from `neon.zon`. Parsed strings and slices belong to the
+//! Project settings from `mica.zon`. Parsed strings and slices belong to the
 //! caller's arena. Settings resolve in layers: base fields, then the selected
-//! profile. The project directory is the nearest one holding `neon.zon`,
+//! profile. The project directory is the nearest one holding `mica.zon`,
 //! from the working directory upward (see `locate`).
 const std = @import("std");
 const assert = std.debug.assert;
@@ -11,11 +11,11 @@ const snaptest = @import("testing/snaptest.zig");
 /// Identifies the problem in run summaries and saved run metadata.
 name: ?[]const u8 = null,
 description: ?[]const u8 = null,
-/// Root file of the model. A `module data;` in it adds `data.neon` from
+/// Root file of the model. A `module data;` in it adds `data.mica` from
 /// the same directory as the module `data`, and so on down the tree.
-model: []const u8 = "src/model.neon",
+model: []const u8 = "src/model.mica",
 /// More root files, beside `model`: their declarations are top-level too.
-/// A profile sets these to add a what-if (`src/scenarios/peak.neon`).
+/// A profile sets these to add a what-if (`src/scenarios/peak.mica`).
 include: []const []const u8 = &.{},
 /// Every external source a model reads (`@"<scheme>://..."`).
 external: External = .{},
@@ -33,7 +33,7 @@ keep_runs: ?u32 = null,
 /// Draw live progress on standard error while `build run` and `eval` work. Runs
 /// always record their progress in `spans.jsonl` in the run directory.
 progress: bool = false,
-/// Named overrides selected with `neon build run --profile <name>`.
+/// Named overrides selected with `mica build run --profile <name>`.
 profiles: []const Profile = &.{},
 
 pub const External = struct {
@@ -94,9 +94,9 @@ pub const Profile = struct {
     progress: ?bool = null,
 };
 
-pub const filename = "neon.zon";
+pub const filename = "mica.zon";
 
-/// `neon init` writes the project name between the two halves.
+/// `mica init` writes the project name between the two halves.
 const template_head =
     \\.{
     \\    .name = "
@@ -104,7 +104,7 @@ const template_head =
 const template_tail =
     \\",
     \\    // .description = "What the model decides.",
-    \\    .model = "src/model.neon",
+    \\    .model = "src/model.mica",
     \\    // Every external source the model reads. References are positional:
     \\    // one term or `_` per column of the source.
     \\    .external = .{
@@ -135,7 +135,7 @@ const template_tail =
     \\    .keep_runs = null, // Delete the oldest runs beyond this many.
     \\    // Draw live progress on stderr; runs always record spans.jsonl.
     \\    .progress = false,
-    \\    // Select with: neon build run --profile quick
+    \\    // Select with: mica build run --profile quick
     \\    .profiles = .{
     \\        .{
     \\            .name = "quick",
@@ -153,8 +153,8 @@ const template_tail =
 ;
 
 pub const starter =
-    \\// Run with: neon build run
-    \\// Inspect the solution with: neon eval plan::make
+    \\// Run with: mica build run
+    \\// Inspect the solution with: mica eval plan::make
     \\module source {
     \\    // `key` marks what identifies a row: `product[p].hours` reads a value.
     \\    def product(key p: string, margin: f64, hours: f64) {
@@ -219,22 +219,22 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const
         },
     };
     if (config.model.len == 0) {
-        try err.writeAll("neon.zon: model must be a nonempty file path.\n");
+        try err.writeAll("mica.zon: model must be a nonempty file path.\n");
         return error.InvalidConfig;
     }
     try validateDatabases(config.external.duckdb, err);
     try validateCsv(config.external.csv, err);
     if (config.keep_runs) |keep| if (keep == 0) {
-        try err.writeAll("neon.zon: keep_runs must be at least 1, or null to keep all runs.\n");
+        try err.writeAll("mica.zon: keep_runs must be at least 1, or null to keep all runs.\n");
         return error.InvalidConfig;
     };
     for (config.profiles, 0..) |profile, i| {
         if (profile.name.len == 0) {
-            try err.writeAll("neon.zon: profile names must be nonempty.\n");
+            try err.writeAll("mica.zon: profile names must be nonempty.\n");
             return error.InvalidConfig;
         }
         if (profile.model) |model| if (model.len == 0) {
-            try err.print("neon.zon: profile '{s}': model must be a nonempty file path.\n", .{profile.name});
+            try err.print("mica.zon: profile '{s}': model must be a nonempty file path.\n", .{profile.name});
             return error.InvalidConfig;
         };
         if (profile.external) |sources| {
@@ -242,11 +242,11 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const
             if (sources.csv) |files| try validateCsv(files, err);
         }
         if (profile.keep_runs) |keep| if (keep == 0) {
-            try err.print("neon.zon: profile '{s}': keep_runs must be at least 1.\n", .{profile.name});
+            try err.print("mica.zon: profile '{s}': keep_runs must be at least 1.\n", .{profile.name});
             return error.InvalidConfig;
         };
         for (config.profiles[0..i]) |earlier| if (std.mem.eql(u8, earlier.name, profile.name)) {
-            try err.print("neon.zon: duplicate profile '{s}'.\n", .{profile.name});
+            try err.print("mica.zon: duplicate profile '{s}'.\n", .{profile.name});
             return error.InvalidConfig;
         };
     }
@@ -291,12 +291,12 @@ pub fn select(self: ProjectConfig, arena: std.mem.Allocator, name: []const u8, e
 /// Where a command runs: the project directory and where the user stands in it.
 /// Strings belong to the arena passed to `locate`.
 pub const Location = struct {
-    /// Absolute project directory; the starting directory when no `neon.zon`
+    /// Absolute project directory; the starting directory when no `mica.zon`
     /// was found on the way up.
     root: []const u8,
     /// The starting directory relative to `root`; empty when they are the same.
     subdirectory: []const u8,
-    /// Absolute path of `neon.zon`, when there is one.
+    /// Absolute path of `mica.zon`, when there is one.
     config: ?[]const u8,
 
     /// A path the user gave relative to the starting directory, relative to
@@ -308,7 +308,7 @@ pub const Location = struct {
 };
 
 /// Searches `start` (absolute, without symlinks) and its parents for
-/// `neon.zon`.
+/// `mica.zon`.
 pub fn locate(arena: std.mem.Allocator, io: std.Io, start: []const u8) !Location {
     assert(std.fs.path.isAbsolute(start));
     var directory: []const u8 = start;
@@ -326,7 +326,7 @@ pub fn locate(arena: std.mem.Allocator, io: std.Io, start: []const u8) !Location
     }
 }
 
-/// The settings as `neon config` shows them; `dir` is the project
+/// The settings as `mica config` shows them; `dir` is the project
 /// directory, used to flag missing database files.
 pub fn render(self: ProjectConfig, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writer) !void {
     const label = "{s: <16}";
@@ -378,7 +378,7 @@ pub fn render(self: ProjectConfig, io: std.Io, dir: std.Io.Dir, out: *std.Io.Wri
     }
 }
 
-/// Writes the starter `neon.zon` with `name` escaped as a Zig string.
+/// Writes the starter `mica.zon` with `name` escaped as a Zig string.
 pub fn writeTemplate(w: *std.Io.Writer, name: []const u8) std.Io.Writer.Error!void {
     try w.writeAll(template_head);
     try std.zig.stringEscape(name, w);
@@ -386,13 +386,13 @@ pub fn writeTemplate(w: *std.Io.Writer, name: []const u8) std.Io.Writer.Error!vo
 }
 
 /// Exclusive creation preserves existing project files, including on repeat init.
-/// `name` becomes the project name in a newly created `neon.zon`.
+/// `name` becomes the project name in a newly created `mica.zon`.
 pub fn initialize(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, out: *std.Io.Writer) !void {
     var config: std.Io.Writer.Allocating = try .initCapacity(gpa, template_head.len + name.len + template_tail.len);
     defer config.deinit();
     try writeTemplate(&config.writer, name);
     try dir.createDirPath(io, "src");
-    try create(io, dir, "src/model.neon", starter, out);
+    try create(io, dir, "src/model.mica", starter, out);
     try create(io, dir, filename, config.written(), out);
 }
 
@@ -434,19 +434,19 @@ fn isIdentifier(name: []const u8) bool {
 fn validateDatabases(databases: []const Database, err: *std.Io.Writer) !void {
     for (databases, 0..) |database, i| {
         if (!isIdentifier(database.name)) {
-            try err.print("neon.zon: database name '{s}' must be an identifier (letters, digits, underscores).\n", .{database.name});
+            try err.print("mica.zon: database name '{s}' must be an identifier (letters, digits, underscores).\n", .{database.name});
             return error.InvalidConfig;
         }
         for (reserved_names) |reserved| if (std.ascii.eqlIgnoreCase(reserved, database.name)) {
-            try err.print("neon.zon: database name '{s}' is reserved by DuckDB; choose another.\n", .{database.name});
+            try err.print("mica.zon: database name '{s}' is reserved by DuckDB; choose another.\n", .{database.name});
             return error.InvalidConfig;
         };
         if (database.path.len == 0) {
-            try err.print("neon.zon: database '{s}' needs a nonempty path.\n", .{database.name});
+            try err.print("mica.zon: database '{s}' needs a nonempty path.\n", .{database.name});
             return error.InvalidConfig;
         }
         for (databases[0..i]) |earlier| if (std.ascii.eqlIgnoreCase(earlier.name, database.name)) {
-            try err.print("neon.zon: duplicate database '{s}'.\n", .{database.name});
+            try err.print("mica.zon: duplicate database '{s}'.\n", .{database.name});
             return error.InvalidConfig;
         };
     }
@@ -456,15 +456,15 @@ fn validateDatabases(databases: []const Database, err: *std.Io.Writer) !void {
 fn validateCsv(files: []const CsvFile, err: *std.Io.Writer) !void {
     for (files, 0..) |file, i| {
         if (!isIdentifier(file.name)) {
-            try err.print("neon.zon: CSV name '{s}' must be an identifier (letters, digits, underscores).\n", .{file.name});
+            try err.print("mica.zon: CSV name '{s}' must be an identifier (letters, digits, underscores).\n", .{file.name});
             return error.InvalidConfig;
         }
         if (file.path.len == 0) {
-            try err.print("neon.zon: CSV source '{s}' needs a nonempty path.\n", .{file.name});
+            try err.print("mica.zon: CSV source '{s}' needs a nonempty path.\n", .{file.name});
             return error.InvalidConfig;
         }
         for (files[0..i]) |earlier| if (std.mem.eql(u8, earlier.name, file.name)) {
-            try err.print("neon.zon: duplicate CSV source '{s}'.\n", .{file.name});
+            try err.print("mica.zon: duplicate CSV source '{s}'.\n", .{file.name});
             return error.InvalidConfig;
         };
     }
@@ -485,7 +485,7 @@ test "project config parses defaults, databases, and backend overrides" {
     const same = try config.options(arena.allocator(), .highs, &.{"time_limit=2"});
     const other = try config.options(arena.allocator(), .gurobi, &.{"TimeLimit=2"});
     try snaptest.snap(@src(),
-        \\model=src/model.neon solver=highs strict=true
+        \\model=src/model.mica solver=highs strict=true
         \\databases=inputs:data/in.duckdb,prices_2026:p.duckdb
         \\files: model=lp solution=false
         \\same=time_limit=60,mip_rel_gap=0.01,time_limit=2
@@ -520,16 +520,16 @@ test "project config parses defaults, databases, and backend overrides" {
         try std.testing.expectError(error.InvalidConfig, parse(std.testing.allocator, arena.allocator(), source, &err.writer));
     }
     try snaptest.snap(@src(),
-        \\neon.zon: database name 'in-puts' must be an identifier (letters, digits, underscores).
-        \\neon.zon: database name '1st' must be an identifier (letters, digits, underscores).
-        \\neon.zon: database name 'Memory' is reserved by DuckDB; choose another.
-        \\neon.zon: database 'a' needs a nonempty path.
-        \\neon.zon: duplicate database 'A'.
-        \\neon.zon: database name 'main' is reserved by DuckDB; choose another.
-        \\neon.zon: CSV name 'demand.csv' must be an identifier (letters, digits, underscores).
-        \\neon.zon: CSV source 'demand' needs a nonempty path.
-        \\neon.zon: duplicate CSV source 'd'.
-        \\neon.zon: CSV name '' must be an identifier (letters, digits, underscores).
+        \\mica.zon: database name 'in-puts' must be an identifier (letters, digits, underscores).
+        \\mica.zon: database name '1st' must be an identifier (letters, digits, underscores).
+        \\mica.zon: database name 'Memory' is reserved by DuckDB; choose another.
+        \\mica.zon: database 'a' needs a nonempty path.
+        \\mica.zon: duplicate database 'A'.
+        \\mica.zon: database name 'main' is reserved by DuckDB; choose another.
+        \\mica.zon: CSV name 'demand.csv' must be an identifier (letters, digits, underscores).
+        \\mica.zon: CSV source 'demand' needs a nonempty path.
+        \\mica.zon: duplicate CSV source 'd'.
+        \\mica.zon: CSV name '' must be an identifier (letters, digits, underscores).
         \\
     ).diff(err.written());
 }
@@ -548,7 +548,7 @@ test "project profiles layer over base settings" {
         \\        .{ .name = "quick", .solver_options = .{"time_limit=5"}, .strict = true },
         \\        .{
         \\            .name = "gurobi",
-        \\            .model = "src/what_if.neon",
+        \\            .model = "src/what_if.mica",
         \\            .solver = .gurobi,
         \\            .solver_options = .{"MIPGap=0.01"},
         \\            .solver_files = .{ .model = .mps, .solution = true },
@@ -564,10 +564,10 @@ test "project profiles layer over base settings" {
     try std.testing.expectError(error.InvalidConfig, parse(std.testing.allocator, arena.allocator(), ".{ .profiles = .{ .{ .name = \"\" } } }", &err.writer));
     try snaptest.snap(@src(),
         \\quick: options=time_limit=60,threads=4,time_limit=5 strict=true database=dev.duckdb
-        \\gurobi: model=src/what_if.neon solver=gurobi options=MIPGap=0.01 files=mps,true databases=prod.duckdb,costs.duckdb strict=true
+        \\gurobi: model=src/what_if.mica solver=gurobi options=MIPGap=0.01 files=mps,true databases=prod.duckdb,costs.duckdb strict=true
         \\Unknown profile 'missing'. Available: quick gurobi
-        \\neon.zon: duplicate profile 'a'.
-        \\neon.zon: profile names must be nonempty.
+        \\mica.zon: duplicate profile 'a'.
+        \\mica.zon: profile names must be nonempty.
         \\
     ).diff_fmt("quick: options={s},{s},{s} strict={} database={s}\ngurobi: model={s} solver={s} options={s} files={s},{} databases={s},{s} strict={}\n{s}", .{
         quick.solver_options[0],        quick.solver_options[1],        quick.solver_options[2],  quick.strict,                          quick.external.duckdb[0].path,
@@ -589,24 +589,24 @@ test "project init preserves existing files" {
     defer std.testing.allocator.free(created);
     try std.testing.expect(std.mem.startsWith(u8, created, ".{\n    .name = \"shop\",\n"));
     try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = ".{ .solver = .gurobi }\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/model.neon", .data = "// user model\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/model.mica", .data = "// user model\n" });
     try initialize(std.testing.allocator, io, tmp.dir, "shop", &out.writer);
     const config = try tmp.dir.readFileAlloc(io, filename, std.testing.allocator, .unlimited);
     defer std.testing.allocator.free(config);
-    const model = try tmp.dir.readFileAlloc(io, "src/model.neon", std.testing.allocator, .unlimited);
+    const model = try tmp.dir.readFileAlloc(io, "src/model.mica", std.testing.allocator, .unlimited);
     defer std.testing.allocator.free(model);
     try snaptest.snap(@src(),
-        \\Created src/model.neon
-        \\Created neon.zon
-        \\Kept existing src/model.neon
-        \\Kept existing neon.zon
+        \\Created src/model.mica
+        \\Created mica.zon
+        \\Kept existing src/model.mica
+        \\Kept existing mica.zon
         \\.{ .solver = .gurobi }
         \\// user model
         \\
     ).diff_fmt("{s}{s}{s}", .{ out.written(), config, model });
 }
 
-test "the project is the nearest directory with neon.zon" {
+test "the project is the nearest directory with mica.zon" {
     const io = std.testing.io;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -614,26 +614,26 @@ test "the project is the nearest directory with neon.zon" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "project/src/data");
-    try tmp.dir.writeFile(io, .{ .sub_path = "project/neon.zon", .data = ".{}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/mica.zon", .data = ".{}\n" });
     const base = try tmp.dir.realPathFileAlloc(io, ".", a);
     const nested = try locate(a, io, try std.fs.path.join(a, &.{ base, "project/src/data" }));
     const root = try locate(a, io, try std.fs.path.join(a, &.{ base, "project" }));
     const outside = try locate(a, io, base);
     try snaptest.snap(@src(),
-        \\nested: root=<base>/project subdirectory=src/data config=<base>/project/neon.zon
-        \\rebased: src/what_if.neon src/data/x.neon /abs/model.neon
-        \\root: subdirectory= rebased=what_if.neon
+        \\nested: root=<base>/project subdirectory=src/data config=<base>/project/mica.zon
+        \\rebased: src/what_if.mica src/data/x.mica /abs/model.mica
+        \\root: subdirectory= rebased=what_if.mica
         \\outside: root=<base> config=null
         \\
     ).diff_fmt("nested: root=<base>{s} subdirectory={s} config=<base>{s}\nrebased: {s} {s} {s}\nroot: subdirectory={s} rebased={s}\noutside: root=<base>{s} config={?s}\n", .{
         nested.root[base.len..],
         nested.subdirectory,
         nested.config.?[base.len..],
-        try nested.rebase(a, "../what_if.neon"),
-        try nested.rebase(a, "./x.neon"),
-        try nested.rebase(a, "/abs/model.neon"),
+        try nested.rebase(a, "../what_if.mica"),
+        try nested.rebase(a, "./x.mica"),
+        try nested.rebase(a, "/abs/model.mica"),
         root.subdirectory,
-        try root.rebase(a, "what_if.neon"),
+        try root.rebase(a, "what_if.mica"),
         outside.root[base.len..],
         outside.config,
     });
@@ -667,7 +667,7 @@ test "effective settings render for people" {
     try (ProjectConfig{}).render(io, tmp.dir, &out.writer);
     try snaptest.snap(@src(),
         \\name            plan
-        \\model           src/model.neon
+        \\model           src/model.mica
         \\duckdb          inputs  inputs.duckdb
         \\                costs   costs.duckdb  (missing)
         \\csv             demand  demand.csv  (missing)
@@ -682,7 +682,7 @@ test "effective settings render for people" {
         \\profiles        quick       Short limit.
         \\                production
         \\name            -
-        \\model           src/model.neon
+        \\model           src/model.mica
         \\duckdb          none
         \\csv             none
         \\objective       automatic (the only objective, or feasibility)

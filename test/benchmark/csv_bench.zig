@@ -1,10 +1,10 @@
 //! Benchmarks CSV parsing of a generated file.
 const std = @import("std");
-const neon = @import("neon");
+const mica = @import("mica");
 const assert = std.debug.assert;
-const Bench = neon.Bench;
-const csv = neon.csv_connector;
-const external = neon.external;
+const Bench = mica.Bench;
+const csv = mica.csv_connector;
+const external = mica.external;
 
 // Reference (2026-11-24, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit de241aa + uncommitted changes):
 //     rows=1000000

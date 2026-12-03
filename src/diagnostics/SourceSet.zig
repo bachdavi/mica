@@ -3,11 +3,11 @@
 //! `// file: <path>`, and a file of a module (`module data;`,
 //! `file_modules.zig`) is wrapped in that module:
 //!
-//!     module data { module inputs { // file: src/data/inputs.neon
+//!     module data { module inputs { // file: src/data/inputs.mica
 //!     <the file's text>
 //!     } }
 //!
-//! So the combined text (saved as the run's `model.neon`) is one program
+//! So the combined text (saved as the run's `model.mica`) is one program
 //! that says where each declaration came from, and offsets map back to a
 //! file and line.
 //!
@@ -152,37 +152,37 @@ pub fn renderDiagnostic(self: SourceSet, out: *std.Io.Writer, diagnostic: anytyp
 
 test "offsets map back to their own file and line" {
     const a = std.testing.allocator;
-    var set = try init(a, &.{ .{ .path = "model.neon", .text = "def a { 1 }\ndef b { 2 }" }, .{ .path = "what_if.neon", .text = "def c { 3 }\n" } });
+    var set = try init(a, &.{ .{ .path = "model.mica", .text = "def a { 1 }\ndef b { 2 }" }, .{ .path = "what_if.mica", .text = "def c { 3 }\n" } });
     defer set.deinit(a);
-    try std.testing.expectEqualStrings("// file: model.neon\ndef a { 1 }\ndef b { 2 }\n// file: what_if.neon\ndef c { 3 }\n", set.text);
+    try std.testing.expectEqualStrings("// file: model.mica\ndef a { 1 }\ndef b { 2 }\n// file: what_if.mica\ndef c { 3 }\n", set.text);
     const b = std.mem.indexOf(u8, set.text, "def b").?;
     const c_offset = std.mem.indexOf(u8, set.text, "def c").?;
-    try std.testing.expectEqual(Position{ .path = "model.neon", .line = 2, .column = 1 }, set.position(b));
-    try std.testing.expectEqual(Position{ .path = "what_if.neon", .line = 1, .column = 1 }, set.position(c_offset));
+    try std.testing.expectEqual(Position{ .path = "model.mica", .line = 2, .column = 1 }, set.position(b));
+    try std.testing.expectEqual(Position{ .path = "what_if.mica", .line = 1, .column = 1 }, set.position(c_offset));
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
     try set.render(&out.writer, c_offset + 8, c_offset + 9, "bad", false);
-    try std.testing.expectStringStartsWith(out.written(), "what_if.neon:1:9: error: bad\n");
+    try std.testing.expectStringStartsWith(out.written(), "what_if.mica:1:9: error: bad\n");
 }
 
 test "a single file is used unchanged" {
     const a = std.testing.allocator;
-    var set = try init(a, &.{.{ .path = "model.neon", .text = "def a { 1 }" }});
+    var set = try init(a, &.{.{ .path = "model.mica", .text = "def a { 1 }" }});
     defer set.deinit(a);
     try std.testing.expectEqualStrings("def a { 1 }", set.text);
-    try std.testing.expectEqual(Position{ .path = "model.neon", .line = 1, .column = 9 }, set.position(8));
+    try std.testing.expectEqual(Position{ .path = "model.mica", .line = 1, .column = 9 }, set.position(8));
 }
 
 test "a file of a module is wrapped in it" {
     const a = std.testing.allocator;
     var set = try init(a, &.{
-        .{ .path = "src/model.neon", .text = "module data;\n" },
-        .{ .path = "src/data/inputs.neon", .text = "def x { 1 }", .module = "data::inputs" },
+        .{ .path = "src/model.mica", .text = "module data;\n" },
+        .{ .path = "src/data/inputs.mica", .text = "def x { 1 }", .module = "data::inputs" },
     });
     defer set.deinit(a);
-    try std.testing.expectEqualStrings("// file: src/model.neon\nmodule data;\nmodule data { module inputs { // file: src/data/inputs.neon\ndef x { 1 }\n} }\n", set.text);
+    try std.testing.expectEqualStrings("// file: src/model.mica\nmodule data;\nmodule data { module inputs { // file: src/data/inputs.mica\ndef x { 1 }\n} }\n", set.text);
     const x = std.mem.indexOf(u8, set.text, "def x").?;
-    try std.testing.expectEqual(Position{ .path = "src/data/inputs.neon", .line = 1, .column = 1 }, set.position(x));
+    try std.testing.expectEqual(Position{ .path = "src/data/inputs.mica", .line = 1, .column = 1 }, set.position(x));
     // The wrapper's closing braces belong to the file they close.
     try std.testing.expectEqual(@as(usize, 1), set.fileAt(set.text.len - 2));
 }

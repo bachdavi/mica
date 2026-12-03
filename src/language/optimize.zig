@@ -18,7 +18,7 @@
 //! produced.
 //!
 //! Rewrites never change where an undefined operation is reached
-//! (`semantics/Neon/Reach.lean`): a partial operation is folded only where
+//! (`semantics/Mica/Reach.lean`): a partial operation is folded only where
 //! it has a value and never moved, `always or φ` keeps its `or` when `φ` may
 //! be undefined, and equalities propagate only variables that always have a
 //! value (`partialVariables`). Aggregate scopes are copied unchanged: their

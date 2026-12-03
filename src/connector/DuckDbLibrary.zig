@@ -1,7 +1,7 @@
 //! DuckDB, loaded at runtime from an installed shared library, so building
-//! neon never requires DuckDB and only projects with input databases
+//! mica never requires DuckDB and only projects with input databases
 //! need it installed. The types below mirror the subset of `duckdb.h` (C API,
-//! stable since v1.0) that neon uses; handles stay nullable like in C.
+//! stable since v1.0) that mica uses; handles stay nullable like in C.
 //!
 //! Lifetimes: the library is opened at most once per process by `load` and
 //! never closed, so the returned `Api` and every handle created through it

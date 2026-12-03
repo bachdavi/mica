@@ -1,11 +1,11 @@
 //! Measures affine CSR ingestion; preparation and solving are outside the timer.
 const std = @import("std");
-const neon = @import("neon");
-const Highs = neon.Highs;
-const fixture = neon.affine_fixture;
-const Bench = neon.Bench;
+const mica = @import("mica");
+const Highs = mica.Highs;
+const fixture = mica.affine_fixture;
+const Bench = mica.Bench;
 const options = @import("test_options");
-const c = neon.c;
+const c = mica.c;
 
 // Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
 //     HiGHS affine ingestion: 558.410 ms

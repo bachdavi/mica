@@ -35,7 +35,7 @@ pub const Method = enum {
     /// Nothing found within the limits.
     none,
 
-    /// The step's name in prose, as "Infeasibility diagnosis" in neon.md
+    /// The step's name in prose, as "Infeasibility diagnosis" in mica.md
     /// names it.
     pub fn label(method: Method) []const u8 {
         return switch (method) {

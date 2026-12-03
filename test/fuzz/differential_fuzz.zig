@@ -1,5 +1,5 @@
 //! Differential fuzzing of the evaluator against the Lean oracle. A
-//! grammar-directed generator writes valid Neon programs over small literal
+//! grammar-directed generator writes valid Mica programs over small literal
 //! tables: joins, filters, negation, unions, arithmetic, conversions, math
 //! functions, string tests and ordering, equalities to propagate, constant
 //! comparisons and contradictions, grouped/anchored/global aggregates,
@@ -31,10 +31,10 @@
 //! Coverage-guided campaign:          zig build test-fuzz-differential --fuzz=10K
 //! Triage a crash: NATIVE_REPLAY=.zig-cache/f/crash FUZZ_SHOW=1 zig build test-fuzz-differential -Dtest-filter='fuzz native replays'
 const std = @import("std");
-const neon = @import("neon");
+const mica = @import("mica");
 const differential = @import("../integration/differential.zig");
-const snaptest = neon.snaptest;
-const format = neon.format;
+const snaptest = mica.snaptest;
+const format = mica.format;
 const Smith = std.testing.Smith;
 
 const strings = [_][]const u8{ "a", "b", "ab", "ba", "c a", "" };
@@ -143,7 +143,7 @@ const Key = enum {
 };
 
 /// One generated program, written twice: `out` gets the program and `alt` a
-/// rewrite that must mean the same under `neon.md` (conjuncts reordered,
+/// rewrite that must mean the same under `mica.md` (conjuncts reordered,
 /// comparison sides swapped, `_` and `forall` desugared into `exists` and
 /// `not`, affine expressions reassociated). Relation names are fixed per
 /// template so later templates can reference earlier ones; `defined` tracks
@@ -628,7 +628,7 @@ const Generator = struct {
             // Definitions computed from candidates: only clauses that read
             // the defined variable supply the variables its value reads, so
             // their calls are enumerated first (`guardOf` in
-            // `semantics/Neon/Syntax.lean`). The value may have no result.
+            // `semantics/Mica/Syntax.lean`). The value may have no result.
             32 => {
                 const first = g.anyUnary();
                 const second = g.anyUnary();

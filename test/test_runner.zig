@@ -1,5 +1,5 @@
 //! Root of the suites under test/. They reach the compiler only through the
-//! public `neon` module; `test_suite` picks which files are compiled in.
+//! public `mica` module; `test_suite` picks which files are compiled in.
 const suite = @import("test_suite").suite;
 const frontend_fuzz = @import("fuzz/frontend_fuzz.zig");
 const exact_fuzz = @import("fuzz/exact_fuzz.zig");

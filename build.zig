@@ -17,7 +17,7 @@ pub fn build(b: *std.Build) void {
     unit_test_options.addOption(bool, "benchmark", false);
     unit_test_options.addOption([]const u8, "source_root", "src");
     const highs = b.dependency("highs", .{ .target = target, .optimize = .ReleaseFast }).artifact("highs");
-    const mod = b.addModule("neon", .{
+    const mod = b.addModule("mica", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -34,21 +34,21 @@ pub fn build(b: *std.Build) void {
     bindings.addIncludePath(highs.getEmittedIncludeTree());
     mod.addImport("c", bindings.createModule());
     const exe = b.addExecutable(.{
-        .name = "neon",
+        .name = "mica",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "neon", .module = mod }},
+            .imports = &.{.{ .name = "mica", .module = mod }},
         }),
     });
-    exe.root_module.addAnonymousImport("neon_skill", .{ .root_source_file = b.path(".agents/skills/neon/SKILL.md") });
-    exe.root_module.addAnonymousImport("neon_docs", .{ .root_source_file = b.path("src/language/neon.md") });
-    exe.root_module.addAnonymousImport("neon_cheatsheet", .{ .root_source_file = b.path("src/language/neon_cheatsheet.md") });
+    exe.root_module.addAnonymousImport("mica_skill", .{ .root_source_file = b.path(".agents/skills/mica/SKILL.md") });
+    exe.root_module.addAnonymousImport("mica_docs", .{ .root_source_file = b.path("src/language/mica.md") });
+    exe.root_module.addAnonymousImport("mica_cheatsheet", .{ .root_source_file = b.path("src/language/mica_cheatsheet.md") });
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
-    b.step("run", "Run neon").dependOn(&run.step);
+    b.step("run", "Run mica").dependOn(&run.step);
     // In-file unit tests of every source file: the module root has to be in src.
     const unit_test_module = b.createModule(.{
         .root_source_file = b.path("src/unit_tests.zig"),
@@ -60,22 +60,22 @@ pub fn build(b: *std.Build) void {
     unit_test_module.addOptions("test_options", unit_test_options);
     unit_test_module.addImport("c", bindings.createModule());
     unit_test_module.linkLibrary(highs);
-    unit_test_module.addAnonymousImport("staffing_example", .{ .root_source_file = b.path("examples/staffing/src/model.neon") });
+    unit_test_module.addAnonymousImport("staffing_example", .{ .root_source_file = b.path("examples/staffing/src/model.mica") });
     const unit_tests = b.addTest(.{ .root_module = unit_test_module, .filters = filters });
     b.step("test", "Run the in-file unit tests of every source file").dependOn(&b.addRunArtifact(unit_tests).step);
 
-    // The suites under test/ reach the compiler through the `neon` module.
+    // The suites under test/ reach the compiler through the `mica` module.
     const binary = b.addOptions();
     binary.addOptionPath("path", exe.getEmittedBin());
     const suites = [_]struct { suite: Suite, step: []const u8, description: []const u8, filters: []const []const u8 = &.{} }{
-        .{ .suite = .fuzz, .step = "test-fuzz", .description = "Run Neon fuzz seeds; add --fuzz for coverage-guided fuzzing", .filters = &.{"fuzz neon"} },
+        .{ .suite = .fuzz, .step = "test-fuzz", .description = "Run Mica fuzz seeds; add --fuzz for coverage-guided fuzzing", .filters = &.{"fuzz mica"} },
         // The suite's own files only: the files they import bring tests that
         // other suites already run.
         .{ .suite = .differential_fuzz, .step = "test-fuzz-differential", .description = "Differentially fuzz the evaluator against the Lean oracle; add --fuzz for coverage-guided fuzzing", .filters = &.{ "fuzz.differential_fuzz.", "fuzz.grammar_fuzz.", "integration.oracle." } },
         .{ .suite = .engine_fuzz, .step = "test-fuzz-engine", .description = "Fuzz the engine against itself (batch sizes, optimizations, rewrites) without the Lean oracle; add --fuzz for coverage-guided fuzzing", .filters = &.{ "fuzz.engine_fuzz.", "fuzz.csv_fuzz." } },
         .{ .suite = .integration, .step = "test-integration", .description = "Run DuckDB, solve, query, and differential integration tests" },
-        .{ .suite = .docs, .step = "test-docs", .description = "Run every Neon snippet of the docs and the skill through the neon binary" },
-        .{ .suite = .examples, .step = "test-examples", .description = "Build every example project with every profile and solve those with known optima through the neon binary" },
+        .{ .suite = .docs, .step = "test-docs", .description = "Run every Mica snippet of the docs and the skill through the mica binary" },
+        .{ .suite = .examples, .step = "test-examples", .description = "Build every example project with every profile and solve those with known optima through the mica binary" },
         .{ .suite = .benchmark, .step = "bench", .description = "Run the benchmarks (use -Doptimize=ReleaseFast; -Dbench-smoke for small inputs)" },
     };
     for (suites) |entry| {
@@ -83,21 +83,21 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("test/test_runner.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "neon", .module = mod }},
+            .imports = &.{.{ .name = "mica", .module = mod }},
         });
         const suite_options = b.addOptions();
         suite_options.addOption(Suite, "suite", entry.suite);
         module.addOptions("test_suite", suite_options);
         module.addImport("test_options", test_options_module);
-        module.addAnonymousImport("staffing_example", .{ .root_source_file = b.path("examples/staffing/src/model.neon") });
+        module.addAnonymousImport("staffing_example", .{ .root_source_file = b.path("examples/staffing/src/model.mica") });
         switch (entry.suite) {
             .docs => {
-                module.addOptions("neon_binary", binary);
-                module.addAnonymousImport("neon_skill", .{ .root_source_file = b.path(".agents/skills/neon/SKILL.md") });
-                module.addAnonymousImport("neon_docs", .{ .root_source_file = b.path("src/language/neon.md") });
-                module.addAnonymousImport("neon_cheatsheet", .{ .root_source_file = b.path("src/language/neon_cheatsheet.md") });
+                module.addOptions("mica_binary", binary);
+                module.addAnonymousImport("mica_skill", .{ .root_source_file = b.path(".agents/skills/mica/SKILL.md") });
+                module.addAnonymousImport("mica_docs", .{ .root_source_file = b.path("src/language/mica.md") });
+                module.addAnonymousImport("mica_cheatsheet", .{ .root_source_file = b.path("src/language/mica_cheatsheet.md") });
             },
-            .examples => module.addOptions("neon_binary", binary),
+            .examples => module.addOptions("mica_binary", binary),
             else => {},
         }
         const tests = b.addTest(.{ .root_module = module, .filters = if (filters.len == 0) entry.filters else filters });

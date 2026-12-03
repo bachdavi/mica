@@ -7,7 +7,7 @@
 //! unions, recursion, modules and models of many terms.
 //!
 //! Each generated program is parsed, analyzed (CSV sources resolved through
-//! `Inputs`, as `neon build run` does), planned, snapshotted, evaluated and
+//! `Inputs`, as `mica build run` does), planned, snapshotted, evaluated and
 //! grounded, then checked:
 //! - evaluation (at the engine's batch size) renders the relations,
 //!   undefined-operation report and solver model the other checks compare
@@ -17,7 +17,7 @@
 //!   model) equal the unoptimized ones;
 //! - metamorphic variants: the generator's variant (declarations and
 //!   conjunctions reversed, comparisons flipped, each table read from the
-//!   other of its literal rows and CSV file), and the program as `neon fmt`
+//!   other of its literal rows and CSV file), and the program as `mica fmt`
 //!   writes it, render the same results (internal `raw_` tables aside, and
 //!   undefined reports, which depend on clause order; see `normalized`).
 //! - allocation failures: compiled and evaluated again with a drawn
@@ -34,26 +34,26 @@
 //!   ENGINE_PROGRAM=<dir>/<hash> zig build test-fuzz-engine -Dtest-filter='fuzz engine replays a saved program'
 //! (run the test binary directly to rerun it: `zig build` caches passing runs).
 const std = @import("std");
-const neon = @import("neon");
+const mica = @import("mica");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const Ast = neon.Ast;
-const Air = neon.Air;
-const format = neon.format;
-const Plan = neon.Plan;
-const NativeDatabase = neon.Database;
-const Evaluator = neon.evaluator;
-const Grounding = neon.Grounding;
-const native_model = neon.model_builder;
-const undefined_rows = neon.undefined_rows;
-const text_table = neon.text_table;
+const Ast = mica.Ast;
+const Air = mica.Air;
+const format = mica.format;
+const Plan = mica.Plan;
+const NativeDatabase = mica.Database;
+const Evaluator = mica.evaluator;
+const Grounding = mica.Grounding;
+const native_model = mica.model_builder;
+const undefined_rows = mica.undefined_rows;
+const text_table = mica.text_table;
 const differential = @import("../integration/differential.zig");
 const differential_fuzz = @import("differential_fuzz.zig");
 const engine_gen = @import("engine_gen.zig");
-const Inputs = neon.Inputs;
-const external = neon.external;
-const DatabaseFile = neon.DatabaseFile;
-const ProjectConfig = neon.ProjectConfig;
+const Inputs = mica.Inputs;
+const external = mica.external;
+const DatabaseFile = mica.DatabaseFile;
+const ProjectConfig = mica.ProjectConfig;
 const Smith = std.testing.Smith;
 
 const render_options: text_table.Options = .{ .significant_digits = 12 };
@@ -131,7 +131,7 @@ fn compile(gpa: Allocator, a: Allocator, files: *Files, source: [:0]const u8, op
     const columns = try a.alloc([]const []const u8, air.relations.len);
     for (columns, 0..) |*names, id| names.* = try air.columnNames(a, @intCast(id));
 
-    // Snapshot the CSV sources, as `neon build run` does.
+    // Snapshot the CSV sources, as `mica build run` does.
     const sources = try external.sources(gpa, &plan);
     defer external.freeSources(gpa, sources);
     files.snapshots += 1;
@@ -369,8 +369,8 @@ fn save(a: Allocator, program: engine_gen.Program) !void {
     const path = try std.fmt.allocPrint(a, "{s}/{x:0>16}", .{ root, std.hash.Wyhash.hash(0, program.source) });
     var dir = try std.Io.Dir.cwd().createDirPathOpen(io, path, .{});
     defer dir.close(io);
-    try dir.writeFile(io, .{ .sub_path = "program.neon", .data = program.source });
-    try dir.writeFile(io, .{ .sub_path = "variant.neon", .data = program.variant });
+    try dir.writeFile(io, .{ .sub_path = "program.mica", .data = program.source });
+    try dir.writeFile(io, .{ .sub_path = "variant.mica", .data = program.variant });
     for (program.files) |file| try dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}.csv", .{file.name}), .data = file.text });
     std.debug.print("saved to {s}\n", .{path});
 }
@@ -387,8 +387,8 @@ fn load(a: Allocator, path: []const u8) !engine_gen.Program {
         try files.append(a, .{ .name = try a.dupe(u8, entry.name[0 .. entry.name.len - 4]), .text = try dir.readFileAlloc(io, entry.name, a, .unlimited) });
     }
     return .{
-        .source = try dir.readFileAllocOptions(io, "program.neon", a, .unlimited, .of(u8), 0),
-        .variant = try dir.readFileAllocOptions(io, "variant.neon", a, .unlimited, .of(u8), 0),
+        .source = try dir.readFileAllocOptions(io, "program.mica", a, .unlimited, .of(u8), 0),
+        .variant = try dir.readFileAllocOptions(io, "variant.mica", a, .unlimited, .of(u8), 0),
         .files = files.items,
     };
 }

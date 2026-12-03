@@ -2,7 +2,7 @@
 //! executable Lean semantics (`oracle.zig`), proven to compute the semantics
 //! of `semantics/`.
 //!
-//! `compare` evaluates a Neon program (optionally over DuckDB tables created
+//! `compare` evaluates a Mica program (optionally over DuckDB tables created
 //! by `setup`) natively and requires the oracle to agree on every concrete
 //! relation: one without decision-valued columns or guards, declared by
 //! `def`. The native engine reads external tables only through a snapshot
@@ -31,34 +31,34 @@
 //! relation's ID, name and columns (a relation may lose its definitions), so
 //! the oracle's report of the unoptimized program applies to both.
 const std = @import("std");
-const neon = @import("neon");
+const mica = @import("mica");
 const assert = std.debug.assert;
-const DuckDbLibrary = neon.DuckDbLibrary;
-const Ast = neon.Ast;
-const file_modules = neon.file_modules;
-const SourceSet = neon.SourceSet;
-const Air = neon.Air;
-const Plan = neon.Plan;
-const Relation = neon.Relation;
-const DatabaseFile = neon.DatabaseFile;
-const NativeDatabase = neon.Database;
-const Evaluator = neon.evaluator;
-const DuckDbCatalog = neon.DuckDbCatalog;
-const duckdb = neon.duckdb_connector;
-const Inputs = neon.Inputs;
-const external_sources = neon.external;
-const Grounding = neon.Grounding;
-const native_model = neon.model_builder;
-const SolverModel = neon.SolverModel;
-const types = neon.types;
+const DuckDbLibrary = mica.DuckDbLibrary;
+const Ast = mica.Ast;
+const file_modules = mica.file_modules;
+const SourceSet = mica.SourceSet;
+const Air = mica.Air;
+const Plan = mica.Plan;
+const Relation = mica.Relation;
+const DatabaseFile = mica.DatabaseFile;
+const NativeDatabase = mica.Database;
+const Evaluator = mica.evaluator;
+const DuckDbCatalog = mica.DuckDbCatalog;
+const duckdb = mica.duckdb_connector;
+const Inputs = mica.Inputs;
+const external_sources = mica.external;
+const Grounding = mica.Grounding;
+const native_model = mica.model_builder;
+const SolverModel = mica.SolverModel;
+const types = mica.types;
 const differential_cases = @import("differential_cases.zig");
 const oracle_check = @import("oracle.zig");
 const core_export = @import("core_export.zig");
-const undefined_rows = neon.undefined_rows;
-const backend = neon.backend;
-const Solver = neon.Solver;
-const snaptest = neon.snaptest;
-const text_table = neon.text_table;
+const undefined_rows = mica.undefined_rows;
+const backend = mica.backend;
+const Solver = mica.Solver;
+const snaptest = mica.snaptest;
+const text_table = mica.text_table;
 
 /// The oracle sums exactly and native evaluation in some order, so floats
 /// compare to 12 significant digits rather than bit for bit.
@@ -349,7 +349,7 @@ fn checkReport(gpa: std.mem.Allocator, plan: *const Plan, counts: []const u64, m
     }
 }
 
-/// The oracle's solver model (`Neon.Sym.model`), parsed. Decisions and terms
+/// The oracle's solver model (`Mica.Sym.model`), parsed. Decisions and terms
 /// are labeled as `nativeModelLines` labels native variables.
 const OracleModel = struct {
     decisions: []const Decision,
@@ -859,9 +859,9 @@ fn checkSolution(gpa: std.mem.Allocator, plan: *const Plan, model: *const Solver
 /// optima are compared run to optimality.
 const exact_gap = [_][]const u8{ "mip_rel_gap=0", "mip_abs_gap=0" };
 
-/// Solve the oracle's big-M program (`Neon.Sym.lower`), whose optimal
+/// Solve the oracle's big-M program (`Mica.Sym.lower`), whose optimal
 /// solutions are proven to be the optimal assignments of the program
-/// (`Neon.Sym.optimal_correct`), and require native's solve to agree: not
+/// (`Mica.Sym.optimal_correct`), and require native's solve to agree: not
 /// one optimal and the other infeasible, and for objective `declaration`
 /// the same optimal value (within 1e-6, relative). Skipped when the oracle
 /// could not lower its model (`{"error": …}`) or HiGHS cannot read it.
@@ -1049,7 +1049,7 @@ const OracleLoader = struct {
 };
 
 /// The oracle must report a duplicate key for exactly the data relations
-/// native evaluation finds one in (`Neon.Exec.duplicateKeys_correct`).
+/// native evaluation finds one in (`Mica.Exec.duplicateKeys_correct`).
 fn checkDuplicateKeys(native: []const Evaluator.Duplicate, expected: oracle_check.Report, source: []const u8) !void {
     for (native) |duplicate| {
         // The oracle evaluates the decision-independent relations only.
@@ -2571,7 +2571,7 @@ test "differential: bundled examples" {
         // The model and its file modules, combined as a run saves them.
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        const path = try std.fmt.allocPrint(arena.allocator(), "examples/{s}/src/model.neon", .{name});
+        const path = try std.fmt.allocPrint(arena.allocator(), "examples/{s}/src/model.mica", .{name});
         var diagnostic: file_modules.Diagnostic = .{};
         const files = try file_modules.load(arena.allocator(), io, .cwd(), &.{path}, &diagnostic);
         var sources = try SourceSet.init(gpa, files);

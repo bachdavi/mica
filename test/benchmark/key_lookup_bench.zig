@@ -14,13 +14,13 @@
 //! scattered order read `value`. Every way sums the values it reads, and the
 //! sums must agree. Building the relations is untimed.
 const std = @import("std");
-const neon = @import("neon");
+const mica = @import("mica");
 const assert = std.debug.assert;
-const Relation = neon.Relation;
-const kernels = neon.kernels;
-const Plan = neon.Plan;
-const types = neon.types;
-const Bench = neon.Bench;
+const Relation = mica.Relation;
+const kernels = mica.kernels;
+const Plan = mica.Plan;
+const types = mica.types;
+const Bench = mica.Bench;
 
 const batch_size = 1024;
 

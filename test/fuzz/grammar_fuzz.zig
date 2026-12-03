@@ -57,17 +57,17 @@
 //!
 //! Lifetimes: a program's nodes, names and text live in the arena of `one`.
 const std = @import("std");
-const neon = @import("neon");
+const mica = @import("mica");
 const assert = std.debug.assert;
 const differential = @import("../integration/differential.zig");
 const differential_fuzz = @import("differential_fuzz.zig");
-const snaptest = neon.snaptest;
-const Ast = neon.Ast;
-const Air = neon.Air;
+const snaptest = mica.snaptest;
+const Ast = mica.Ast;
+const Air = mica.Air;
 const Smith = std.testing.Smith;
 const Allocator = std.mem.Allocator;
 
-/// Scalar types of generated data, one per Neon scalar type.
+/// Scalar types of generated data, one per Mica scalar type.
 const Ty = enum {
     u8,
     u32,
@@ -83,7 +83,7 @@ const Ty = enum {
     const all = [_]Ty{ .u8, .u32, .u64, .u128, .i32, .i64, .f32, .f64, .string, .bool };
     const numerics = [_]Ty{ .u8, .u32, .u64, .u128, .i32, .i64, .f32, .f64 };
 
-    /// The Neon type name, for head annotations and `to<Type>`.
+    /// The Mica type name, for head annotations and `to<Type>`.
     fn name(ty: Ty) []const u8 {
         return @tagName(ty);
     }

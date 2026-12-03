@@ -1,4 +1,4 @@
-This is the codebase for `neon`. It is primarily written in Zig.
+This is the codebase for `mica`. It is primarily written in Zig.
 
 Here are a few guidelines for working in this codebase:
 

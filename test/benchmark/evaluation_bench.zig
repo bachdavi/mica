@@ -2,18 +2,18 @@
 //! model. Parsing, analysis, and planning are untimed; results are validated
 //! afterwards.
 const std = @import("std");
-const neon = @import("neon");
+const mica = @import("mica");
 const assert = std.debug.assert;
-const Ast = neon.Ast;
-const Air = neon.Air;
-const Plan = neon.Plan;
-const Database = neon.Database;
-const Evaluator = neon.evaluator;
-const Grounding = neon.Grounding;
-const model_builder = neon.model_builder;
-const Bench = neon.Bench;
+const Ast = mica.Ast;
+const Air = mica.Air;
+const Plan = mica.Plan;
+const Database = mica.Database;
+const Evaluator = mica.evaluator;
+const Grounding = mica.Grounding;
+const model_builder = mica.model_builder;
+const Bench = mica.Bench;
 const options = @import("test_options");
-const profile = neon.profile;
+const profile = mica.profile;
 
 fn now() i128 {
     return std.Io.Timestamp.now(std.testing.io, .awake).toNanoseconds();

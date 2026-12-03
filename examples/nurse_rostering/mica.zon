@@ -1,0 +1,10 @@
+.{
+    .name = "nurse_rostering",
+    .description = "Seven-day nurse roster minimizing unwanted shifts and workload deviation.",
+    .model = "src/model.mica",
+    .solver = .highs,
+    .profiles = .{
+        .{ .name = "quick", .description = "Short time limit for development.", .solver_options = .{"time_limit=10"} },
+        .{ .name = "sick", .description = "What-if: Cleo is sick on days 2 and 3.", .include = .{"src/scenarios/sick.mica"} },
+    },
+}

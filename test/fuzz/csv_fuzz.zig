@@ -30,21 +30,21 @@
 //!   CSV_CASE=<dir>/<hash> zig build test-fuzz-engine -Dtest-filter='fuzz csv replays a saved case'
 //! (run the test binary directly to rerun it: `zig build` caches passing runs).
 const std = @import("std");
-const neon = @import("neon");
+const mica = @import("mica");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const Ast = neon.Ast;
-const Air = neon.Air;
-const Plan = neon.Plan;
-const Relation = neon.Relation;
-const DatabaseFile = neon.DatabaseFile;
-const NativeDatabase = neon.Database;
-const Evaluator = neon.evaluator;
-const Inputs = neon.Inputs;
-const csv = neon.csv_connector;
-const external = neon.external;
-const text_table = neon.text_table;
-const types = neon.types;
+const Ast = mica.Ast;
+const Air = mica.Air;
+const Plan = mica.Plan;
+const Relation = mica.Relation;
+const DatabaseFile = mica.DatabaseFile;
+const NativeDatabase = mica.Database;
+const Evaluator = mica.evaluator;
+const Inputs = mica.Inputs;
+const csv = mica.csv_connector;
+const external = mica.external;
+const text_table = mica.text_table;
+const types = mica.types;
 const Smith = std.testing.Smith;
 
 const render_options: text_table.Options = .{ .significant_digits = 17 };

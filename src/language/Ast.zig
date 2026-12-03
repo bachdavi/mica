@@ -1,4 +1,4 @@
-//! Abstract syntax tree for Neon source code.
+//! Abstract syntax tree for Mica source code.
 //! Node zero is the root; its extra_range contains declarations in source order.
 //! Source is borrowed and must outlive the tree. All other storage is owned.
 //! Accessors return borrowed views, valid until deinit. Syntax trees with errors
@@ -65,7 +65,7 @@ pub const Node = struct {
         /// `as`), or a group (`std::{sum, count}`): the trees in `items`,
         /// each under `path`. `items` is empty for a path, `alias` 0 for none.
         use_tree,
-        /// `module data;`: the module is the file `data.neon`, which
+        /// `module data;`: the module is the file `data.mica`, which
         /// the loader (`file_modules.zig`) wraps in `module data { }`.
         /// `data.node` is the name.
         file_module,
@@ -232,7 +232,7 @@ pub const Error = struct {
 
 pub const ParseOptions = struct {
     /// Off only to migrate sources written before head types were required
-    /// (`neon fmt --add-types`); analysis then infers the missing types.
+    /// (`mica fmt --add-types`); analysis then infers the missing types.
     require_parameter_types: bool = true,
 };
 
@@ -528,12 +528,12 @@ pub fn renderError(tree: *const Ast, diagnostic: Error, writer: *std.Io.Writer) 
         .instances_head => return writer.writeAll("a requirement or check has no head: `forall` states its instances, e.g. require cap { forall m in machine { load[m] <= machine[m] } }, or forall m, h where machine(m, h) { ... }"),
         .objective_head => return writer.writeAll("an objective has no head: its body is its value, e.g. minimize cost { sum { price[k] * buy[k] for k } }, or minimize cost { fixed[] + running[] }"),
         .objective_formula => return writer.writeAll("an objective is one term, without `for` or `where`: read the values it adds with brackets, e.g. minimize cost { fixed[] + running[] }, and define a relation for anything else"),
-        .file_module_qualified => return writer.writeAll("a file module is one name, e.g. `module data;` for data.neon; nest files by declaring `module inner;` in data.neon"),
+        .file_module_qualified => return writer.writeAll("a file module is one name, e.g. `module data;` for data.mica; nest files by declaring `module inner;` in data.mica"),
         .rows_need_headless => return writer.writeAll("literal rows belong in a definition, e.g. def prices(key item: i64, price: f64) { (1, 5.0); (2, 7.5) }"),
         .empty_rows => return writer.writeAll("a definition without parameters lists literal rows and needs at least one; arity comes from the rows"),
         .missing_parameter_type => {
             const name = tree.tokenSlice(diagnostic.token - 1);
-            return writer.print("head parameter '{s}' needs a type, e.g. {s}: i64; `neon fmt --add-types` adds inferred ones", .{ name, name });
+            return writer.print("head parameter '{s}' needs a type, e.g. {s}: i64; `mica fmt --add-types` adds inferred ones", .{ name, name });
         },
         .typed_external_column => return writer.writeAll("external columns take their types from the definition; remove the `: type`"),
         .reducer_for => {

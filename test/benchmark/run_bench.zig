@@ -1,4 +1,4 @@
-//! The stages of `neon build run` and `neon eval` around grounding and
+//! The stages of `mica build run` and `mica eval` around grounding and
 //! solving, over one sparse transportation model read from DuckDB tables:
 //! the input snapshot, grounding from the snapshot on disk, saving and
 //! loading `results.db`, and a query over the saved run. The solve itself is
@@ -6,25 +6,25 @@
 //! and the query result are known exactly. Table generation and the stages
 //! before the timed one are untimed.
 const std = @import("std");
-const neon = @import("neon");
-const c = neon.c;
-const DuckDbLibrary = neon.DuckDbLibrary;
-const Ast = neon.Ast;
-const Air = neon.Air;
-const Plan = neon.Plan;
-const SolverModel = neon.SolverModel;
-const DuckDbCatalog = neon.DuckDbCatalog;
-const Inputs = neon.Inputs;
-const external_sources = neon.external;
-const DatabaseFile = neon.DatabaseFile;
-const run_results = neon.run_results;
-const Database = neon.Database;
-const Evaluator = neon.evaluator;
-const Grounding = neon.Grounding;
-const model_builder = neon.model_builder;
-const source_map = neon.source_map;
-const query = neon.query;
-const Bench = neon.Bench;
+const mica = @import("mica");
+const c = mica.c;
+const DuckDbLibrary = mica.DuckDbLibrary;
+const Ast = mica.Ast;
+const Air = mica.Air;
+const Plan = mica.Plan;
+const SolverModel = mica.SolverModel;
+const DuckDbCatalog = mica.DuckDbCatalog;
+const Inputs = mica.Inputs;
+const external_sources = mica.external;
+const DatabaseFile = mica.DatabaseFile;
+const run_results = mica.run_results;
+const Database = mica.Database;
+const Evaluator = mica.evaluator;
+const Grounding = mica.Grounding;
+const model_builder = mica.model_builder;
+const source_map = mica.source_map;
+const query = mica.query;
+const Bench = mica.Bench;
 
 /// Each store is served by `routes_per_store` consecutive warehouses.
 const routes_per_store = 5;
@@ -136,7 +136,7 @@ const Workload = struct {
         try inputs.snapshot(gpa, sources, self.inputs_path, &diagnostic);
     }
 
-    /// Grounds from `inputs.db`, as `neon build run` does. Caller owns the model.
+    /// Grounds from `inputs.db`, as `mica build run` does. Caller owns the model.
     fn ground(self: *const Workload) !SolverModel {
         const gpa = std.testing.allocator;
         var inputs = try DatabaseFile.open(gpa, std.testing.io, self.inputs_path);
@@ -163,7 +163,7 @@ const Workload = struct {
             .selected = objective(model),
             .result = .{ .status = c.kHighsModelStatusOptimal, .has_primal = true, .objective = 0 },
             .values = values,
-            .sources = try source_map.entries(arena.allocator(), .{ .path = "model.neon", .tree = &self.tree, .air = &self.air }),
+            .sources = try source_map.entries(arena.allocator(), .{ .path = "model.mica", .tree = &self.tree, .air = &self.air }),
         });
     }
 

@@ -1,28 +1,28 @@
 //! The test oracle: the executable Lean semantics (`semantics/`, binary
-//! `neon-oracle`), proven to compute the semantics on the fragment it does
-//! not report as unverified (`Neon.ExecCorrect`, `Neon.RunCorrect`).
+//! `mica-oracle`), proven to compute the semantics on the fragment it does
+//! not report as unverified (`Mica.ExecCorrect`, `Mica.RunCorrect`).
 //!
 //! `check` elaborates a program into the core calculus (`core_export.zig`),
 //! runs the oracle on it and returns what it computed: every
 //! decision-independent relation, the declarations that reach an undefined
 //! operation, the failing check instances, and the solver model
-//! (decisions, requirement rows, objectives; `Neon.Sym.model`) with its
-//! big-M lowering (`Neon.Sym.lower`).
+//! (decisions, requirement rows, objectives; `Mica.Sym.model`) with its
+//! big-M lowering (`Mica.Sym.lower`).
 //! `differential.zig` compares the engine with it.
 //!
 //! `ORACLE_SHOW=1` prints each core program and the oracle's answer.
 //!
-//! The oracle is found at `$NEON_ORACLE`, else at
-//! `semantics/.lake/build/bin/neon-oracle`. Without it, `check` fails with
+//! The oracle is found at `$MICA_ORACLE`, else at
+//! `semantics/.lake/build/bin/mica-oracle`. Without it, `check` fails with
 //! `error.OracleMissing` after printing how to build it.
 //!
 //! Lifetimes: results live in the caller's arena.
 const std = @import("std");
-const neon = @import("neon");
+const mica = @import("mica");
 const assert = std.debug.assert;
-const Ast = neon.Ast;
-const Air = neon.Air;
-const types = neon.types;
+const Ast = mica.Ast;
+const Air = mica.Air;
+const types = mica.types;
 const core_export = @import("core_export.zig");
 const Allocator = std.mem.Allocator;
 
@@ -38,12 +38,12 @@ pub const Report = struct {
     duplicate_keys: []const Air.RelationId = &.{},
     /// Relations the oracle skipped (they read decisions).
     skipped: []const Air.RelationId,
-    /// The solver model of the symbolic semantics (`Neon.Sym.model`), as the
+    /// The solver model of the symbolic semantics (`Mica.Sym.model`), as the
     /// oracle printed it: decisions with their bound rows, requirement
     /// instances with their rows, objectives.
     model: std.json.Value,
-    /// The model lowered with big-M (`Neon.Sym.lower`), proven to have the
-    /// same solutions on the decisions (`Neon.Sym.lower_correct`): decisions,
+    /// The model lowered with big-M (`Mica.Sym.lower`), proven to have the
+    /// same solutions on the decisions (`Mica.Sym.lower_correct`): decisions,
     /// indicators and closed rows, or `{"error": why}`.
     milp: std.json.Value,
 
@@ -66,7 +66,7 @@ pub fn oracleNumber(v: std.json.Value) !f64 {
 }
 
 pub fn oraclePath(a: Allocator) ![]const u8 {
-    return std.process.Environ.getAlloc(std.testing.environ, a, "NEON_ORACLE") catch "semantics/.lake/build/bin/neon-oracle";
+    return std.process.Environ.getAlloc(std.testing.environ, a, "MICA_ORACLE") catch "semantics/.lake/build/bin/mica-oracle";
 }
 
 /// Parse and analyze `source` (no external tables) and run the oracle on it.
@@ -105,7 +105,7 @@ pub fn checkAir(a: Allocator, air: *const Air, source: []const u8, external: ?co
     const result = std.process.run(a, io, .{ .argv = &.{ binary, path }, .timeout = timeout }) catch |err| switch (err) {
         error.Timeout => return .{ .skipped = "oracle timeout" },
         error.FileNotFound => {
-            std.debug.print("the Lean oracle is missing at {s}; build it with `cd semantics && lake build neon-oracle` (or set NEON_ORACLE)\n", .{binary});
+            std.debug.print("the Lean oracle is missing at {s}; build it with `cd semantics && lake build mica-oracle` (or set MICA_ORACLE)\n", .{binary});
             return error.OracleMissing;
         },
         else => return err,
@@ -118,7 +118,7 @@ pub fn checkAir(a: Allocator, air: *const Air, source: []const u8, external: ?co
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, result.stdout, .{});
     const root = parsed.object;
     // Every compared declaration must lie in the fragment the Lean proof
-    // covers (`Neon.Exec.safe`, a stratification).
+    // covers (`Mica.Exec.safe`, a stratification).
     if (root.get("unsafe").?.array.items.len != 0) {
         std.debug.print("oracle: declarations outside the verified fragment:", .{});
         for (root.get("unsafe").?.array.items) |entry| std.debug.print(" {s}", .{entry.string});

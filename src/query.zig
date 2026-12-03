@@ -1,12 +1,12 @@
-//! Evaluate Neon over a saved run, `results.db` (see
+//! Evaluate Mica over a saved run, `results.db` (see
 //! `storage/run_results.zig`) and the input snapshot `inputs.db`: the
-//! model's `output` declarations after `neon build run`, and `neon eval`.
+//! model's `output` declarations after `mica build run`, and `mica eval`.
 //!
 //! The saved model is analyzed inside `module model { ... }` together
-//! with a generated Neon prelude and the query. The prelude defines
+//! with a generated Mica prelude and the query. The prelude defines
 //! decision relations and `solution::` relations over typed views of the run:
 //! relations computed from the loaded results, scanned as external tables
-//! named `neon.run.<view>`. The combined program is planned and
+//! named `mica.run.<view>`. The combined program is planned and
 //! evaluated like a model; the model's external tables are read from the
 //! input snapshot.
 //!
@@ -50,7 +50,7 @@ pub const Request = struct {
     inputs_path: ?[]const u8 = null,
     /// Model source saved with the run, and the path used in its diagnostics.
     model: [:0]const u8,
-    model_path: []const u8 = "model.neon",
+    model_path: []const u8 = "model.mica",
     query: []const u8 = "",
     query_path: []const u8 = "query",
     format: Format = .table,
@@ -1475,14 +1475,14 @@ fn overview(session: Session, builder: *Builder, info: RunInfo, relations: []con
         if (requirement == null and std.mem.startsWith(u8, name, "solution::") and std.mem.endsWith(u8, name, "::status") and !std.mem.eql(u8, name, "solution::status")) requirement = name;
     }
     var hints: std.ArrayList([2][]const u8) = .empty;
-    if (!info.has_primal) try hints.append(a, .{ "neon eval solution::diagnosis", "why it is infeasible, with sources and next steps" });
-    try hints.append(a, .{ "neon eval --list", "every relation with its row count" });
+    if (!info.has_primal) try hints.append(a, .{ "mica eval solution::diagnosis", "why it is infeasible, with sources and next steps" });
+    try hints.append(a, .{ "mica eval --list", "every relation with its row count" });
     if (info.has_primal) {
-        if (decision) |name| try hints.append(a, .{ try std.fmt.allocPrint(a, "neon eval {s}", .{name}), "saved decision values" });
-        if (requirement) |name| try hints.append(a, .{ try std.fmt.allocPrint(a, "neon eval {s}", .{name}), "binding, slack, or violated per instance" });
+        if (decision) |name| try hints.append(a, .{ try std.fmt.allocPrint(a, "mica eval {s}", .{name}), "saved decision values" });
+        if (requirement) |name| try hints.append(a, .{ try std.fmt.allocPrint(a, "mica eval {s}", .{name}), "binding, slack, or violated per instance" });
     }
-    try hints.append(a, .{ "neon eval --describe <relation>", "columns, meaning, definition, first rows" });
-    try hints.append(a, .{ "neon eval --expr 'output result(...) { ... }'", "any other question, in Neon" });
+    try hints.append(a, .{ "mica eval --describe <relation>", "columns, meaning, definition, first rows" });
+    try hints.append(a, .{ "mica eval --expr 'output result(...) { ... }'", "any other question, in Mica" });
     var width: usize = 0;
     for (hints.items) |hint| width = @max(width, hint[0].len);
     try out.writeAll("\nNext:\n");
@@ -1553,7 +1553,7 @@ fn listRelations(session: Session, info: RunInfo, relations: []const Listed, pre
         if (relation.entry.needs != .computed) try countable.append(a, i);
     };
     if (picked.items.len == 0) {
-        try err.print("No relation starts with {s}.\n`neon eval --list` lists every relation.\n", .{prefixes[0]});
+        try err.print("No relation starts with {s}.\n`mica eval --list` lists every relation.\n", .{prefixes[0]});
         return false;
     }
     const counts = try a.alloc(?u64, relations.len);
@@ -1814,7 +1814,7 @@ pub fn unknownRelation(relations: []const Listed, name: []const u8, err: *std.Io
         try err.print("{s}  {s}\n", .{ if (shown == 0) "Did you mean:\n" else "", relation.entry.name });
         shown += 1;
     };
-    try err.writeAll("`neon eval --list` lists every relation.\n");
+    try err.writeAll("`mica eval --list` lists every relation.\n");
 }
 
 /// `name(column: type, ...)`.
@@ -1905,7 +1905,7 @@ pub const Located = struct {
             };
         }
         if (start >= self.prelude_start) {
-            // The prelude is generated; an error there is an neon bug.
+            // The prelude is generated; an error there is an mica bug.
             return err.print("internal error in the generated solution prelude: {s}\n  {s}\n", .{ message, self.combined[start..@min(end, self.combined.len)] });
         }
         // Offsets inside the module wrapper clamp to the model's ends.

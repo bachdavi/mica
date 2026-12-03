@@ -6,13 +6,13 @@
 //!   the propagation trace and its explanation and minimization.
 //! - the on-demand IIS (`solution::iis`) of a smaller transportation LP.
 const std = @import("std");
-const neon = @import("neon");
-const Model = neon.SolverModel;
-const Propagation = neon.Propagation;
-const Conflict = neon.Conflict;
-const Bench = neon.Bench;
-const Highs = neon.Highs;
-const Iis = neon.Iis;
+const mica = @import("mica");
+const Model = mica.SolverModel;
+const Propagation = mica.Propagation;
+const Conflict = mica.Conflict;
+const Bench = mica.Bench;
+const Highs = mica.Highs;
+const Iis = mica.Iis;
 
 /// `facilities` supply rows (sum over customers <= 10) and `customers` demand
 /// rows (sum over facilities >= 1); infeasible when customers > 10 * facilities.

@@ -73,7 +73,7 @@ pub fn write(a: Allocator, source_entries: ?[]const source_map.Entry, out: *std.
 /// Next steps, named after the conflicting declarations.
 fn hints(out: *std.Io.Writer, model: *const Model, conflict: *const Conflict) !void {
     try out.writeAll("\nNext steps:\n");
-    if (conflict.count == 0) return out.writeAll("  Soften the requirements you suspect in a copy of the model; see \"Soft requirements\" in `neon docs --full`.\n");
+    if (conflict.count == 0) return out.writeAll("  Soften the requirements you suspect in a copy of the model; see \"Soft requirements\" in `mica docs --full`.\n");
     try out.writeAll("  Check the data behind it: evaluate the `model::` data relations these requirements read.\n");
     try out.writeAll("  Decide what may give: soften requirements in a copy of the model, e.g. ");
     var shown: usize = 0;
@@ -84,8 +84,8 @@ fn hints(out: *std.Io.Writer, model: *const Model, conflict: *const Conflict) !v
         previous = root.declaration;
         shown += 1;
     }
-    try out.writeAll("; see \"Soft requirements\" in `neon docs --full`.\n");
-    if (conflict.method == .lp_certificate) try out.writeAll("  A minimal conflicting subset, if the certificate is large: `neon eval solution::iis` (can take seconds).\n");
+    try out.writeAll("; see \"Soft requirements\" in `mica docs --full`.\n");
+    if (conflict.method == .lp_certificate) try out.writeAll("  A minimal conflicting subset, if the certificate is large: `mica eval solution::iis` (can take seconds).\n");
 }
 
 /// The certificate grouped by declaration and bound side, then the decision
@@ -143,7 +143,7 @@ fn certificate(a: Allocator, out: *std.Io.Writer, model: *const Model, multiplie
     }
     if (used > 0) try out.print("  Decision bounds: {d} decision{s} can add at most {d}.\n", .{ used, if (used == 1) "" else "s", reach });
     try out.print("  Together: needed at least {d}, but at most {d} is possible (short by {d}).\n", .{ need, allow + reach, need - allow - reach });
-    try out.writeAll("  Every comparison and its weight: `neon eval solution::certificate`.\n");
+    try out.writeAll("  Every comparison and its weight: `mica eval solution::certificate`.\n");
 }
 
 const StepKey = struct { declaration: u32, side: Propagation.Bound, decision: u32, column: u32, bound: Propagation.Bound, value: u64, rounded: bool };

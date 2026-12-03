@@ -42,7 +42,7 @@ fn lookup(context: *anyopaque, scratch: std.mem.Allocator, table: []const u8) st
             .failure = .{
                 .kind = if (std.mem.indexOf(u8, message, "does not exist") != null or std.mem.indexOf(u8, message, "not found") != null) .unknown_table else .catalog_error,
                 // DuckDB's generated SELECT is an implementation detail; the CLI
-                // underlines the corresponding external reference in Neon instead.
+                // underlines the corresponding external reference in Mica instead.
                 .message = try scratch.dupe(u8, std.mem.trimEnd(u8, message[0 .. std.mem.indexOf(u8, message, "\nLINE ") orelse message.len], "\r\n")),
             },
         };

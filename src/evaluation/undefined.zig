@@ -1,13 +1,13 @@
 //! Rows that reach a partial operation without a result: an overflow, a
 //! division by zero, a non-finite float, an inexact conversion, or an
 //! aggregate total out of range. Such a row has no tuple (decision 1, see
-//! `semantics/Neon/Reach.lean`), so evaluation continues; this report makes
+//! `semantics/Mica/Reach.lean`), so evaluation continues; this report makes
 //! the missing rows visible. Evaluation counts them per operator
 //! (`evaluator.Options.undefined_rows`); `sites` turns the counts into source
 //! sites with their relation.
 //!
 //! A false conjunct guards a partial operation wherever it is written
-//! (`Neon.Reach`), so a row counts only where the rest of its conjunction
+//! (`Mica.Reach`), so a row counts only where the rest of its conjunction
 //! would not discard it. The planner runs a conjunction's partial clauses
 //! after its other clauses, so rows those discard never reach the operation.
 //! An aggregate that reads nothing bound outside it is computed on its own

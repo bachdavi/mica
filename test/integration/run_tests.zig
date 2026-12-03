@@ -1,4 +1,4 @@
-//! End-to-end tests of runs as `neon build run` and `neon eval` perform
+//! End-to-end tests of runs as `mica build run` and `mica eval` perform
 //! them: models analyzed against DuckDB input tables, the tables they read
 //! snapshotted into `inputs.db`, grounding, HiGHS, the saved
 //! `results.db`, and queries over the saved run.
@@ -7,32 +7,32 @@
 //! against the Lean oracle; these tests pin concrete solved outcomes,
 //! saved-run relations, and diagnosis text.
 const std = @import("std");
-const neon = @import("neon");
-const c = neon.c;
-const DuckDbLibrary = neon.DuckDbLibrary;
-const types = neon.types;
-const Ast = neon.Ast;
-const Air = neon.Air;
-const Plan = neon.Plan;
-const SolverModel = neon.SolverModel;
-const Solver = neon.Solver;
-const Highs = neon.Highs;
-const Conflict = neon.Conflict;
-const DuckDbCatalog = neon.DuckDbCatalog;
-const Inputs = neon.Inputs;
-const external_sources = neon.external;
-const DatabaseFile = neon.DatabaseFile;
-const run_results = neon.run_results;
-const NativeDatabase = neon.Database;
-const Evaluator = neon.evaluator;
-const Grounding = neon.Grounding;
-const native_model = neon.model_builder;
-const run_query = neon.query;
-const diagnosis = neon.diagnosis;
-const source_map = neon.source_map;
-const snaptest = neon.snaptest;
+const mica = @import("mica");
+const c = mica.c;
+const DuckDbLibrary = mica.DuckDbLibrary;
+const types = mica.types;
+const Ast = mica.Ast;
+const Air = mica.Air;
+const Plan = mica.Plan;
+const SolverModel = mica.SolverModel;
+const Solver = mica.Solver;
+const Highs = mica.Highs;
+const Conflict = mica.Conflict;
+const DuckDbCatalog = mica.DuckDbCatalog;
+const Inputs = mica.Inputs;
+const external_sources = mica.external;
+const DatabaseFile = mica.DatabaseFile;
+const run_results = mica.run_results;
+const NativeDatabase = mica.Database;
+const Evaluator = mica.evaluator;
+const Grounding = mica.Grounding;
+const native_model = mica.model_builder;
+const run_query = mica.query;
+const diagnosis = mica.diagnosis;
+const source_map = mica.source_map;
+const snaptest = mica.snaptest;
 const differential = @import("differential.zig");
-const verify = neon.verify;
+const verify = mica.verify;
 
 /// An in-memory DuckDB database holding a test's input tables, and every
 /// model compiled against it. Solver models borrow names from their plan, so
@@ -76,7 +76,7 @@ const Harness = struct {
         }
     }
 
-    /// Grounds `source` over this database's tables, as `neon build run` does,
+    /// Grounds `source` over this database's tables, as `mica build run` does,
     /// with the input snapshot in a temporary directory. The model is owned
     /// by the caller.
     fn ground(self: *Harness, a: std.mem.Allocator, source: [:0]const u8) !SolverModel {
@@ -107,10 +107,10 @@ const Harness = struct {
     }
 
     /// Solves `source` (its first objective, if any), saves the run under
-    /// `directory` as `neon build run` does, infeasibility diagnosis included,
+    /// `directory` as `mica build run` does, infeasibility diagnosis included,
     /// and returns the results path (owned by the caller).
     fn solveAndSave(self: *Harness, a: std.mem.Allocator, directory: []const u8, source: [:0]const u8) ![]const u8 {
-        return self.solveAndSaveAs(a, directory, source, "model.neon");
+        return self.solveAndSaveAs(a, directory, source, "model.mica");
     }
 
     fn solveAndSaveAs(self: *Harness, a: std.mem.Allocator, directory: []const u8, source: [:0]const u8, model_path: []const u8) ![]const u8 {
@@ -183,7 +183,7 @@ const Harness = struct {
         return out.toOwnedSlice();
     }
 
-    /// Prints relations of a saved run as `neon eval <names>` does
+    /// Prints relations of a saved run as `mica eval <names>` does
     /// (caller frees); fails on any diagnostic.
     fn show(self: *Harness, a: std.mem.Allocator, path: []const u8, source: [:0]const u8, names: []const []const u8) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(a);
@@ -261,7 +261,7 @@ const Compiled = struct {
     }
 
     /// One line per entity-typed column (`Plan.Relation.key_of`) with values
-    /// that are not keys of its entity, as `neon build run` reports them.
+    /// that are not keys of its entity, as `mica build run` reports them.
     fn missingKeys(self: *const Compiled, a: std.mem.Allocator, directory: []const u8) ![]u8 {
         var grounding = try Grounding.init(a);
         defer grounding.deinit();
@@ -570,12 +570,12 @@ test "a saved model combined from file modules can still be evaluated" {
     // What `run` saves for a model with the file module `data` (see
     // SourceSet).
     const source =
-        \\// file: model.neon
+        \\// file: model.mica
         \\module data;
         \\var x -> (v: real) { v >= 0.0 }
         \\require enough { exists v, n { x(v) and data::need(n) and v >= n } }
         \\minimize cost { x[] }
-        \\module data { // file: data.neon
+        \\module data { // file: data.mica
         \\def need { 3.0 }
         \\}
         \\
@@ -1605,7 +1605,7 @@ test "a false selecting part leaves a requirement without instances, so checks a
         \\  None without integrality: the LP relaxation (integer decisions may take fractional values) is feasible.
         \\
         \\Next steps:
-        \\  Soften the requirements you suspect in a copy of the model; see "Soft requirements" in `neon docs --full`.
+        \\  Soften the requirements you suspect in a copy of the model; see "Soft requirements" in `mica docs --full`.
         \\
     ).diff(combined);
 }
@@ -1643,13 +1643,13 @@ test "infeasibility check maps continuous and integer conflicts to requirements"
             try std.testing.expectEqual(Conflict.Method.none, without_certificate.method);
             try std.testing.expectEqualStrings("the solver does not support LP certificates", without_certificate.note.?);
         }
-        const path = try db.solveAndSaveAs(a, directory, case.model, "missing/model.neon");
+        const path = try db.solveAndSaveAs(a, directory, case.model, "missing/model.mica");
         defer a.free(path);
         const report = try db.diagnose(a, path);
         defer a.free(report);
         if (case.found) {
             try std.testing.expect(std.mem.indexOf(u8, report, case.source) != null);
-            try std.testing.expect(std.mem.indexOf(u8, report, "missing/model.neon:1\nrequire ") != null);
+            try std.testing.expect(std.mem.indexOf(u8, report, "missing/model.mica:1\nrequire ") != null);
             try std.testing.expectEqual(!case.integral, std.mem.indexOf(u8, report, "conflict even when integer decisions may take fractional values") != null);
             try std.testing.expectEqual(case.integral, std.mem.indexOf(u8, report, "rounded to an integer") != null);
         } else {
@@ -1686,7 +1686,7 @@ test "conflicts name binary decisions forced to zero by oversized coefficients" 
     try std.testing.expectEqual(c.kHighsModelStatusInfeasible, result.status);
     var diagnosed = try Conflict.analyze(a, &model, Highs.diagnostics);
     defer diagnosed.deinit(a);
-    const path = try db.solveAndSaveAs(a, directory, source, "agents.neon");
+    const path = try db.solveAndSaveAs(a, directory, source, "agents.mica");
     defer a.free(path);
     const report = try db.diagnose(a, path);
     defer a.free(report);
@@ -1715,11 +1715,11 @@ test "conflicts name binary decisions forced to zero by oversized coefficients" 
         \\     the largest achievable activity is 0, but the lower bound is 1 (short by 1)
         \\
         \\Source for capacity (8 instances, e.g. capacity(a=0), capacity(a=1), capacity(a=2), capacity(a=3), capacity(a=4); `solution::capacity::inConflict` lists all):
-        \\  agents.neon:4
+        \\  agents.mica:4
         \\require capacity { forall a where agent(a) { exists v { assign(a, v) and 3*v <= 2 } } }
         \\
         \\Source for cover():
-        \\  agents.neon:5
+        \\  agents.mica:5
         \\require cover { exists t { t = sum { v for a, v where assign(a, v) } and t >= 1 } }
         \\
         \\Each step follows from the listed requirement and decision bounds after rounding integer decisions; the steps marked as rounded do not hold when integer decisions may take fractional values.
@@ -1727,7 +1727,7 @@ test "conflicts name binary decisions forced to zero by oversized coefficients" 
         \\
         \\Next steps:
         \\  Check the data behind it: evaluate the `model::` data relations these requirements read.
-        \\  Decide what may give: soften requirements in a copy of the model, e.g. `capacity`, `cover`; see "Soft requirements" in `neon docs --full`.
+        \\  Decide what may give: soften requirements in a copy of the model, e.g. `capacity`, `cover`; see "Soft requirements" in `mica docs --full`.
         \\
     ).diff(report);
 }
@@ -2027,7 +2027,7 @@ test "eval explores a run by overview, relation names, and description" {
     defer err.deinit();
     const modes = [_]run_query.Mode{ .overview, .{ .show = &.{ "take", "solution::budget::status" } }, .{ .describe = "size" } };
     for (modes) |mode| {
-        try std.testing.expect(try db.query(a, .{ .results_path = path, .model = query_model, .model_path = "model.neon", .mode = mode }, &out.writer, &err.writer));
+        try std.testing.expect(try db.query(a, .{ .results_path = path, .model = query_model, .model_path = "model.mica", .mode = mode }, &out.writer, &err.writer));
         try out.writer.writeAll("====\n");
     }
     try std.testing.expectEqualStrings("", err.written());
@@ -2043,11 +2043,11 @@ test "eval explores a run by overview, relation names, and description" {
         \\Requirements: 1 instance of 1 declaration (budget 1): 0 violated, 1 binding, 0 slack
         \\
         \\Next:
-        \\  neon eval --list                               every relation with its row count
-        \\  neon eval model::take                          saved decision values
-        \\  neon eval solution::budget::status             binding, slack, or violated per instance
-        \\  neon eval --describe <relation>                columns, meaning, definition, first rows
-        \\  neon eval --expr 'output result(...) { ... }'  any other question, in Neon
+        \\  mica eval --list                               every relation with its row count
+        \\  mica eval model::take                          saved decision values
+        \\  mica eval solution::budget::status             binding, slack, or violated per instance
+        \\  mica eval --describe <relation>                columns, meaning, definition, first rows
+        \\  mica eval --expr 'output result(...) { ... }'  any other question, in Mica
         \\====
         \\model::take:
         \\k | v
@@ -2066,7 +2066,7 @@ test "eval explores a run by overview, relation names, and description" {
         \\model::size(k: i64, s: f64)
         \\  relation
         \\  rows: 3
-        \\  defined at model.neon:3: def size(k: i64, s: f64) { @"duckdb://sizes"(k, s) }
+        \\  defined at model.mica:3: def size(k: i64, s: f64) { @"duckdb://sizes"(k, s) }
         \\
         \\k | s
         \\--+--
@@ -2101,7 +2101,7 @@ test "eval rejects unknown relation names with suggestions" {
         \\Did you mean:
         \\  solution::status
         \\  solution::budget::status
-        \\`neon eval --list` lists every relation.
+        \\`mica eval --list` lists every relation.
         \\
     ).diff(err.written());
 }
@@ -2247,7 +2247,7 @@ test "eval prints the infeasibility diagnosis as text" {
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    const ok = try db.query(a, .{ .results_path = path, .model = model, .model_path = "model.neon", .query = "output result(line: i64, text: string) { solution::diagnosis(line, text) }", .format = .csv }, &out.writer, &err.writer);
+    const ok = try db.query(a, .{ .results_path = path, .model = model, .model_path = "model.mica", .query = "output result(line: i64, text: string) { solution::diagnosis(line, text) }", .format = .csv }, &out.writer, &err.writer);
     try std.testing.expectEqualStrings("", err.written());
     try std.testing.expect(ok);
     try snaptest.snap(@src(),
@@ -2261,11 +2261,11 @@ test "eval prints the infeasibility diagnosis as text" {
         \\7,"     the smallest achievable activity is 3, but the upper bound is 1 (short by 2)"
         \\8,
         \\9,Source for low():
-        \\10,  model.neon:2
+        \\10,  model.mica:2
         \\11,require low { exists v { x(v) and v >= 3.0 } }
         \\12,
         \\13,Source for high():
-        \\14,  model.neon:3
+        \\14,  model.mica:3
         \\15,require high { exists v { x(v) and v <= 1.0 } }
         \\16,
         \\17,Each step follows from the listed requirement and decision bounds; these requirements conflict even when integer decisions may take fractional values.
@@ -2273,7 +2273,7 @@ test "eval prints the infeasibility diagnosis as text" {
         \\19,
         \\20,Next steps:
         \\21,  Check the data behind it: evaluate the `model::` data relations these requirements read.
-        \\22,"  Decide what may give: soften requirements in a copy of the model, e.g. `low`, `high`; see ""Soft requirements"" in `neon docs --full`."
+        \\22,"  Decide what may give: soften requirements in a copy of the model, e.g. `low`, `high`; see ""Soft requirements"" in `mica docs --full`."
         \\
     ).diff(out.written());
 }
@@ -2668,7 +2668,7 @@ test "an output reports operations without a result, as an error where strict" {
     try snaptest.snap(@src(),
         \\i,r,n
         \\strict true: ok false
-        \\model.neon:3:62: error: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float); strict mode makes this an error
+        \\model.mica:3:62: error: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float); strict mode makes this an error
         \\  |
         \\3 | def ratio(i: i64, r: f64) { exists c { cap(i, c) and r = 4.0 / c } }
         \\  |                                                              ^
@@ -2679,7 +2679,7 @@ test "an output reports operations without a result, as an error where strict" {
         \\Rows are missing above: operations without a result are errors with .strict = true; guard them (e.g. `c != 0.0 and r = l / c`).
         \\i,r,n
         \\strict false: ok true
-        \\model.neon:3:62: warning: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float); those rows have no tuple
+        \\model.mica:3:62: warning: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float); those rows have no tuple
         \\  |
         \\3 | def ratio(i: i64, r: f64) { exists c { cap(i, c) and r = 4.0 / c } }
         \\  |                                                              ^
@@ -2846,14 +2846,14 @@ test "an instance whose body data has no row is false, and the diagnosis names i
         \\  served(s=3) [constant contradiction]: 1 <= 0
         \\
         \\Source for served(s=3):
-        \\  model.neon:4
+        \\  model.mica:4
         \\require served { forall s where store(s) { exists w, x { route(w, s) and ship(w, s, x) and x >= 1.0 } } }
         \\
         \\A constant requirement is false, independently of any decisions.
         \\
         \\Next steps:
         \\  Check the data behind it: evaluate the `model::` data relations these requirements read.
-        \\  Decide what may give: soften requirements in a copy of the model, e.g. `served`; see "Soft requirements" in `neon docs --full`.
+        \\  Decide what may give: soften requirements in a copy of the model, e.g. `served`; see "Soft requirements" in `mica docs --full`.
         \\
     ).diff(combined);
 }

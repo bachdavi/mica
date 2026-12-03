@@ -2,15 +2,15 @@
 //! and frees its source/AST/AIR. Diagnostics are outcomes, not fuzz failures.
 //! Run regressions: zig build test-fuzz
 //! Bounded campaign: zig build test-fuzz --fuzz=100K -Dprofiling_enabled=false
-//! Select a target with -Dtest-filter='fuzz neon grammar-directed' (or 'raw'
+//! Select a target with -Dtest-filter='fuzz mica grammar-directed' (or 'raw'
 //! / 'seeded mutations'). Raw inputs are capped at 4096 bytes; generated scalar
 //! and formula depth and declaration count are bounded independently.
-//! Syntax reference: neon.ebnf. The generator exercises a valid subset; seeds
+//! Syntax reference: mica.ebnf. The generator exercises a valid subset; seeds
 //! and byte mutation cover the remaining productions and invalid programs.
 const std = @import("std");
-const neon = @import("neon");
-const Ast = neon.Ast;
-const Air = neon.Air;
+const mica = @import("mica");
+const Ast = mica.Ast;
+const Air = mica.Air;
 const Smith = std.testing.Smith;
 
 const seeds = [_][]const u8{
@@ -256,16 +256,16 @@ fn generated(_: void, smith: *Smith) !void {
     try check(out.written(), true);
 }
 
-test "fuzz neon raw parser and analyzer" {
+test "fuzz mica raw parser and analyzer" {
     try std.testing.fuzz({}, raw, .{});
 }
-test "fuzz neon grammar-directed parser and analyzer" {
+test "fuzz mica grammar-directed parser and analyzer" {
     try std.testing.fuzz({}, generated, .{});
 }
-test "fuzz neon seeded mutations parser and analyzer" {
+test "fuzz mica seeded mutations parser and analyzer" {
     try std.testing.fuzz({}, mutateSeed, .{});
 }
-test "fuzz neon corpus truncations and deterministic generated smoke" {
+test "fuzz mica corpus truncations and deterministic generated smoke" {
     for (seeds) |seed| {
         try check(seed, false);
         for (0..seed.len) |length| try check(seed[0..length], false);

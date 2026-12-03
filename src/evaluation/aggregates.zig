@@ -3,7 +3,7 @@
 //! caller (Reduce folds each distinct contribution once).
 //!
 //! The semantics totals contributions exactly over ℚ and converts once
-//! (`semantics/Neon/Exec.lean`: `totalD`, `aggValueD`): an integer total
+//! (`semantics/Mica/Exec.lean`: `totalD`, `aggValueD`): an integer total
 //! out of its type's range or an f64 total that rounds to infinity has no
 //! value, whatever the order of the contributions. So every state here is
 //! exact:

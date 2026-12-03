@@ -1,8 +1,8 @@
 //! Benchmarks grounding forms with inexact coefficients.
 const std = @import("std");
-const neon = @import("neon");
-const Bench = neon.Bench;
-const Grounding = neon.Grounding;
+const mica = @import("mica");
+const Bench = mica.Bench;
+const Grounding = mica.Grounding;
 
 // Forms whose coefficients no f64 holds, as `sum(c, p, units * season * x)`
 // or `rate * km * units * x` ground them: each column collects several

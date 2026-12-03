@@ -1,0 +1,18 @@
+// What-if: Ben, the only nurse who prefers nights, is sick from day 2 to 5.
+// He covers the nights of days 0, 1 and 6, one short of his target, so the
+// others take four nights they do not want and Dara one extra shift.
+// Expected optimum: 8 (four unwanted shifts, deviations of 1 for Ben and Dara).
+//
+//   mica build run --profile sick
+//   mica eval --baseline <default-run> solution::domainChange
+//
+// A root file beside src/model.mica, added by the profile's `include`: its
+// declarations are top-level, and it names the model's like any file.
+module sick {
+    insert source::calendar::unavailable {
+        ("Ben", 2);
+        ("Ben", 3);
+        ("Ben", 4);
+        ("Ben", 5)
+    }
+}

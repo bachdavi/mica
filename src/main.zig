@@ -1,12 +1,12 @@
 const std = @import("std");
 const assert = std.debug.assert;
-const compiler = @import("neon");
+const compiler = @import("mica");
 const c = compiler.c;
 const Artifact = compiler.Artifact;
 const Flags = compiler.Flags;
 const ProjectConfig = compiler.ProjectConfig;
 
-/// Compiler stages `neon build --dump` prints.
+/// Compiler stages `mica build --dump` prints.
 const Dump = enum { air, plan };
 
 const CLIArgs = union(enum) {
@@ -14,18 +14,18 @@ const CLIArgs = union(enum) {
     init: struct {
         pub const help =
             \\NAME
-            \\    neon init - initialize an optimization project
+            \\    mica init - initialize an optimization project
             \\
             \\SYNOPSIS
-            \\    neon init
+            \\    mica init
             \\
             \\DESCRIPTION
-            \\    Create src/model.neon and neon.zon in the current directory. The
-            \\    project is named after the directory. Existing files are preserved. Run the starter with neon build run.
+            \\    Create src/model.mica and mica.zon in the current directory. The
+            \\    project is named after the directory. Existing files are preserved. Run the starter with mica build run.
             \\
             \\FILES
-            \\    src/model.neon    Default model entry point.
-            \\    neon.zon         Model, external data, objective, solver, and options.
+            \\    src/model.mica    Default model entry point.
+            \\    mica.zon         Model, external data, objective, solver, and options.
             \\
         ;
     },
@@ -41,13 +41,13 @@ const CLIArgs = union(enum) {
     clean: struct {
         pub const help =
             \\NAME
-            \\    neon clean - delete saved runs
+            \\    mica clean - delete saved runs
             \\
             \\SYNOPSIS
-            \\    neon clean [--failed] [--keep <n>]
+            \\    mica clean [--failed] [--keep <n>]
             \\
             \\DESCRIPTION
-            \\    Without options, delete all runs in the project's .neon/runs.
+            \\    Without options, delete all runs in the project's .mica/runs.
             \\
             \\OPTIONS
             \\    --failed
@@ -55,7 +55,7 @@ const CLIArgs = union(enum) {
             \\
             \\    --keep <n>
             \\        Keep only the newest n runs (after deleting failed runs with
-            \\        --failed). Set keep_runs in neon.zon to do this after
+            \\        --failed). Set keep_runs in mica.zon to do this after
             \\        every run.
             \\
         ;
@@ -65,29 +65,29 @@ const CLIArgs = union(enum) {
     config: struct {
         pub const help =
             \\NAME
-            \\    neon config - show the effective project settings
+            \\    mica config - show the effective project settings
             \\
             \\SYNOPSIS
-            \\    neon config [--profile <name>]
+            \\    mica config [--profile <name>]
             \\
             \\DESCRIPTION
-            \\    Print where neon.zon is and the settings build and build run would
+            \\    Print where mica.zon is and the settings build and build run would
             \\    use, with the profile applied. DuckDB and CSV files that do not
-            \\    exist are marked. neon.zon is found in the current directory
+            \\    exist are marked. mica.zon is found in the current directory
             \\    or the nearest parent; paths in it are relative to its directory.
             \\
             \\OPTIONS
             \\    --profile <name>
-            \\        Apply a named profile from neon.zon.
+            \\        Apply a named profile from mica.zon.
             \\
             \\SETTINGS
-            \\    neon.zon is a Zig object literal; neon init writes a starter.
+            \\    mica.zon is a Zig object literal; mica init writes a starter.
             \\
             \\    .name = "production_plan", .description = "..."
             \\        Optional; identify the problem in run summaries and saved run
             \\        metadata.
             \\
-            \\    .model = "src/model.neon"
+            \\    .model = "src/model.mica"
             \\        Entry point of the model.
             \\
             \\    .external = .{ .duckdb = .{ ... }, .csv = .{ ... } }
@@ -155,14 +155,14 @@ const CLIArgs = union(enum) {
     runs: struct {
         pub const help =
             \\NAME
-            \\    neon runs - list saved runs or show one
+            \\    mica runs - list saved runs or show one
             \\
             \\SYNOPSIS
-            \\    neon runs [--status <status>] [--profile <name>] [--jsonl]
-            \\    neon runs [--jsonl] <id|latest>
+            \\    mica runs [--status <status>] [--profile <name>] [--jsonl]
+            \\    mica runs [--jsonl] <id|latest>
             \\
             \\DESCRIPTION
-            \\    List runs in .neon/runs, oldest first: run ID, UTC start
+            \\    List runs in .mica/runs, oldest first: run ID, UTC start
             \\    time, profile, status, objective, elapsed time, and model files.
             \\    The latest run, used by eval by default, is last.
             \\
@@ -182,8 +182,8 @@ const CLIArgs = union(enum) {
             \\        Print one JSON object per run (the saved metadata for one).
             \\
             \\SEE ALSO
-            \\    neon eval --run <id>
-            \\    neon eval --baseline <id> solution::domainChange
+            \\    mica eval --run <id>
+            \\    mica eval --baseline <id> solution::domainChange
             \\
         ;
         status: ?[]const u8 = null,
@@ -195,10 +195,10 @@ const CLIArgs = union(enum) {
     docs: struct {
         pub const help =
             \\NAME
-            \\    neon docs - print the Neon reference
+            \\    mica docs - print the Mica reference
             \\
             \\SYNOPSIS
-            \\    neon docs [--full]
+            \\    mica docs [--full]
             \\
             \\DESCRIPTION
             \\    Print the quick reference: syntax, bounds, common traps,
@@ -216,13 +216,13 @@ const CLIArgs = union(enum) {
     skill: struct {
         pub const help =
             \\NAME
-            \\    neon skill - print the bundled agent skill
+            \\    mica skill - print the bundled agent skill
             \\
             \\SYNOPSIS
-            \\    neon skill
+            \\    mica skill
             \\
             \\DESCRIPTION
-            \\    Print the neon agent skill as Markdown. It is embedded in
+            \\    Print the mica agent skill as Markdown. It is embedded in
             \\    the binary; no checkout is needed.
             \\
         ;
@@ -249,65 +249,65 @@ const CLIArgs = union(enum) {
 
 const usage =
     \\NAME
-    \\    neon - solve optimization models written in Neon
+    \\    mica - solve optimization models written in Mica
     \\
     \\SYNOPSIS
-    \\    neon <command> [options]
+    \\    mica <command> [options]
     \\
     \\DESCRIPTION
     \\    Write a model, build and solve it, and read its outputs. Models can use
-    \\    inline data, or DuckDB tables and CSV files listed in neon.zon.
+    \\    inline data, or DuckDB tables and CSV files listed in mica.zon.
     \\
     \\COMMANDS
     \\    init                Create a project in the current directory.
     \\    build               Check the model without solving it.
     \\    build run           Solve the model and save its results.
-    \\    eval                Evaluate Neon over a saved run (latest by default).
+    \\    eval                Evaluate Mica over a saved run (latest by default).
     \\    runs [<id>]         List saved runs, or show one.
     \\    clean               Delete saved runs.
     \\    config              Show the effective project settings.
     \\
-    \\    docs                Read the Neon quick reference; --full for details.
-    \\    fmt                 Format Neon source files.
+    \\    docs                Read the Mica quick reference; --full for details.
+    \\    fmt                 Format Mica source files.
     \\    skill               Print the bundled agent skill.
     \\
     \\OPTIONS
     \\    -h, --help
-    \\        Show help. Use neon <command> --help for command options.
+    \\        Show help. Use mica <command> --help for command options.
     \\
     \\EXAMPLES
-    \\    neon init
-    \\    neon build
-    \\    neon build run --profile quick
-    \\    neon eval --list
+    \\    mica init
+    \\    mica build
+    \\    mica build run --profile quick
+    \\    mica eval --list
     \\
     \\FILES
-    \\    neon.zon
-    \\        Project settings; see neon config --help. Commands run in
-    \\        the nearest directory with neon.zon, from the current
+    \\    mica.zon
+    \\        Project settings; see mica config --help. Commands run in
+    \\        the nearest directory with mica.zon, from the current
     \\        directory upward, so they work from any project subdirectory.
     \\
-    \\    .neon/runs/<run-id>/
+    \\    .mica/runs/<run-id>/
     \\        Saved model, inputs, and results for each run.
     \\
     \\SEE ALSO
-    \\    neon build run --help
-    \\    neon config --help
-    \\    neon eval --help
-    \\    neon docs
+    \\    mica build run --help
+    \\    mica config --help
+    \\    mica eval --help
+    \\    mica docs
     \\
 ;
 
 const build_usage =
     \\NAME
-    \\    neon build - check a model, or run a build step
+    \\    mica build - check a model, or run a build step
     \\
     \\SYNOPSIS
-    \\    neon build [--profile <name>] [--dump <air|plan>]
-    \\    neon build <step> [options]
+    \\    mica build [--profile <name>] [--dump <air|plan>]
+    \\    mica build <step> [options]
     \\
     \\DESCRIPTION
-    \\    Without a step, parse, analyze, and plan the model as neon build
+    \\    Without a step, parse, analyze, and plan the model as mica build
     \\    run would, with the same settings, including its file modules and the
     \\    external data it reads (configured DuckDB tables and CSV files).
     \\    Also check the configured objective. Nothing is solved or saved.
@@ -320,12 +320,12 @@ const build_usage =
     \\
     \\OPTIONS
     \\    --profile <name>
-    \\        Apply a named profile from neon.zon.
+    \\        Apply a named profile from mica.zon.
     \\
     \\    --dump <air|plan>
     \\        Print the analyzed IR (after analysis) or the relational
     \\        plan (after planning) instead of the summary. For
-    \\        investigating neon itself.
+    \\        investigating mica itself.
     \\
     \\EXIT STATUS
     \\    0   The model is ready to run.
@@ -333,26 +333,26 @@ const build_usage =
     \\    2   Invalid command-line arguments or configuration.
     \\
     \\SEE ALSO
-    \\    neon build run --help
+    \\    mica build run --help
     \\
 ;
 
 const run_usage =
     \\NAME
-    \\    neon build run - solve a Neon model
+    \\    mica build run - solve a Mica model
     \\
     \\SYNOPSIS
-    \\    neon build run [--profile <name>]
+    \\    mica build run [--profile <name>]
     \\
     \\DESCRIPTION
-    \\    Solve the model configured in neon.zon (default: src/model.neon)
-    \\    with the settings there. neon.zon is found in the current
+    \\    Solve the model configured in mica.zon (default: src/model.mica)
+    \\    with the settings there. mica.zon is found in the current
     \\    directory or the nearest parent; paths in it are relative to its
     \\    directory.
     \\
     \\    Each file is a module: module data; in the root file adds
-    \\    data.neon beside it as the module data (and module inputs; in
-    \\    data.neon adds data/inputs.neon). These files are part of the model
+    \\    data.mica beside it as the module data (and module inputs; in
+    \\    data.mica adds data/inputs.mica). These files are part of the model
     \\    and are saved with the run. A profile's include adds root files,
     \\    such as a what-if.
     \\
@@ -361,14 +361,14 @@ const run_usage =
     \\    with update source::demand(p, u) { p = "gizmo" and u = 6.0 } (for a
     \\    relation with key columns), remove, and insert, and select it with
     \\    a profile that includes it:
-    \\    .{ .name = "what_if", .include = .{"src/what_if.neon"} }.
+    \\    .{ .name = "what_if", .include = .{"src/what_if.mica"} }.
     \\
     \\    After the last solve, every output declaration is evaluated with
     \\    decisions at their solved values, printed, and saved as CSV.
     \\
     \\OPTIONS
     \\    --profile <name>
-    \\        Apply a named profile from neon.zon on top of the project
+    \\        Apply a named profile from mica.zon on top of the project
     \\        settings.
     \\
     \\    -h, --help
@@ -378,22 +378,22 @@ const run_usage =
     \\    Settings (name, description, external, objective, solver,
     \\    solver_options, solver_files, strict, keep_runs, progress,
     \\    profiles) are described in
-    \\    neon config --help.
+    \\    mica config --help.
     \\
     \\EXAMPLES
-    \\    neon build run
-    \\    neon build run --profile quick
-    \\    neon build run --profile what_if
+    \\    mica build run
+    \\    mica build run --profile quick
+    \\    mica build run --profile what_if
     \\
     \\FILES
-    \\    .neon/runs/<run-id>/
-    \\        The combined model.neon, metadata.json, inputs.db (the input
+    \\    .mica/runs/<run-id>/
+    \\        The combined model.mica, metadata.json, inputs.db (the input
     \\        tables the model and its outputs read), results.db, outputs/
     \\        (one CSV per output), solver.options (options
     \\        that differ from the solver's defaults), the solver log, and
     \\        spans.jsonl (progress events, written as the run goes).
     \\        Models with parse or analysis errors are not saved as runs.
-    \\        Use neon eval to inspect saved results.
+    \\        Use mica eval to inspect saved results.
     \\
     \\EXIT STATUS
     \\    0   Optimal solution, or a feasible solution at a solver limit.
@@ -401,23 +401,23 @@ const run_usage =
     \\    2   Invalid command-line arguments or configuration.
     \\
     \\SEE ALSO
-    \\    neon build --help
-    \\    neon config --help
-    \\    neon eval --help
-    \\    neon docs
+    \\    mica build --help
+    \\    mica config --help
+    \\    mica eval --help
+    \\    mica docs
     \\
 ;
 
 const eval_usage =
     \\NAME
-    \\    neon eval - evaluate Neon over a saved run
+    \\    mica eval - evaluate Mica over a saved run
     \\
     \\SYNOPSIS
-    \\    neon eval [options] [<relation>...]
-    \\    neon eval [options] --list [<prefix>...]
-    \\    neon eval [options] --describe <relation>
-    \\    neon eval [options] --expr <neon>
-    \\    neon eval [options] --file <path>
+    \\    mica eval [options] [<relation>...]
+    \\    mica eval [options] --list [<prefix>...]
+    \\    mica eval [options] --describe <relation>
+    \\    mica eval [options] --expr <mica>
+    \\    mica eval [options] --file <path>
     \\
     \\DESCRIPTION
     \\    Explore a run without solving again. With nothing to evaluate,
@@ -425,7 +425,7 @@ const eval_usage =
     \\    print whole tables and may omit the model:: prefix.
     \\
     \\    The model's own output declarations are evaluated by
-    \\    neon build run; use eval for questions they do not answer.
+    \\    mica build run; use eval for questions they do not answer.
     \\
     \\    The model is in scope under model::, with decisions at their saved
     \\    values and objectives as one-value relations. Solve results are
@@ -441,13 +441,13 @@ const eval_usage =
     \\    --describe <relation>
     \\        Show columns, meaning, row count, definition, and first rows.
     \\
-    \\    --expr <neon>
-    \\        Evaluate Neon declaring one or more outputs, e.g.
+    \\    --expr <mica>
+    \\        Evaluate Mica declaring one or more outputs, e.g.
     \\        output shipped(w, s, n) { ... }. Column names come from the
     \\        output's parameters.
     \\
     \\    --file <path>
-    \\        Read the Neon to evaluate from a file.
+    \\        Read the Mica to evaluate from a file.
     \\
     \\OPTIONS
     \\    --run <id|path>
@@ -471,12 +471,12 @@ const eval_usage =
     \\        Show this help.
     \\
     \\EXAMPLES
-    \\    neon eval
-    \\    neon eval plan::make solution::diagnosis
-    \\    neon eval --list plan::
-    \\    neon eval --describe plan::make
-    \\    neon eval --run <id> --csv plan::make
-    \\    neon eval --expr 'output taken(k) { model::take(k, _) }'
+    \\    mica eval
+    \\    mica eval plan::make solution::diagnosis
+    \\    mica eval --list plan::
+    \\    mica eval --describe plan::make
+    \\    mica eval --run <id> --csv plan::make
+    \\    mica eval --expr 'output taken(k) { model::take(k, _) }'
     \\
     \\NOTES
     \\    Expressions may not declare into model or solution, nor
@@ -489,8 +489,8 @@ const eval_usage =
     \\    2   Invalid command-line arguments.
     \\
     \\SEE ALSO
-    \\    neon runs --help
-    \\    neon docs --full    (Evaluating a saved run)
+    \\    mica runs --help
+    \\    mica docs --full    (Evaluating a saved run)
     \\
 ;
 
@@ -539,23 +539,23 @@ fn runCommand(init: std.process.Init, out: *std.Io.File.Writer, err: *std.Io.Fil
                 try err.interface.print("Could not initialize project: {s}\n", .{@errorName(e)});
                 return 1;
             };
-            try out.interface.writeAll("\nNext: neon build run\n");
+            try out.interface.writeAll("\nNext: mica build run\n");
             return 0;
         },
         .skill => {
-            try out.interface.writeAll(@embedFile("neon_skill"));
+            try out.interface.writeAll(@embedFile("mica_skill"));
             return 0;
         },
         .clean => |options| {
             _ = try enterProject(init);
             const deleted = try Artifact.clean(a, init.io, .cwd(), .{ .failed = options.failed, .keep = options.keep });
-            try out.interface.print("Deleted {d} run{s} in .neon/runs.\n", .{ deleted, if (deleted == 1) "" else "s" });
+            try out.interface.print("Deleted {d} run{s} in .mica/runs.\n", .{ deleted, if (deleted == 1) "" else "s" });
             return 0;
         },
         .config => |options| {
             const location = try enterProject(init);
             const config = (try loadConfig(init, options.profile, err)) orelse return 2;
-            try out.interface.print("{s: <16}{s}\n", .{ "config", location.config orelse "none (defaults; neon init creates neon.zon)" });
+            try out.interface.print("{s: <16}{s}\n", .{ "config", location.config orelse "none (defaults; mica init creates mica.zon)" });
             if (options.profile) |profile| try out.interface.print("{s: <16}{s}\n", .{ "profile", profile });
             try config.render(init.io, .cwd(), &out.interface);
             return 0;
@@ -569,7 +569,7 @@ fn runCommand(init: std.process.Init, out: *std.Io.File.Writer, err: *std.Io.Fil
                 }
                 Artifact.show(a, init.io, .cwd(), &out.interface, id, options.jsonl) catch |e| switch (e) {
                     error.UnknownRun, error.NoSavedRuns => {
-                        try err.interface.print("{s}: no such run in .neon/runs; neon runs lists them.\n", .{id});
+                        try err.interface.print("{s}: no such run in .mica/runs; mica runs lists them.\n", .{id});
                         return 1;
                     },
                     else => return e,
@@ -604,7 +604,7 @@ fn runCommand(init: std.process.Init, out: *std.Io.File.Writer, err: *std.Io.Fil
             },
         },
         .docs => |options| {
-            try out.interface.writeAll(if (options.full) @embedFile("neon_docs") else @embedFile("neon_cheatsheet"));
+            try out.interface.writeAll(if (options.full) @embedFile("mica_docs") else @embedFile("mica_cheatsheet"));
             return 0;
         },
         .fmt => |options| {
@@ -636,7 +636,7 @@ fn modelRoots(a: std.mem.Allocator, config: ProjectConfig) ![]const []const u8 {
 }
 
 /// Makes the project directory (see `ProjectConfig.locate`) the working
-/// directory, so project-relative paths and `.neon/runs` resolve from
+/// directory, so project-relative paths and `.mica/runs` resolve from
 /// any subdirectory. User paths must then be rebased with the result.
 fn enterProject(init: std.process.Init) !ProjectConfig.Location {
     const a = init.arena.allocator();
@@ -690,7 +690,7 @@ fn evalCommand(init: std.process.Init, options: CLIArgs.Eval, out: *std.Io.File.
         .overview;
     const results = (if (options.run) |requested| Artifact.resolve(a, init.io, requested) else Artifact.latest(a, init.io)) catch |e| {
         if (e == error.NoSavedRuns) {
-            try err.interface.writeAll("No saved results found in .neon/runs. Run a model first or pass a results database path.\n");
+            try err.interface.writeAll("No saved results found in .mica/runs. Run a model first or pass a results database path.\n");
         } else try err.interface.print("{s}: {s}\n", .{ options.run orelse "latest run", @errorName(e) });
         return 1;
     };
@@ -700,7 +700,7 @@ fn evalCommand(init: std.process.Init, options: CLIArgs.Eval, out: *std.Io.File.
     } else null;
     // A run directory holds the model source and the input database path.
     const directory = std.fs.path.dirname(results) orelse ".";
-    const model_path = try std.fs.path.join(a, &.{ directory, "model.neon" });
+    const model_path = try std.fs.path.join(a, &.{ directory, "model.mica" });
     const model = std.Io.Dir.cwd().readFileAllocOptions(init.io, model_path, a, .unlimited, .of(u8), 0) catch |e| {
         try err.interface.print("{s}: {s}; eval needs the run directory's saved model.\n", .{ model_path, @errorName(e) });
         return 1;
@@ -715,7 +715,7 @@ fn evalCommand(init: std.process.Init, options: CLIArgs.Eval, out: *std.Io.File.
         };
     };
     const color = (std.Io.File.stderr().isTty(init.io) catch false) and !std.process.Environ.containsConstant(init.minimal.environ, "NO_COLOR");
-    // An invalid neon.zon must not stop evaluating saved runs; it only
+    // An invalid mica.zon must not stop evaluating saved runs; it only
     // leaves live progress off.
     var ignored: std.Io.Writer.Discarding = .init(&.{});
     const project = ProjectConfig.load(init.gpa, a, init.io, .cwd(), &ignored.writer) catch |e| switch (e) {
@@ -859,7 +859,7 @@ fn sourceCommand(init: std.process.Init, command: SourceCommand, options: Source
                 try reportGroundingFailure(&err.interface, &sources, &plan, error.UnsupportedAffineModel, null, &.{}, color);
                 return 1;
             }
-            try out.interface.writeAll("Ready: neon build run\n");
+            try out.interface.writeAll("Ready: mica build run\n");
             return 0;
         },
         .run => {
@@ -919,11 +919,11 @@ fn sourceCommand(init: std.process.Init, command: SourceCommand, options: Source
 /// What `check` reports for a model that analyzes and plans: its files and
 /// declaration counts.
 /// The root of live progress on standard error when `enabled` (`.progress` in
-/// neon.zon), installed as the parent of every `progress` scope; `.none`
+/// mica.zon), installed as the parent of every `progress` scope; `.none`
 /// otherwise. Call `end` when the command finishes.
 fn startLiveProgress(io: std.Io, enabled: bool) std.Progress.Node {
     if (!enabled) return .none;
-    const root = std.Progress.start(io, .{ .root_name = "neon" });
+    const root = std.Progress.start(io, .{ .root_name = "mica" });
     compiler.progress.current = root;
     return root;
 }
@@ -967,7 +967,7 @@ fn reportObjective(plan: *const compiler.Plan, requested: ?[]const u8, out: *std
         } else chosen = relation;
     }
     if ((requested != null and chosen == null) or (requested == null and objectives > 1)) {
-        if (requested) |name| try err.print("Unknown objective: {s}\n", .{name}) else try err.writeAll("Multiple objectives; set .objective in neon.zon (or in a profile).\n");
+        if (requested) |name| try err.print("Unknown objective: {s}\n", .{name}) else try err.writeAll("Multiple objectives; set .objective in mica.zon (or in a profile).\n");
         try err.writeAll("Available objectives:\n");
         for (plan.relations) |relation| if (relation.kind == .minimize or relation.kind == .maximize) {
             try err.print("  {s} ({t})\n", .{ relation.name, relation.kind });
@@ -1492,8 +1492,8 @@ fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pla
         } else chosen = @fromBackingInt(@intCast(i));
     }
     if ((requested != null and chosen == null) or (requested == null and objectives > 1)) {
-        try artifact.failure(if (requested != null) "Unknown objective." else "Multiple objectives; select one with objective in neon.zon.");
-        if (requested) |name| try err.print("Unknown objective: {s}\n", .{name}) else try err.writeAll("Multiple objectives; set .objective in neon.zon (or in a profile).\n");
+        try artifact.failure(if (requested != null) "Unknown objective." else "Multiple objectives; select one with objective in mica.zon.");
+        if (requested) |name| try err.print("Unknown objective: {s}\n", .{name}) else try err.writeAll("Multiple objectives; set .objective in mica.zon (or in a profile).\n");
         try err.writeAll("Available objectives:\n");
         for (model.roots) |root| if (root.kind != .requirement) {
             try err.print("  {s} ({s})\n", .{ root.name, @tagName(root.kind) });
@@ -1590,7 +1590,7 @@ fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pla
             .integrality => try out.writeAll("Conflict: the LP relaxation is feasible; integrality makes the model infeasible.\n"),
             .none => try out.print("Conflict: none found; {s}.\n", .{found.note orelse "no step proved infeasibility"}),
         }
-        try out.writeAll("Explain it with: neon eval solution::diagnosis\n");
+        try out.writeAll("Explain it with: mica eval solution::diagnosis\n");
     }
     if (result.best_bound) |bound| try out.print("Best bound: {d}\n", .{bound});
     if (result.mip_gap) |gap| try out.print("MIP gap: {d}%\n", .{gap * 100});

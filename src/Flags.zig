@@ -137,8 +137,8 @@ fn optionName(comptime name: []const u8) []const u8 {
 
 const TestArgs = union(enum) {
     pub const help = "root help";
-    neon: union(enum) {
-        pub const help = "neon help";
+    mica: union(enum) {
+        pub const help = "mica help";
         pub const help_on_empty = true;
         run: struct {
             pub const help = "run help";
@@ -196,9 +196,9 @@ test "CLI flags nested commands, defaults, repeated options and terminator" {
     var flags: Flags = .{
         .arena = arena.allocator(),
         .diagnostics = &diagnostics.writer,
-        .args = &.{ "neon", "run", "--solver-option", "time_limit=60", "--full", "--database", "input.db", "--solver-option", "mip_rel_gap=0.01", "--mode", "slow", "--keep", "3", "--", "--help" },
+        .args = &.{ "mica", "run", "--solver-option", "time_limit=60", "--full", "--database", "input.db", "--solver-option", "mip_rel_gap=0.01", "--mode", "slow", "--keep", "3", "--", "--help" },
     };
-    const run = (try flags.parse(TestArgs)).neon.run;
+    const run = (try flags.parse(TestArgs)).mica.run;
     try std.testing.expectEqualStrings("--help", run.file);
     try std.testing.expectEqualStrings("input.db", run.database.?);
     try std.testing.expect(run.full);
@@ -207,18 +207,18 @@ test "CLI flags nested commands, defaults, repeated options and terminator" {
     try std.testing.expectEqual(@as(usize, 2), run.solver_option.len);
     try std.testing.expectEqualStrings("time_limit=60", run.solver_option[0]);
     try std.testing.expectEqualStrings("mip_rel_gap=0.01", run.solver_option[1]);
-    flags.args = &.{ "neon", "run", "model.neon" };
-    const defaults = (try flags.parse(TestArgs)).neon.run;
+    flags.args = &.{ "mica", "run", "model.mica" };
+    const defaults = (try flags.parse(TestArgs)).mica.run;
     try std.testing.expect(defaults.database == null and !defaults.full);
     try std.testing.expectEqual(.fast, defaults.mode);
     try std.testing.expectEqual(@as(usize, 0), defaults.solver_option.len);
-    flags.args = &.{ "neon", "fmt", "one.neon", "--check", "two.neon", "--", "-three.neon" };
-    const fmt = (try flags.parse(TestArgs)).neon.fmt;
+    flags.args = &.{ "mica", "fmt", "one.mica", "--check", "two.mica", "--", "-three.mica" };
+    const fmt = (try flags.parse(TestArgs)).mica.fmt;
     try std.testing.expect(fmt.check);
     try std.testing.expectEqual(@as(usize, 3), fmt.files.len);
-    try std.testing.expectEqualStrings("one.neon", fmt.files[0]);
-    try std.testing.expectEqualStrings("two.neon", fmt.files[1]);
-    try std.testing.expectEqualStrings("-three.neon", fmt.files[2]);
+    try std.testing.expectEqualStrings("one.mica", fmt.files[0]);
+    try std.testing.expectEqualStrings("two.mica", fmt.files[1]);
+    try std.testing.expectEqualStrings("-three.mica", fmt.files[2]);
     try std.testing.expectEqualStrings("", diagnostics.written());
 }
 
@@ -230,17 +230,17 @@ test "CLI flags usage errors and contextual help" {
     var flags: Flags = .{ .arena = arena.allocator(), .diagnostics = &diagnostics.writer, .args = &.{} };
     const invalid: []const []const []const u8 = &.{
         &.{},
-        &.{ "neon", "nope" },
-        &.{ "neon", "run" },
-        &.{ "neon", "run", "a", "b" },
-        &.{ "neon", "run", "--nope" },
-        &.{ "neon", "run", "--full", "--full" },
-        &.{ "neon", "run", "--database", "a", "--database", "b" },
-        &.{ "neon", "run", "--database" },
-        &.{ "neon", "run", "--database", "" },
-        &.{ "neon", "run", "--database", "--full" },
-        &.{ "neon", "run", "--mode", "invalid" },
-        &.{ "neon", "run", "--keep", "-1", "a" },
+        &.{ "mica", "nope" },
+        &.{ "mica", "run" },
+        &.{ "mica", "run", "a", "b" },
+        &.{ "mica", "run", "--nope" },
+        &.{ "mica", "run", "--full", "--full" },
+        &.{ "mica", "run", "--database", "a", "--database", "b" },
+        &.{ "mica", "run", "--database" },
+        &.{ "mica", "run", "--database", "" },
+        &.{ "mica", "run", "--database", "--full" },
+        &.{ "mica", "run", "--mode", "invalid" },
+        &.{ "mica", "run", "--keep", "-1", "a" },
     };
     for (invalid) |args| {
         flags.args = args;
@@ -261,8 +261,8 @@ test "CLI flags usage errors and contextual help" {
         \\Invalid value: -1
         \\
     ).diff(diagnostics.written());
-    const help_args: []const []const []const u8 = &.{ &.{"--help"}, &.{"neon"}, &.{ "neon", "-h" }, &.{ "neon", "run", "--help" } };
-    for (help_args, [_][]const u8{ "root help", "neon help", "neon help", "run help" }) |args, help| {
+    const help_args: []const []const []const u8 = &.{ &.{"--help"}, &.{"mica"}, &.{ "mica", "-h" }, &.{ "mica", "run", "--help" } };
+    for (help_args, [_][]const u8{ "root help", "mica help", "mica help", "run help" }) |args, help| {
         flags.args = args;
         try std.testing.expectError(error.Help, flags.parse(TestArgs));
         try std.testing.expectEqualStrings(help, flags.help);

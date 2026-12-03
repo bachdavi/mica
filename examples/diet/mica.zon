@@ -1,0 +1,48 @@
+.{
+    .name = "diet",
+    .description = "Choose product quantities that maximize profit.",
+    .model = "src/model.mica",
+    // Every external source the model reads. References are positional:
+    // one term or `_` per column of the source.
+    .external = .{
+        // DuckDB databases, opened read-only. Read tables as
+        // @"duckdb://inputs.items"(id, _, price); with one
+        // database, @"duckdb://items"(...) works too.
+        .duckdb = .{
+            // .{ .name = "inputs", .path = "data/inputs.duckdb" },
+        },
+        // CSV files with a header row, read as @"csv://demand"(store, qty).
+        .csv = .{
+            // .{ .name = "demand", .path = "data/demand.csv" },
+        },
+    },
+    .objective = null, // Select automatically when there is one objective.
+    .solver = .highs, // .highs or .gurobi
+    .solver_options = .{
+        // "time_limit=60", // HiGHS; use "TimeLimit=60" for Gurobi.
+    },
+    // Each run saves the solver log; also save these solver files:
+    .solver_files = .{
+        .model = null, // .mps or .lp
+        .solution = false,
+    },
+    // Failing checks, partial operations, and values that are no key of
+    // their entity stop the run; false reports them as warnings.
+    .strict = true,
+    .keep_runs = null, // Delete the oldest runs beyond this many.
+    // Draw live progress on stderr; runs always record spans.jsonl.
+    .progress = false,
+    // Select with: mica build run --profile quick
+    .profiles = .{
+        .{
+            .name = "quick",
+            .description = "Short time limit for development.",
+            .solver_options = .{"time_limit=10"},
+        },
+        .{
+            .name = "production",
+            .description = "Tight optimality gap.",
+            .solver_options = .{"mip_rel_gap=0.0001"},
+        },
+    },
+}

@@ -1,5 +1,5 @@
 //! Gurobi backend, loaded at runtime from an installed distribution (see
-//! `Library`), so building neon never requires Gurobi. Gurobi owns its
+//! `Library`), so building mica never requires Gurobi. Gurobi owns its
 //! copy of the model; load borrows the input only for the call. run writes
 //! into caller-owned assignment storage.
 //!
@@ -73,7 +73,7 @@ const Status = struct {
     const mem_limit = 17;
 };
 
-/// The subset of the Gurobi C API neon uses. Field names are the exported
+/// The subset of the Gurobi C API mica uses. Field names are the exported
 /// symbol names; signatures have been stable since Gurobi 9. Environment
 /// creation is the exception, see `Library.emptyEnv`.
 const Api = struct {
@@ -387,7 +387,7 @@ pub fn load(self: *Gurobi, model: *const Model, requested: ?Model.RootIndex) Err
     assert(next == native_rows and nonzeros == native_nonzeros);
 
     var created: ?*Native = null;
-    try check(api.GRBnewmodel(self.env, &created, "neon", @intCast(n), self.coefficients.ptr, self.lower.ptr, self.upper.ptr, self.types.ptr, null));
+    try check(api.GRBnewmodel(self.env, &created, "mica", @intCast(n), self.coefficients.ptr, self.lower.ptr, self.upper.ptr, self.types.ptr, null));
     self.native = created.?;
     errdefer {
         _ = api.GRBfreemodel(self.native.?);
@@ -579,7 +579,7 @@ fn certificate(gpa: std.mem.Allocator, model: *const Model, seconds: f64, ray: [
         else => return .unknown,
     }
     if (self.rows.len == 0 or api.GRBgetdblattrarray(native, "FarkasDual", 0, @intCast(self.rows.len), self.native_values.ptr) != 0) return .no_certificate;
-    // Gurobi's multipliers are nonnegative on `<=` rows; neon's are
+    // Gurobi's multipliers are nonnegative on `<=` rows; mica's are
     // positive on lower bounds.
     for (self.native_values) |*value| value.* = -value.*;
     self.foldRows(self.native_values, ray);

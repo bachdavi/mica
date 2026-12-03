@@ -1,0 +1,16 @@
+{
+  "grammars": [
+    {
+      "name": "mica",
+      "camelcase": "Mica",
+      "scope": "source.mica",
+      "path": ".",
+      "file-types": ["mica"],
+      "highlights": "queries/highlights.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "description": "Mica modelling language grammar for tree-sitter"
+  }
+}

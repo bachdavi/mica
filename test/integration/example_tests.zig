@@ -1,17 +1,17 @@
-//! Builds and runs every example project through the built `neon` binary,
+//! Builds and runs every example project through the built `mica` binary,
 //! each in a temporary copy, so saved runs and the solve cache of the
 //! checkout never take part.
 //!
-//! Every example must pass `neon build` with its base settings and with
-//! each profile of its `neon.zon`; `solves` lists the runs that must also
+//! Every example must pass `mica build` with its base settings and with
+//! each profile of its `mica.zon`; `solves` lists the runs that must also
 //! solve, with the objective value they must report when it is exact. The
-//! saved evaluations of an example (`queries/*.neon`) must evaluate over its
-//! last solve listed here, with `neon eval --file`.
+//! saved evaluations of an example (`queries/*.mica`) must evaluate over its
+//! last solve listed here, with `mica eval --file`.
 const std = @import("std");
-const neon = @import("neon");
+const mica = @import("mica");
 const assert = std.debug.assert;
-const ProjectConfig = neon.ProjectConfig;
-const neon_binary = @import("neon_binary");
+const ProjectConfig = mica.ProjectConfig;
+const mica_binary = @import("mica_binary");
 const Allocator = std.mem.Allocator;
 
 /// Tests run in the build root.
@@ -48,7 +48,7 @@ test "every example builds with every profile and solves to its known optimum" {
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, neon_binary.path, a);
+    const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, mica_binary.path, a);
     var examples = try std.Io.Dir.cwd().openDir(io, examples_path, .{ .iterate = true });
     defer examples.close(io);
     var names: std.ArrayList([]const u8) = .empty;
@@ -72,7 +72,7 @@ test "every example builds with every profile and solves to its known optimum" {
         const copied = try std.process.run(a, io, .{ .argv = &.{ "cp", "-R", source, project } });
         if (!copied.term.success()) return error.CopyFailed;
         // A copy of a checkout may hold its saved runs; start without them.
-        tmp.dir.deleteTree(io, ".neon") catch {};
+        tmp.dir.deleteTree(io, ".mica") catch {};
 
         const text = try tmp.dir.readFileAlloc(io, ProjectConfig.filename, a, .unlimited);
         var ignored: std.Io.Writer.Discarding = .init(&.{});
@@ -105,7 +105,7 @@ test "every example builds with every profile and solves to its known optimum" {
         var files: std.ArrayList([]const u8) = .empty;
         var query_iterator = queries.iterate();
         while (try query_iterator.next(io)) |entry| {
-            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".neon")) continue;
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".mica")) continue;
             try files.append(a, try std.fs.path.join(a, &.{ queries_path, entry.name }));
         }
         std.mem.sort([]const u8, files.items, {}, lessThan);
@@ -127,7 +127,7 @@ test "every example builds with every profile and solves to its known optimum" {
     }
 }
 
-/// Runs `neon args...` in `project`; null when it succeeds (and, for a
+/// Runs `mica args...` in `project`; null when it succeeds (and, for a
 /// solve, reports an optimal solution with objective value `objective`),
 /// else the command and its output.
 fn run(a: Allocator, binary: []const u8, project: []const u8, args: []const []const u8, objective: ?[]const u8) !?[]const u8 {
@@ -140,7 +140,7 @@ fn run(a: Allocator, binary: []const u8, project: []const u8, args: []const []co
     const ok = result.term.success() and (!solving or
         (std.mem.indexOf(u8, result.stdout, "\nSolution: optimal\n") != null and std.mem.indexOf(u8, result.stdout, expected) != null));
     if (ok) return null;
-    return try std.fmt.allocPrint(a, "$ neon {s}\n{s}{s}{s}", .{
+    return try std.fmt.allocPrint(a, "$ mica {s}\n{s}{s}{s}", .{
         try std.mem.join(a, " ", args),
         result.stdout,
         result.stderr,

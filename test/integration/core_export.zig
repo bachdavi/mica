@@ -1,12 +1,12 @@
-//! The core calculus of `semantics/Neon/Syntax.lean`, written as the JSON
-//! that the Lean oracle (`neon-oracle`, see `semantics/Main.lean`) reads.
+//! The core calculus of `semantics/Mica/Syntax.lean`, written as the JSON
+//! that the Lean oracle (`mica-oracle`, see `semantics/Main.lean`) reads.
 //!
 //! Elaboration itself is `language/Core.zig`, shared with the planner; this
 //! file only encodes Core as Lean expects it:
 //!
 //! - an unanchored reduce conjoins `not not exists locals { body }`, so only
 //!   groups with contributions exist; the double negation keeps the anchor
-//!   out of instance domains (`Neon.Syntax`);
+//!   out of instance domains (`Mica.Syntax`);
 //! - `forall v in r { φ }` is `not (exists v { r(v) and not φ })`;
 //! - a decision bound is a comparison of its decision column;
 //! - a constant in a decision column of a `var` call is a fresh variable
@@ -23,12 +23,12 @@
 //! Lifetimes: the core tree and all scratch state live in the caller's arena;
 //! loaded rows too.
 const std = @import("std");
-const neon = @import("neon");
+const mica = @import("mica");
 const assert = std.debug.assert;
-const Air = neon.Air;
-const Core = neon.Core;
-const Calls = neon.Calls;
-const types = neon.types;
+const Air = mica.Air;
+const Core = mica.Core;
+const Calls = mica.Calls;
+const types = mica.types;
 const Allocator = std.mem.Allocator;
 const Ref = Air.Ref;
 
@@ -391,7 +391,7 @@ const Elaborator = struct {
             .relation => |relation| {
                 const called = e.air.relations[relation];
                 // Decision columns hold decisions identified syntactically: a
-                // constant there is a test (well-formedness, `Neon.Syntax`),
+                // constant there is a test (well-formedness, `Mica.Syntax`),
                 // `exists f { r(.., f, ..) and f = c }`.
                 var tests: std.ArrayList(struct { variable: Ref, value: Ref }) = .empty;
                 for (a.args, args, 0..) |arg, *t, i| {

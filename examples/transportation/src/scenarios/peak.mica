@@ -1,0 +1,41 @@
+// What-if: peak season. Store 101 needs 10 more pallets, warehouse 2 runs an
+// extra shift (+15 pallets), the road from warehouse 1 to store 103 is
+// closed, and tolls raise the cost from warehouse 2 to store 101 to 5.
+//
+//   mica build run --profile peak
+//   mica eval --baseline <default-run> solution::domainChange
+
+module peak {
+    use source::{Store, Warehouse, route};
+
+    // Relative updates read the unchanged row (`old`); key columns pick it.
+    update Store(s, d) {
+        s = 101 and
+        exists old {
+            Store(s, old) and
+            d = old + 10.0
+        }
+    }
+    update Warehouse(w, supply) {
+        w = 2 and
+        exists old {
+            Warehouse(w, old) and
+            supply = old + 15.0
+        }
+    }
+
+    // `_` keeps the capacity of the route.
+    update route(w, s, cost, _) {
+        w = 2 and
+        s = 101 and
+        cost = 5.0
+    }
+    remove route(w, s, ..) {
+        w = 1 and
+        s = 103
+    }
+
+    output stores(s, demand) {
+        Store(s, demand)
+    }
+}

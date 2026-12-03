@@ -1690,7 +1690,7 @@ pub const Extend = struct {
     /// The extended batch without the rows `defined` clears, counted for
     /// this operator; null when no row remains. A row whose guard set is
     /// already false (a failed assertion in a requirement) is not counted: a
-    /// false conjunct guards the operation (`Neon.Reach`).
+    /// false conjunct guards the operation (`Mica.Reach`).
     fn drop(extend: *Extend, graph: *Graph, defined: []const bool, undefined_rows: usize) ?Batch {
         const partial = &extend.partial.?;
         graph.countUndefined(extend.id, if (extend.views.len > extend.width + 1)
