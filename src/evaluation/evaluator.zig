@@ -111,13 +111,23 @@ pub fn execute(gpa: Allocator, plan: *const Plan, state: *Database, options: Opt
 
 /// Records each keyed relation of `stage` with two rows of the same key in
 /// `duplicates`, or without it fails with `DuplicateKey`, setting `failed`.
-/// A relation read by value (`Plan.Relation.single`) has a key of no
-/// columns: any two rows share it. Rows of guarded relations hold under
-/// conditions on decisions, so their keys are not compared.
+/// A relation read by value without keys (`Plan.Relation.read_prefix`) has
+/// a key of the prefix it is read by: of no columns for `fee`, so any two
+/// rows share it. Rows of guarded relations hold under conditions on
+/// decisions, so their keys are not compared.
 fn checkKeys(gpa: Allocator, plan: *const Plan, state: *const Database, stage: Plan.Stage, duplicates: ?*std.ArrayList(Duplicate), failed: ?*?Plan.RelationId) Error!void {
     for (stage.relations) |id| {
-        const keys = plan.relations[id].key_columns;
-        if ((keys.len == 0 and !plan.relations[id].single) or plan.relations[id].guarded) continue;
+        const plan_relation = plan.relations[id];
+        if (plan_relation.guarded) continue;
+        // Analysis records a prefix only for relations without keys.
+        assert(plan_relation.read_prefix == null or plan_relation.key_columns.len == 0);
+        const prefix = if (plan_relation.read_prefix) |width| try gpa.alloc(u32, width) else null;
+        defer if (prefix) |columns| gpa.free(columns);
+        if (prefix) |columns| for (columns, 0..) |*column, c| {
+            column.* = @intCast(c);
+        };
+        const keys = prefix orelse plan_relation.key_columns;
+        if (keys.len == 0 and prefix == null) continue;
         const relation = &state.relations[id];
         const found = try duplicateKeys(gpa, relation, keys) orelse continue;
         const list = duplicates orelse {

@@ -111,16 +111,18 @@ pub fn write(a: Allocator, air: *const Air, w: *std.Io.Writer, external: ?Extern
         try w.writeAll("]");
     }
     // `key` columns: at most one row per key (`Program.KeyViolated`). A
-    // relation read by value (`Air.Relation.single`) has a key of no
-    // columns: at most one row.
+    // relation read by value without keys (`Air.Relation.read_prefix`) has
+    // a key of that prefix: of no columns for `fee`, at most one row.
     try w.writeAll("],\"keys\":[");
     var first_key = true;
     for (air.relations, 0..) |relation, id| {
-        if (relation.kind != .relation or (relation.key_columns.len == 0 and !relation.single)) continue;
+        if (relation.kind != .relation or (relation.key_columns.len == 0 and relation.read_prefix == null)) continue;
         if (!first_key) try w.writeAll(",");
         first_key = false;
         try w.print("{{\"rel\":\"r{d}\",\"cols\":[", .{id});
-        for (relation.key_columns, 0..) |column, i| try w.print("{s}{d}", .{ if (i == 0) "" else ",", column });
+        if (relation.read_prefix) |width| {
+            for (0..width) |column| try w.print("{s}{d}", .{ if (column == 0) "" else ",", column });
+        } else for (relation.key_columns, 0..) |column, i| try w.print("{s}{d}", .{ if (i == 0) "" else ",", column });
         try w.writeAll("]}");
     }
     try w.writeAll("]}");

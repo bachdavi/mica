@@ -57,9 +57,9 @@ pub const Relation = struct {
     /// `Air.Relation.key_columns`: evaluation fails on two rows with the
     /// same values in these columns.
     key_columns: []const u32 = &.{},
-    /// `Air.Relation.single`: evaluation fails on a second row, as for a key
-    /// of no columns.
-    single: bool = false,
+    /// `Air.Relation.read_prefix`: evaluation fails on two rows with the
+    /// same values in the first `read_prefix` columns, as for a key of them.
+    read_prefix: ?u32 = null,
     /// `Air.Relation.key_of`.
     key_of: []const ?RelationId = &.{},
     /// `Air.Relation.key_groups`.
@@ -340,7 +340,7 @@ pub fn initWithDiagnostic(gpa: Allocator, air: *const Air, diagnostic: ?*Diagnos
             },
             .guarded = builder.guarded_relations[id],
             .key_columns = try builder.gpa.dupe(u32, source.key_columns),
-            .single = source.single,
+            .read_prefix = source.read_prefix,
             .key_of = try builder.gpa.dupe(?RelationId, source.key_of),
             .key_groups = try builder.gpa.dupe(Air.KeyGroup, source.key_groups),
             .check = source.check,

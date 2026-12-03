@@ -175,7 +175,7 @@ test "benchmark: kernel math exp" {
 //     kernel: 20.070 ms
 //     kernel throughput: 49826849 rows/s
 test "benchmark: kernel f64 multiply" {
-    try mapReal(@src(), "def result(i: i64, y: f64) { exists x { input(i, x) and y = x * x } }", 3_000, 1_000_000);
+    try mapReal(@src(), "def result(i: i64, y: f64) { exists x { input(i, x) and y = x * x } }", 3_000, 100_000_000);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):

@@ -5,6 +5,11 @@
 //! Lifetimes: `open` keeps the file open and owns names and schemas in its arena
 //! until `deinit`. Relation bytes stay on disk; read them with
 //! `Relation.DiskIterator.initAt(entry.offset, entry.length)`.
+//!
+//! Readers (`load`, `Relation.DiskIterator`) trust cell contents and check only
+//! the layout.
+//! TODO: detect corruption with per-block checksums, verified as blocks are
+//! read, once storage goes through a buffer manager.
 const std = @import("std");
 const assert = std.debug.assert;
 const Relation = @import("Relation.zig");
@@ -86,17 +91,10 @@ pub fn find(db: *const Self, name: []const u8) ?*const Entry {
     return null;
 }
 
-/// Read a whole relation into memory. The caller owns the result.
+/// Read a whole relation into memory, trusting cell contents like
+/// `Relation.DiskIterator`. The caller owns the result.
 pub fn load(db: *const Self, gpa: std.mem.Allocator, entry: *const Entry) !Relation {
-    const bytes = try gpa.alloc(u8, entry.length);
-    defer gpa.free(bytes);
-    var pos: usize = 0;
-    while (pos < bytes.len) {
-        const end = pos + @min(bytes.len - pos, 16 * 1024 * 1024);
-        try read(db.file, db.io, bytes[pos..end], entry.offset + pos);
-        pos = end;
-    }
-    return Relation.fromPacked(gpa, bytes);
+    return Relation.readTrusted(gpa, db.file, db.io, entry.offset, entry.length);
 }
 
 /// Feeds the entry's stored bytes, which determine its rows, to `hasher`.

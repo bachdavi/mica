@@ -1423,9 +1423,16 @@ fn reportGroundingFailure(err: *std.Io.Writer, sources: *const compiler.SourceSe
                 "keep one"
             else
                 "keep one per key";
-            const message = if (plan.relations[duplicate.relation].key_columns.len == 0)
-                // Read by value (`Plan.Relation.single`): a key of no columns.
+            const prefix = plan.relations[duplicate.relation].read_prefix;
+            const message = if (prefix == 0)
+                // Read by value (`Plan.Relation.read_prefix`): a key of no columns.
                 std.fmt.bufPrint(&buffer, "grounding failed: '{s}' has several rows, but it is read as a value (`{s}`, `{s}[]`), which needs at most one; keep one, or join its rows with a call, e.g. `exists v {{ {s}(v) and ... }}`", .{ name, name, name, name }) catch reason
+            else if (prefix) |width|
+                // Read by a prefix of its columns: a key of them.
+                if (duplicate.count == 1)
+                    std.fmt.bufPrint(&buffer, "grounding failed: '{s}' has several rows with {s} in its {f}, but `{s}[...]` reads its value by them, which needs at most one row; mark its `key` columns, or join its rows with a call, e.g. `{s}(...)`", .{ name, duplicate.key, FirstColumns{ .count = width }, name, name }) catch reason
+                else
+                    std.fmt.bufPrint(&buffer, "grounding failed: '{s}' has several rows for {d} values of its {f}, e.g. {s}, but `{s}[...]` reads its value by them, which needs at most one row; mark its `key` columns, or join its rows with a call, e.g. `{s}(...)`", .{ name, duplicate.count, FirstColumns{ .count = width }, duplicate.key, name, name }) catch reason
             else if (duplicate.count == 1)
                 std.fmt.bufPrint(&buffer, "grounding failed: '{s}' has two rows with key {s}, but a relation with `key` columns has one row per key; {s}", .{ name, duplicate.key, advice }) catch reason
             else
@@ -1740,3 +1747,13 @@ fn countTrue(flags: []const bool) usize {
     for (flags) |flag| count += @intFromBool(flag);
     return count;
 }
+
+/// "first column" or "first 3 columns", for a message about a prefix read.
+const FirstColumns = struct {
+    count: u32,
+
+    pub fn format(self: FirstColumns, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.count == 1) return w.writeAll("first column");
+        try w.print("first {d} columns", .{self.count});
+    }
+};

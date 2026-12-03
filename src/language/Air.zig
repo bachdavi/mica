@@ -150,10 +150,12 @@ pub const Relation = struct {
     /// The columns `key` marks (in a `def` head or an entity): at most one
     /// row per value of these columns. Empty without a key.
     key_columns: []const u32 = &.{},
-    /// A relation of one column without keys that is read by value (`fee`,
-    /// `fee[]`): like a key of no columns, it has at most one row, so the
-    /// read has at most one value, as every read does. Checked with the keys.
-    single: bool = false,
+    /// The shortest prefix by which a relation without `key` columns is read
+    /// as a value (`fee` and `fee[]` read the prefix 0, `price[i]` the
+    /// prefix 1): like a key of its first `read_prefix` columns, it has at
+    /// most one row per value of them, so every read has at most one value.
+    /// A longer prefix is then unique too. Checked with the keys.
+    read_prefix: ?u32 = null,
     /// Per column of a data relation (one defined by literal rows or
     /// external data): the entity relation whose keys the column holds, so
     /// a run can report values that are not keys of it. Empty otherwise. An
@@ -704,7 +706,7 @@ pub fn observable(air: *const Air, gpa: Allocator) Allocator.Error![]bool {
         // reads them, so a duplicate key, a second row, or a value that is
         // no key of its entity never goes unnoticed (the entity is keyed, so
         // it is a root too).
-        .relation => if (relation.key_columns.len != 0 or relation.single or relation.key_of.len != 0 or relation.key_groups.len != 0 or isCastReport(air, @intCast(id))) roots.appendAssumeCapacity(@intCast(id)),
+        .relation => if (relation.key_columns.len != 0 or relation.read_prefix != null or relation.key_of.len != 0 or relation.key_groups.len != 0 or isCastReport(air, @intCast(id))) roots.appendAssumeCapacity(@intCast(id)),
         .variable => {},
     };
     return air.reachable(gpa, roots.items);
@@ -5134,21 +5136,58 @@ const Analyzer = struct {
     /// scalar). Null where nothing says which columns are keys. Allocated
     /// in `scratch` or borrowed from the relation.
     fn readKeys(a: *Analyzer, base: RelationId) Allocator.Error!?[]const u32 {
+        if (try a.declaredKeys(base)) |declared| return declared.keys;
+        if (a.columns.items[a.describedBy(base)].len == 1) return &.{};
+        return null;
+    }
+
+    /// The keys a declaration states: a decision's (whose other columns
+    /// are decisions, `decision`), saved or not, or a relation's `key`
+    /// columns. Null when it states none. Allocated in `scratch` or
+    /// borrowed from the relation.
+    fn declaredKeys(a: *Analyzer, base: RelationId) Allocator.Error!?struct { keys: []const u32, decision: bool } {
         const id = a.describedBy(base);
         const signature = a.relations.items[id];
-        if (signature.kind == .variable) {
-            const keys = try a.scratch.alloc(u32, signature.key_count);
+        const leading: ?usize = if (signature.kind == .variable) signature.key_count else for (a.saved_decisions.items) |saved| {
+            if (saved.relation == id) break saved.keys;
+        } else null;
+        if (leading) |count| {
+            const keys = try a.scratch.alloc(u32, count);
             for (keys, 0..) |*key, i| key.* = @intCast(i);
-            return keys;
+            return .{ .keys = keys, .decision = true };
         }
-        if (signature.key_columns.len != 0) return signature.key_columns;
-        for (a.saved_decisions.items) |saved| if (saved.relation == id) {
-            const keys = try a.scratch.alloc(u32, saved.keys);
-            for (keys, 0..) |*key, i| key.* = @intCast(i);
-            return keys;
-        };
-        if (a.columns.items[id].len == 1) return &.{};
+        if (signature.key_columns.len != 0) return .{ .keys = signature.key_columns, .decision = false };
         return null;
+    }
+
+    /// How many columns the bracket terms of `read` fill: one per term, or
+    /// a composite key's columns for a key of an entity with one.
+    fn readWidth(a: *const Analyzer, read: Ast.full.Call) usize {
+        var width: usize = 0;
+        for (read.arguments) |node| width += if (a.compositeOf(node)) |entity| a.entities.items[entity].width else 1;
+        return width;
+    }
+
+    /// The columns of `id` that the brackets of a read of `width` columns
+    /// fill, in order; the other columns are its values. With declared keys
+    /// (`declaredKeys`) the brackets give every key, and may go on with
+    /// further leading columns when the keys are among them, which then
+    /// select at most one row too. Without keys they fill a prefix, and
+    /// the run checks that it selects at most one row (`Relation.read_prefix`).
+    /// Some column must be left as the value. Null when the read is none
+    /// of these; `readValues` reports why. Allocated in `scratch` or
+    /// borrowed from the relation.
+    fn readColumns(a: *Analyzer, id: RelationId, width: usize) Allocator.Error!?[]const u32 {
+        const count = a.columns.items[id].len;
+        if (width >= count) return null;
+        if (try a.declaredKeys(id)) |declared| {
+            if (width == declared.keys.len) return declared.keys;
+            if (width < declared.keys.len or declared.decision) return null;
+            for (declared.keys) |key| if (key >= width) return null;
+        }
+        const prefix = try a.scratch.alloc(u32, width);
+        for (prefix, 0..) |*column, c| column.* = @intCast(c);
+        return prefix;
     }
 
     /// The relation whose declarations describe `id`: a changed relation
@@ -5199,7 +5238,7 @@ const Analyzer = struct {
         const read = a.readOf(index) orelse return false;
         if (isStandard(try a.resolveName(read.name))) return false;
         const id = a.names.get(try a.resolveName(read.name)) orelse return false;
-        const keys = (try a.readKeys(id)) orelse return false;
+        const keys = (try a.readColumns(id, a.readWidth(read))) orelse return false;
         const values = a.columns.items[id].len - keys.len;
         if (values != 1) return values > 1;
         const wanted = a.tree.tokenSlice(a.tree.nodeMainToken(name));
@@ -5208,6 +5247,27 @@ const Analyzer = struct {
             return std.mem.eql(u8, a.columnName(id, c) orelse return false, wanted);
         }
         unreachable;
+    }
+
+    /// Reports why the brackets of a read of `width` columns fill no
+    /// columns of `id` (`readColumns`).
+    fn failRead(a: *Analyzer, id: RelationId, token: Ast.TokenIndex, width: usize) Error {
+        const name = a.relations.items[id].name;
+        const count = a.columns.items[id].len;
+        const plural = if (width == 1) "" else "s";
+        if (try a.declaredKeys(id)) |declared| {
+            const keys = declared.keys.len;
+            const keys_plural = if (keys == 1) "" else "s";
+            if (width < keys)
+                return a.fail(.arity_mismatch, token, "'{s}' has {d} key column{s}, but {d} {s} given in the brackets; give every key", .{ name, keys, keys_plural, width, if (width == 1) "is" else "are" });
+            if (keys == count)
+                return a.fail(.invalid_declaration, token, "every column of '{s}' is a key, so it has no value to read; test membership with `{s}(...)`", .{ name, name });
+            if (declared.decision)
+                return a.fail(.arity_mismatch, token, "'{s}' has {d} key column{s}, but {d} {s} given in the brackets; the columns after its keys are decisions, which select no row", .{ name, keys, keys_plural, width, if (width == 1) "is" else "are" });
+            if (width < count)
+                return a.fail(.arity_mismatch, token, "'{s}' has {d} key column{s}, but {d} {s} given in the brackets: they fill its first {d} column{s}, and its keys are not all among them", .{ name, keys, keys_plural, width, if (width == 1) "is" else "are", width, plural });
+        }
+        return a.fail(.arity_mismatch, token, "'{s}' has {d} column{s}, and {d} {s} given in the brackets, which leaves no value to read; test membership with `{s}(...)`", .{ name, count, if (count == 1) "" else "s", width, if (width == 1) "is" else "are", name });
     }
 
     /// The names of the value columns of `id` (the columns not in `keys`),
@@ -5273,20 +5333,22 @@ const Analyzer = struct {
             if (try a.readKeys(id)) |keys| if (keys.len != 0)
                 return a.fail(.arity_mismatch, token, "'{s}' has {d} key column{s}: read its value with `{s}[...]`; a name alone reads a relation without keys", .{ name, keys.len, if (keys.len == 1) "" else "s", text });
         }
-        const keys = (try a.readKeys(id)) orelse {
-            const failure = a.fail(.invalid_declaration, token, "'{s}' declares no key columns, so `{s}[...]` cannot tell which columns select the row and which is the value", .{ name, name });
-            if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = "Mark the key columns in its head, e.g. `def price(key item: string, cost: f64)`, or call it with every column: `price(item, cost)`.";
-            return failure;
-        };
-        if (keys.len == columns.len) return a.fail(.invalid_declaration, token, "every column of '{s}' is a key, so it has no value to read; test membership with `{s}(...)`", .{ name, name });
-        if (keys.len == 0 and read.arguments.len != 0)
-            return a.fail(.arity_mismatch, token, "'{s}' has one column and no keys: `{s}[]` reads its value, and `{s}(...)` tests membership", .{ name, name, name });
-        // A read by value: the relation has at most one row (`single`).
-        if (keys.len == 0 and a.relations.items[id].kind == .relation) a.relations.items[id].single = true;
+        for (read.arguments) |node| if (a.tree.nodeTag(node) == .identifier and std.mem.eql(u8, a.tree.tokenSlice(a.tree.nodeMainToken(node)), "_"))
+            return a.fail(.unbound_variable, a.tree.nodeMainToken(node), "'_' (any value) cannot select the row of a read, which has at most one value; call '{s}' to take any row, e.g. `{s}(..., _, ...)`", .{ name, name });
+        const width = a.readWidth(read);
+        const keys = (try a.readColumns(id, width)) orelse return a.failRead(id, token, width);
+        const declared = try a.declaredKeys(id);
+        // A read without keys selects its row by a prefix, which the run
+        // checks: the shortest one read is checked, longer ones follow.
+        if (declared == null and a.relations.items[id].kind == .relation) {
+            const prefix: u32 = @intCast(width);
+            const old = a.relations.items[id].read_prefix;
+            a.relations.items[id].read_prefix = if (old) |o| @min(o, prefix) else prefix;
+        }
         // A key of an entity with a composite key fills its key columns.
         var key_nodes: std.ArrayList(Ast.Node.Index) = .empty;
         for (read.arguments) |node| {
-            const column = if (key_nodes.items.len < keys.len) keys[key_nodes.items.len] else std.math.maxInt(u32);
+            const column = keys[key_nodes.items.len];
             const entity = a.compositeOf(node) orelse {
                 try key_nodes.append(a.scratch, node);
                 continue;
@@ -5295,11 +5357,14 @@ const Analyzer = struct {
                 if (g.column == column) break g;
             } else null;
             if (group == null or group.?.entity != entity)
-                return a.fail(.type_mismatch, a.tree.firstToken(node), "this is a key of {s}, but key column {d} of '{s}' does not hold keys of {s}", .{ a.entities.items[entity].name, key_nodes.items.len + 1, name, a.entities.items[entity].name });
+                return a.fail(.type_mismatch, a.tree.firstToken(node), "this is a key of {s}, but column {d} of '{s}' does not hold keys of {s}", .{ a.entities.items[entity].name, column + 1, name, a.entities.items[entity].name });
             try key_nodes.appendNTimes(a.scratch, node, a.entities.items[entity].width);
         }
-        if (key_nodes.items.len != keys.len)
-            return a.fail(.arity_mismatch, token, "'{s}' has {d} key column{s}, but {d} {s} given in the brackets", .{ name, keys.len, if (keys.len == 1) "" else "s", key_nodes.items.len, if (key_nodes.items.len == 1) "is" else "are" });
+        assert(key_nodes.items.len == keys.len);
+        if (value_group) |g| for (g.column..g.column + g.width) |c| {
+            if (std.mem.indexOfScalar(u32, keys, @intCast(c)) != null)
+                return a.fail(.entity, token, "'{s}[...]' with {d} column{s} in the brackets reads no key of {s}", .{ name, width, if (width == 1) "" else "s", a.entities.items[g.entity].name });
+        };
         const value_columns: []const usize = if (value_group) |g| grouped: {
             if (default) |node| return a.fail(.entity, a.tree.nodeMainToken(node), "a key of {s} read from '{s}' takes no default", .{ a.entities.items[g.entity].name, name });
             const list = try a.scratch.alloc(usize, g.width);
@@ -5421,7 +5486,7 @@ const Analyzer = struct {
             const resolved = try a.resolveName(full.name);
             if (isStandard(resolved)) break :read null;
             const id = a.names.get(resolved) orelse break :read null;
-            const keys = (try a.readKeys(id)) orelse break :read null;
+            const keys = (try a.readColumns(id, a.readWidth(full))) orelse break :read null;
             break :read .{ .name = a.relations.items[id].name, .columns = try a.valueColumnNames(id, keys) };
         } else null;
         if (read) |r| if (typed == no_entity and (cell.plain or !a.anyEntityHasField(field)))
@@ -5738,7 +5803,7 @@ const Analyzer = struct {
             if (isStandard(resolved)) continue;
             // What is wrong with a read, lowering it reports.
             const id = a.names.get(resolved) orelse continue;
-            const keys = (try a.readKeys(id)) orelse continue;
+            const keys = (try a.readColumns(id, a.readWidth(read))) orelse continue;
             if (keys.len != read.arguments.len) continue;
             for (read.arguments, keys) |argument, key| {
                 if (a.tree.nodeTag(argument) != .identifier) continue;
@@ -8054,6 +8119,23 @@ test "a variable shadows a relation of its name, as in Rel; variables never shad
     }));
 }
 
+test "a read without keys selects its row by a prefix of its columns, the shortest one checked" {
+    var air = try analyzeSource(std.testing.allocator, "def route(w: i64, s: i64, cost: f64, cap: f64) { (1, 2, 1.0, 3.0) } " ++
+        "def keyed(key k: i64, a: f64, b: f64) { (1, 1.0, 2.0) } " ++
+        "def p(c: f64) { c = route[1, 2].cost + route[1].cap + keyed[1, 1.0] + keyed[1].a }");
+    defer air.deinit();
+    try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
+    var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer text.deinit();
+    for (air.relations) |relation| try text.writer.print("{s}: {?d}\n", .{ relation.name, relation.read_prefix });
+    try snaptest.snap(@src(),
+        \\route: 1
+        \\keyed: null
+        \\p: null
+        \\
+    ).diff(text.written());
+}
+
 test "a name alone reads a relation without keys, as its brackets do" {
     try snaptest.snapOwned(@src(),
         \\relation @0 fee(f64)
@@ -9272,32 +9354,36 @@ test "a read's column by name, terms before `in`, a reducer's default: diagnosti
 test "reads, key iteration and bounding reducers: diagnostics" {
     const prefix = "def item(key i: i64, w: f64, t: f64) { (1, 2.0, 3.0) } def pair { (1, 2) } def set(i: i64) { i = 1 } var x(i: i64) -> (v: real) { i in item } var peak -> (v: real); ";
     try snaptest.snapOwned(@src(),
-        \\1: invalid_declaration: 1:186: 'pair' declares no key columns, so `pair[...]` cannot tell which columns select the row and which is the value
-        \\2: arity_mismatch: 1:186: 'set' has one column and no keys: `set[]` reads its value, and `set(...)` tests membership
-        \\3: arity_mismatch: 1:186: 'x' has 1 key column, but 2 are given in the brackets
-        \\4: invalid_declaration: 1:186: 'item' has several value columns (w, t); name the one to read, e.g. `item[...].t`
-        \\5: unknown_column: 1:194: 'item' has no value column 'nope'; its value columns are w, t
-        \\6: invalid_declaration: 1:187: 'std::string::contains' is a test, not a value: write it as a formula, std::string::contains(text, fragment)
-        \\7: invalid_declaration: 1:212: 'std::math::sqrt' is a function and has a value for every input; `else` gives a default to a relation's missing row
-        \\8: arity_mismatch: 1:186: 'std::math::sqrt' takes 1 input in its brackets, found 2
-        \\9: arity_mismatch: 1:187: 'pair' has 2 columns and declares no keys, but 1 variable is bound with `in`; bind every column, mark its keys with `key`, or use `where pair(...)`
-        \\10: arity_mismatch: 1:200: 'item' has 3 columns, 1 of them keys, but 2 variables are bound with `in`; bind its keys or every column
-        \\11: syntax_error: 1:191: `in` binds one variable, or several in parentheses: forall (a, b) in relation { ... }; `forall a, b where ...` takes a filter
-        \\12: syntax_error: 1:175: a requirement or check has no head: `forall` states its instances, e.g. require cap { forall m in machine { load[m] <= machine[m] } }, or forall m, h where machine(m, h) { ... }
-        \\13: stage: 1:232: 'v' holds a value of decision 'x', but the `for` variables of a max that bounds a requirement name its constraints, one per element, so they must be data
-        \\14: nonlinear: 1:204: a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element
-        \\15: nonlinear: 1:209: a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element
-        \\16: nonlinear: 1:187: the absolute value of a decision-dependent value is linear only as a lower bound's other side: write `x >= std::math::abs[...]`
-        \\17: nonlinear: 1:188: the larger of decision-dependent values is linear only as a lower bound's other side: write `x >= std::math::max[a, b]`
-        \\18: unbound_variable: 1:216: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
-        \\19: unbound_variable: 1:216: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
-        \\20: unbound_variable: 1:218: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
+        \\1: arity_mismatch: 1:186: 'pair' has 2 columns, and 2 are given in the brackets, which leaves no value to read; test membership with `pair(...)`
+        \\2: arity_mismatch: 1:186: 'set' has 1 column, and 1 is given in the brackets, which leaves no value to read; test membership with `set(...)`
+        \\3: arity_mismatch: 1:186: 'x' has 1 key column, but 2 are given in the brackets; the columns after its keys are decisions, which select no row
+        \\4: arity_mismatch: 1:186: 'item' has 1 key column, but 0 are given in the brackets; give every key
+        \\5: unbound_variable: 1:191: '_' (any value) cannot select the row of a read, which has at most one value; call 'pair' to take any row, e.g. `pair(..., _, ...)`
+        \\6: invalid_declaration: 1:186: 'item' has several value columns (w, t); name the one to read, e.g. `item[...].t`
+        \\7: unknown_column: 1:194: 'item' has no value column 'nope'; its value columns are w, t
+        \\8: invalid_declaration: 1:187: 'std::string::contains' is a test, not a value: write it as a formula, std::string::contains(text, fragment)
+        \\9: invalid_declaration: 1:212: 'std::math::sqrt' is a function and has a value for every input; `else` gives a default to a relation's missing row
+        \\10: arity_mismatch: 1:186: 'std::math::sqrt' takes 1 input in its brackets, found 2
+        \\11: arity_mismatch: 1:187: 'pair' has 2 columns and declares no keys, but 1 variable is bound with `in`; bind every column, mark its keys with `key`, or use `where pair(...)`
+        \\12: arity_mismatch: 1:200: 'item' has 3 columns, 1 of them keys, but 2 variables are bound with `in`; bind its keys or every column
+        \\13: syntax_error: 1:191: `in` binds one variable, or several in parentheses: forall (a, b) in relation { ... }; `forall a, b where ...` takes a filter
+        \\14: syntax_error: 1:175: a requirement or check has no head: `forall` states its instances, e.g. require cap { forall m in machine { load[m] <= machine[m] } }, or forall m, h where machine(m, h) { ... }
+        \\15: stage: 1:232: 'v' holds a value of decision 'x', but the `for` variables of a max that bounds a requirement name its constraints, one per element, so they must be data
+        \\16: nonlinear: 1:204: a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element
+        \\17: nonlinear: 1:209: a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element
+        \\18: nonlinear: 1:187: the absolute value of a decision-dependent value is linear only as a lower bound's other side: write `x >= std::math::abs[...]`
+        \\19: nonlinear: 1:188: the larger of decision-dependent values is linear only as a lower bound's other side: write `x >= std::math::max[a, b]`
+        \\20: unbound_variable: 1:216: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
+        \\21: unbound_variable: 1:216: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
+        \\22: unbound_variable: 1:218: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
         \\
     , diagnosticsFor(&.{
-        // No keys, no value, the wrong number of keys, several values.
-        prefix ++ "def p(v: i64) { v = pair[1] }",
+        // No value left, the wrong number of keys, `_`, several values.
+        prefix ++ "def p(v: i64) { v = pair[1, 2] }",
         prefix ++ "def p(v: i64) { v = set[1] and v = 1 }",
         prefix ++ "def p(v: f64) { v = x[1, 2] }",
+        prefix ++ "def p(v: f64) { v = item[] }",
+        prefix ++ "def p(v: i64) { v = pair[_] }",
         prefix ++ "def p(v: f64) { v = item[1] }",
         prefix ++ "def p(v: f64) { v = item[1].nope }",
         // Functions: a test is no value, and a function needs no default.

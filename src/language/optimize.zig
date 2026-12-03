@@ -160,7 +160,7 @@ const Inlined = struct {
             // A run checks the rows of these (`Air.observable`), so they
             // stay materialized: a duplicate key, a second row of a relation
             // read by value, a value that is not a key of its entity.
-            if (relation.key_columns.len != 0 or relation.single or relation.key_of.len != 0) continue;
+            if (relation.key_columns.len != 0 or relation.read_prefix != null or relation.key_of.len != 0) continue;
             // Grounding reads both sides of a change (`Air.changes`).
             if (changed(air, @intCast(id))) continue;
             if (count[id] != 1 or uses[id] != 1 or !eligible[id]) continue;

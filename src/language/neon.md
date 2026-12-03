@@ -303,8 +303,9 @@ DuckDB (see "External data").
 Literals also work in calls, comparisons, and arithmetic. Scalar expressions
 cannot stand alone as predicates, and predicates cannot be scalar operands.
 Minus is always a separate token: `-1` and `- 1` have the same meaning.
-Quantifiers use braces only. Brackets after a relation's name always hold
-keys (`cost[w, s]`); named scalars are a keyed relation read by name:
+Quantifiers use braces only. Brackets after a relation's name select a row
+by its leading columns or keys (`cost[w, s]`, see *Reading a value*); named
+scalars are a relation read by name:
 `def param(key name: string, value: f64) { ("rate", 0.02) }`, `param["rate"]`.
 
 ### Keys
@@ -330,7 +331,8 @@ entities, below), and they make rows changeable by key with `update` (see
 *Changing relations*).
 
 Keys also say how a relation is read. `route["north", "berlin"]` is the cost
-of that row (see *Reading a value*), and `(from, to) in route` ranges over
+of that row (see *Reading a value*; a relation without keys is read by its
+leading columns), and `(from, to) in route` ranges over
 its keys: `forall (from, to) in route { ... }`, or as a formula in a body. A
 decision's keys are the columns before its `->`, and an entity's its key
 field, so `in` and brackets work on them as well.
@@ -798,19 +800,36 @@ require meet {
 minimize cost { fee + sum { route[w, s].cost * shipment[w, s] for w, s } }
 ```
 
-- The keys are the columns before `->` of a decision, the `key` columns of a
-  relation, and the key of an entity; the brackets take one term per key, in
-  order. A relation without keys and one column (a `def` such as `fee`, a
-  decision without keys, an objective) has one value, read by its name alone:
-  `fee`, `plan::total`. `fee[]` is the same; `neon fmt`
-  writes it `fee`. Such a relation has no key columns, so it has at most one
-  row, like a key of none: a run fails when one read this way has several
-  (`def fee { 1.5; 2.0 }`), as for a duplicate key. So every read has at most
-  one value. To combine the rows of a relation, call it: `exists a, b { x(a)
-  and y(b) and t = a + b }`. A bare name of a relation with keys is an error (``'machine'
-  has 1 key column: read its value with `machine[...]` ``), and an entity's name
-  is no value. A relation with several columns and no `key` cannot be read
-  this way (mark its keys, or call it).
+- The brackets take one term per column they select by, in order, and the
+  columns they leave are the value; at least one must be left (`r(...)` tests
+  a row with every column). Which columns they select by:
+  - With keys (the columns before `->` of a decision, the `key` columns of a
+    relation, the key of an entity), the brackets give every key. A relation
+    whose `key` columns lead may go on with the columns after them:
+    with `def r(key a: i64, b: i64, c: f64)`, `r[a, b]` is `c`. A decision's
+    columns after its keys are decisions and select no row.
+  - Without keys, the brackets select by the leading columns, as many as they
+    hold: with `def price(item: string, cost: f64)`, `price[i]` is the cost of
+    `i`, and with `def route(w: i64, s: i64, cost: f64, cap: f64)`,
+    `route[w, s].cap` and `route[w].cost` read by one or two columns. The run
+    checks that these columns select at most one row, as for a key: `'price'
+    has several rows with ("a") in its first column, but `price[...]` reads
+    its value by them, which needs at most one row`. Only the shortest prefix
+    a model reads is checked, since longer ones follow from it, and the check
+    holds whatever the read selects, like a key's.
+  - No brackets, or `[]`, select by no column: a relation without keys has
+    one value, read by its name alone (`fee`, `plan::total`; `neon fmt`
+    writes `fee[]` as `fee`), and the run fails when it has several rows
+    (`def fee { 1.5; 2.0 }`). A bare name of a relation with keys is an error
+    (``'machine' has 1 key column: read its value with `machine[...]` ``),
+    and an entity's name is no value.
+
+  So every read has at most one value. To combine the rows of a relation,
+  call it: `exists a, b { x(a) and y(b) and t = a + b }`. A `_` in the
+  brackets is an error: a read has one value, and a call with `_` takes any
+  row (`route(w, _, cost, _)`). Marking `key` columns is still worth it: they
+  are checked even where nothing reads them, state the data's shape at its
+  head, and make rows changeable with `update`.
 - With one value column the read is that value (`demand[s]`,
   `shipment[w, s]`); with several, `.name` selects one by its head name
   (`route[w, s].cost`). `.name` selects the one value column too
@@ -832,8 +851,8 @@ minimize cost { fee + sum { route[w, s].cost * shipment[w, s] for w, s } }
   It has a value for every `s`, so it ranges nothing: bind `s` around it
   (`s in store and d = demand[s] else 0.0`, `for s in store`).
 - The call form, `demand(s, d)`, names the value with a variable and reads
-  relations without keys (`for w, s, c where route(w, s, c, _)`). `(w, s) in
-  route` ranges over keys alone.
+  any rows (`for w, s, c where route(w, s, c, _)`). `(w, s) in route` ranges
+  over keys alone.
 - A read of the relation a recursive rule defines is not allowed (a read
   needs the relation complete, like `not`); call it.
 - `std` functions are read the same way, their inputs in the brackets:

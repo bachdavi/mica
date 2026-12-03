@@ -1122,8 +1122,10 @@ const Session = struct {
             else => {
                 if (e == error.DuplicateKey and failed != null) {
                     const relation = grounded.plan.relations[failed.?];
-                    if (relation.key_columns.len == 0)
+                    if (relation.read_prefix == 0)
                         try err.print("Evaluation failed: '{s}' has several rows, but it is read as a value (`{s}[]`), which needs at most one\n", .{ relation.name, relation.name })
+                    else if (relation.read_prefix) |width|
+                        try err.print("Evaluation failed: '{s}' has several rows with the same values in its first {d} column(s), but `{s}[...]` reads its value by them, which needs at most one row\n", .{ relation.name, width, relation.name })
                     else
                         try err.print("Evaluation failed: '{s}' has two rows with the same key, but a relation with `key` columns has one row per key\n", .{relation.name});
                 } else try err.print("Evaluation failed: {t}\n", .{e});

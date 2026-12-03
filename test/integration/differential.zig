@@ -2607,11 +2607,16 @@ test "differential: a duplicate key is found by native and the oracle alike" {
         // Read by value, a relation has a key of no columns: one row at most.
         "def x { 1.0; 2.0 } def y { 10.0; 20.0 } def s(t: f64) { t = x[] + y[] }",
         "def raw { 1.0; 2.0 } def fee(f: f64) { raw(f) and f > 0.0 } def doubled(t: f64) { t = fee * 2.0 }",
+        // Read by a prefix, a relation has a key of the shortest prefix read.
+        "def price(item: i64, cost: f64) { (1, 2.0); (1, 3.0); (2, 4.0) } def d(k: i64, t: f64) { k = 2 and t = price[k] }",
+        "def route(w: i64, s: i64, c: f64) { (1, 5, 2.0); (1, 6, 3.0) } def d(t: f64) { t = route[1, 5] + route[1].c }",
     }) |source| try std.testing.expectEqual(Outcome{ .rejected = "DuplicateKey" }, try compare(std.testing.allocator, source, .{}));
     const rendered = try run("def edge { (1, 5); (2, 5); (3, 6) } def owner(key from: i64, to: i64) { edge(from, to) }", .{});
     std.testing.allocator.free(rendered);
     const single = try run("def fee { 1.5 } def doubled(t: f64) { t = fee * 2.0 }", .{});
     std.testing.allocator.free(single);
+    const prefix = try run("def route { (1, 5, 2.0); (1, 6, 3.0) } def d(t: f64) { t = route[1, 5] + route[1, 6] }", .{});
+    std.testing.allocator.free(prefix);
 }
 
 test "differential: edge-case models" {

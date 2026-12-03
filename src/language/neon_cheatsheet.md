@@ -106,10 +106,12 @@ shared capacity, rather than for individual variable bounds.
   a keyless decision has no parentheses and needs no body: `var x -> (v: real);`.
 - Reading a value: `make[p, m]` is the value of the row with these keys, a
   term. It works for a decision (its keys are the columns before `->`), a
-  relation with `key` columns, and an entity. A relation without keys (one
-  column, a keyless decision, an objective) is read by its name alone:
-  `total`, `plan::cost` (`total[]` is the same; `neon fmt` writes `total`);
-  it must have at most one row, checked like a key.
+  relation with `key` columns, and an entity. Without keys the brackets
+  select by the leading columns: with `def price(item: string, cost: f64)`,
+  `price[i]` is the cost, and the run checks that each `i` has at most one
+  row, like a key. With no columns to select by (one column, a keyless
+  decision, an objective) the name alone reads it: `total`, `plan::cost`
+  (`total[]` is the same; `neon fmt` writes `total`).
   Without a row there is no value, and the formula around it
   does not hold; `cost[k] else 0.0` gives a default. `.name` names a value
   column, needed with several: `route[w, s].cap`; another name reads a field

@@ -283,12 +283,27 @@ pub fn freeze(relation: *Relation, gpa: Allocator) Error!void {
     relation.* = frozen;
 }
 
-/// Copy bytes from a file/read buffer into aligned owned storage, then validate.
+/// Copy bytes from a file/read buffer into aligned owned storage, then validate
+/// cells. Sort order is not checked: the bytes must come from `freeze`.
 pub fn fromPacked(gpa: Allocator, bytes: []const u8) Error!Relation {
     var buffer: PackedBuffer = .empty;
     errdefer buffer.deinit(gpa);
     try buffer.appendSlice(gpa, bytes);
     var result = try wrapPacked(gpa, buffer.items, true);
+    result.frozen_buffer = buffer;
+    result.owns_packed = true;
+    return result;
+}
+
+/// Read `length` bytes at `offset` into owned storage. Like `DiskIterator`, only
+/// the layout is checked: the bytes must be a `freeze` snapshot, e.g. written by
+/// `writeFile` / `DatabaseFile.write`.
+pub fn readTrusted(gpa: Allocator, file: std.Io.File, io: std.Io, offset: usize, length: usize) DiskIterator.ReadError!Relation {
+    var buffer: PackedBuffer = .empty;
+    errdefer buffer.deinit(gpa);
+    try buffer.resize(gpa, length);
+    try DiskIterator.read(file, io, buffer.items, offset);
+    var result = try wrapPacked(gpa, buffer.items, false);
     result.frozen_buffer = buffer;
     result.owns_packed = true;
     return result;
@@ -537,7 +552,7 @@ fn wrapPacked(gpa: Allocator, bytes: []align(packed_alignment) const u8, validat
         };
     }
     if (h.strings_offset != position or try addSize(position, h.strings_len) != bytes.len or h.strings_len > std.math.maxInt(u32)) return error.InvalidPackedRelation;
-    var result: Relation = .{
+    const result: Relation = .{
         .schema = schema,
         .columns = columns,
         .row_count = h.rows,
@@ -553,7 +568,6 @@ fn wrapPacked(gpa: Allocator, bytes: []align(packed_alignment) const u8, validat
             inline .f32, .f64 => |values| if (!validFloats(@TypeOf(values.items[0]), values.items)) return error.InvalidPackedRelation,
             else => {},
         };
-        for (1..@max(h.rows, 1)) |row| if (result.compareRows(row - 1, row) != .lt) return error.InvalidPackedRelation;
     }
     return result;
 }
