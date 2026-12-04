@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="6 6.5 88 88" width="512" height="512">
+  <defs>
+    <polygon id="p1" points="10,72 30,55 70,55 90,72 70,89 30,89"/>
+    <polygon id="p2" points="10,56 30,39 70,39 90,56 70,73 30,73"/>
+    <polygon id="p3" points="10,40 30,23 70,23 90,40 70,57 30,57"/>
+    <polygon id="p4" points="10,24 30,7 70,7 90,24 70,41 30,41"/>
+    <!-- Each mask hides the parts of a plate covered by the plates stacked above it. -->
+    <mask id="m1" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+      <rect width="100" height="100" fill="#fff"/>
+      <g fill="#000" stroke="#000" stroke-width="5" stroke-linejoin="round"><use href="#p2"/><use href="#p3"/><use href="#p4"/></g>
+    </mask>
+    <mask id="m2" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+      <rect width="100" height="100" fill="#fff"/>
+      <g fill="#000" stroke="#000" stroke-width="5" stroke-linejoin="round"><use href="#p3"/><use href="#p4"/></g>
+    </mask>
+    <mask id="m3" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+      <rect width="100" height="100" fill="#fff"/>
+      <g fill="#000" stroke="#000" stroke-width="5" stroke-linejoin="round"><use href="#p4"/></g>
+    </mask>
+  </defs>
+  <g transform="translate(0 2)" fill="none" stroke="#fff" stroke-width="5" stroke-linejoin="round">
+    <use href="#p1" mask="url(#m1)"/>
+    <use href="#p2" mask="url(#m2)"/>
+    <use href="#p3" mask="url(#m3)"/>
+    <use href="#p4"/>
+  </g>
+</svg>
