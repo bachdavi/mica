@@ -194,13 +194,13 @@ const Elaborator = struct {
                 try w.writeAll("}}");
             },
             .requirement => {
-                const keyword = if (relation.check) "check" else "require";
+                const keyword = if (relation.expect) "check" else "require";
                 try w.print("{{\"{s}\":{{\"rel\":\"r{d}\",\"keys\":", .{ keyword, d.relation });
                 try writeVars(w, d.parameters);
                 var hidden: std.ArrayList(Ref) = .empty;
                 for (try e.free(body)) |v| if (std.mem.indexOfScalar(Ref, d.parameters, v) == null) try hidden.append(e.a, v);
                 const closed = try e.quantify(hidden.items, body);
-                // A requirement or check states its instances
+                // A requirement or expectation states its instances
                 // (`Decl.require`, `Decl.check`): a domain and the condition
                 // each must satisfy.
                 try w.writeAll(",\"dom\":");

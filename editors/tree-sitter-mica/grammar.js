@@ -33,7 +33,7 @@ module.exports = grammar({
     global: (_) => [
       'def', 'var', 'require', 'minimize', 'maximize', 'output', 'module', 'use',
       'and', 'or', 'not', 'exists', 'forall', 'in', 'for', 'where', 'else', 'true', 'false',
-      'implies', 'entity', 'check', 'insert', 'remove', 'update', 'key', 'as', 'by',
+      'implies', 'entity', 'expect', 'insert', 'remove', 'update', 'key', 'as', 'by',
     ],
   },
 
@@ -78,27 +78,27 @@ module.exports = grammar({
 
     definition: ($) =>
       seq(
-        field('kind', choice('def', 'require', 'check', 'minimize', 'maximize', 'output', 'insert', 'remove', 'update')),
+        field('kind', choice('def', 'require', 'expect', 'minimize', 'maximize', 'output', 'insert', 'remove', 'update')),
         field('name', $.relation_name),
         choice(
           // `def name { (1, 2); (3, 4) }`: literal rows, no parameters.
           $.rows,
-          // Not for `require` and `check`, which have no head; looser than
+          // Not for `require` and `expect`, which have no head; looser than
           // Parse.zig.
           seq(field('parameters', $.parameters), choice($.rows, field('body', $.body))),
-          // `check name { formula }`, `require name { formula }`: a closed
+          // `expect name { formula }`, `require name { formula }`: a closed
           // formula, no head. `minimize name { value }` too: its body is
           // a term.
           field('body', $.body),
         ),
       ),
 
-    // `entity Plant { key id: string, capacity: f64 }`; checks of its rows
-    // may follow the fields: `check positive { capacity > 0.0 }`.
+    // `entity Plant { key id: string, capacity: f64 }`; expectations of its rows
+    // may follow the fields: `expect positive { capacity > 0.0 }`.
     entity: ($) =>
-      seq('entity', field('name', $.module_name), '{', commaSep1($.parameter), repeat($.entity_check), '}'),
+      seq('entity', field('name', $.module_name), '{', commaSep1($.parameter), repeat($.entity_expectation), '}'),
 
-    entity_check: ($) => seq('check', field('name', $.relation_name), field('body', $.body)),
+    entity_expectation: ($) => seq('expect', field('name', $.relation_name), field('body', $.body)),
 
     // `var late(j: string) -> (hours: real) { ... }`; without keys, no
     // parentheses: `var makespan -> (time: real) { ... }`.

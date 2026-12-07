@@ -43,14 +43,20 @@ module source {
 module plan {
     use source::{Store, Warehouse, route};
 
-    // Declaration bounds go directly to the solver's variable-bound API.
+    // Every route carries at least one pallet. Bounds in a var body become
+    // solver variable bounds. `route` has two values, so a call binds the
+    // capacity.
     var shipment(w: Warehouse, s: Store) -> (pallets: integer) {
-        pallets >= 1 and
-        pallets <= route[w, s].capacity
+        exists capacity {
+            route(w, s, _, capacity) and
+            pallets >= 1 and
+            pallets <= capacity
+        }
     }
 
-    // Keep the complete source domain outside the aggregate so an empty group
-    // becomes zero rather than silently removing an unmet obligation.
+    // A head typed by an entity ranges all its keys, so a warehouse or store
+    // without routes still has a total, 0, and its requirement still holds
+    // an instance.
     def sent(key w: Warehouse, total: f64) {
         total = sum { shipment[w, s] for s }
     }
@@ -58,8 +64,8 @@ module plan {
         total = sum { shipment[w, s] for w }
     }
 
-    // `w.supply` reads the field of the warehouse row with key `w`.
-    // A requirement states its instances: one per warehouse, one per store.
+    // One instance per warehouse and one per store. `w.supply` reads the
+    // field of the warehouse row with key `w`.
     require supplyLimit {
         forall w in Warehouse {
             sent[w] <= w.supply
@@ -72,7 +78,7 @@ module plan {
     }
 
     minimize shippingCost {
-        sum { route[w, s].cost * shipment[w, s] for w, s }
+        sum { cost * shipment[w, s] for w, s, cost where route(w, s, cost, _) }
     }
 }
 

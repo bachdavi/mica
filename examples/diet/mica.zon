@@ -1,6 +1,6 @@
 .{
     .name = "diet",
-    .description = "Choose product quantities that maximize profit.",
+    .description = "Meet daily nutrient bounds with fast food at minimum cost.",
     .model = "src/model.mica",
     // Every external source the model reads. References are positional:
     // one term or `_` per column of the source.

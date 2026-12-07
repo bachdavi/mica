@@ -872,7 +872,7 @@ const Generator = struct {
         try out.formula(try g.print("def {s}({s}) {{ ", .{ name, try g.typedHead(step_heads, self.columns) }), full, " }");
     }
 
-    /// A check: false instances are reported before solving. With keys it
+    /// An expectation: false instances are reported before solving. With keys it
     /// is `domain implies condition`, the condition a conjunction that may
     /// read the keys; without, a formula that holds or does not.
     fn dataRequirement(g: *Generator, out: Program, index: usize) !void {
@@ -882,11 +882,11 @@ const Generator = struct {
         const names = try g.a.alloc([]const u8, keys.len);
         for (keys, names) |k, *n| n.* = k.name;
         const full = try g.quantified(scope.items, names, body);
-        if (keys.len == 0) return out.formula(try g.print("check d{d} {{ ", .{index}), full, " }");
+        if (keys.len == 0) return out.formula(try g.print("expect d{d} {{ ", .{index}), full, " }");
         var then_scope: Scope = .empty;
         try then_scope.appendSlice(g.a, keys);
         const then = try g.conjunction(&then_scope, .{ .depth = 2, .disjunction = false, .negation = false });
-        try out.implication(try g.print("check d{d}({s}) {{ ", .{ index, try g.typedVars(keys) }), full, try g.quantified(then_scope.items, names, then), " }");
+        try out.implication(try g.print("expect d{d}({s}) {{ ", .{ index, try g.typedVars(keys) }), full, try g.quantified(then_scope.items, names, then), " }");
     }
 
     /// `var q(keys) -> (v: kind, ...) { domain and bounds }`.

@@ -27,7 +27,7 @@ fn now() i128 {
     return std.Io.Timestamp.now(std.testing.io, .awake).toNanoseconds();
 }
 
-/// Evaluate `model` (which defines `result`) with a check that `result` has
+/// Evaluate `model` (which defines `result`) with an expectation that `result` has
 /// `expected` rows, and that it holds. `columns` are the variables
 /// of `result`'s head, as written in the requirement's count.
 fn measure(bench: *Bench, model: []const u8, columns: []const u8, expected: u64) !void {
@@ -44,7 +44,7 @@ fn evaluate(bench: *Bench, model: []const u8, columns: []const u8, expected: u64
     const gpa = std.testing.allocator;
     const source = try std.fmt.allocPrintSentinel(gpa,
         \\{s}
-        \\check checked {{ exists n {{ n = std::count {{ for {s} where result({s}) }} and n = {d} }} }}
+        \\expect checked {{ exists n {{ n = std::count {{ for {s} where result({s}) }} and n = {d} }} }}
         \\
     , .{ model, columns, columns, expected }, 0);
     defer gpa.free(source);
@@ -78,8 +78,8 @@ fn evaluate(bench: *Bench, model: []const u8, columns: []const u8, expected: u64
     defer model_result.deinit();
     const built = now();
 
-    // The check `checked` holds.
-    try std.testing.expectEqual(@as(usize, 0), model_result.check_failures.len);
+    // The expectation `checked` holds.
+    try std.testing.expectEqual(@as(usize, 0), model_result.expect_failures.len);
     return .{ .evaluation = @intCast(evaluated - start), .total = @intCast(built - start) };
 }
 

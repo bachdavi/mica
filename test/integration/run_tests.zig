@@ -148,21 +148,21 @@ const Harness = struct {
     fn edit(_: *Harness, a: std.mem.Allocator, path: []const u8, value: f64) !void {
         var loaded = try run_results.load(a, std.testing.io, path);
         defer loaded.deinit();
-        const values = try a.alloc(f64, loaded.values.len);
+        const values = try a.alloc(f64, loaded.results.values.len);
         defer a.free(values);
         @memset(values, value);
         try run_results.save(a, std.testing.io, path, .{
-            .model = &loaded.model,
-            .selected = loaded.selected,
-            .result = .{ .status = loaded.status, .has_primal = loaded.has_primal, .objective = loaded.objective, .backend = .{ .name = loaded.solver, .version = loaded.solver_version } },
+            .model = &loaded.results.model,
+            .selected = loaded.results.selected,
+            .result = .{ .status = loaded.results.status, .has_primal = loaded.results.has_primal, .objective = loaded.results.objective, .backend = .{ .name = loaded.results.solver, .version = loaded.results.solver_version } },
             .values = values,
-            .sources = loaded.sources,
+            .sources = loaded.results.sources,
         });
     }
 
     /// Evaluates a query over a saved run (inputs beside its results).
-    fn query(_: *Harness, a: std.mem.Allocator, request: run_query.Request, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
-        return run_query.run(a, std.testing.io, request, out, err);
+    fn query(_: *Harness, a: std.mem.Allocator, saved: run_query.Saved, request: run_query.Request, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
+        return run_query.run(a, std.testing.io, saved, request, out, err);
     }
 
     /// The diagnosis text of a saved run without an assignment (caller frees).
@@ -172,10 +172,10 @@ const Harness = struct {
         var arena: std.heap.ArenaAllocator = .init(a);
         defer arena.deinit();
         // What `run` saves, recomputed: the models here are small.
-        const conflict = try Conflict.analyze(arena.allocator(), &loaded.model, Highs.diagnostics);
+        const conflict = try Conflict.analyze(arena.allocator(), &loaded.results.model, Highs.diagnostics);
         var out: std.Io.Writer.Allocating = .init(a);
         errdefer out.deinit();
-        try diagnosis.write(arena.allocator(), loaded.sources, &out.writer, &loaded.model, .{
+        try diagnosis.write(arena.allocator(), loaded.results.sources, &out.writer, &loaded.results.model, .{
             .certificate = if (conflict.method == .lp_certificate) conflict.certificate else null,
             .integrality = conflict.method == .integrality,
             .note = conflict.note,
@@ -190,7 +190,7 @@ const Harness = struct {
         errdefer out.deinit();
         var err: std.Io.Writer.Allocating = .init(a);
         defer err.deinit();
-        const ok = try self.query(a, .{ .diagnostics = Highs.diagnostics, .results_path = path, .model = source, .mode = .{ .show = names } }, &out.writer, &err.writer);
+        const ok = try self.query(a, .{ .results = path }, .{ .diagnostics = Highs.diagnostics, .model = source, .mode = .{ .show = names } }, &out.writer, &err.writer);
         try std.testing.expectEqualStrings("", err.written());
         try std.testing.expect(ok);
         return out.toOwnedSlice();
@@ -650,7 +650,8 @@ test "mixed decision arithmetic solves with integer and binary domains" {
         \\require mixed {
         \\    exists b,n,r { choice(b,n,r) and r=n/2-0.5*b-0.25 }
         \\}
-        \\minimize cost { 0.5*choice[].b+choice[].n/2+choice[].r }
+        \\def total(t: f64) { exists b,n,r { choice(b,n,r) and t=0.5*b+n/2+r } }
+        \\minimize cost { total }
     );
     defer model.deinit();
     var values: [3]f64 = undefined;
@@ -938,7 +939,7 @@ test "solved models reach their optimal objectives" {
         .{ .model = "use std::math::{sqrt,floor}; use std::numeric::{toI64,toU64,toF64}; " ++
             "def cost(c: f64) { exists d { sqrt(10.0,d) and floor(d+0.5,c) } } " ++
             "var chosen -> (v: binary); require take { exists v { chosen(v) and v=1 } } " ++
-            "check conversions { exists a,b,c { toU64(3,a) and toF64(a,b) and toI64(b,c) and c=3 } } " ++
+            "expect conversions { exists a,b,c { toU64(3,a) and toF64(a,b) and toI64(b,c) and c=3 } } " ++
             "minimize total { cost[]*chosen[] }", .objective = 3 },
         // Aggregates beside decision values solve like their def workarounds.
         // Pattern A: a decision value in the same scope as a sum (max coverage).
@@ -1060,7 +1061,7 @@ test "std functions and statistics evaluate over a saved run" {
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
     // Some dates do not parse: their rows are left out with a warning.
-    const ok = try db.query(a, .{ .results_path = path, .model = model, .strict = false, .query =
+    const ok = try db.query(a, .{ .results = path }, .{ .model = model, .strict = false, .query =
         \\use std::{argmin, argmax, median, quantile, stddev, stringAgg};
         \\use std::string::{trim, lower, upper, length, splitPart, concat, substring, replace, toString, parseI64, parseF64, endsWith};
         \\use std::math::{abs, min, max, pow, atan2, round, ceil, trunc, exp, ln, log10};
@@ -1144,13 +1145,14 @@ test "reads, function terms, key iteration and element bounds solve, and queries
     const model =
         \\use std::{sum};
         \\use std::math::{abs, max, sqrt};
-        \\def item(key i: i64, w: f64, target: f64) { (1, 1.0, 4.0); (2, 3.0, 2.0) }
+        \\def item(key i: i64, w: f64) { (1, 1.0); (2, 3.0) }
+        \\def target(key i: i64, t: f64) { (1, 4.0); (2, 2.0) }
         \\def extra(key i: i64, e: f64) { (2, 0.5) }
-        \\var take(i: i64) -> (x: real) { i in item and x >= item[i].w and x <= 10.0 }
+        \\var take(i: i64) -> (x: real) { i in item and x >= item[i] and x <= 10.0 }
         \\var peak -> (v: real);
         \\var dev(i: i64) -> (d: real) { i in item }
         \\require top { peak[] >= std::max { 2.0 * take[i] for i where i in item } }
-        \\require near { forall i in item { dev[i] >= abs[take[i] - item[i].target] } }
+        \\require near { forall i in item { dev[i] >= abs[take[i] - target[i]] } }
         \\minimize spread { peak[] + sum { dev[i] for i where i in item } }
     ;
     const path = try db.solveAndSave(a, directory, model);
@@ -1159,11 +1161,11 @@ test "reads, function terms, key iteration and element bounds solve, and queries
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    const ok = try db.query(a, .{ .results_path = path, .model = model, .query =
+    const ok = try db.query(a, .{ .results = path }, .{ .model = model, .query =
         \\use std::math::{abs, max, sqrt};
         \\output plan(i: i64, x: f64, d: f64, top: f64) { i in model::item and x = model::take[i] and d = model::dev[i] and top = model::peak[] }
-        \\output data(i: i64, e: f64, r: f64, m: f64) { i in model::item and e = model::extra[i] else 0.0 and r = sqrt[model::item[i].target] and m = max[abs[e - 1.0], model::item[i].w] }
-        \\output heavy(i: i64) { i in model::item and not model::item[i].w < 2.0 }
+        \\output data(i: i64, e: f64, r: f64, m: f64) { i in model::item and e = model::extra[i] else 0.0 and r = sqrt[model::target[i]] and m = max[abs[e - 1.0], model::item[i]] }
+        \\output heavy(i: i64) { i in model::item and not model::item[i] < 2.0 }
         \\output elements(i: i64, s: string) { solution::top::status(i, s) }
     }, &out.writer, &err.writer);
     try snaptest.snap(@src(),
@@ -1210,7 +1212,7 @@ test "floor and sqrt ground numeric data and roundtrip through solve and check" 
         "def rounded(k: i64,n: f64) { exists v { @\"duckdb://measurements\"(k, v, ..) and floor(v,n) } } " ++
         "var x -> (v: real); " ++
         "require lower { exists v,s,n { x(v) and sqrt(10,s) and floor(s,n) and v>=n } } " ++
-        "check rounding { forall k, n where rounded(k,n) { @\"duckdb://measurements\"(k, .., n) } } " ++
+        "expect rounding { forall k, n where rounded(k,n) { @\"duckdb://measurements\"(k, .., n) } } " ++
         "minimize cost { x[] }";
     var model = try db.ground(a, source);
     defer model.deinit();
@@ -1255,18 +1257,18 @@ test "grounded keys preserve exact scalar types from DuckDB inputs" {
     try std.testing.expectEqual(@as(f64, 3), model.matrix.activity(0, &.{3}));
 }
 
-test "quoted table and column names, and a failing check" {
+test "quoted table and column names, and a failing expectation" {
     const a = std.testing.allocator;
     var db = try Harness.init();
     defer db.deinit();
     try db.exec("CREATE TABLE \"odd.name\" (\"a'\"\"b\" BIGINT, label VARCHAR); INSERT INTO \"odd.name\" VALUES(1,'wrong')");
-    var model = try db.ground(a, "def row(k: i64,label: string) { @\"duckdb://\\\"odd.name\\\"\"(k, label) } check valid { forall k, label where row(k,label) { label=\"right\" } }");
+    var model = try db.ground(a, "def row(k: i64,label: string) { @\"duckdb://\\\"odd.name\\\"\"(k, label) } expect valid { forall k, label where row(k,label) { label=\"right\" } }");
     defer model.deinit();
-    // The instance exists (its key is data) and fails; a check adds no roots.
+    // The instance exists (its key is data) and fails; an expectation adds no roots.
     try std.testing.expectEqual(@as(usize, 0), model.roots.len);
-    try std.testing.expectEqual(@as(usize, 1), model.check_failures.len);
-    try std.testing.expectEqual(@as(u64, 1), model.check_failures[0].count);
-    try std.testing.expectEqual(@as(i64, 1), model.check_failures[0].samples[0][0].i64);
+    try std.testing.expectEqual(@as(usize, 1), model.expect_failures.len);
+    try std.testing.expectEqual(@as(u64, 1), model.expect_failures[0].count);
+    try std.testing.expectEqual(@as(i64, 1), model.expect_failures[0].samples[0][0].i64);
 }
 
 test "staffing model solves and satisfies every requirement" {
@@ -1756,7 +1758,7 @@ test "an eval expression reads model definitions at the saved solution" {
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    const ok = try db.query(a, .{ .results_path = path, .model = query_model, .query =
+    const ok = try db.query(a, .{ .results = path }, .{ .model = query_model, .query =
         \\def size(k: i64, s: f64) { model::size(k, s) }
         \\output taken(k: i64, size: f64) { model::take(k, 1.0) and size(k, size) }
         \\output objective(n: f64) { model::chosen(n) }
@@ -1809,7 +1811,7 @@ test "an eval expression reads model definitions at the saved solution" {
     ).diff(out.written());
     // JSONL rows carry the output relation and its column names.
     out.clearRetainingCapacity();
-    try std.testing.expect(try db.query(a, .{ .results_path = path, .model = query_model, .query = "output result(k: i64, v: f64) { model::take(k, v) }", .format = .jsonl }, &out.writer, &err.writer));
+    try std.testing.expect(try db.query(a, .{ .results = path }, .{ .model = query_model, .query = "output result(k: i64, v: f64) { model::take(k, v) }", .format = .jsonl }, &out.writer, &err.writer));
     try snaptest.snap(@src(),
         \\{"relation":"result","k":0,"v":1}
         \\{"relation":"result","k":1,"v":1}
@@ -1842,7 +1844,7 @@ test "eval rejects redefinitions, decisions, and missing output" {
     }) |source| {
         var out: std.Io.Writer.Allocating = .init(a);
         defer out.deinit();
-        try std.testing.expect(!try db.query(a, .{ .results_path = path, .model = query_model, .query = source }, &out.writer, &err.writer));
+        try std.testing.expect(!try db.query(a, .{ .results = path }, .{ .model = query_model, .query = source }, &out.writer, &err.writer));
         try err.writer.writeAll("--\n");
     }
     try snaptest.snap(@src(),
@@ -1905,7 +1907,7 @@ test "eval exposes LP sensitivity, requirement status, and solver metrics" {
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    try std.testing.expect(try db.query(a, .{ .results_path = path, .model = model, .query =
+    try std.testing.expect(try db.query(a, .{ .results = path }, .{ .model = model, .query =
         \\output minimum(k: i64, status: string, slack: f64, price: f64) { solution::minimum::status(k, status) and solution::minimum::slack(k, slack) and solution::minimum::shadowPrice(k, price) }
         \\output cap(status: string, slack: f64) { solution::cap::status(status) and solution::cap::slack(slack) }
         \\output reducedCost(k: i64, r: f64) { solution::amount::reducedCost(k, r) }
@@ -1974,7 +1976,7 @@ test "eval lists model and solution relations with typed columns" {
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    try std.testing.expect(try db.query(a, .{ .results_path = path, .model = query_model, .mode = .{ .list = &.{} } }, &out.writer, &err.writer));
+    try std.testing.expect(try db.query(a, .{ .results = path }, .{ .model = query_model, .mode = .{ .list = &.{} } }, &out.writer, &err.writer));
     try std.testing.expectEqualStrings("", err.written());
     try snaptest.snap(@src(),
         \\model:: (`model::` may be omitted)
@@ -2027,7 +2029,7 @@ test "eval explores a run by overview, relation names, and description" {
     defer err.deinit();
     const modes = [_]run_query.Mode{ .overview, .{ .show = &.{ "take", "solution::budget::status" } }, .{ .describe = "size" } };
     for (modes) |mode| {
-        try std.testing.expect(try db.query(a, .{ .results_path = path, .model = query_model, .model_path = "model.mica", .mode = mode }, &out.writer, &err.writer));
+        try std.testing.expect(try db.query(a, .{ .results = path }, .{ .model = query_model, .model_path = "model.mica", .mode = mode }, &out.writer, &err.writer));
         try out.writer.writeAll("====\n");
     }
     try std.testing.expectEqualStrings("", err.written());
@@ -2095,7 +2097,7 @@ test "eval rejects unknown relation names with suggestions" {
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    try std.testing.expect(!try db.query(a, .{ .results_path = path, .model = query_model, .mode = .{ .show = &.{"budget::stat"} } }, &out.writer, &err.writer));
+    try std.testing.expect(!try db.query(a, .{ .results = path }, .{ .model = query_model, .mode = .{ .show = &.{"budget::stat"} } }, &out.writer, &err.writer));
     try snaptest.snap(@src(),
         \\Unknown relation `budget::stat`.
         \\Did you mean:
@@ -2133,10 +2135,10 @@ test "eval exposes structure, assignment checks, and sources as relations" {
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
     const names = [_][]const u8{ "solution::checks", "solution::disconnected", "solution::constant", "solution::emptyRequirement", "solution::invalidDecision" };
-    const shown = try db.query(a, .{ .results_path = path, .model = model, .mode = .{ .show = &names } }, &out.writer, &err.writer);
+    const shown = try db.query(a, .{ .results = path }, .{ .model = model, .mode = .{ .show = &names } }, &out.writer, &err.writer);
     try std.testing.expectEqualStrings("", err.written());
     try std.testing.expect(shown);
-    try std.testing.expect(try db.query(a, .{ .results_path = path, .model = model, .query =
+    try std.testing.expect(try db.query(a, .{ .results = path }, .{ .model = model, .query =
         \\output source(name: string, kind: string, line: i64) { solution::source(name, kind, line, _) and kind != "relation" }
     }, &out.writer, &err.writer));
     try std.testing.expectEqualStrings("", err.written());
@@ -2212,7 +2214,7 @@ test "eval compares instances against a baseline run" {
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    const ok = try db.query(a, .{ .results_path = path, .model = after, .baseline_path = baseline, .mode = .{ .show = &.{"solution::domainChange"} } }, &out.writer, &err.writer);
+    const ok = try db.query(a, .{ .results = path, .baseline = baseline }, .{ .model = after, .mode = .{ .show = &.{"solution::domainChange"} } }, &out.writer, &err.writer);
     try std.testing.expectEqualStrings("", err.written());
     try std.testing.expect(ok);
     try snaptest.snap(@src(),
@@ -2247,7 +2249,7 @@ test "eval prints the infeasibility diagnosis as text" {
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    const ok = try db.query(a, .{ .results_path = path, .model = model, .model_path = "model.mica", .query = "output result(line: i64, text: string) { solution::diagnosis(line, text) }", .format = .csv }, &out.writer, &err.writer);
+    const ok = try db.query(a, .{ .results = path }, .{ .model = model, .model_path = "model.mica", .query = "output result(line: i64, text: string) { solution::diagnosis(line, text) }", .format = .csv }, &out.writer, &err.writer);
     try std.testing.expectEqualStrings("", err.written());
     try std.testing.expect(ok);
     try snaptest.snap(@src(),
@@ -2300,7 +2302,7 @@ test "eval exposes the conflict and certificate of an infeasible run" {
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    const ok = try db.query(a, .{ .results_path = path, .model = model, .query =
+    const ok = try db.query(a, .{ .results = path }, .{ .model = model, .query =
         \\output status(s: string) { solution::status(s) }
         \\output capacity(agent: i64) { solution::capacity::inConflict(agent) }
         \\output cover() { solution::cover::inConflict() }
@@ -2369,7 +2371,7 @@ test "eval reads the run's input snapshot and diagnoses maximizing models" {
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    const ok = try db.query(a, .{ .results_path = path, .model = model, .query =
+    const ok = try db.query(a, .{ .results = path }, .{ .model = model, .query =
         \\output taken(k: i64) { model::take(k, _) }
         \\output conflict() { solution::budget::inConflict() }
         \\output certificate(name: string, bound: string, limit: f64) { solution::certificate(name, _, bound, limit, _) }
@@ -2486,7 +2488,7 @@ test "literal rows feed a solve and an eval expression" {
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    const ok = try db.query(a, .{ .results_path = path, .model = model, .query =
+    const ok = try db.query(a, .{ .results = path }, .{ .model = model, .query =
         \\output bought(item: i64, n: f64) { model::buy(item, n) }
         \\output total(t: f64) { model::total(t) }
         \\output extra(item: i64) { (exists c { model::prices(item, c) }) and not model::price(item, _) }
@@ -2547,7 +2549,7 @@ test "a field joins within its branch of `or`, takes a default, and a sum equals
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    const ok = try db.query(a, .{ .results_path = path, .model = model, .query =
+    const ok = try db.query(a, .{ .results = path }, .{ .model = model, .query =
         \\output wanted(s) { model::wanted(s) }
         \\output unwanted(s) { model::unwanted(s) }
         \\output room(s, c: f64) { model::room(s, c) }
@@ -2621,7 +2623,7 @@ test "a saved decision's keys keep their entity types in a query" {
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    const ok = try db.query(a, .{ .results_path = path, .model = model, .query =
+    const ok = try db.query(a, .{ .results = path }, .{ .model = model, .query =
         \\output used(m, total) { model::used(m, total) }
     }, &out.writer, &err.writer);
     try std.testing.expectEqualStrings("", err.written());
@@ -2659,7 +2661,7 @@ test "an output reports operations without a result, as an error where strict" {
         var err: std.Io.Writer.Allocating = .init(a);
         defer err.deinit();
         // The model's `ratio` and the expression's own subtraction.
-        const ok = try db.query(a, .{ .results_path = path, .model = model, .strict = strict, .format = .csv, .query =
+        const ok = try db.query(a, .{ .results = path }, .{ .model = model, .strict = strict, .format = .csv, .query =
             \\use std::{count};
             \\output result(i: i64, r: f64, n: u64) { model::ratio(i, r) and n = count { for j where model::cap(j, _) } - 3 }
         }, &out.writer, &err.writer);
@@ -2923,28 +2925,104 @@ test "a requirement must state its instances once, from data and decision keys" 
         } else |e| try report.writer.print("{t}: {s}\n", .{ e, diagnostic.message() });
     }
     try snaptest.snap(@src(),
-        \\a requirement or check has no head: `forall` states its instances, e.g. require cap { forall m in machine { load[m] <= machine[m] } }, or forall m, h where machine(m, h) { ... }
+        \\a requirement or expectation has no head: `forall` states its instances, e.g. require cap { forall m in machine { load[m] <= machine[m] } }, or forall m, h where machine(m, h) { ... }
         \\requirement 'cap' states instances more than once; a requirement has one `forall` chain, so declare one requirement for each
         \\ConditionalDecisionDomain: the instances of requirement 'cap' depend on a comparison of decision values; select instances from data and the keys of decisions, and compare decision values in the body
         \\
     ).diff(report.written());
 }
 
-test "checks in entities report failing rows by key, under the entity's name" {
+test "expectations of decisions and the solution are checked after solving, with the outputs" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const directory = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(directory);
+    var db = try Harness.init();
+    defer db.deinit();
+    const model =
+        \\use std::{sum, median};
+        \\def item(key k: i64, value: f64, weight: f64) { (1, 4.0, 2.0); (2, 3.0, 2.0); (3, 5.0, 3.0) }
+        \\var take(k: i64) -> (x: binary) { item(k, _, _) }
+        \\def weight(w: f64) { w = sum { x * wt for k, x, wt where take(k, x) and item(k, _, wt) } }
+        \\require limit { weight[] <= LIMIT }
+        \\maximize value { sum { x * v for k, x, v where take(k, x) and item(k, v, _) } }
+        \\expect positive { forall k in item { exists w { item(k, _, w) and w > 0.0 } } }
+        \\expect solved { solution::status("optimal") }
+        \\expect light { weight[] <= 4.0 }
+        \\expect taken { forall k in item { take[k] * take[k] > 0.5 } }
+        \\expect chosenHeavy { forall k where take[k] > 0.5 { exists w { item(k, _, w) and w >= 3.0 } } }
+        \\expect typical { median { x for k, x where take(k, x) } > 0.5 }
+        \\output chosen(k) { take(k, 1.0) }
+        \\
+    ;
+    var report: std.Io.Writer.Allocating = .init(a);
+    defer report.deinit();
+    // Feasible: items 1 and 3 (weight 5); infeasible: no assignment.
+    for ([_][]const u8{ "5.0", "-1.0" }) |limit| {
+        const split = std.mem.indexOf(u8, model, "LIMIT").?;
+        const source = try std.mem.concatWithSentinel(a, u8, &.{ model[0..split], limit, model[split + "LIMIT".len ..] }, 0);
+        defer a.free(source);
+        const path = try db.solveAndSave(a, directory, source);
+        defer a.free(path);
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        var err: std.Io.Writer.Allocating = .init(a);
+        defer err.deinit();
+        const ok = try db.query(a, .{ .results = path }, .{ .model = source, .mode = .outputs }, &out.writer, &err.writer);
+        try report.writer.print("limit {s}: {s}\n{s}{s}", .{ limit, if (ok) "ok" else "failed", out.written(), err.written() });
+    }
+    try snaptest.snap(@src(),
+        \\limit 5.0: failed
+        \\chosen:
+        \\k
+        \\-
+        \\1
+        \\3
+        \\(2 rows)
+        \\model.mica:9:16: error: expectation light fails
+        \\  |
+        \\9 | expect light { weight[] <= 4.0 }
+        \\  |                ^~~~~~
+        \\model.mica:10:35: error: expectation taken fails for k = 2
+        \\   |
+        \\10 | expect taken { forall k in item { take[k] * take[k] > 0.5 } }
+        \\   |                                   ^~~~
+        \\model.mica:11:53: error: expectation chosenHeavy fails for k = 1
+        \\   |
+        \\11 | expect chosenHeavy { forall k where take[k] > 0.5 { exists w { item(k, _, w) and w >= 3.0 } } }
+        \\   |                                                     ^~~~~~
+        \\Expectations fail after solving (see above), which are errors with .strict = true.
+        \\limit -1.0: failed
+        \\chosen:
+        \\k
+        \\-
+        \\(0 rows)
+        \\model.mica:8:17: error: expectation solved fails
+        \\  |
+        \\8 | expect solved { solution::status("optimal") }
+        \\  |                 ^~~~~~~~
+        \\note: the run has no saved assignment, so these expectations of decision values were not checked: light, taken, chosenHeavy, typical
+        \\Expectations fail after solving (see above), which are errors with .strict = true.
+        \\
+    ).diff(report.written());
+}
+
+test "expectations in entities report failing rows by key, under the entity's name" {
     const a = std.testing.allocator;
     var db = try Harness.init();
     defer db.deinit();
-    // Both entities name a check `positive`; `cpu` names a relation too,
-    // but in the checks it is the field.
+    // Both entities name an expectation `positive`; `cpu` names a relation too,
+    // but in the expectations it is the field.
     var model = try db.ground(a,
         \\entity Machine {
         \\    key id: string,
         \\    cpu: f64,
         \\    memory: f64,
-        \\    check positive { cpu > 0.0 }
-        \\    check enoughMemory { memory >= cpu }
+        \\    expect positive { cpu > 0.0 }
+        \\    expect enoughMemory { memory >= cpu }
         \\}
-        \\entity Op { key machine: Machine, key step: i64, check positive { step >= 1 } }
+        \\entity Op { key machine: Machine, key step: i64, expect positive { step >= 1 } }
         \\def Machine { ("a", 2.0, 4.0); ("b", -1.0, 4.0); ("c", 8.0, 4.0) }
         \\def Op { ("a", 1); ("b", 0) }
         \\def cpu(x: f64) { x = 1.0 }
@@ -2952,8 +3030,8 @@ test "checks in entities report failing rows by key, under the entity's name" {
     defer model.deinit();
     var rendered: std.Io.Writer.Allocating = .init(a);
     defer rendered.deinit();
-    for (model.check_failures) |failure| {
-        try rendered.writer.print("{s}:", .{failure.check});
+    for (model.expect_failures) |failure| {
+        try rendered.writer.print("{s}:", .{failure.expectation});
         for (failure.samples) |keys| for (keys) |key| switch (key) {
             .string => |text| try rendered.writer.print(" {s}", .{text}),
             inline else => |value| try rendered.writer.print(" {any}", .{value}),

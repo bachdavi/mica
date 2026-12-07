@@ -15,7 +15,7 @@
   "def"
   "var"
   "require"
-  "check"
+  "expect"
   "minimize"
   "maximize"
   "output"

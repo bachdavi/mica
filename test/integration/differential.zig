@@ -10,7 +10,7 @@
 //! evaluation runs once, at the engine's batch size.
 //!
 //! The oracle must also report exactly the declarations native evaluation
-//! finds reaching an undefined operation and exactly the failing check
+//! finds reaching an undefined operation and exactly the failing expectation
 //! instances. Programs with requirements or objectives are checked further:
 //! the requirement instances (false ones included, as instances without
 //! rows), the solver model (decisions with kinds and bounds, rows per
@@ -318,13 +318,13 @@ fn checkReport(gpa: std.mem.Allocator, plan: *const Plan, counts: []const u64, m
     }
     const m = model orelse return;
     try checkModel(a, plan, m, recorded, try parseModel(a, plan, expected.model), source, visible);
-    // Checks: as many failing instances per check, and every instance native
+    // Expectations: as many failing instances per expectation, and every instance native
     // samples among the oracle's.
-    for (m.check_failures) |failure| {
+    for (m.expect_failures) |failure| {
         var oracle_count: u64 = 0;
         for (expected.check_failures) |instance| oracle_count += @intFromBool(instance.relation == failure.declaration);
         if (oracle_count != failure.count) {
-            std.debug.print("check {s} fails for {d} instances natively but {d} in the Lean semantics\n", .{ failure.check, failure.count, oracle_count });
+            std.debug.print("expectation {s} fails for {d} instances natively but {d} in the Lean semantics\n", .{ failure.expectation, failure.count, oracle_count });
             return report(source, error.CheckFailuresDiffer);
         }
         for (failure.samples) |keys| {
@@ -333,17 +333,17 @@ fn checkReport(gpa: std.mem.Allocator, plan: *const Plan, counts: []const u64, m
                 if (instance.relation == failure.declaration and std.mem.eql(u8, rendered, try std.fmt.allocPrint(a, "r{d}({s})", .{ instance.relation, instance.keys }))) break true;
             } else false;
             if (!found) {
-                std.debug.print("check {s} fails natively for {s}, which the Lean semantics does not report\n", .{ failure.check, rendered });
+                std.debug.print("expectation {s} fails natively for {s}, which the Lean semantics does not report\n", .{ failure.expectation, rendered });
                 return report(source, error.CheckFailuresDiffer);
             }
         }
     }
     for (expected.check_failures) |instance| {
-        const reported = for (m.check_failures) |failure| {
+        const reported = for (m.expect_failures) |failure| {
             if (failure.declaration == instance.relation) break true;
         } else false;
         if (!reported and considered[instance.relation]) {
-            std.debug.print("check r{d} fails in the Lean semantics for ({s}) but not natively\n", .{ instance.relation, instance.keys });
+            std.debug.print("expectation r{d} fails in the Lean semantics for ({s}) but not natively\n", .{ instance.relation, instance.keys });
             return report(source, error.CheckFailuresDiffer);
         }
     }
@@ -1099,10 +1099,10 @@ fn renderModel(gpa: std.mem.Allocator, model: *const SolverModel, writer: *std.I
         label.* = try std.fmt.allocPrint(a, "{s}{f}#{d}", .{ variable.name, Keys{ .values = variable.keys }, variable.column });
         try lines.append(a, try std.fmt.allocPrint(a, "var {s} {t} [{s}, {s}]", .{ label.*, variable.kind, try number(a, variable.lower), try number(a, variable.upper) }));
     }
-    for (model.check_failures) |failure| {
+    for (model.expect_failures) |failure| {
         var keys: std.Io.Writer.Allocating = .init(a);
         for (failure.samples, 0..) |sample, i| try keys.writer.print("{s}{f}", .{ if (i == 0) "" else " ", Keys{ .values = sample } });
-        try lines.append(a, try std.fmt.allocPrint(a, "check {s} fails: {d} {s}", .{ failure.check, failure.count, keys.written() }));
+        try lines.append(a, try std.fmt.allocPrint(a, "expectation {s} fails: {d} {s}", .{ failure.expectation, failure.count, keys.written() }));
     }
     const m = model.matrix;
     for (model.roots, 0..) |root, id| {
@@ -1485,7 +1485,7 @@ test "differential: field access reads the entity row; casts change only the key
 test "differential: a read under `not` is scoped inside it, so `not` is classical" {
     // `c` has no `cap` row, so `cap[m] > 0.0` is false for it and its
     // negation true: `implies` is `not a or b`, both De Morgan laws hold,
-    // and the check passes for `c`.
+    // and the expectation holds for `c`.
     try snap(@src(),
         \\machine:
         \\m | hours
@@ -1561,7 +1561,7 @@ test "differential: a read under `not` is scoped inside it, so `not` is classica
         \\def eitherNot(m: string) { m in machine and (not (cap[m] > 0.0) or not (machine[m] > 0.0)) }
         \\def notEither(m: string) { m in machine and not (cap[m] > 0.0 or machine[m] > 0.0) }
         \\def neither(m: string) { m in machine and not (cap[m] > 0.0) and not (machine[m] > 0.0) }
-        \\check bounded { forall m in machine { not cap[m] > 9.0 } }
+        \\expect bounded { forall m in machine { not cap[m] > 9.0 } }
     , .{}));
 }
 
@@ -1610,9 +1610,9 @@ test "differential: a negated decision read holds for a key without the decision
     , .{}));
 }
 
-test "differential: data comparisons in a selecting part select requirement instances; checks report failures" {
+test "differential: data comparisons in a selecting part select requirement instances; expectations report failures" {
     // `cap` has no instance for `b` (no capacity) or `c` (not open); an
-    // `or` and a `not` of data comparisons select too. The checks fail for
+    // `or` and a `not` of data comparisons select too. The expectations fail for
     // `b` and for `c`.
     try snap(@src(),
         \\site:
@@ -1660,8 +1660,8 @@ test "differential: data comparisons in a selecting part select requirement inst
         \\(3 rows)
         \\
         \\model
-        \\check openSites fails: 1 ("c")
-        \\check positive fails: 1 ("b")
+        \\expectation openSites fails: 1 ("c")
+        \\expectation positive fails: 1 ("b")
         \\minimize cost(): 0 + 1*x("a")#0 + 1*x("b")#0 + 1*x("c")#0
         \\requirement cap("a"): -inf <= 1*x("a")#0 <= 4
         \\requirement either("b"): 1 <= 1*x("b")#0 <= inf
@@ -1679,8 +1679,8 @@ test "differential: data comparisons in a selecting part select requirement inst
         \\require cap { forall s where exists o, c { site(s, o, c) and o = true and c > 0.0 } { exists c, v { site(s, _, c) and x(s, v) and v <= c } } }
         \\require either { forall s where exists c { site(s, _, c) and (c = 0.0 or c > 5.0) } { exists v { x(s, v) and v >= 1.0 } } }
         \\require small { forall s where exists c { site(s, _, c) and not (c > 5.0) } { exists v { x(s, v) and v <= 3.0 } } }
-        \\check positive { forall s where site(s, _, _) { exists c { site(s, _, c) and c > 0.0 } } }
-        \\check openSites { forall s where site(s, _, _) { exists o { site(s, o, _) and (o = true or s = "c") } and exists c { site(s, _, c) and c < 5.0 } } }
+        \\expect positive { forall s where site(s, _, _) { exists c { site(s, _, c) and c > 0.0 } } }
+        \\expect openSites { forall s where site(s, _, _) { exists o { site(s, o, _) and (o = true or s = "c") } and exists c { site(s, _, c) and c < 5.0 } } }
         \\minimize cost { sum { v for s, v where x(s, v) } }
     , .{}));
 }
@@ -2177,7 +2177,7 @@ test "differential: binders range by reads, `in` and `where` alike" {
         \\def some(k: i64) { k in item and exists (a, b) in pair where a = k { pair[a, b] > 2.5 } }
         \\def every(k: i64) { k in item and forall (a, b) in pair where a = k { pair[a, b] > 2.5 } }
         \\def rated(n: u64) { n = count { for k in item where exists j in rate where j = k { rate[j] > 0.0 } } }
-        \\check low { forall k in item where k < 3 { rate[k] > 1.0 } }
+        \\expect low { forall k in item where k < 3 { rate[k] > 1.0 } }
     , .{}));
 }
 
@@ -2198,10 +2198,10 @@ test "differential: sibling forms of reads, `in` and defaults agree" {
         \\(2 rows)
         \\
         \\pair:
-        \\a | b | v | w
-        \\--+---+---+--
-        \\1 | 1 | 2 | 1
-        \\2 | 1 | 3 | 1
+        \\a | b | v
+        \\--+---+--
+        \\1 | 1 | 2
+        \\2 | 1 | 3
         \\(2 rows)
         \\
         \\link:
@@ -2226,38 +2226,12 @@ test "differential: sibling forms of reads, `in` and defaults agree" {
         \\2 | b
         \\(2 rows)
         \\
-        \\cap:
-        \\k | cap
-        \\--+----
-        \\1 | b
-        \\(1 row)
-        \\
-        \\named:
-        \\k | v
-        \\--+--
-        \\1 | 2
-        \\2 | 3
-        \\(2 rows)
-        \\
-        \\several:
-        \\k | v
-        \\--+--
-        \\1 | 1
-        \\2 | 1
-        \\(2 rows)
-        \\
         \\field:
         \\k | c
         \\--+--
         \\1 | 1
         \\2 | 2
         \\(2 rows)
-        \\
-        \\column:
-        \\k | s
-        \\--+--
-        \\1 | b
-        \\(1 row)
         \\
         \\member:
         \\k
@@ -2312,24 +2286,20 @@ test "differential: sibling forms of reads, `in` and defaults agree" {
         \\entity Site { key id: string, cap: f64 }
         \\def Site { ("a", 1.0); ("b", 2.0) }
         \\def rate(key k: i64, v: f64) { (1, 2.0); (2, 3.0) }
-        \\def pair(key a: i64, key b: i64, v: f64, w: f64) { (1, 1, 2.0, 1.0); (2, 1, 3.0, 1.0) }
+        \\def pair(key a: i64, key b: i64, v: f64) { (1, 1, 2.0); (2, 1, 3.0) }
         \\def link(a: i64, b: i64) { (1, 2); (2, 3) }
         \\def item { 1; 2; 3 }
         \\def site(key k: i64, s: Site) { (1, "a"); (2, "b") }
-        \\def cap(key k: i64, cap: Site) { (1, "b") }
-        \\// `.name` selects a value column, one or several; else an entity's field.
-        \\def named(k: i64, v: f64) { v = rate[k].v }
-        \\def several(k: i64, v: f64) { v = pair[k, 1].w }
+        \\// A read whose value is a key of an entity has its fields.
         \\def field(k: i64, c: f64) { c = site[k].cap }
-        \\def column(k: i64, s: Site) { s = cap[k].cap }
         \\// `in` takes terms, as a call does.
         \\def member(k: i64) { k in item and k + 1 in item and (k, k + 1) in link and 1 in rate and (k) in item }
         \\def outside(k: i64) { k in item and not k + 1 in rate }
         \\// A reducer's default follows its braces.
-        \\def after(a: i64, t: f64) { a in item and t = min { pair[a, b].v for b } else 0.0 }
+        \\def after(a: i64, t: f64) { a in item and t = min { pair[a, b] for b } else 0.0 }
         \\// An equation with defaulted reads, as two inequalities.
         \\var x(k: i64) -> (u: real) { k in rate and u >= 0.0 and u <= 1.0 }
-        \\require equation { forall k in item { (x[k].u else 0.0) * 4.0 = rate[k] else 0.0 } }
+        \\require equation { forall k in item { (x[k] else 0.0) * 4.0 = rate[k] else 0.0 } }
         \\require bounds { forall k in item { (x[k] else 0.0) * 4.0 <= rate[k] else 0.0 and (x[k] else 0.0) * 4.0 >= rate[k] else 0.0 } }
     , .{}));
 }
@@ -2609,7 +2579,6 @@ test "differential: a duplicate key is found by native and the oracle alike" {
         "def raw { 1.0; 2.0 } def fee(f: f64) { raw(f) and f > 0.0 } def doubled(t: f64) { t = fee * 2.0 }",
         // Read by a prefix, a relation has a key of the shortest prefix read.
         "def price(item: i64, cost: f64) { (1, 2.0); (1, 3.0); (2, 4.0) } def d(k: i64, t: f64) { k = 2 and t = price[k] }",
-        "def route(w: i64, s: i64, c: f64) { (1, 5, 2.0); (1, 6, 3.0) } def d(t: f64) { t = route[1, 5] + route[1].c }",
     }) |source| try std.testing.expectEqual(Outcome{ .rejected = "DuplicateKey" }, try compare(std.testing.allocator, source, .{}));
     const rendered = try run("def edge { (1, 5); (2, 5); (3, 6) } def owner(key from: i64, to: i64) { edge(from, to) }", .{});
     std.testing.allocator.free(rendered);
@@ -2630,7 +2599,7 @@ test "differential: edge-case models" {
     }
 }
 
-test "differential: check failures and undefined operations match the Lean semantics" {
+test "differential: expectation failures and undefined operations match the Lean semantics" {
     // `covered(2)` fails its comparison and `covered(3)` has an empty sum;
     // `ratio` divides by zero once. `checkReport` compares with the oracle.
     try snap(@src(),
@@ -2672,7 +2641,7 @@ test "differential: check failures and undefined operations match the Lean seman
         \\(3 rows)
         \\
         \\model
-        \\check covered fails: 2 (2) (3)
+        \\expectation covered fails: 2 (2) (3)
         \\
     , run(
         \\use std::{sum};
@@ -2680,7 +2649,7 @@ test "differential: check failures and undefined operations match the Lean seman
         \\def a { (1, 4); (2, 0) }
         \\def total(i: i64, s: i64) { k(i) and s = sum { y for y where a(i, y) } }
         \\def ratio(i: i64, q: i64) { exists y { a(i, y) and q = 8 / y } }
-        \\check covered { forall i in k { exists s { total(i, s) and s > 1 } } }
+        \\expect covered { forall i in k { exists s { total(i, s) and s > 1 } } }
         \\
     , .{}));
 }
@@ -3653,7 +3622,7 @@ test "differential: a key equal to a constant narrows instances wherever the sel
     , .{}));
 }
 
-test "differential: a false assertion in a check guards a partial operation" {
+test "differential: a false assertion in an expectation guards a partial operation" {
     // `1 >= 9` makes every instance false; `asin` of 8 has no value, but a
     // false conjunct guards it, so nothing is reported as undefined.
     try snap(@src(),
@@ -3672,15 +3641,15 @@ test "differential: a false assertion in a check guards a partial operation" {
         \\(2 rows)
         \\
         \\model
-        \\check d0 fails: 2 (-1) (8)
+        \\expectation d0 fails: 2 (-1) (8)
         \\
     , run(
         \\def r2 { -1; 8 }
-        \\check d0 { forall k where r2(k) { exists r { std::math::asin(k, r) and 1 >= 9 } } }
+        \\expect d0 { forall k where r2(k) { exists r { std::math::asin(k, r) and 1 >= 9 } } }
     , .{}));
 }
 
-test "differential: data comparisons under negation in a check select witnesses" {
+test "differential: data comparisons under negation in an expectation select witnesses" {
     try snap(@src(),
         \\r1:
         \\k0
@@ -3704,13 +3673,13 @@ test "differential: data comparisons under negation in a check select witnesses"
         \\(2 rows)
         \\
         \\model
-        \\check covered fails: 1 (1)
+        \\expectation covered fails: 1 (1)
         \\
     , run(
         \\def r1 { 7; 5 }
         \\def r2 { 1; 5 }
-        \\check absent { not (exists x { r1(x) and 1 = x }) }
-        \\check covered { forall x in r2 { exists y { r1(y) and y = x } } }
+        \\expect absent { not (exists x { r1(x) and 1 = x }) }
+        \\expect covered { forall x in r2 { exists y { r1(y) and y = x } } }
     , .{}));
 }
 
@@ -3750,8 +3719,8 @@ test "differential: a negated data call in a selecting part selects requirement 
         \\(2 rows)
         \\
         \\model
-        \\check d fails: 1 (2,2)
-        \\check e fails: 2 (1) (2)
+        \\expectation d fails: 1 (2,2)
+        \\expectation e fails: 2 (1) (2)
         \\requirement c(1): 1 <= 1*q(1)#0 <= inf
         \\var q(1)#0 real [-inf, 5]
         \\var q(2)#0 real [-inf, 5]
@@ -3761,8 +3730,8 @@ test "differential: a negated data call in a selecting part selects requirement 
         \\def r2 { 2 }
         \\var q(k: i64) -> (v: real) { r1(k) and v <= 5.0 }
         \\require c { forall k where r1(k) and not r2(k) { exists v { q(k, v) and v >= 1.0 } } }
-        \\check d { forall k where r1(k) { forall x in r2 { x != k } } }
-        \\check e { forall k where r1(k) { 1 > 2 and not r2(k) } }
+        \\expect d { forall k where r1(k) { forall x in r2 { x != k } } }
+        \\expect e { forall k where r1(k) { 1 > 2 and not r2(k) } }
     , .{}));
 }
 
@@ -3858,8 +3827,8 @@ test "differential: an inlined helper keeps the rows its consumer's requirement 
         \\def far(x: i64, z: i64) { hop(x, z) and x < 3 }
         \\def ratio(x: i64, r: i64) { exists y { edge(x, y) and r = x / y } }
         \\def small(x: i64, r: i64) { ratio(x, r) and x = 1 }
-        \\check seen { forall x, z where far(x, z) { 1 = 1 } }
-        \\check kept { forall x, r where small(x, r) { 1 = 1 } }
+        \\expect seen { forall x, z where far(x, z) { 1 = 1 } }
+        \\expect kept { forall x, r where small(x, r) { 1 = 1 } }
     , .{}));
 }
 
@@ -3901,7 +3870,7 @@ test "differential: two head variables equated by a comparison join on it" {
         \\def left { (1, 10); (2, 20); (3, 30) }
         \\def right { (10, "a"); (30, "b"); (40, "c") }
         \\def pair(i: i64, s: string, a: i64, b: i64) { left(i, a) and right(b, s) and a = b }
-        \\check seen { forall i, s, a, b where pair(i, s, a, b) { 1 = 1 } }
+        \\expect seen { forall i, s, a, b where pair(i, s, a, b) { 1 = 1 } }
     , .{}));
 }
 
@@ -3946,7 +3915,7 @@ test "differential: a multi-way join with filters across and within its leaves" 
     , run(
         \\def e { (1, 2); (2, 3); (3, 4); (4, 1); (2, 2) }
         \\def path(x: i64, w: i64) { exists y, z { e(x, y) and e(y, z) and e(z, w) and x != w and y > 1 and z = z } }
-        \\check seen { forall x, w where path(x, w) { 1 = 1 } }
+        \\expect seen { forall x, w where path(x, w) { 1 = 1 } }
     , .{}));
 }
 

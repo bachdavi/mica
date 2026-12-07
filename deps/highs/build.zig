@@ -1,5 +1,24 @@
 // Adapted from rai-solver-service-refactor/deps/highs.
 const std = @import("std");
+const manifest: Manifest = @import("build.zig.zon");
+
+/// The package's version is the upstream release: the version macros and the
+/// release URL follow from it, so an upgrade changes `.version`, `.url` and
+/// `.hash` in build.zig.zon and nothing here.
+const Manifest = struct {
+    name: @EnumLiteral(),
+    version: []const u8,
+    fingerprint: u64,
+    paths: []const []const u8,
+    dependencies: struct { highs: struct { url: []const u8, hash: []const u8 } },
+};
+const version = std.SemanticVersion.parse(manifest.version) catch unreachable;
+const tag = "v" ++ manifest.version;
+comptime {
+    if (!std.mem.endsWith(u8, manifest.dependencies.highs.url, "/" ++ tag ++ ".tar.gz")) {
+        @compileError("build.zig.zon: the HiGHS release URL does not name " ++ tag);
+    }
+}
 
 pub fn build(b: *std.Build) void {
     const upstream = b.dependency("highs", .{});
@@ -8,10 +27,10 @@ pub fn build(b: *std.Build) void {
         .include_path = "HConfig.h",
     }, .{
         .FAST_BUILD = {},
-        .HIGHS_VERSION_MAJOR = 1,
-        .HIGHS_VERSION_MINOR = 15,
-        .HIGHS_VERSION_PATCH = 1,
-        .GITHASH = "v1.15.1",
+        .HIGHS_VERSION_MAJOR = @as(i64, @intCast(version.major)),
+        .HIGHS_VERSION_MINOR = @as(i64, @intCast(version.minor)),
+        .HIGHS_VERSION_PATCH = @as(i64, @intCast(version.patch)),
+        .GITHASH = tag,
         .CMAKE_BUILD_TYPE = "Release",
         .CUPDLP_CPU = {},
         .HIGHS_HAVE_BUILTIN_CLZ = {},

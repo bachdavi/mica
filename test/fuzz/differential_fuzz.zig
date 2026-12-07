@@ -872,55 +872,55 @@ const Generator = struct {
         }
     }
 
-    /// A check that fails for every row of a derived relation, so optimized
+    /// An expectation that fails for every row of a derived relation, so optimized
     /// programs (whose intermediate rows are internal) are compared on it
     /// through the failures.
     fn observe(g: *Generator) !void {
         if (g.aggregated.items.len != 0 and g.coin()) {
             const source = g.aggregated.items[@as(usize, @intCast(g.draw(g.aggregated.items.len)))];
-            try g.both("check seen {{ forall g, t where r{d}(g, t) {{ 1 = 2 }} }}\n", .{source});
+            try g.both("expect seen {{ forall g, t where r{d}(g, t) {{ 1 = 2 }} }}\n", .{source});
         } else if (g.binary.items.len != 0 and g.coin()) {
             const source = g.binary.items[@as(usize, @intCast(g.draw(g.binary.items.len)))];
-            try g.both("check seen {{ forall x, y where r{d}(x, y) {{ 1 = 2 }} }}\n", .{source});
+            try g.both("expect seen {{ forall x, y where r{d}(x, y) {{ 1 = 2 }} }}\n", .{source});
         } else if (g.unary.items.len != 0) {
             const source = g.unary.items[@as(usize, @intCast(g.draw(g.unary.items.len)))];
-            try g.both("check seen {{ forall x where r{d}(x) {{ 1 = 2 }} }}\n", .{source});
+            try g.both("expect seen {{ forall x where r{d}(x) {{ 1 = 2 }} }}\n", .{source});
         }
     }
 
-    /// A check: its false instances are reported before solving. The two
+    /// An expectation: its false instances are reported before solving. The two
     /// programs state it differently: with `forall`, and either with a head
     /// and `implies` or as a relation of its violations (`domain and not
-    /// condition`) that a check reports row by row, which does not go
-    /// through the lowering of a check's chain.
+    /// condition`) that an expectation reports row by row, which does not go
+    /// through the lowering of an expectation's chain.
     fn dataRequirement(g: *Generator) !void {
         const violations = g.coin();
         switch (g.pick(3)) {
             0 => {
                 const op = g.comparison();
                 const constant = g.real();
-                try g.out.print("check positive {{ forall k, w where weight(k, w) {{ w {s} {d:.1} }} }}\n", .{ op, constant });
+                try g.out.print("expect positive {{ forall k, w where weight(k, w) {{ w {s} {d:.1} }} }}\n", .{ op, constant });
                 if (violations)
-                    try g.alt.print("def positiveViolation(k, w) {{ weight(k, w) and not {d:.1} {s} w }}\ncheck positive {{ forall k, w where positiveViolation(k, w) {{ 1 = 2 }} }}\n", .{ constant, flipped(op) })
+                    try g.alt.print("def positiveViolation(k, w) {{ weight(k, w) and not {d:.1} {s} w }}\nexpect positive {{ forall k, w where positiveViolation(k, w) {{ 1 = 2 }} }}\n", .{ constant, flipped(op) })
                 else
-                    try g.alt.print("check positive {{ forall k, w where weight(k, w) {{ {d:.1} {s} w }} }}\n", .{ constant, flipped(op) });
+                    try g.alt.print("expect positive {{ forall k, w where weight(k, w) {{ {d:.1} {s} w }} }}\n", .{ constant, flipped(op) });
             },
             1 => {
                 const domain = g.anyUnary();
-                try g.out.print("check leaves {{ forall k in {s} {{ exists y {{ edge(k, y) and y != k }} }} }}\n", .{domain});
+                try g.out.print("expect leaves {{ forall k in {s} {{ exists y {{ edge(k, y) and y != k }} }} }}\n", .{domain});
                 if (violations)
-                    try g.alt.print("def leavesViolation(k) {{ {s}(k) and not exists y {{ k != y and edge(k, y) }} }}\ncheck leaves {{ forall k where leavesViolation(k) {{ 1 = 2 }} }}\n", .{domain})
+                    try g.alt.print("def leavesViolation(k) {{ {s}(k) and not exists y {{ k != y and edge(k, y) }} }}\nexpect leaves {{ forall k where leavesViolation(k) {{ 1 = 2 }} }}\n", .{domain})
                 else
-                    try g.alt.print("check leaves {{ forall k where {s}(k) {{ exists y {{ k != y and edge(k, y) }} }} }}\n", .{domain});
+                    try g.alt.print("expect leaves {{ forall k where {s}(k) {{ exists y {{ k != y and edge(k, y) }} }} }}\n", .{domain});
             },
             else => {
                 const domain = g.anyUnary();
                 const limit = g.real();
-                try g.out.print("check filled {{ forall k in {s} {{ sum {{ w for y, w where edge(k, y) and weight(y, w) }} >= {d:.1} }} }}\n", .{ domain, limit });
+                try g.out.print("expect filled {{ forall k in {s} {{ sum {{ w for y, w where edge(k, y) and weight(y, w) }} >= {d:.1} }} }}\n", .{ domain, limit });
                 if (violations)
-                    try g.alt.print("def filledViolation(k) {{ {s}(k) and exists t {{ t = sum {{ w for w, y where weight(y, w) and edge(k, y) }} and t < {d:.1} }} }}\ncheck filled {{ forall k where filledViolation(k) {{ 1 = 2 }} }}\n", .{ domain, limit })
+                    try g.alt.print("def filledViolation(k) {{ {s}(k) and exists t {{ t = sum {{ w for w, y where weight(y, w) and edge(k, y) }} and t < {d:.1} }} }}\nexpect filled {{ forall k where filledViolation(k) {{ 1 = 2 }} }}\n", .{ domain, limit })
                 else
-                    try g.alt.print("check filled {{ forall k where {s}(k) {{ {d:.1} <= sum {{ w for w, y where weight(y, w) and edge(k, y) }} }} }}\n", .{ domain, limit });
+                    try g.alt.print("expect filled {{ forall k where {s}(k) {{ {d:.1} <= sum {{ w for w, y where weight(y, w) and edge(k, y) }} }} }}\n", .{ domain, limit });
             },
         }
     }
@@ -1231,9 +1231,9 @@ pub fn normalized(a: std.mem.Allocator, text: []const u8) ![]const u8 {
 
 /// A section the programs need not share: a hidden relation (a change's
 /// rows `insert$<n>:`, numbered in declaration order, which a variant
-/// reverses; a check's or requirement's instances `c$domain:`, which depend on
+/// reverses; an expectation's or requirement's instances `c$domain:`, which depend on
 /// how its chain is stated), or the violations relation only a variant declares. The
-/// changed relation and the check's failures show their effect.
+/// changed relation and the expectation's failures show their effect.
 fn isChange(section: []const u8) bool {
     const title = section[0 .. std.mem.indexOfScalar(u8, section, '\n') orelse section.len];
     return std.mem.indexOfScalar(u8, title, '$') != null or std.mem.endsWith(u8, title, "Violation:");

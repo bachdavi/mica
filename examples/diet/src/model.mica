@@ -1,5 +1,10 @@
+// The diet problem: buy fast food that keeps each nutrient within its daily
+// bounds at the lowest cost. Servings are fractional.
+// Solve: cd examples/diet && mica build run
+// Expected optimum: 11.8289 (rounded).
 use std::sum;
 
+// Price and nutrients of one serving.
 entity Food {
     key name: string,
     cost: f64,
@@ -20,6 +25,7 @@ def Food {
     ("icecream", 1.59, 330, 8, 10, 180);
 }
 
+// Daily bounds.
 entity Nutrient {
     key name: string,
     min: f64,
@@ -32,6 +38,8 @@ def Nutrient {
     ("sodium", 0, 1779);
 }
 
+// Each food's fields as rows, one per nutrient, so a requirement can range
+// over nutrients.
 def contains(key f: Food, key n: Nutrient, v: f64) {
     (n = "calories" as Nutrient and v = f.calories) or
     (n = "protein" as Nutrient and v = f.protein) or

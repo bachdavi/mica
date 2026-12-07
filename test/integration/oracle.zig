@@ -5,7 +5,7 @@
 //! `check` elaborates a program into the core calculus (`core_export.zig`),
 //! runs the oracle on it and returns what it computed: every
 //! decision-independent relation, the declarations that reach an undefined
-//! operation, the failing check instances, and the solver model
+//! operation, the failing expectation instances, and the solver model
 //! (decisions, requirement rows, objectives; `Mica.Sym.model`) with its
 //! big-M lowering (`Mica.Sym.lower`).
 //! `differential.zig` compares the engine with it.
@@ -32,7 +32,7 @@ pub const Report = struct {
     relations: []const ?[]const []const types.Value,
     /// Relations (AIR ids) whose declarations reach an undefined operation.
     undefined: []const Air.RelationId,
-    /// Failing instances of checks.
+    /// Failing instances of expectations.
     check_failures: []const Instance = &.{},
     /// Data relations with `key` columns that have two rows of one key.
     duplicate_keys: []const Air.RelationId = &.{},
@@ -274,13 +274,13 @@ test "oracle: undefined values in negation hold under decision 1" {
     }
 }
 
-test "oracle: an empty sum makes a check instance fail" {
+test "oracle: an empty sum makes an expectation instance fail" {
     try expectReport(
         \\use std::{sum};
         \\def k { 1; 2; 3 }
         \\def a { (1, 4); (2, 0) }
         \\def total(i: i64, s: i64) { k(i) and s = sum { y for y where a(i, y) } }
-        \\check covered { forall i in k { exists s { total(i, s) and s > 1 } } }
+        \\expect covered { forall i in k { exists s { total(i, s) and s > 1 } } }
         \\
     , &.{}, &.{ "covered(2)", "covered(3)" });
 }

@@ -24,13 +24,13 @@ fn now() i128 {
     return std.Io.Timestamp.now(std.testing.io, .awake).toNanoseconds();
 }
 
-/// Evaluate `model` with a check that `relation` has `expected` rows over
+/// Evaluate `model` with an expectation that `relation` has `expected` rows over
 /// `columns`; returns the evaluation time.
 fn evaluate(model: []const u8, relation: []const u8, columns: []const u8, expected: u64) !u64 {
     const gpa = std.testing.allocator;
     const source = try std.fmt.allocPrintSentinel(gpa,
         \\{s}
-        \\check checked {{ exists checked_rows {{ checked_rows = std::count {{ for {s} where {s}({s}) }} and checked_rows = {d} }} }}
+        \\expect checked {{ exists checked_rows {{ checked_rows = std::count {{ for {s} where {s}({s}) }} and checked_rows = {d} }} }}
         \\
     , .{ model, columns, relation, columns, expected }, 0);
     defer gpa.free(source);
@@ -52,7 +52,7 @@ fn evaluate(model: []const u8, relation: []const u8, columns: []const u8, expect
     const elapsed: u64 = @intCast(now() - start);
     var model_result = try model_builder.build(gpa, &plan, &state, &grounding, .{});
     defer model_result.deinit();
-    try std.testing.expectEqual(@as(usize, 0), model_result.check_failures.len);
+    try std.testing.expectEqual(@as(usize, 0), model_result.expect_failures.len);
     return elapsed;
 }
 

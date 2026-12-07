@@ -1,6 +1,6 @@
 .{
     .name = "network_flow",
-    .description = "capacitated network flow problem",
+    .description = "Maximum flow through a capacitated network.",
     .model = "src/model.mica",
     .objective = null, // Select automatically when there is one objective.
     .solver = .highs, // .highs or .gurobi

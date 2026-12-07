@@ -451,7 +451,7 @@ test "every Mica snippet of the docs and the skill runs" {
     }
 }
 
-test "a run names the failing instances of each conjunct of a check, beside operations without a result" {
+test "a run names the failing instances of each conjunct of an expectation, beside operations without a result" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -461,8 +461,8 @@ test "a run names the failing instances of each conjunct of a check, beside oper
     try project.write("src/model.mica",
         \\def p { 0; 1; 2; 3 }
         \\def q { 1; 2 }
-        \\check both { forall x in q { x > 1 } and forall y in p { q(y) } and exists z { p(z) and z > 5 } }
-        \\check ratio { forall x where p(x) { 6 / x > 2 } }
+        \\expect both { forall x in q { x > 1 } and forall y in p { q(y) } and exists z { p(z) and z > 5 } }
+        \\expect ratio { forall x where p(x) { 6 / x > 2 } }
         \\
     );
     const failure = try project.run(a, &.{ "build", "run" }) orelse return error.TestUnexpectedResult;
@@ -471,11 +471,11 @@ test "a run names the failing instances of each conjunct of a check, beside oper
     var lines = std.mem.splitScalar(u8, failure, '\n');
     while (lines.next()) |line| if (std.mem.indexOf(u8, line, "error: ") != null or std.mem.indexOf(u8, line, "grounding failed") != null) try messages.writer.print("{s}\n", .{line});
     try snaptest.snap(@src(),
-        \\src/model.mica:4:39: error: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float); strict mode makes this an error
-        \\src/model.mica:3:32: error: check both fails for x = 1
-        \\src/model.mica:3:58: error: check both fails for 2 instances, e.g. (y = 0), (y = 3)
-        \\src/model.mica:3:69: error: check both fails
-        \\src/model.mica:4:43: error: check ratio fails for 2 instances, e.g. (x = 0), (x = 3)
+        \\src/model.mica:4:40: error: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float); strict mode makes this an error
+        \\src/model.mica:3:33: error: expectation both fails for x = 1
+        \\src/model.mica:3:59: error: expectation both fails for 2 instances, e.g. (y = 0), (y = 3)
+        \\src/model.mica:3:70: error: expectation both fails
+        \\src/model.mica:4:44: error: expectation ratio fails for 2 instances, e.g. (x = 0), (x = 3)
         \\src/model.mica: grounding failed: operations without a result (see above) are errors with .strict = true
         \\
     ).diff(messages.written());

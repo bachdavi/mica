@@ -20,7 +20,8 @@ module source {
         "mill"
     }
 
-    def job(key j: string, machine: Machine, hours: f64, due: f64, weight: f64) {
+    entity Job { key name: string, machine: Machine, hours: f64, due: f64, weight: f64 }
+    def Job {
         ("shaft", "lathe", 3.0, 4.0, 2.0);
         ("bushing", "lathe", 1.5, 3.0, 1.0);
         ("flange", "lathe", 2.0, 8.0, 1.0);
@@ -29,36 +30,32 @@ module source {
         ("plate", "mill", 1.0, 2.0, 1.0)
     }
     // A job picked up by a courier must start in one of its windows.
-    def window(j: string, opens: f64, closes: f64) {
+    def window(j: Job, opens: f64, closes: f64) {
         ("housing", 0.0, 1.0);
         ("housing", 4.0, 5.0);
         ("plate", 2.0, 3.0);
         ("plate", 6.0, 7.0)
     }
+    // The end of the regular shift, in hours from 8:00.
     def regular {
         8.0
     }
 }
 
 module plan {
-    use source::{Machine, job, regular, window};
+    use source::{Job, Machine, regular, window};
 
     // Pairs of jobs that share a machine, each pair once.
-    def pair(i: string, k: string) {
-        exists m {
-            job(i, m, _, _, _) and
-            job(k, m, _, _, _)
-        } and
+    def pair(i: Job, k: Job) {
+        i.machine = k.machine and
         i < k
     }
 
-    var start(j: string) -> (hour: real) {
-        j in job and
+    var start(j: Job) -> (hour: real) {
         hour >= 0.0 and
         hour <= 12.0
     }
-    var late(j: string) -> (hours: real) {
-        j in job and
+    var late(j: Job) -> (hours: real) {
         hours >= 0.0
     }
     var overtime(m: Machine) -> (used: binary) {
@@ -73,8 +70,8 @@ module plan {
     // Two jobs on one machine run one after the other, in either order.
     require oneAtATime {
         forall (i, k) in pair {
-            start[i] + job[i].hours <= start[k] or
-            start[k] + job[k].hours <= start[i]
+            start[i] + i.hours <= start[k] or
+            start[k] + k.hours <= start[i]
         }
     }
     // A courier job starts in one of its windows: an `exists` with one
@@ -91,20 +88,20 @@ module plan {
     // Without overtime a machine's jobs end within the regular shift. The
     // antecedent reads a decision, so it constrains rather than selects.
     require shift {
-        forall j in job {
-            overtime[job[j].machine] <= 0 implies start[j] + job[j].hours <= regular
+        forall j in Job {
+            overtime[j.machine] <= 0 implies start[j] + j.hours <= regular
         }
     }
     require lateness {
-        forall j in job {
-            late[j] >= start[j] + job[j].hours - job[j].due
+        forall j in Job {
+            late[j] >= start[j] + j.hours - j.due
         }
     }
     // The inspection follows the lathe's work, and not at lunch (hour 4)
     // or during the stand-up (hours 1 to 2).
     require inspected {
-        forall j where job(j, "lathe", _, _, _) {
-            start[j] + job[j].hours <= inspection
+        forall j in Job where j.machine = "lathe" {
+            start[j] + j.hours <= inspection
         }
     }
     require breaks {
@@ -113,14 +110,15 @@ module plan {
     }
 
     minimize cost {
-        sum { job[j].weight * late[j] for j } + sum { 10.0 * overtime[m] for m } + inspection
+        sum { j.weight * late[j] for j in Job } + sum { 10.0 * overtime[m] for m in Machine } + inspection
     }
 
-    output schedule(j, machine, from, to, late) {
-        job(j, machine, _, _, _) and
+    output schedule(j, machine, from, to, lateness) {
+        j in Job and
+        machine = j.machine and
         from = start[j] and
-        to = from + job[j].hours and
-        late = late[j]
+        to = from + j.hours and
+        lateness = late[j]
     }
     output overtimeUsed(m) {
         m in Machine and

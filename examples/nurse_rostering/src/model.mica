@@ -17,7 +17,7 @@
 // Expected optimum: 3 (three unwanted shifts, zero workload deviation).
 // Lower bound: seven nights are required, only Ben prefers nights, and his
 // weekly limit is four. A feasible roster attaining this bound proves optimality.
-// Grounded size: 46 binary assignments, 4 integer deviations, 98 linear rows.
+// Grounded size: 46 binary assignments and 4 integer deviations.
 use std::sum;
 
 // `module source;` makes src/source.mica the module `source`.

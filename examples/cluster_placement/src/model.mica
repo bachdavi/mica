@@ -51,7 +51,7 @@ module fit {
     }
 
     // Every job fits on some machine, or no placement exists.
-    check placeable {
+    expect placeable {
         forall j in Job {
             exists m {
                 eligible(j, m)
@@ -88,13 +88,17 @@ module plan {
         disk = sum { j.disk * assign[j, m] for j }
     }
 
-    // Only a rented machine offers its resources.
+    // Only a rented machine offers its resources. `used` has several
+    // values, so a call binds them; `m.cpu` is the machine's field.
     require fits {
         forall m in Machine {
-            used[m].cpu <= m.cpu * rent[m] and
-            used[m].memory <= m.memory * rent[m] and
-            used[m].gpus <= m.gpus * rent[m] and
-            used[m].disk <= m.disk * rent[m]
+            exists cpu, memory, gpus, disk {
+                used(m, cpu, memory, gpus, disk) and
+                cpu <= m.cpu * rent[m] and
+                memory <= m.memory * rent[m] and
+                gpus <= m.gpus * rent[m] and
+                disk <= m.disk * rent[m]
+            }
         }
     }
 

@@ -91,13 +91,21 @@ def demand(key p: string, units: f64) { @"csv://demand"(p, units) }
   `.strict = false`). Filter with `s in Plant` where a value may be no key.
   A head parameter `p: Plant` of a `def`, `var` or `output` ranges over plant
   keys: write `def big(p: Plant) { p.capacity > 100.0 }`, not `p in Plant
-  and ...`. Integrity checks of each row go in the entity after its fields,
-  which are in scope: `entity Plant { key id: string, capacity: f64, check
-  positive { capacity > 0.0 } }` reports `check positive fails for id = ...`.
+  and ...`. Expectations of each row go in the entity after its fields,
+  which are in scope: `entity Plant { key id: string, capacity: f64, expect
+  positive { capacity > 0.0 } }` reports `expectation Plant::positive fails
+  for Plant "..."`.
   Several key fields make a composite key (`entity Op { key order: Order, key
   step: i64, ... }`): declare a variable of it with `j: Op` or `in` (`forall j
   in Op`), pass it whole (`start[j]`), read parts as fields (`j.step`), build
   one with `(o, s) as Op`.
+  A dot reads only a field the entity declares, from a key whose type is
+  known at the dot (a head type, an `in`, or a field holding a key), and
+  chains while the field holds a key (`s.plant.region`). A relation keyed
+  by an entity, such as `var make(p: Plant)`, is read with brackets:
+  `make[p]`, not `p.make`. On a plain value or a read's number a dot is an
+  error. Rows with several named values that you
+  read one by one are usually things: make them an entity.
 
 ## Modeling rules that matter most
 
@@ -115,9 +123,8 @@ The quick reference lists all traps; the ones that cause most mistakes:
   alone: `peak`, `plan::totalHours`, and has at most one row (a second row
   fails the run, as a duplicate key does). A read joins the formula around
   it, so a missing row makes that formula false; `cost[l] else 0.0` gives a
-  default. `.name` names a value column, needed with several:
-  `route[w, s].cap`; another name reads a field of the entity the value is a
-  key of. A read
+  default. Brackets read one value column; a relation with several is read
+  by a call (`route(w, s, cost, cap)`). A read
   ranges its keys like a call (`def big(m: string) { machine[m] > 30.0 }`). A
   call (`make(p, m, u)`) lists every column and names the value with a
   variable; use it for relations without keys. `std` functions read the same
@@ -163,9 +170,15 @@ The quick reference lists all traps; the ones that cause most mistakes:
   (`require total { ... }`) it has exactly one instance. A field read `p.f`
   or a read `r[k]` requires the row in the comparison that reads it, so
   `not r[k] > 5.0` holds for a `k` without a row, unlike `r[k] <= 5.0`.
-- **Data validation is a `check`**, a formula that must be true: `check
+- **Data validation is an `expect`**, a formula that must be true: `expect
   positiveHours { forall m in machine { machine[m] > 0.0 } }`. The run fails
   naming the failing rows (`m = "B"`; warnings with `.strict = false`).
+- **Expectations of the solution** are an `expect` that reads decisions or
+  `solution::` relations: checked after solving, at solved values, and
+  reported like failing data (`expect solved { solution::status("optimal") }`,
+  `expect fewHeavy { forall k where take[k] > 0.5 { weight[k] <= 3.0 } }`).
+  Use them for properties a model should produce without being told, rather
+  than adding a requirement that forces them.
 - **Linear only**: no products or division of decisions. In a requirement's
   body, `or`/`not`/`implies` over decision comparisons become binary decisions
   (big-M): the decisions involved need finite bounds, and strict comparisons
@@ -188,7 +201,7 @@ The quick reference lists all traps; the ones that cause most mistakes:
   name. A variable may have a relation's name (`for week in week`): in its
   scope the name is the variable, and `week[]` or `week(x)` reach the
   relation. An undeclared name that names a unary relation reads it.
-- **Reserved words** are never names: `def var require check minimize maximize
+- **Reserved words** are never names: `def var require expect minimize maximize
   output module use entity insert remove update key as by and or not
   implies exists forall in for where else true false`, type names (`i64`,
   `string`, `real`, ...), `std` and `_`.
@@ -214,7 +227,7 @@ Settings in `mica.zon` (`mica config` shows the effective ones,
 - `.solver = .highs` (default) or `.gurobi` (needs a licensed install via
   `GUROBI_HOME`). `.solver_options = .{"time_limit=60", "mip_rel_gap=0.01"}`
   for HiGHS, `"TimeLimit=60"`, `"MIPGap=0.01"` for Gurobi.
-- Strict mode is the default: partial operations, failing checks and unknown
+- Strict mode is the default: partial operations, failing expectations and unknown
   entity keys are errors; `.strict = false` makes them warnings.
 - Every result is checked against the full model.
 - `.progress = true` draws live progress. Every run also writes `spans.jsonl`

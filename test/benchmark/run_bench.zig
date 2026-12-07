@@ -256,9 +256,9 @@ test "benchmark: run results save and load" {
     var loaded = try run_results.load(gpa, std.testing.io, workload.results_path);
     const elapsed = bench.stop();
     defer loaded.deinit();
-    try workload.expectModel(&loaded.model);
-    try std.testing.expectEqual(model.variables.len, loaded.values.len);
-    for (loaded.values) |value| try std.testing.expectEqual(@as(f64, 1), value);
+    try workload.expectModel(&loaded.results.model);
+    try std.testing.expectEqual(model.variables.len, loaded.results.values.len);
+    for (loaded.results.values) |value| try std.testing.expectEqual(@as(f64, 1), value);
     const bytes = (try std.Io.Dir.cwd().statFile(std.testing.io, workload.results_path, .{})).size;
     bench.report("variables={d}, rows={d}, results bytes={d}", .{ model.variables.len, model.matrix.lower.len, bytes });
     bench.timing("save", saved);
@@ -291,7 +291,7 @@ test "benchmark: query over a saved run" {
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
     bench.start();
-    const ok = try query.run(gpa, std.testing.io, .{ .results_path = workload.results_path, .model = model_source, .query = text, .format = .csv }, &out.writer, &err.writer);
+    const ok = try query.run(gpa, std.testing.io, .{ .results = workload.results_path }, .{ .model = model_source, .query = text, .format = .csv }, &out.writer, &err.writer);
     const elapsed = bench.stop();
     try std.testing.expectEqualStrings("", err.written());
     try std.testing.expect(ok);
@@ -336,7 +336,7 @@ test "benchmark: status query over a saved run" {
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
     bench.start();
-    const ok = try query.run(gpa, std.testing.io, .{ .results_path = workload.results_path, .model = model_source, .query = "output result(status: string) { solution::status(status) }", .format = .csv }, &out.writer, &err.writer);
+    const ok = try query.run(gpa, std.testing.io, .{ .results = workload.results_path }, .{ .model = model_source, .query = "output result(status: string) { solution::status(status) }", .format = .csv }, &out.writer, &err.writer);
     const elapsed = bench.stop();
     try std.testing.expectEqualStrings("", err.written());
     try std.testing.expect(ok);

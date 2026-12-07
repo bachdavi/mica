@@ -87,8 +87,11 @@ module plan {
         quantity >= 0.0
     }
     var production(node: City, product: Product) -> (quantity: real) {
-        quantity >= 0.0 and
-        quantity <= supply[node, product].capacity
+        exists capacity {
+            supply(node, product, capacity, _) and
+            quantity >= 0.0 and
+            quantity <= capacity
+        }
     }
 
     // Capacity is shared by all products on each directed arc, not per product.
@@ -126,7 +129,7 @@ module plan {
         }
     }
     def supplyCost(total: f64) {
-        total = sum { supply[node, product].cost * production[node, product] for node, product }
+        total = sum { c * production[n, p] for n, p, c where supply(n, p, _, c) }
     }
     minimize totalCost {
         shippingCost + supplyCost

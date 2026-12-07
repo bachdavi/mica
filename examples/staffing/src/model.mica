@@ -5,31 +5,31 @@
 // Prints the assignment table (output plan::assignment) after each solve.
 // Expected optima: operatingCost 215, completion_time 7, preferred_assignments 6.
 //
-// All input data is written below as literal rows.
-//
-// Integer literals such as `8` take whichever numeric type their use needs:
-// hours, costs and rates multiply decisions, which are f64 in arithmetic, so
-// those columns are f64 too. Integer data from DuckDB is not converted
-// implicitly; it needs std::numeric::toF64 before it meets a decision.
+// All input data is written below as literal rows. Columns that multiply
+// decisions are f64; integer data read from DuckDB needs std::numeric::toF64
+// before it meets a decision.
 use std::sum;
 
 module source {
-    // `key` says a worker has one row: `worker[w].hours` reads a column of it.
-    def worker(key w: i64, hours: f64, overtime_limit: f64, rate: f64, department: string) {
-        (1, 8.0, 4.0, 30.0, "engineering");
-        (2, 8.0, 2.0, 25.0, "operations");
-        (3, 6.0, 3.0, 35.0, "engineering");
-        (4, 8.0, 2.0, 20.0, "support")
+    // An entity is a thing with a key: `w.hours` reads a field of worker
+    // `w`, and a worker id is never passed where a task id belongs.
+    entity Worker { key id: i64, name: string, hours: f64, overtime_limit: f64, rate: f64, department: string }
+    def Worker {
+        (1, "Ada", 8.0, 4.0, 30.0, "engineering");
+        (2, "Ben", 8.0, 2.0, 25.0, "operations");
+        (3, "Cleo", 6.0, 3.0, 35.0, "engineering");
+        (4, "Dara", 8.0, 2.0, 20.0, "support")
     }
 
-    def task(key t: i64, effort: f64, duration: f64, demand: f64, deadline: f64) {
+    entity Task { key id: i64, effort: f64, duration: f64, demand: f64, deadline: f64 }
+    def Task {
         (101, 3.0, 2.0, 1.0, 4.0);
         (102, 4.0, 3.0, 2.0, 8.0);
         (103, 2.0, 1.0, 1.0, 8.0);
         (104, 3.0, 2.0, 1.0, 12.0)
     }
 
-    def eligible(key w: i64, key t: i64, cost: f64, preferred: bool) {
+    def eligible(key w: Worker, key t: Task, cost: f64, preferred: bool) {
         (1, 101, 40.0, true);
         (2, 101, 55.0, false);
         (3, 101, 45.0, false);
@@ -44,109 +44,97 @@ module source {
         (4, 104, 35.0, true)
     }
 
-    // (before, after)
-    def precedes {
+    def precedes(before: Task, after: Task) {
         (101, 102);
         (101, 103);
         (102, 104);
         (103, 104)
     }
 
-    // (w, t)
-    def unavailable {
+    def unavailable(w: Worker, t: Task) {
         (3, 102);
         (2, 103)
-    }
-
-    // (w, text)
-    def label {
-        (1, "Ada");
-        (2, "Ben");
-        (3, "Cleo");
-        (4, "Dara")
     }
 }
 
 module domain {
-    use source::{eligible, precedes, task, unavailable, worker};
-
-    // `in` ranges over the keys of a relation.
-    def workerId(w: i64) {
-        w in worker
-    }
-
-    def taskId(t: i64) {
-        t in task
-    }
+    use source::{Task, Worker, eligible, precedes, unavailable};
 
     // Conjunction joins on shared variables; negation removes unavailable
-    // pairs. A read ranges its keys: the pairs that have a cost.
-    def candidate(key w: i64, key t: i64, cost: f64) {
-        workerId(w) and
-        taskId(t) and
-        cost = eligible[w, t].cost and
+    // pairs. `eligible` has two values, so a call binds the cost.
+    def candidate(key w: Worker, key t: Task, cost: f64) {
+        eligible(w, t, cost, _) and
         not unavailable(w, t)
     }
 
     // A call lists every column; `_` skips one.
-    def preferredPair(w: i64, t: i64) {
+    def preferredPair(w: Worker, t: Task) {
         eligible(w, t, _, true)
     }
 
+    // Named scalars, read by name: `policy["overtime_penalty"]`.
+    def policy(key name: string, value: f64) {
+        ("overtime_penalty", 2.0)
+    }
+
+    // The definitions from here to the end of the module are not read by the
+    // plan; they are facts to query, e.g. `mica eval domain::upstream`.
+
     // Disjunction and string constants are ordinary domain modelling too.
-    def specialist(w: i64) {
-        worker[w].department = "engineering" or
-        worker[w].department = "operations"
+    def specialist(w: Worker) {
+        w.department = "engineering" or
+        w.department = "operations"
     }
 
     // Repeated definitions form a union. Positive recursion models reachability.
-    def upstream(a: i64, b: i64) {
+    def upstream(a: Task, b: Task) {
         precedes(a, b)
     }
-    def upstream(a: i64, c: i64) {
+    def upstream(a: Task, c: Task) {
         exists b {
             upstream(a, b) and
             precedes(b, c)
         }
     }
 
-    // Facts, half-open integer ranges, keyed scalars, and universal quantifiers.
-    // Named scalars, read by name: `policy["overtime_penalty"]`.
-    def policy(key name: string, value: f64) {
-        ("overtime_penalty", 2.0)
-    }
+    // A half-open integer range, and a universal quantifier.
     def day(d: i64) {
         d in 0..7
     }
-    def terminalTask(t: i64) {
-        taskId(t) and
-        forall other in taskId {
+    def terminalTask(t: Task) {
+        forall other in Task {
             not precedes(t, other)
         }
     }
 }
 
 module plan {
-    use domain::{candidate, preferredPair, taskId, workerId};
-    use source::{task, worker};
+    use domain::{candidate, preferredPair};
+    use source::{Task, Worker};
 
     // Keys are left of ->; the solver chooses the columns to its right.
-    // Only candidate pairs get decisions.
-    var assigned(w: i64, t: i64) -> (selected: binary) {
+    // Only candidate pairs get decisions: `in` ranges over the keys of a
+    // relation.
+    var assigned(w: Worker, t: Task) -> (selected: binary) {
         (w, t) in candidate
     }
 
-    // Two independently chosen values share the same worker key.
-    // Individual bounds belong in var bodies: they become solver variable bounds.
-    var staffing(w: i64) -> (overtime: integer, active: binary) {
-        workerId(w) and
-        overtime >= 0
+    // Bounds in a var body become solver variable bounds. A head typed by an
+    // entity ranges its keys, so each worker has both decisions; `active` has
+    // no bound, and its body only repeats that range.
+    var overtime(w: Worker) -> (hours: integer) {
+        hours >= 0
+    }
+    var active(w: Worker) -> (on: binary) {
+        w in Worker
     }
 
-    // Real-valued decisions; another two-column decision family.
-    var schedule(t: i64) -> (start: real, end: real) {
-        start >= 0.0 and
-        end <= task[t].deadline
+    // Real-valued decisions per task.
+    var start(t: Task) -> (hour: real) {
+        hour >= 0.0
+    }
+    var end(t: Task) -> (hour: real) {
+        hour <= t.deadline
     }
 
     // No keys: exactly one standalone decision, with its bound in the body.
@@ -156,43 +144,43 @@ module plan {
 
     // def introduces no new decisions. These relations derive symbolic values
     // from existing decisions, and can be reused in requirements or objectives.
-    // A sum ranges over the rows its value reads: the workers assigned to `t`.
-    def covered(key t: i64, total: f64) {
-        taskId(t) and
+    // A sum ranges over the rows its value reads: the workers that may be
+    // assigned to `t`.
+    def covered(key t: Task, total: f64) {
         total = sum { assigned[w, t] for w }
     }
 
-    def load(key w: i64, total: f64) {
-        workerId(w) and
-        total = sum { task[t].effort * assigned[w, t] for t }
+    def load(key w: Worker, total: f64) {
+        total = sum { t.effort * assigned[w, t] for t in Task }
     }
 
     // A requirement states its instances with `forall`; the braces hold the
-    // constraint, which reads data and decisions by their keys.
+    // constraint, which reads fields of an entity's key (`t.demand`) and
+    // relations by their keys (`covered[t]`).
     require coverage {
-        forall t in task {
-            covered[t] >= task[t].demand
+        forall t in Task {
+            covered[t] >= t.demand
         }
     }
 
     require capacity {
-        forall w in worker {
-            load[w] <= worker[w].hours * staffing[w].active + staffing[w].overtime and
+        forall w in Worker {
+            load[w] <= w.hours * active[w] + overtime[w] and
             // This limit depends on another decision, so it stays a requirement.
-            staffing[w].overtime <= worker[w].overtime_limit * staffing[w].active
+            overtime[w] <= w.overtime_limit * active[w]
         }
     }
 
     require timing {
-        forall t in task {
-            schedule[t].end = schedule[t].start + task[t].duration and
-            schedule[t].end <= makespan
+        forall t in Task {
+            end[t] = start[t] + t.duration and
+            end[t] <= makespan
         }
     }
 
     require precedence {
         forall (before, after) in source::precedes {
-            schedule[before].end <= schedule[after].start
+            end[before] <= start[after]
         }
     }
 
@@ -203,11 +191,11 @@ module plan {
     }
 
     def overtimeCost(total: f64) {
-        total = sum { worker[w].rate * staffing[w].overtime for w }
+        total = sum { w.rate * overtime[w] for w in Worker }
     }
 
-    // Each objective has exactly one scalar output. These declarations preserve
-    // separate objectives; no weighting or priority between them is implied.
+    // Three separate objectives, neither weighted nor ranked: mica.zon and
+    // its profiles choose the one a run solves.
     minimize operatingCost {
         assignmentCost + domain::policy["overtime_penalty"] * overtimeCost
     }
@@ -221,7 +209,8 @@ module plan {
         sum { assigned[w, t] for w, t where preferredPair(w, t) }
     }
 
-    output assignment(w, t) {
-        assigned[w, t] = 1.0
+    output assignment(w, name, t) {
+        assigned[w, t] = 1.0 and
+        name = w.name
     }
 }
