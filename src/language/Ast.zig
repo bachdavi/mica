@@ -46,12 +46,12 @@ pub const Node = struct {
         /// `update name(...) { ... }`: rows of the keyed relation `name`
         /// replaced by key after its fixed point.
         update_decl,
-        /// `check name(...) { ... }`: an integrity constraint on data.
-        check_decl,
-        /// `entity Name { key id: T, field: T, ... check c { ... } }`: a keyed
+        /// `expect name(...) { ... }`: an integrity constraint on data.
+        expect_decl,
+        /// `entity Name { key id: T, field: T, ... expect c { ... } }`: a keyed
         /// relation and the type of its key. Data is `definition`; `variables`
-        /// lists the fields, `body` is 0, `decisions` lists its checks
-        /// (`check_decl`s whose body `Parse.expectEntityCheck` wraps in quantifiers
+        /// lists the fields, `body` is 0, `decisions` lists its expectations
+        /// (`expect_decl`s whose body `Parse.expectEntityExpectation` wraps in quantifiers
         /// over the entity's rows).
         entity_decl,
         typed_binding,
@@ -94,7 +94,7 @@ pub const Node = struct {
         string,
         boolean,
         logical_or,
-        /// `a implies b`, in a check: `node_and_node`.
+        /// `a implies b`, in an expectation: `node_and_node`.
         implies,
         logical_and,
         logical_not,
@@ -204,7 +204,7 @@ pub const Error = struct {
         objective_head,
         /// `minimize cost { a + b for a, b where ... }`: an objective is a term.
         objective_formula,
-        /// `require name(...)` or `check name(...)`: neither has a head.
+        /// `require name(...)` or `expect name(...)`: neither has a head.
         instances_head,
         /// `forall a, b in relation`: several variables need parentheses.
         tuple_parentheses,
@@ -342,7 +342,7 @@ pub const full = struct {
 pub fn fullDefinition(tree: *const Ast, index: Node.Index) ?full.Definition {
     const kind = tree.nodeTag(index);
     switch (kind) {
-        .definition, .var_decl, .require_decl, .minimize_decl, .maximize_decl, .output_decl, .insert_decl, .remove_decl, .update_decl, .check_decl => {},
+        .definition, .var_decl, .require_decl, .minimize_decl, .maximize_decl, .output_decl, .insert_decl, .remove_decl, .update_decl, .expect_decl => {},
         else => return null,
     }
     const data = tree.nodeData(index).definition;
@@ -425,7 +425,7 @@ pub fn lastToken(tree: *const Ast, index: Node.Index) TokenIndex {
                 offset += 1;
                 current = n.data.node;
             },
-            .definition, .var_decl, .require_decl, .minimize_decl, .maximize_decl, .output_decl, .insert_decl, .remove_decl, .update_decl, .entity_decl, .check_decl => return n.data.definition.end + offset,
+            .definition, .var_decl, .require_decl, .minimize_decl, .maximize_decl, .output_decl, .insert_decl, .remove_decl, .update_decl, .entity_decl, .expect_decl => return n.data.definition.end + offset,
             .external => return n.data.external.end + offset,
             // A reducer's default may follow its braces.
             .reducer => if (n.data.reducer.default != 0 and tree.firstToken(n.data.reducer.default) > n.data.reducer.end) {
@@ -525,7 +525,7 @@ pub fn renderError(tree: *const Ast, diagnostic: Error, writer: *std.Io.Writer) 
         .binder_term => return writer.writeAll("`forall`, `exists` and `for` declare variables: write names here, e.g. forall k in r { ... } or forall (a, b) in r { ... }; to test a term, write `k + 1 in r` as a formula, e.g. after `where`"),
         .reducer_default_inside => return writer.writeAll("a reducer's default follows its braces: `min { ... } else 0.0`"),
         .tuple_parentheses => return writer.writeAll("`in` binds one variable, or several in parentheses: forall (a, b) in relation { ... }; `forall a, b where ...` takes a filter"),
-        .instances_head => return writer.writeAll("a requirement or check has no head: `forall` states its instances, e.g. require cap { forall m in machine { load[m] <= machine[m] } }, or forall m, h where machine(m, h) { ... }"),
+        .instances_head => return writer.writeAll("a requirement or expectation has no head: `forall` states its instances, e.g. require cap { forall m in machine { load[m] <= machine[m] } }, or forall m, h where machine(m, h) { ... }"),
         .objective_head => return writer.writeAll("an objective has no head: its body is its value, e.g. minimize cost { sum { price[k] * buy[k] for k } }, or minimize cost { fixed[] + running[] }"),
         .objective_formula => return writer.writeAll("an objective is one term, without `for` or `where`: read the values it adds with brackets, e.g. minimize cost { fixed[] + running[] }, and define a relation for anything else"),
         .file_module_qualified => return writer.writeAll("a file module is one name, e.g. `module data;` for data.mica; nest files by declaring `module inner;` in data.mica"),
@@ -595,7 +595,7 @@ fn tokenSymbol(tag: Token.Tag) []const u8 {
         .keyword_false => "'false'",
         .keyword_implies => "'implies'",
         .keyword_entity => "'entity'",
-        .keyword_check => "'check'",
+        .keyword_expect => "'expect'",
         .keyword_insert => "'insert'",
         .keyword_remove => "'remove'",
         .keyword_update => "'update'",

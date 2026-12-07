@@ -64,8 +64,8 @@ pub const Relation = struct {
     key_of: []const ?RelationId = &.{},
     /// `Air.Relation.key_groups`.
     key_groups: []const Air.KeyGroup = &.{},
-    /// `Air.Relation.check`.
-    check: bool = false,
+    /// `Air.Relation.expect`.
+    expect: bool = false,
     /// `Air.Relation.names`.
     names: []const []const u8 = &.{},
     /// `Air.Relation.entity`.
@@ -343,7 +343,7 @@ pub fn initWithDiagnostic(gpa: Allocator, air: *const Air, diagnostic: ?*Diagnos
             .read_prefix = source.read_prefix,
             .key_of = try builder.gpa.dupe(?RelationId, source.key_of),
             .key_groups = try builder.gpa.dupe(Air.KeyGroup, source.key_groups),
-            .check = source.check,
+            .expect = source.expect,
             .entity = source.entity,
         };
     }
@@ -2567,6 +2567,21 @@ test "symbolic recursion is rejected instead of building an infinite expression 
     defer air.deinit();
     try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
     try std.testing.expectError(error.SymbolicRecursion, Plan.init(std.testing.allocator, &air));
+}
+
+test "a requirement's forall binding decision values of a definition is rejected" {
+    const gpa = std.testing.allocator;
+    const source: [:0]const u8 = "var x(i: i64) -> (v: real) { i in 0..2 } " ++
+        "def u(key i: i64, a: f64, b: f64) { i in 0..2 and a = x[i] and b = 2.0 * x[i] } " ++
+        "require r { forall i, a, b where u(i, a, b) { a + b <= 1.0 } }";
+    var tree = try Ast.parse(gpa, source);
+    defer tree.deinit(gpa);
+    var air = try Air.analyze(gpa, &tree);
+    defer air.deinit();
+    try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
+    var diagnostic: Diagnostic = .{};
+    try std.testing.expectError(error.ConditionalDecisionDomain, Plan.initWithDiagnostic(gpa, &air, &diagnostic));
+    try std.testing.expectEqualStrings("requirement 'r' has key 'a' bound to a decision value; write `_` for decision columns where the instances are selected", diagnostic.message());
 }
 
 test "relation facts come from the lowered rules: a definition does not guard" {

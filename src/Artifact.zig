@@ -1,6 +1,7 @@
 //! CLI run storage under `.mica/runs`, rooted at the working directory
 //! (the project directory) unless a function takes a `dir`. Strings are owned
-//! by the caller's run-lifetime allocator.
+//! by the caller's run-lifetime allocator. A run made by `memory` keeps its
+//! metadata without a directory and writes nothing.
 const std = @import("std");
 const assert = std.debug.assert;
 const Artifact = @This();
@@ -10,8 +11,10 @@ const ProjectConfig = @import("ProjectConfig.zig");
 const snaptest = @import("testing/snaptest.zig");
 
 id: []const u8,
-directory: []const u8,
-results: []const u8,
+/// Null for a run kept in memory (`memory`).
+directory: ?[]const u8,
+/// The run's `results.db`; null for a run kept in memory.
+results: ?[]const u8,
 allocator: std.mem.Allocator,
 io: std.Io,
 metadata: Metadata,
@@ -123,22 +126,52 @@ pub fn create(a: std.mem.Allocator, io: std.Io, source_paths: []const []const u8
     }
 }
 
-pub fn filePath(self: *const Artifact, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.directory, name });
+/// A run that is never saved: its metadata lives in memory, for what the
+/// command reports, and no file is written.
+pub fn memory(a: std.mem.Allocator, io: std.Io, settings: Settings) Artifact {
+    assert(settings.databases.len == 0 and settings.csv.len == 0);
+    return .{
+        .id = "",
+        .directory = null,
+        .results = null,
+        .allocator = a,
+        .io = io,
+        .metadata = .{
+            .run_id = "",
+            .project = settings.project,
+            .profile = settings.profile,
+            .created_unix_ms = now(io),
+            .source_paths = &.{},
+            .input_databases = &.{},
+            .input_csv = &.{},
+            .strict = settings.strict,
+            .solver_version = "",
+            .objective = settings.objective,
+        },
+    };
 }
 
-/// Whether the run saved `results.db`; runs that fail before solving do not.
+/// A file in the run directory; only for a saved run.
+pub fn filePath(self: *const Artifact, name: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.directory.?, name });
+}
+
+/// Whether the run saved `results.db`; runs that fail before solving, and
+/// runs kept in memory, do not.
 pub fn hasResults(self: *const Artifact) bool {
-    std.Io.Dir.cwd().access(self.io, self.results, .{}) catch return false;
+    const path = self.results orelse return false;
+    std.Io.Dir.cwd().access(self.io, path, .{}) catch return false;
     return true;
 }
 
 pub fn write(self: *const Artifact, name: []const u8, contents: []const u8) !void {
-    const path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.directory, name });
+    const directory = self.directory orelse return;
+    const path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ directory, name });
     try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = contents });
 }
 
 pub fn save(self: *const Artifact) !void {
+    if (self.directory == null) return;
     var json = std.Io.Writer.Allocating.init(self.allocator);
     defer json.deinit();
     try std.json.Stringify.value(self.metadata, .{ .whitespace = .indent_2 }, &json.writer);
@@ -149,8 +182,10 @@ pub fn solverOptions(self: *Artifact, solver: Solver) !void {
     const info = solver.info();
     self.metadata.solver = info.name;
     self.metadata.solver_version = info.version;
-    solver.configureOutput(self.directory) catch |e| if (e != error.UnsupportedOperation) return e;
-    const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/solver.options", .{self.directory}, 0);
+    // Without a directory the solver keeps its default: no log at all.
+    const directory = self.directory orelse return;
+    solver.configureOutput(directory) catch |e| if (e != error.UnsupportedOperation) return e;
+    const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/solver.options", .{directory}, 0);
     solver.writeOptions(path) catch |e| {
         if (e != error.UnsupportedOperation) return e;
         return self.save();
@@ -162,14 +197,16 @@ pub fn solverOptions(self: *Artifact, solver: Solver) !void {
 
 /// Saves the solver's model as `<stem>.mps` or `<stem>.lp`, after loading.
 pub fn solverModel(self: *Artifact, solver: Solver, format: ProjectConfig.SolverFiles.ModelFormat) !void {
-    const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}.{s}", .{ self.directory, solver.info().file_stem, @tagName(format) }, 0);
+    const directory = self.directory orelse return;
+    const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}.{s}", .{ directory, solver.info().file_stem, @tagName(format) }, 0);
     solver.writeModel(path) catch |e| if (e != error.UnsupportedOperation) return e;
 }
 
 /// Saves the solver's native solution file as `<stem>.sol`, after a run that
 /// found a solution.
 pub fn solverSolution(self: *Artifact, solver: Solver) !void {
-    const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}.sol", .{ self.directory, solver.info().file_stem }, 0);
+    const directory = self.directory orelse return;
+    const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}.sol", .{ directory, solver.info().file_stem }, 0);
     solver.writeSolution(path) catch |e| if (e != error.UnsupportedOperation) return e;
 }
 

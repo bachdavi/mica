@@ -372,7 +372,7 @@ const Runtime = struct {
             try candidate.freeze(rt.gpa);
         }
         for (candidates, rt.stage.relations) |*candidate, id| {
-            std.debug.assert(rt.state.relations[id].row_count == 0);
+            assert(rt.state.relations[id].row_count == 0);
             std.mem.swap(Relation, candidate, &rt.state.relations[id]);
         }
     }

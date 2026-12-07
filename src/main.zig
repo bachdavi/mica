@@ -38,6 +38,13 @@ const CLIArgs = union(enum) {
         },
         run: Run,
     },
+    run: struct {
+        pub const help = file_run_usage;
+        objective: ?[]const u8 = null,
+        strict: bool = false,
+        @"--": void = {},
+        file: []const u8,
+    },
     clean: struct {
         pub const help =
             \\NAME
@@ -127,7 +134,7 @@ const CLIArgs = union(enum) {
             \\        errors. They are partial operations, which have no result for
             \\        some row (overflow, division by zero, a non-finite float, an
             \\        inexact conversion, a reducer total out of range), failing
-            \\        checks, and values that are not keys of their entity. False
+            \\        expectations, and values that are not keys of their entity. False
             \\        reports them as warnings; partial operations then have no
             \\        tuple for such rows.
             \\
@@ -262,6 +269,7 @@ const usage =
     \\    init                Create a project in the current directory.
     \\    build               Check the model without solving it.
     \\    build run           Solve the model and save its results.
+    \\    run <file>          Solve one file without a project; save nothing.
     \\    eval                Evaluate Mica over a saved run (latest by default).
     \\    runs [<id>]         List saved runs, or show one.
     \\    clean               Delete saved runs.
@@ -331,6 +339,41 @@ const build_usage =
     \\    0   The model is ready to run.
     \\    1   The model has errors.
     \\    2   Invalid command-line arguments or configuration.
+    \\
+    \\SEE ALSO
+    \\    mica build run --help
+    \\
+;
+
+const file_run_usage =
+    \\NAME
+    \\    mica run - solve one Mica file without a project
+    \\
+    \\SYNOPSIS
+    \\    mica run [--objective <name>] [--strict] <file>
+    \\
+    \\DESCRIPTION
+    \\    Solve <file> and print its summary and outputs, with default
+    \\    settings: mica.zon is not read, so the model's data must be inline
+    \\    (no external DuckDB or CSV sources). The file's file modules are
+    \\    loaded as in a project.
+    \\
+    \\    Nothing is written: the run stays in memory, without solver logs,
+    \\    so it does not appear in mica runs and mica eval cannot read it. An
+    \\    infeasible model's diagnosis is printed right away instead. Use a
+    \\    project (mica init, mica build run) to keep runs.
+    \\
+    \\OPTIONS
+    \\    --objective <name>
+    \\        Fully qualified objective to solve; required when the model has
+    \\        several.
+    \\
+    \\    --strict
+    \\        Make problems that silently change the model's meaning errors.
+    \\
+    \\EXAMPLES
+    \\    mica run knapsack.mica
+    \\    mica run --objective plan::cost model.mica
     \\
     \\SEE ALSO
     \\    mica build run --help
@@ -603,6 +646,11 @@ fn runCommand(init: std.process.Init, out: *std.Io.File.Writer, err: *std.Io.Fil
                 return sourceCommand(init, .run, .{ .config = config, .profile = options.profile }, out, err);
             },
         },
+        .run => |options| {
+            // No project: the file alone, with default settings.
+            const config: ProjectConfig = .{ .model = options.file, .objective = options.objective, .strict = options.strict };
+            return sourceCommand(init, .run, .{ .config = config, .in_memory = true }, out, err);
+        },
         .docs => |options| {
             try out.interface.writeAll(if (options.full) @embedFile("mica_docs") else @embedFile("mica_cheatsheet"));
             return 0;
@@ -729,8 +777,7 @@ fn evalCommand(init: std.process.Init, options: CLIArgs.Eval, out: *std.Io.File.
     compiler.progress.spans = &spans;
     const spans_path = try std.fs.path.join(a, &.{ directory, "eval_spans.jsonl" });
     spans.attach(.cwd(), spans_path) catch |e| try err.interface.print("{s}: {s}; continuing without progress spans.\n", .{ spans_path, @errorName(e) });
-    const ok = try compiler.query.run(init.gpa, init.io, .{
-        .results_path = results,
+    const ok = try compiler.query.run(init.gpa, init.io, .{ .results = results, .baseline = baseline }, .{
         .model = model,
         .model_path = model_path,
         .query = query,
@@ -738,7 +785,6 @@ fn evalCommand(init: std.process.Init, options: CLIArgs.Eval, out: *std.Io.File.
         .format = if (options.jsonl) .jsonl else if (options.csv) .csv else .table,
         .color = color,
         .mode = mode,
-        .baseline_path = baseline,
         .strict = project.strict,
     }, &out.interface, &err.interface);
     return if (ok) 0 else 1;
@@ -753,6 +799,9 @@ const SourceOptions = struct {
     config: ProjectConfig,
     profile: ?[]const u8 = null,
     dump: ?Dump = null,
+    /// Keep the run in memory: nothing is written, not even to `.mica/runs`
+    /// (`mica run <file>`).
+    in_memory: bool = false,
 };
 
 fn sourceCommand(init: std.process.Init, command: SourceCommand, options: SourceOptions, out: *std.Io.File.Writer, err: *std.Io.File.Writer) !u8 {
@@ -766,7 +815,7 @@ fn sourceCommand(init: std.process.Init, command: SourceCommand, options: Source
     // `check` records none.
     var spans: compiler.progress.Spans = .init(init.gpa, init.io);
     defer spans.deinit();
-    if (solving) compiler.progress.spans = &spans;
+    if (solving and !options.in_memory) compiler.progress.spans = &spans;
     // The model, its includes and their file modules form one source
     // (see SourceSet).
     var load_diagnostic: compiler.file_modules.Diagnostic = .{};
@@ -839,11 +888,12 @@ fn sourceCommand(init: std.process.Init, command: SourceCommand, options: Source
     };
     defer plan.deinit();
     try reportRecursiveChanges(&err.interface, &sources, &plan, &air, color);
-    // Outputs read decisions at their solved values, so they are checked
-    // against a run without rows; a run also snapshots the sources they read.
+    // Outputs and the expectations that hold after solving read decisions at
+    // their solved values, so they are checked against a run without rows;
+    // a run also snapshots the sources they read.
     const model_diagnostics: compiler.query.ModelDiagnostics = .{ .context = &sources, .render = renderModelDiagnostic };
-    const output_sources: []const compiler.Air.ExternalSource = if (air.output_count != 0)
-        (try compiler.query.checkOutputs(init.gpa, a, .{ .results_path = "", .model = source, .model_path = path, .model_diagnostics = model_diagnostics, .color = color }, catalog, &err.interface)) orelse return 1
+    const output_sources: []const compiler.Air.ExternalSource = if (air.output_count != 0 or air.after_solve.len != 0)
+        (try compiler.query.checkOutputs(init.gpa, a, .{ .model = source, .model_path = path, .model_diagnostics = model_diagnostics, .color = color }, catalog, &err.interface)) orelse return 1
     else
         &.{};
     switch (command) {
@@ -852,8 +902,8 @@ fn sourceCommand(init: std.process.Init, command: SourceCommand, options: Source
                 try plan.render(&out.interface);
                 return 0;
             }
-            try writeCheckSummary(&plan, air.output_count, paths, &out.interface);
-            if (!try reportObjective(&plan, config.objective, &out.interface, &err.interface)) return 2;
+            try writeCheckSummary(&plan, &air, paths, &out.interface);
+            if (!try reportObjective(&plan, config.objective, objective_hint, &out.interface, &err.interface)) return 2;
             // `run` would stop at grounding for the same reason.
             if (plan.affine.ineligible != null) {
                 try reportGroundingFailure(&err.interface, &sources, &plan, error.UnsupportedAffineModel, null, &.{}, color);
@@ -864,57 +914,42 @@ fn sourceCommand(init: std.process.Init, command: SourceCommand, options: Source
         },
         .run => {
             var discard: std.Io.Writer.Discarding = .init(&.{});
-            if (!try reportObjective(&plan, config.objective, &discard.writer, &err.interface)) return 2;
+            if (!try reportObjective(&plan, config.objective, if (options.in_memory) "select one with --objective" else objective_hint, &discard.writer, &err.interface)) return 2;
         },
     }
     assert(solving);
     // Only models that analyze and plan become runs, so typos leave none behind.
-    var artifact = try Artifact.create(a, init.io, paths, source, .{
+    const settings: Artifact.Settings = .{
         .databases = config.external.duckdb,
         .csv = config.external.csv,
         .objective = config.objective,
         .strict = config.strict,
         .project = config.name,
         .profile = options.profile,
-    });
+    };
+    var artifact = if (options.in_memory) Artifact.memory(a, init.io, settings) else try Artifact.create(a, init.io, paths, source, settings);
     defer if (std.mem.eql(u8, artifact.metadata.status, "running")) artifact.failure("Run did not complete; see command diagnostics.") catch {};
-    const spans_path = try artifact.filePath("spans.jsonl");
-    spans.attach(.cwd(), spans_path) catch |e| try err.interface.print("{s}: {s}; continuing without progress spans.\n", .{ spans_path, @errorName(e) });
+    if (!options.in_memory) {
+        const spans_path = try artifact.filePath("spans.jsonl");
+        spans.attach(.cwd(), spans_path) catch |e| try err.interface.print("{s}: {s}; continuing without progress spans.\n", .{ spans_path, @errorName(e) });
+    }
     if (config.name) |name| {
         try out.interface.print("Project: {s}", .{name});
         if (options.profile) |profile| try out.interface.print(" (profile: {s})", .{profile});
         try out.interface.writeByte('\n');
     } else if (options.profile) |profile| try out.interface.print("Profile: {s}\n", .{profile});
-    try out.interface.print("Run: {s}\n", .{artifact.id});
+    if (!options.in_memory) try out.interface.print("Run: {s}\n", .{artifact.id});
     try out.interface.flush();
-    var status = try solve(init.gpa, init.io, &inputs, &plan, &config, &artifact, output_sources, .{ .path = path, .tree = &tree, .air = &air, .files = &sources }, color, &out.interface, &err.interface);
-    // Outputs are evaluated after the last solve, whatever its outcome: a run
-    // without a solution has no decision values, but `solution::` relations.
-    if (air.output_count != 0 and artifact.hasResults()) {
-        try out.interface.writeByte('\n');
-        try out.interface.flush();
-        // Grounding reported these operations without a result already.
-        const reported = try a.alloc(usize, artifact.metadata.undefined_rows.len);
-        for (reported, artifact.metadata.undefined_rows) |*offset, pair| offset.* = plan.graph.get(@intCast(pair[0])).location.start;
-        const ok = try compiler.query.run(init.gpa, init.io, .{
-            .results_path = artifact.results,
-            .model = source,
-            .model_path = path,
-            .model_diagnostics = model_diagnostics,
-            .mode = .outputs,
-            .output_dir = try artifact.filePath("outputs"),
-            .color = color,
-            .strict = config.strict,
-            .reported = reported,
-        }, &out.interface, &err.interface);
-        if (!ok and status == 0) status = 1;
-    }
+    const status = try solve(init.gpa, init.io, &inputs, &plan, &config, &artifact, output_sources, .{ .path = path, .tree = &tree, .air = &air, .files = &sources }, color, &out.interface, &err.interface);
     if (config.keep_runs) |keep| {
         const deleted = try Artifact.clean(a, init.io, .cwd(), .{ .keep = keep });
         if (deleted != 0) try out.interface.print("Deleted {d} old run{s} (keep_runs = {d}).\n", .{ deleted, if (deleted == 1) "" else "s", keep });
     }
     return status;
 }
+
+/// How a project selects among several objectives.
+const objective_hint = "set .objective in mica.zon (or in a profile)";
 
 /// What `check` reports for a model that analyzes and plans: its files and
 /// declaration counts.
@@ -933,30 +968,44 @@ fn stopLiveProgress(root: std.Progress.Node) void {
     root.end();
 }
 
-fn writeCheckSummary(plan: *const compiler.Plan, outputs: usize, paths: []const []const u8, out: *std.Io.Writer) !void {
+fn writeCheckSummary(plan: *const compiler.Plan, air: *const compiler.Air, paths: []const []const u8, out: *std.Io.Writer) !void {
+    const outputs = air.output_count;
     var counts = std.EnumArray(compiler.Air.DeclarationKind, usize).initFill(0);
-    // Checks are requirements flagged `check`; they are counted on their own.
-    var checks: usize = 0;
+    // Expectations are requirements flagged `expect`; they are counted on
+    // their own, once per declaration (not per conjunct, `{name}${i}`).
+    // Those that read `solution::` relations have none.
+    var expectations: usize = 0;
     for (plan.relations) |relation| {
-        if (relation.check) checks += 1 else counts.getPtr(relation.kind).* += 1;
+        if (!relation.expect) {
+            counts.getPtr(relation.kind).* += 1;
+        } else if (std.mem.indexOfScalar(u8, relation.name, '$') == null) expectations += 1;
+    }
+    for (air.after_solve) |name| {
+        const declared = for (plan.relations) |relation| {
+            if (relation.expect and std.mem.eql(u8, relation.name, name)) break true;
+        } else false;
+        if (!declared) expectations += 1;
     }
     const objectives = counts.get(.minimize) + counts.get(.maximize);
     try out.print("Model: {s}", .{paths[0]});
     if (paths.len > 1) try out.print(" + {d} more file{s}", .{ paths.len - 1, if (paths.len == 2) "" else "s" });
-    try out.print("\nDeclarations: {d} decision{s}, {d} requirement{s}, {d} check{s}, {d} objective{s}, {d} definition{s}, {d} output{s}\n", .{
+    try out.print("\nDeclarations: {d} decision{s}, {d} requirement{s}, {d} expectation{s}", .{
         counts.get(.variable),    if (counts.get(.variable) == 1) "" else "s",
         counts.get(.requirement), if (counts.get(.requirement) == 1) "" else "s",
-        checks,                   if (checks == 1) "" else "s",
-        objectives,               if (objectives == 1) "" else "s",
-        counts.get(.relation),    if (counts.get(.relation) == 1) "" else "s",
-        outputs,                  if (outputs == 1) "" else "s",
+        expectations,             if (expectations == 1) "" else "s",
+    });
+    if (air.after_solve.len != 0) try out.print(" ({d} after solving)", .{air.after_solve.len});
+    try out.print(", {d} objective{s}, {d} definition{s}, {d} output{s}\n", .{
+        objectives,            if (objectives == 1) "" else "s",
+        counts.get(.relation), if (counts.get(.relation) == 1) "" else "s",
+        outputs,               if (outputs == 1) "" else "s",
     });
 }
 
 /// Selects the objective `run` would solve from the declarations alone, so a
 /// misconfigured objective fails before the data is read. Prints it to `out`;
 /// false after reporting an unknown or ambiguous selection to `err`.
-fn reportObjective(plan: *const compiler.Plan, requested: ?[]const u8, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
+fn reportObjective(plan: *const compiler.Plan, requested: ?[]const u8, hint: []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
     var chosen: ?compiler.Plan.Relation = null;
     var objectives: usize = 0;
     for (plan.relations) |relation| {
@@ -967,7 +1016,7 @@ fn reportObjective(plan: *const compiler.Plan, requested: ?[]const u8, out: *std
         } else chosen = relation;
     }
     if ((requested != null and chosen == null) or (requested == null and objectives > 1)) {
-        if (requested) |name| try err.print("Unknown objective: {s}\n", .{name}) else try err.writeAll("Multiple objectives; set .objective in mica.zon (or in a profile).\n");
+        if (requested) |name| try err.print("Unknown objective: {s}\n", .{name}) else try err.print("Multiple objectives; {s}.\n", .{hint});
         try err.writeAll("Available objectives:\n");
         for (plan.relations) |relation| if (relation.kind == .minimize or relation.kind == .maximize) {
             try err.print("  {s} ({t})\n", .{ relation.name, relation.kind });
@@ -1090,7 +1139,7 @@ fn reportRecursiveChanges(err: *std.Io.Writer, sources: *const compiler.SourceSe
 /// false, data missing).
 fn reportEmptyRequirements(err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, model: *const compiler.SolverModel, color: bool) !void {
     for (plan.rules, 0..) |rule, i| {
-        if (rule.sink != .requirement or plan.relations[rule.target].check) continue;
+        if (rule.sink != .requirement or plan.relations[rule.target].expect) continue;
         const repeated = for (plan.rules[0..i]) |earlier| {
             if (earlier.target == rule.target) break true;
         } else false;
@@ -1127,52 +1176,15 @@ fn reportLargeBigM(err: *std.Io.Writer, sources: *const compiler.SourceSet, plan
     try err.print("warning: {s}\n", .{message});
 }
 
-fn writeKey(writer: *std.Io.Writer, key: compiler.Value) !void {
-    switch (key) {
-        .string => |text| try writer.print("\"{s}\"", .{text}),
-        inline else => |value| try writer.print("{any}", .{value}),
-    }
-}
-
-/// The failing instances of each `check`: warnings, errors with `strict`.
-/// True when any check fails.
-fn reportCheckFailures(err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, model: *const compiler.SolverModel, strict: bool, color: bool) !bool {
-    for (model.check_failures) |failure| {
+/// The failing instances of each `expect`: warnings, errors with `strict`.
+/// True when any expectation fails.
+fn reportExpectFailures(err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, model: *const compiler.SolverModel, strict: bool, color: bool) !bool {
+    for (model.expect_failures) |failure| {
         var message: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
         defer message.deinit();
-        // `check c fails`, `... for j = "huge"`, or with several instances
-        // `... for 3 instances, e.g. (m = "B", h = 0), ...`. A check in an
-        // entity names its instances as keys of it: `... for Job "j"`,
-        // `... for Op ("A17", 1)`.
         const names = plan.relations[failure.declaration].names;
-        const entity: ?[]const u8 = if (plan.relations[failure.declaration].entity) |id| blk: {
-            const name = plan.relations[id].name;
-            break :blk name[if (std.mem.lastIndexOf(u8, name, "::")) |split| split + 2 else 0..];
-        } else null;
-        // A conjunct of a check is a check of its own, `{name}${i}`.
-        try message.writer.print("check {s} fails", .{failure.check[0 .. std.mem.indexOfScalar(u8, failure.check, '$') orelse failure.check.len]});
-        if (names.len != 0) try message.writer.writeAll(" for ");
-        if (failure.count > 1) try message.writer.print("{d} instances, e.g. ", .{failure.count});
-        if (names.len != 0) for (failure.samples[0..@min(failure.samples.len, 3)], 0..) |keys, s| {
-            if (s != 0) try message.writer.writeAll(", ");
-            if (entity) |short| {
-                try message.writer.print("{s} ", .{short});
-                if (keys.len > 1) try message.writer.writeByte('(');
-                for (keys, 0..) |key, i| {
-                    if (i != 0) try message.writer.writeAll(", ");
-                    try writeKey(&message.writer, key);
-                }
-                if (keys.len > 1) try message.writer.writeByte(')');
-                continue;
-            }
-            if (failure.count > 1) try message.writer.writeByte('(');
-            for (keys, names, 0..) |key, name, i| {
-                if (i != 0) try message.writer.writeAll(", ");
-                try message.writer.print("{s} = ", .{name});
-                try writeKey(&message.writer, key);
-            }
-            if (failure.count > 1) try message.writer.writeByte(')');
-        };
+        const entity: ?[]const u8 = if (plan.relations[failure.declaration].entity) |id| plan.relations[id].name else null;
+        try failure.write(&message.writer, names, entity);
         const rule = for (plan.rules) |rule| {
             if (rule.target == failure.declaration) break rule;
         } else null;
@@ -1181,7 +1193,7 @@ fn reportCheckFailures(err: *std.Io.Writer, sources: *const compiler.SourceSet, 
             if (strict) try sources.render(err, location.start, location.end, message.written(), color) else try sources.warn(err, location.start, location.end, message.written(), color);
         } else try err.print("{s}: {s}\n", .{ if (strict) "error" else "warning", message.written() });
     }
-    return model.check_failures.len != 0;
+    return model.expect_failures.len != 0;
 }
 
 /// Requirement instances a what-if's `insert`/`remove` took away: the
@@ -1461,7 +1473,6 @@ fn reportGroundingFailure(err: *std.Io.Writer, sources: *const compiler.SourceSe
 fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, plan: *const compiler.Plan, config: *const ProjectConfig, artifact: *Artifact, output_sources: []const compiler.Air.ExternalSource, source: compiler.source_map.Source, color: bool, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     errdefer artifact.failure("Run failed; see command diagnostics.") catch {};
     const requested = config.objective;
-    const results_path = artifact.results;
     var model = (try ground(gpa, io, inputs, plan, output_sources, config, artifact, source, color, err)) orelse return 1;
     defer model.deinit();
     try reportFalseInstances(err, source.files.?, plan, &model, color);
@@ -1469,9 +1480,9 @@ fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pla
     try reportDrops(err, source.files.?, plan, &model, color);
     try reportEmptyRequirements(err, source.files.?, plan, &model, color);
     try reportLargeBigM(err, source.files.?, plan, &model, color);
-    if (try reportCheckFailures(err, source.files.?, plan, &model, config.strict, color) and config.strict) {
-        try artifact.failure("A check failed.");
-        try err.print("{s}: checks fail (see above), which are errors with .strict = true\n", .{source.files.?.paths[0]});
+    if (try reportExpectFailures(err, source.files.?, plan, &model, config.strict, color) and config.strict) {
+        try artifact.failure("An expectation failed.");
+        try err.print("{s}: expectations fail (see above), which are errors with .strict = true\n", .{source.files.?.paths[0]});
         return 1;
     }
     artifact.metadata.stage = "objective_selection";
@@ -1540,7 +1551,7 @@ fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pla
     // The solver holds the whole model it solved.
     if (config.solver_files.model) |format| try artifact.solverModel(solver, format);
     const result = outcome.result;
-    var metrics: std.ArrayList(compiler.run_results.Loaded.Metric) = .empty;
+    var metrics: std.ArrayList(compiler.run_results.Results.Metric) = .empty;
     defer metrics.deinit(gpa);
     if (result.has_primal) {
         try metrics.append(gpa, .{ .name = "verification_violations", .value = @floatFromInt(outcome.verification.violations) });
@@ -1560,15 +1571,29 @@ fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pla
             return 1;
         };
     }
-    artifact.metadata.stage = "saving";
-    const saving = compiler.progress.start("Saving results", 0);
-    defer saving.end();
-    save(gpa, io, results_path, &model, chosen, result, values, source, if (conflict) |*found| compiler.run_results.diagnosis(found) else null, metrics.items) catch |e| {
-        try artifact.failure(@errorName(e));
-        try err.print("Could not save results to {s}: {s}\n", .{ results_path, @errorName(e) });
-        return 1;
+    // Lives until the outputs and the diagnosis below are written.
+    var run_arena = std.heap.ArenaAllocator.init(gpa);
+    defer run_arena.deinit();
+    const solved: compiler.run_results.Run = .{
+        .model = &model,
+        .selected = chosen,
+        .result = result,
+        .values = values,
+        .diagnosis = if (conflict) |*found| compiler.run_results.diagnosis(found) else null,
+        .sources = try compiler.source_map.entries(run_arena.allocator(), source),
+        .metrics = metrics.items,
     };
-    try out.print("Results: {s}\n", .{results_path});
+    if (artifact.results) |results_path| {
+        artifact.metadata.stage = "saving";
+        const saving = compiler.progress.start("Saving results", 0);
+        defer saving.end();
+        compiler.run_results.save(gpa, io, results_path, solved) catch |e| {
+            try artifact.failure(@errorName(e));
+            try err.print("Could not save results to {s}: {s}\n", .{ results_path, @errorName(e) });
+            return 1;
+        };
+        try out.print("Results: {s}\n", .{results_path});
+    }
     const label = compiler.Solver.statusName(result.status);
     artifact.metadata.solver_status = result.status;
     artifact.metadata.objective_value = result.objective;
@@ -1590,11 +1615,56 @@ fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pla
             .integrality => try out.writeAll("Conflict: the LP relaxation is feasible; integrality makes the model infeasible.\n"),
             .none => try out.print("Conflict: none found; {s}.\n", .{found.note orelse "no step proved infeasibility"}),
         }
-        try out.writeAll("Explain it with: mica eval solution::diagnosis\n");
+        // A run kept in memory cannot be evaluated later: it explains itself.
+        if (artifact.results != null) try out.writeAll("Explain it with: mica eval solution::diagnosis\n");
     }
     if (result.best_bound) |bound| try out.print("Best bound: {d}\n", .{bound});
     if (result.mip_gap) |gap| try out.print("MIP gap: {d}%\n", .{gap * 100});
-    return if (result.succeeded()) 0 else 1;
+    if (artifact.results == null) if (conflict) |found| {
+        try out.writeByte('\n');
+        try compiler.diagnosis.write(run_arena.allocator(), solved.sources, out, &model, .{
+            .certificate = if (found.method == .lp_certificate) found.certificate else null,
+            .integrality = found.method == .integrality,
+            .note = found.note,
+        });
+    };
+    var status: u8 = if (result.succeeded()) 0 else 1;
+    // Outputs and expectations are evaluated after the last solve, whatever
+    // its outcome: a run without a solution has no decision values, but
+    // `solution::` relations.
+    if (source.air.output_count != 0 or source.air.after_solve.len != 0) {
+        try out.writeByte('\n');
+        try out.flush();
+        if (!try evaluateOutputs(gpa, io, artifact, solved, plan, source, config.strict, color, out, err) and status == 0) status = 1;
+    }
+    return status;
+}
+
+/// Prints the model's outputs over the run just solved, and reports its
+/// expectations that fail after solving: from its saved files, also written
+/// as CSV to `outputs/`, or from `solved` for a run kept in memory. False
+/// after an output or, where strict, an expectation failed.
+fn evaluateOutputs(gpa: std.mem.Allocator, io: std.Io, artifact: *const Artifact, solved: compiler.run_results.Run, plan: *const compiler.Plan, source: compiler.source_map.Source, strict: bool, color: bool, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
+    const sources = source.files.?;
+    // Grounding reported these operations without a result already.
+    const reported = try gpa.alloc(usize, artifact.metadata.undefined_rows.len);
+    defer gpa.free(reported);
+    for (reported, artifact.metadata.undefined_rows) |*offset, pair| offset.* = plan.graph.get(@intCast(pair[0])).location.start;
+    const request: compiler.query.Request = .{
+        .model = sources.text,
+        .model_path = source.path,
+        .model_diagnostics = .{ .context = sources, .render = renderModelDiagnostic },
+        .mode = .outputs,
+        .output_dir = if (artifact.directory != null) try artifact.filePath("outputs") else null,
+        .color = color,
+        .strict = strict,
+        .reported = reported,
+    };
+    if (artifact.results) |results_path| return compiler.query.run(gpa, io, .{ .results = results_path }, request, out, err);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const results = try compiler.run_results.fromRun(arena.allocator(), solved);
+    return compiler.query.evaluate(gpa, io, .{ .results = &results, .inputs = null }, request, out, err);
 }
 
 /// The `Solution:` line of a run summary.
@@ -1625,21 +1695,26 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pl
         return null;
     }
     artifact.metadata.stage = "snapshot";
-    const inputs_path = try artifact.filePath("inputs.db");
     const plan_sources = try compiler.external.sources(gpa, plan);
     const sources = try compiler.external.appendSources(gpa, plan_sources, output_sources);
     defer compiler.external.freeSources(gpa, sources);
-    var diagnostic: compiler.external.Diagnostic = .{};
-    inputs.snapshot(gpa, sources, inputs_path, &diagnostic) catch |e| {
-        if (e == error.OutOfMemory) return e;
-        try artifact.failure(@errorName(e));
-        if (diagnostic.message.len != 0) {
-            try err.print("Input snapshot failed: {f}\n", .{diagnostic});
-        } else try err.print("Input snapshot failed: {s}\n", .{@errorName(e)});
-        return null;
-    };
-    var snapshot = try compiler.DatabaseFile.open(gpa, io, inputs_path);
-    defer snapshot.deinit();
+    // A run kept in memory has no external sources (`Artifact.memory`), so
+    // there is nothing to snapshot.
+    var snapshot: ?compiler.DatabaseFile = null;
+    defer if (snapshot) |*file| file.deinit();
+    if (artifact.directory != null) {
+        const inputs_path = try artifact.filePath("inputs.db");
+        var diagnostic: compiler.external.Diagnostic = .{};
+        inputs.snapshot(gpa, sources, inputs_path, &diagnostic) catch |e| {
+            if (e == error.OutOfMemory) return e;
+            try artifact.failure(@errorName(e));
+            if (diagnostic.message.len != 0) {
+                try err.print("Input snapshot failed: {f}\n", .{diagnostic});
+            } else try err.print("Input snapshot failed: {s}\n", .{@errorName(e)});
+            return null;
+        };
+        snapshot = try compiler.DatabaseFile.open(gpa, io, inputs_path);
+    } else assert(sources.len == 0);
     artifact.metadata.stage = "grounding";
     var state = compiler.Database.init(gpa, plan) catch |e| {
         if (e == error.OutOfMemory) return e;
@@ -1648,7 +1723,7 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pl
         return null;
     };
     defer state.deinit(gpa);
-    try state.attach(gpa, plan, &snapshot, null);
+    if (snapshot) |*file| try state.attach(gpa, plan, file, null);
     var grounding = try compiler.Grounding.init(gpa);
     defer grounding.deinit();
     const undefined_rows = try gpa.alloc(u64, plan.graph.operators.len);
@@ -1668,11 +1743,11 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pl
         try recordUndefined(artifact, undefined_rows);
         if (strict and compiler.undefined_rows.total(undefined_rows) != 0) {
             // An operation without a result fails the comparison that reads
-            // it, so a check can fail at the same row: report those too.
+            // it, so an expectation can fail at the same row: report those too.
             if (compiler.model_builder.build(gpa, plan, &state, &grounding, .{ .failed = &failed })) |built| {
                 var partial = built;
                 defer partial.deinit();
-                _ = try reportCheckFailures(err, source.files.?, plan, &partial, strict, color);
+                _ = try reportExpectFailures(err, source.files.?, plan, &partial, strict, color);
             } else |e| if (e == error.OutOfMemory) return e;
             failed = null;
             break :blk error.UndefinedOperation;
@@ -1718,20 +1793,6 @@ fn dupeDrops(a: std.mem.Allocator, drops: []const compiler.SolverModel.Drop) ![]
         to.* = .{ .declaration = from.declaration, .requirement = try a.dupe(u8, from.requirement), .changed = try a.dupe(u8, from.changed), .kind = from.kind, .count = from.count, .samples = samples };
     }
     return copy;
-}
-
-fn save(gpa: std.mem.Allocator, io: std.Io, path: []const u8, model: *const compiler.SolverModel, chosen: ?compiler.SolverModel.RootIndex, result: compiler.Solver.Result, values: []const f64, source: compiler.source_map.Source, diagnosis: ?compiler.run_results.Diagnosis, metrics: []const compiler.run_results.Loaded.Metric) !void {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    try compiler.run_results.save(gpa, io, path, .{
-        .model = model,
-        .selected = chosen,
-        .result = result,
-        .values = values,
-        .diagnosis = diagnosis,
-        .sources = try compiler.source_map.entries(arena.allocator(), source),
-        .metrics = metrics,
-    });
 }
 
 fn loadFailed(artifact: *Artifact, err: *std.Io.Writer, e: anyerror) !u8 {

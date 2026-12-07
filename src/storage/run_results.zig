@@ -9,7 +9,8 @@
 //! IDs are the solver's dense indices, so `load` restores the exact model.
 //!
 //! Lifetimes: `save` borrows its input. `load` returns a Loaded whose model
-//! and strings are owned by its arena.
+//! and strings are owned by its arena. `fromRun` returns the same Results
+//! without the file, borrowing the run's data.
 const std = @import("std");
 const assert = std.debug.assert;
 const Relation = @import("Relation.zig");
@@ -26,6 +27,7 @@ const Database = @import("../evaluation/Database.zig");
 const Evaluator = @import("../evaluation/evaluator.zig");
 const Grounding = @import("../evaluation/Grounding.zig");
 const model_builder = @import("../evaluation/model.zig");
+const snaptest = @import("../testing/snaptest.zig");
 const Allocator = std.mem.Allocator;
 
 pub const format_version: u64 = 4;
@@ -61,7 +63,7 @@ pub const Run = struct {
     diagnosis: ?Diagnosis = null,
     sources: []const source_map.Entry = &.{},
     /// Further named metrics, saved with the solver's (`solve_quality`).
-    metrics: []const Loaded.Metric = &.{},
+    metrics: []const Results.Metric = &.{},
 };
 
 pub fn save(gpa: Allocator, io: std.Io, path: []const u8, run: Run) !void {
@@ -269,10 +271,10 @@ const Writer = struct {
     }
 };
 
-/// A saved run, read back. Everything is owned by `arena`, except `model`,
-/// which owns its own arena.
-pub const Loaded = struct {
-    arena: std.heap.ArenaAllocator,
+/// A run's results, as the views of a run read them. Never frees anything:
+/// a `Loaded` owns what `load` read, and the solve owns what `fromRun`
+/// borrows (`model` is then a shallow copy of the solve's model).
+pub const Results = struct {
     model: SolverModel,
     solver: []const u8,
     solver_version: []const u8,
@@ -282,33 +284,128 @@ pub const Loaded = struct {
     selected: ?SolverModel.RootIndex,
     conflict_method: ?[]const u8,
     diagnosis_note: ?[]const u8,
+    /// Ascending.
     conflict_roots: []const u64,
-    /// Sparse LP certificate: (row, multiplier) pairs.
-    certificate: []const struct { row: u64, multiplier: f64 },
+    /// Sparse LP certificate: nonzero multipliers by ascending row.
+    certificate: []const Multiplier,
     /// One per variable when `has_primal`, else empty.
     values: []const f64,
     reduced_costs: ?[]const f64,
     shadow_prices: ?[]const f64,
+    /// Ascending by declaration, then JSON.
     sources: []const source_map.Entry,
-    /// Finite solver metrics (`solve_quality`, then `solver_work`), by name.
+    /// Solver metrics (`solve_quality`, then `solver_work`), each part
+    /// ascending by name, then value.
     metrics: []const Metric,
 
     pub const Metric = struct { name: []const u8, value: f64 };
+    pub const Multiplier = struct { row: u64, multiplier: f64 };
+};
+
+/// A saved run, read back. `results` and `results.model` are owned by
+/// `arena` and the model's own arena.
+pub const Loaded = struct {
+    arena: std.heap.ArenaAllocator,
+    results: Results,
 
     pub fn deinit(self: *Loaded) void {
-        self.model.deinit();
+        self.results.model.deinit();
         self.arena.deinit();
         self.* = undefined;
     }
 };
 
+/// The Results `load` would read back after `save(run)`, without a file.
+/// Borrows `run.model`, `run.values`, `run.result`'s sensitivity, and strings;
+/// lists are allocated in `a`.
+pub fn fromRun(a: Allocator, run: Run) !Results {
+    const model = run.model;
+    const result = run.result;
+    if (result.has_primal and run.values.len != model.variables.len) return error.InvalidSolutionBuffer;
+    if (run.diagnosis) |d| if (result.has_primal or d.affected.len != model.roots.len or (d.certificate != null and d.certificate.?.len != model.matrix.lower.len)) return error.InvalidDiagnosis;
+    var roots: std.ArrayList(u64) = .empty;
+    var certificate: std.ArrayList(Results.Multiplier) = .empty;
+    if (run.diagnosis) |d| {
+        for (d.affected, 0..) |yes, root| if (yes) try roots.append(a, root);
+        if (d.certificate) |multipliers| for (multipliers, 0..) |y, row| if (y != 0) try certificate.append(a, .{ .row = row, .multiplier = y });
+    }
+    var reduced_costs: ?[]const f64 = null;
+    var shadow_prices: ?[]const f64 = null;
+    if (result.sensitivity) |sensitivity| {
+        if (!result.has_primal or sensitivity.reduced_costs.len != model.variables.len or sensitivity.shadow_prices.len != model.matrix.lower.len) return error.InvalidSensitivity;
+        reduced_costs = sensitivity.reduced_costs;
+        shadow_prices = sensitivity.shadow_prices;
+    }
+    const sources = sortedSet(source_map.Entry, try a.dupe(source_map.Entry, run.sources), struct {
+        fn order(l: source_map.Entry, r: source_map.Entry) std.math.Order {
+            const by_declaration = std.math.order(l.declaration, r.declaration);
+            return if (by_declaration != .eq) by_declaration else std.mem.order(u8, l.json, r.json);
+        }
+    }.order);
+    var quality: std.ArrayList(Results.Metric) = .empty;
+    inline for (.{ "best_bound", "mip_gap", "solve_seconds" }) |field| if (@field(result, field)) |number| {
+        try quality.append(a, .{ .name = field, .value = number });
+    };
+    try quality.appendSlice(a, run.metrics);
+    var work: std.ArrayList(Results.Metric) = .empty;
+    inline for (@typeInfo(Solver.Work).@"struct".field_names) |field| if (@field(result.work, field)) |number| {
+        try work.append(a, .{ .name = field, .value = @floatFromInt(number) });
+    };
+    const metrics = try a.alloc(Results.Metric, quality.items.len + work.items.len);
+    const sorted_quality = sortedSet(Results.Metric, quality.items, orderMetric);
+    const sorted_work = sortedSet(Results.Metric, work.items, orderMetric);
+    @memcpy(metrics[0..sorted_quality.len], sorted_quality);
+    @memcpy(metrics[sorted_quality.len..][0..sorted_work.len], sorted_work);
+    return .{
+        .model = model.*,
+        .solver = result.backend.name,
+        .solver_version = result.backend.version,
+        .status = result.status,
+        .has_primal = result.has_primal,
+        .objective = result.objective,
+        .selected = run.selected,
+        .conflict_method = if (run.diagnosis) |d| d.method else null,
+        .diagnosis_note = if (run.diagnosis) |d| d.note else null,
+        .conflict_roots = roots.items,
+        .certificate = certificate.items,
+        .values = if (result.has_primal) run.values else &.{},
+        .reduced_costs = reduced_costs,
+        .shadow_prices = shadow_prices,
+        .sources = sources,
+        .metrics = metrics[0 .. sorted_quality.len + sorted_work.len],
+    };
+}
+
+fn orderMetric(l: Results.Metric, r: Results.Metric) std.math.Order {
+    const by_name = std.mem.order(u8, l.name, r.name);
+    return if (by_name != .eq) by_name else std.math.order(l.value, r.value);
+}
+
+/// Sorts `items` and drops repeated ones in place, as a relation stores its
+/// rows; returns the prefix kept.
+fn sortedSet(comptime T: type, items: []T, comptime order: fn (T, T) std.math.Order) []T {
+    std.mem.sortUnstable(T, items, {}, struct {
+        fn lessThan(_: void, l: T, r: T) bool {
+            return order(l, r) == .lt;
+        }
+    }.lessThan);
+    var kept: usize = 0;
+    for (items) |item| {
+        if (kept != 0 and order(items[kept - 1], item) == .eq) continue;
+        items[kept] = item;
+        kept += 1;
+    }
+    return items[0..kept];
+}
+
 pub fn load(gpa: Allocator, io: std.Io, path: []const u8) !Loaded {
     var db = try DatabaseFile.open(gpa, io, path);
     defer db.deinit();
-    var result: Loaded = undefined;
-    result.arena = .init(gpa);
-    errdefer result.arena.deinit();
-    const a = result.arena.allocator();
+    var loaded: Loaded = undefined;
+    loaded.arena = .init(gpa);
+    errdefer loaded.arena.deinit();
+    const a = loaded.arena.allocator();
+    const result = &loaded.results;
     var model_arena = std.heap.ArenaAllocator.init(gpa);
     errdefer model_arena.deinit();
     var r: Reader = .{ .gpa = gpa, .db = &db };
@@ -407,7 +504,7 @@ pub fn load(gpa: Allocator, io: std.Io, path: []const u8) !Loaded {
     {
         var table = try r.relation("certificate");
         defer table.deinit(gpa);
-        const pairs = try a.alloc(@typeInfo(@FieldType(Loaded, "certificate")).pointer.child, table.row_count);
+        const pairs = try a.alloc(Results.Multiplier, table.row_count);
         for (pairs, 0..) |*pair, i| pair.* = .{ .row = table.value(i, 0).u64, .multiplier = table.value(i, 1).f64 };
         result.certificate = pairs;
     }
@@ -441,7 +538,7 @@ pub fn load(gpa: Allocator, io: std.Io, path: []const u8) !Loaded {
         result.sources = entries;
     }
     {
-        var metrics: std.ArrayList(Loaded.Metric) = .empty;
+        var metrics: std.ArrayList(Results.Metric) = .empty;
         var quality = try r.relation("solve_quality");
         defer quality.deinit(gpa);
         for (0..quality.row_count) |i| try metrics.append(a, .{ .name = try a.dupe(u8, quality.value(i, 0).string), .value = quality.value(i, 1).f64 });
@@ -450,7 +547,7 @@ pub fn load(gpa: Allocator, io: std.Io, path: []const u8) !Loaded {
         for (0..work.row_count) |i| try metrics.append(a, .{ .name = try a.dupe(u8, work.value(i, 0).string), .value = @floatFromInt(work.value(i, 1).i64) });
         result.metrics = metrics.items;
     }
-    return result;
+    return loaded;
 }
 
 /// Decision and root identities (declaration names and typed keys), owned by
@@ -572,7 +669,7 @@ const Reader = struct {
     }
 };
 
-test "results round-trip the solver model and the solve" {
+test "results round-trip the solver model and the solve, as fromRun gives them" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tree = try Ast.parse(gpa,
@@ -621,18 +718,18 @@ test "results round-trip the solver model and the solve" {
     var loaded = try load(gpa, io, path);
     defer loaded.deinit();
     var found_metric = false;
-    for (loaded.metrics) |metric| found_metric = found_metric or (std.mem.eql(u8, metric.name, "verification_violations") and metric.value == 0.5);
+    for (loaded.results.metrics) |metric| found_metric = found_metric or (std.mem.eql(u8, metric.name, "verification_violations") and metric.value == 0.5);
     try std.testing.expect(found_metric);
 
-    try std.testing.expectEqual(@as(i32, 7), loaded.status);
-    try std.testing.expectEqual(@as(?f64, 12.5), loaded.objective);
-    try std.testing.expectEqual(@as(u64, model.roots.len - 1), @backingInt(loaded.selected.?));
-    try std.testing.expectEqualSlices(f64, values, loaded.values);
-    try std.testing.expectEqual(@as(usize, 1), loaded.sources.len);
+    try std.testing.expectEqual(@as(i32, 7), loaded.results.status);
+    try std.testing.expectEqual(@as(?f64, 12.5), loaded.results.objective);
+    try std.testing.expectEqual(@as(u64, model.roots.len - 1), @backingInt(loaded.results.selected.?));
+    try std.testing.expectEqualSlices(f64, values, loaded.results.values);
+    try std.testing.expectEqual(@as(usize, 1), loaded.results.sources.len);
     const m = model.matrix;
-    const l = loaded.model.matrix;
-    try std.testing.expectEqual(model.variables.len, loaded.model.variables.len);
-    for (model.variables, loaded.model.variables) |expected, actual| {
+    const l = loaded.results.model.matrix;
+    try std.testing.expectEqual(model.variables.len, loaded.results.model.variables.len);
+    for (model.variables, loaded.results.model.variables) |expected, actual| {
         try std.testing.expectEqualDeep(expected.keys, actual.keys);
         try std.testing.expectEqualStrings(expected.name, actual.name);
         try std.testing.expectEqual(expected.kind, actual.kind);
@@ -640,11 +737,78 @@ test "results round-trip the solver model and the solve" {
         try std.testing.expectEqual(expected.upper, actual.upper);
         try std.testing.expectEqual(expected.column, actual.column);
     }
-    for (model.roots, loaded.model.roots) |expected, actual| {
+    for (model.roots, loaded.results.model.roots) |expected, actual| {
         try std.testing.expectEqualDeep(expected.keys, actual.keys);
         try std.testing.expectEqual(expected.kind, actual.kind);
     }
     inline for (.{ "lower", "upper", "values", "objective_values" }) |field| try std.testing.expectEqualSlices(f64, @field(m, field), @field(l, field));
     inline for (.{ "starts", "columns", "roots", "objective_columns" }) |field| try std.testing.expectEqualSlices(u64, @field(m, field), @field(l, field));
     try std.testing.expectEqualDeep(m.objectives, l.objectives);
+
+    // `fromRun` gives what `load` reads back, for a solved run and for an
+    // infeasible one with a diagnosis.
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const certificate = try a.alloc(f64, model.matrix.lower.len);
+    @memset(certificate, 0);
+    certificate[certificate.len - 1] = -2.5;
+    const runs = [_]Run{
+        .{
+            .model = &model,
+            .selected = @fromBackingInt(model.roots.len - 1),
+            .result = .{ .status = 7, .has_primal = true, .objective = 12.5, .best_bound = 12.0, .work = .{ .simplex_iterations = 3 } },
+            .values = values,
+            .sources = &.{ .{ .declaration = 2, .json = "{}" }, .{ .declaration = 1, .json = "{}" } },
+            .metrics = &.{ .{ .name = "verification_violations", .value = 0.5 }, .{ .name = "a", .value = 1 }, .{ .name = "a", .value = 1 } },
+        },
+        .{
+            .model = &model,
+            .selected = null,
+            .result = .{ .status = 8, .has_primal = false, .objective = null, .backend = .{ .name = "HiGHS", .version = "1" } },
+            .values = &.{},
+            .diagnosis = .{ .method = "lp_certificate", .affected = affected, .certificate = certificate, .note = "why" },
+        },
+    };
+    var rendered: std.Io.Writer.Allocating = .init(a);
+    for (runs) |run| {
+        try save(gpa, io, path, run);
+        var reread = try load(gpa, io, path);
+        defer reread.deinit();
+        var expected: std.Io.Writer.Allocating = .init(a);
+        try renderResults(&expected.writer, &reread.results);
+        const direct = try fromRun(a, run);
+        try renderResults(&rendered.writer, &direct);
+        try std.testing.expectEqualStrings(expected.written(), rendered.written()[rendered.written().len - expected.written().len ..]);
+    }
+    try snaptest.snap(@src(),
+        \\solver unknown , status 7, primal true, objective 12.5, selected 5
+        \\conflict null (null), roots {  }
+        \\values { 0, 1, 2, 3, 4, 5 }, duals false
+        \\source 1: {}
+        \\source 2: {}
+        \\metric a = 1
+        \\metric best_bound = 12
+        \\metric verification_violations = 0.5
+        \\metric simplex_iterations = 3
+        \\model: 6 variables, 6 roots, 5 rows
+        \\solver HiGHS 1, status 8, primal false, objective null, selected null
+        \\conflict lp_certificate (why), roots { 0 }
+        \\multiplier row 4: -2.5
+        \\values {  }, duals false
+        \\model: 6 variables, 6 roots, 5 rows
+        \\
+    ).diff(rendered.written());
+}
+
+/// What a Results holds besides the model's rows, for comparing `fromRun`
+/// with `load`.
+fn renderResults(w: *std.Io.Writer, r: *const Results) !void {
+    try w.print("solver {s} {s}, status {d}, primal {}, objective {?d}, selected {?d}\n", .{ r.solver, r.solver_version, r.status, r.has_primal, r.objective, if (r.selected) |root| @backingInt(root) else null });
+    try w.print("conflict {?s} ({?s}), roots {any}\n", .{ r.conflict_method, r.diagnosis_note, r.conflict_roots });
+    for (r.certificate) |pair| try w.print("multiplier row {d}: {d}\n", .{ pair.row, pair.multiplier });
+    try w.print("values {any}, duals {}\n", .{ r.values, r.reduced_costs != null and r.shadow_prices != null });
+    for (r.sources) |entry| try w.print("source {d}: {s}\n", .{ entry.declaration, entry.json });
+    for (r.metrics) |metric| try w.print("metric {s} = {d}\n", .{ metric.name, metric.value });
+    try w.print("model: {d} variables, {d} roots, {d} rows\n", .{ r.model.variables.len, r.model.roots.len, r.model.matrix.lower.len });
 }

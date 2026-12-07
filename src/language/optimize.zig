@@ -458,8 +458,9 @@ fn optimizeWindow(local: Allocator, window: Window) Allocator.Error!Window {
 /// Keeps the definitions of relations with `keep[relation]` and rebuilds the
 /// instruction array from their windows, copied unchanged apart from ref
 /// renumbering (`Air.retainReachable`). New instructions and definitions live
-/// in the AIR's arena.
-pub fn retain(air: *Air, keep: []const bool) Allocator.Error!void {
+/// in the AIR's arena; the result is `air.instructions`, which later passes
+/// may rewrite in place.
+pub fn retain(air: *Air, keep: []const bool) Allocator.Error![]Inst {
     assert(keep.len == air.relations.len);
     const owned = air.arena.allocator();
     var instruction_count: usize = 0;
@@ -499,6 +500,7 @@ pub fn retain(air: *Air, keep: []const bool) Allocator.Error!void {
     air.instructions = instructions;
     air.definitions = definitions;
     air.calls = try .init(owned, air.relations.len, air.definitions, air.instructions);
+    return instructions;
 }
 
 const Window = struct {

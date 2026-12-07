@@ -68,7 +68,7 @@ shared capacity, rather than for individual variable bounds.
 
 - Naming: entities `UpperCamel`, relations (`def`, `var`, `require`, ...)
   and `std` functions `lowerCamel`, variables and fields `snake_case`.
-- Reserved, never names: `def var require check minimize maximize output
+- Reserved, never names: `def var require expect minimize maximize output
   module use entity insert remove update key as by and or not implies
   exists forall in for where else true false`, the type names (`u8` ...
   `bool`, `binary`, `integer`, `real`), `std`, `super` and `_`. Every other
@@ -113,11 +113,16 @@ shared capacity, rather than for individual variable bounds.
   decision, an objective) the name alone reads it: `total`, `plan::cost`
   (`total[]` is the same; `mica fmt` writes `total`).
   Without a row there is no value, and the formula around it
-  does not hold; `cost[k] else 0.0` gives a default. `.name` names a value
-  column, needed with several: `route[w, s].cap`; another name reads a field
-  of the entity the value is a key of. A read ranges its keys like a call:
+  does not hold; `cost[k] else 0.0` gives a default. Brackets read one
+  value column: a relation with several (`route(w, s, cost, cap)`) is read
+  by a call, or its rows are an entity. A read ranges its keys like a call:
   `def big(m: string) { machine[m] > 30.0 }` has the machines that pass. The
   call form lists every column and binds variables: `make(p, m, u)`.
+- A dot reads a field the entity declares, from a key of an entity whose
+  type is known at the dot (head type, `in`, or a field or read holding a
+  key): `p.capacity`, `owner[k].region`. It chains while the field holds a
+  key (`s.plant.region`). A relation keyed by an entity is read with
+  brackets: with `var make(p: Plant)`, `make[p]`, never `p.make`.
 - `require name { forall k in data { constraint } }` constrains decisions
   once per selected `k`: `forall k in rel` ranges over the keys of `rel`
   (`forall (p, m) in recipe` for several) or over every column of a relation
@@ -125,8 +130,9 @@ shared capacity, rather than for individual variable bounds.
   formula, and `forall k in rel where formula { ... }` filters a domain.
   Neither has a head. Without `forall`, `require name { constraint }`
   is one instance.
-  `check name { forall x in rel { ... } }` validates data (a formula
-  that must hold); `minimize`/`maximize name { value }` has no head: its
+  `expect name { forall x in rel { ... } }` states a formula that must
+  hold: of data, checked before solving, or reading decisions or
+  `solution::` relations, checked after it at solved values; `minimize`/`maximize name { value }` has no head: its
   body is its value, a term such as `sum { ... }` or `cost + penalty`;
   it must ground to exactly one value.
 - Logic: `and`, `or`, `not`, `a implies b` (`not a or b`), `exists v, w {
@@ -227,9 +233,12 @@ shared capacity, rather than for individual variable bounds.
    (e.g. `forall p in demand`) and put joins that may have no rows in the
    body's aggregate. `forall`s nest in one chain (`cond implies` between
    them narrows the selection); a requirement has one such chain, and with
-   none exactly one instance. To validate data, use a check, a formula that
-   must be true: `check name { forall k in data { data[k] > 0.0 } }`. The
-   quantified variables name the rows a run reports as failing.
+   none exactly one instance. To validate data, use an expectation, a formula
+   that must be true: `expect name { forall k in data { data[k] > 0.0 } }`. The
+   quantified variables name the rows a run reports as failing. An
+   expectation that reads decisions or `solution::` relations is checked
+   after solving, at solved values: `expect solved { solution::status("optimal") }`,
+   `expect light { forall k where take[k] > 0.5 { weight[k] <= 3.0 } }`.
 7. **Several objectives** need `.objective = "plan::name"` in `mica.zon`;
    there is no weighting. No objective solves for feasibility.
 8. **`not` and `forall`** need their variables bound by the surrounding formula;
@@ -278,6 +287,7 @@ mica init                       # src/model.mica and a commented mica.zon
 mica build [--profile quick]    # model and output errors, without solving
 mica build run                  # solve mica.zon's model, print its outputs
 mica build run --profile quick  # apply a named profile from mica.zon
+mica run model.mica             # solve one file without mica.zon; saves no run
 mica config [--profile quick]   # effective settings
 mica runs [--status failed]     # saved runs: ID, time, profile, status, objective, model
 mica runs latest                # one run: settings, solver options, files
@@ -334,8 +344,8 @@ machine-readable rows, `--csv` for a single table.
    string that is no plant key is reported (use `s in Plant` to filter). A
    head parameter `p: Plant` (of `def`, `var`, `output`) ranges over plant
    keys, so `def big(p: Plant) { p.capacity > 100.0 }` needs no `p in Plant`.
-   Checks of each row may follow the fields, which are in scope:
-   `entity Plant { key id: string, capacity: f64, check positive { capacity > 0.0 } }`. An
+   Expectations of each row may follow the fields, which are in scope:
+   `entity Plant { key id: string, capacity: f64, expect positive { capacity > 0.0 } }`. An
    entity with several key fields (`entity Op { key order: Order, key step: i64 }`)
    has keys of several columns: `j: Op` or `forall j in Op` declares one, it
    passes whole (`start[j]`), and `(o, s) as Op` builds one.

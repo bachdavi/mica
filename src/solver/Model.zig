@@ -82,18 +82,59 @@ largest_big_m: struct { value: f64 = 0, root: u64 = 0 } = .{},
 /// `insert`/`remove` changes took away (`Plan.Rule.unchanged`).
 drops: []const Drop = &.{},
 /// Integrity audit, not solver input and not saved: the failing instances
-/// of `check`s (data that violates them). Checks add no roots.
-check_failures: []const CheckFailure = &.{},
+/// of `expect`s (data that violates them). Expectations add no roots.
+expect_failures: []const ExpectFailure = &.{},
 
-/// The instances of a `check` that do not hold: `count` of them,
+/// The instances of an `expect` that do not hold: `count` of them,
 /// `samples` the first in key order.
-pub const CheckFailure = struct {
+pub const ExpectFailure = struct {
     declaration: u32,
-    check: []const u8,
+    expectation: []const u8,
     count: u64,
     samples: []const []const types.Value,
 
     pub const sample_limit = 5;
+
+    /// `expectation c fails`, `... for j = "huge"`, or with several
+    /// instances `... for 3 instances, e.g. (m = "B", h = 0), ...`, naming
+    /// the key columns `names` (empty for an expectation that quantifies
+    /// nothing). An expectation in the entity named `entity` names its
+    /// instances as keys of it: `... for Job "j"`, `... for Op ("A17", 1)`.
+    pub fn write(failure: ExpectFailure, writer: *std.Io.Writer, names: []const []const u8, entity: ?[]const u8) std.Io.Writer.Error!void {
+        // A conjunct of an expectation is an expectation of its own, `{name}${i}`.
+        try writer.print("expectation {s} fails", .{Air.displayName(failure.expectation)});
+        if (names.len == 0) return;
+        try writer.writeAll(" for ");
+        if (failure.count > 1) try writer.print("{d} instances, e.g. ", .{failure.count});
+        const short: ?[]const u8 = if (entity) |name| name[if (std.mem.lastIndexOf(u8, name, "::")) |split| split + 2 else 0..] else null;
+        for (failure.samples[0..@min(failure.samples.len, 3)], 0..) |keys, s| {
+            if (s != 0) try writer.writeAll(", ");
+            if (short) |type_name| {
+                try writer.print("{s} ", .{type_name});
+                if (keys.len > 1) try writer.writeByte('(');
+                for (keys, 0..) |key, i| {
+                    if (i != 0) try writer.writeAll(", ");
+                    try writeKey(writer, key);
+                }
+                if (keys.len > 1) try writer.writeByte(')');
+                continue;
+            }
+            if (failure.count > 1) try writer.writeByte('(');
+            for (keys, names, 0..) |key, name, i| {
+                if (i != 0) try writer.writeAll(", ");
+                try writer.print("{s} = ", .{name});
+                try writeKey(writer, key);
+            }
+            if (failure.count > 1) try writer.writeByte(')');
+        }
+    }
+
+    fn writeKey(writer: *std.Io.Writer, key: types.Value) std.Io.Writer.Error!void {
+        switch (key) {
+            .string => |text| try writer.print("\"{s}\"", .{text}),
+            inline else => |value| try writer.print("{any}", .{value}),
+        }
+    }
 };
 
 /// A requirement whose instances shrank because a what-if changed data its

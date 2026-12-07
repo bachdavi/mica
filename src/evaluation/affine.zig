@@ -1,4 +1,4 @@
-//! Batch evaluation of the planner's affine recipes (`planning/Affine.zig`).
+//! Batch evaluation of the planner's affine recipes (`planning/affine.zig`).
 //! Coefficient expressions are evaluated column-wise, once per expression node
 //! per batch; each row then produces an interned form or constraint row.
 //!

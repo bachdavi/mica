@@ -1,5 +1,6 @@
-//! Root of `zig build test`: references every source file so that their
-//! in-file unit tests run. Fuzz, integration and benchmark suites live in test/.
+//! Root of `zig build test`: references every source file with tests so that
+//! they run (`testing/conventions.zig` checks that none is missing). Fuzz,
+//! integration and benchmark suites live in test/.
 const Tokenizer = @import("language/Tokenizer.zig");
 const Parse = @import("language/Parse.zig");
 const Air = @import("language/Air.zig");
@@ -45,6 +46,17 @@ const text_table = @import("text_table.zig");
 const external = @import("connector/external.zig");
 const snaptest = @import("testing/snaptest.zig");
 const affine_fixture = @import("testing/affine_fixture.zig");
+const conventions = @import("testing/conventions.zig");
+const Ast = @import("language/Ast.zig");
+const Calls = @import("language/Calls.zig");
+const RefMask = @import("language/RefMask.zig");
+const constant_fold = @import("language/constant_fold.zig");
+const planning_affine = @import("planning/affine.zig");
+const Solver = @import("solver/Solver.zig");
+const types = @import("types.zig");
+const qualified_name = @import("connector/qualified_name.zig");
+const builtins = @import("evaluation/builtins.zig");
+const statistics = @import("evaluation/statistics.zig");
 const Highs = @import("solver/backend/Highs.zig");
 const Gurobi = @import("solver/backend/Gurobi.zig");
 const backend = @import("solver/backend.zig");
@@ -101,6 +113,17 @@ comptime {
     _ = Leapfrog;
     _ = snaptest;
     _ = affine_fixture;
+    _ = conventions;
+    _ = Ast;
+    _ = Calls;
+    _ = RefMask;
+    _ = constant_fold;
+    _ = planning_affine;
+    _ = Solver;
+    _ = types;
+    _ = qualified_name;
+    _ = builtins;
+    _ = statistics;
     _ = Highs;
     _ = Gurobi;
     _ = backend;

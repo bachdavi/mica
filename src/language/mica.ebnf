@@ -28,7 +28,7 @@ definition    = rule-kind, relation-name,
                 "{", term, "}"
                 (* an objective is its one value, a term, so it has no head *)
               | constraint-kind, relation-name, "{", [ implication ], "}" ;
-                (* a check or a requirement has no head and needs a body.
+                (* an expectation or a requirement has no head and needs a body.
                    The foralls leading it (and antecedents of `implies`
                    between them) state its instances; a requirement has one
                    such chain *)
@@ -36,10 +36,10 @@ implication   = predicate, [ "implies", implication ] ;
                 (* `a implies b` is `not a or b` *)
 rule-kind     = "def" | "insert" | "remove" | "update" ;
 objective-kind = "minimize" | "maximize" ;
-constraint-kind = "require" | "check" ;
+constraint-kind = "require" | "expect" ;
 entity        = "entity", qualified-name, "{", parameter, { ",", parameter }, [ "," ],
-                { "check", relation-name, "{", [ implication ], "}" }, "}" ;
-                (* a check of every row, its fields in scope: forall keys in
+                { "expect", relation-name, "{", [ implication ], "}" }, "}" ;
+                (* an expectation of every row, its fields in scope: forall keys in
                    the entity { exists other fields { entity(fields) and
                    body } } *)
 decision      = "var", relation-name, [ "(", parameters, ")" ], "->", "(",
@@ -150,7 +150,7 @@ escape        = "\", ('"' | "\" | "/" | "b" | "f" | "n" | "r" | "t"
                         | "u", hex, hex, hex, hex) ;
 hex           = digit | "a" | "b" | "c" | "d" | "e" | "f"
                       | "A" | "B" | "C" | "D" | "E" | "F" ;
-keyword       = "def" | "var" | "require" | "check" | "minimize" | "maximize"
+keyword       = "def" | "var" | "require" | "expect" | "minimize" | "maximize"
               | "output" | "module" | "use" | "entity" | "insert"
               | "remove" | "update" | "key" | "as" | "by" | "and" | "or"
               | "not" | "implies" | "exists" | "forall" | "in" | "for"

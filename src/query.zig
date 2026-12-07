@@ -1,6 +1,7 @@
-//! Evaluate Mica over a saved run, `results.db` (see
-//! `storage/run_results.zig`) and the input snapshot `inputs.db`: the
-//! model's `output` declarations after `mica build run`, and `mica eval`.
+//! Evaluate Mica over a run: its results (see `storage/run_results.zig`) and
+//! input snapshot, read from a saved run's `results.db` and `inputs.db`
+//! (`run`) or held in memory (`evaluate`): the model's `output`
+//! declarations after `mica build run` and `mica run`, and `mica eval`.
 //!
 //! The saved model is analyzed inside `module model { ... }` together
 //! with a generated Mica prelude and the query. The prelude defines
@@ -45,9 +46,6 @@ pub const Request = struct {
     /// On-demand solver diagnostics (`solution::iis`); null uses the backend
     /// that solved the run.
     diagnostics: ?Solver.Diagnostics = null,
-    results_path: []const u8,
-    /// The run's input snapshot; null for `inputs.db` beside `results_path`.
-    inputs_path: ?[]const u8 = null,
     /// Model source saved with the run, and the path used in its diagnostics.
     model: [:0]const u8,
     model_path: []const u8 = "model.mica",
@@ -56,8 +54,6 @@ pub const Request = struct {
     format: Format = .table,
     color: bool = false,
     mode: Mode = .query,
-    /// `results.db` of an earlier run for `solution::domainChange`.
-    baseline_path: ?[]const u8 = null,
     /// `.outputs` mode also writes each output to `<dir>/<title>.csv`, with
     /// `.` for `::` in the title.
     output_dir: ?[]const u8 = null,
@@ -82,16 +78,54 @@ pub const ModelDiagnostics = struct {
 
 const view_prefix = "run://";
 
+/// A saved run's files.
+pub const Saved = struct {
+    results: []const u8,
+    /// The run's input snapshot; null for `inputs.db` beside `results`.
+    inputs: ?[]const u8 = null,
+    /// `results.db` of an earlier run for `solution::domainChange`.
+    baseline: ?[]const u8 = null,
+};
+
+/// A run to evaluate; everything is borrowed for the evaluation.
+pub const Run = struct {
+    results: *const run_results.Results,
+    /// Null for a run without external sources, whose model reads none.
+    inputs: ?*const DatabaseFile,
+    /// An earlier run for `solution::domainChange`.
+    baseline: ?*const run_results.Results = null,
+};
+
+/// `evaluate` over the saved run `saved`.
+pub fn run(gpa: Allocator, io: std.Io, saved: Saved, request: Request, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
+    const inputs_path = saved.inputs orelse try std.fs.path.join(gpa, &.{ std.fs.path.dirname(saved.results) orelse ".", "inputs.db" });
+    defer if (saved.inputs == null) gpa.free(inputs_path);
+    var inputs = try DatabaseFile.open(gpa, io, inputs_path);
+    defer inputs.deinit();
+    const loading = progress.start("Loading results", 0);
+    var loaded = run_results.load(gpa, io, saved.results) catch |e| {
+        loading.end();
+        return e;
+    };
+    loading.end();
+    defer loaded.deinit();
+    var baseline: ?run_results.Loaded = if (saved.baseline) |path| try run_results.load(gpa, io, path) else null;
+    defer if (baseline) |*b| b.deinit();
+    return evaluate(gpa, io, .{
+        .results = &loaded.results,
+        .inputs = &inputs,
+        .baseline = if (baseline) |*b| &b.results else null,
+    }, request, out, err);
+}
+
 /// Returns false after printing diagnostics for an invalid model or query.
-pub fn run(gpa: Allocator, io: std.Io, request: Request, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
+pub fn evaluate(gpa: Allocator, io: std.Io, evaluated: Run, request: Request, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const inputs_path = request.inputs_path orelse try std.fs.path.join(a, &.{ std.fs.path.dirname(request.results_path) orelse ".", "inputs.db" });
-    var inputs = try DatabaseFile.open(gpa, io, inputs_path);
-    defer inputs.deinit();
+    const loaded = evaluated.results;
     var views: Views = .{ .a = a };
-    var catalog_state: QueryCatalog = .{ .inputs = .{ .snapshot = &inputs }, .views = &views };
+    var catalog_state: QueryCatalog = .{ .inputs = .{ .snapshot = evaluated.inputs }, .views = &views };
 
     // Phase 1: the saved model alone names the decision and requirement views.
     var model_tree = try Ast.parse(gpa, request.model);
@@ -103,26 +137,29 @@ pub fn run(gpa: Allocator, io: std.Io, request: Request, out: *std.Io.Writer, er
         for (model_air.diagnostics) |diagnostic| try SourceDiagnostic.renderDiagnostic(err, request.model_path, request.model, diagnostic, request.color);
         return false;
     }
-    const loading = progress.start("Loading results", 0);
-    var loaded = run_results.load(gpa, io, request.results_path) catch |e| {
-        loading.end();
-        return e;
-    };
-    loading.end();
-    defer loaded.deinit();
-    var baseline: ?run_results.Loaded = if (request.baseline_path) |path| try run_results.load(gpa, io, path) else null;
-    defer if (baseline) |*b| b.deinit();
 
-    var builder: Builder = .{ .a = a, .views = &views, .loaded = &loaded, .model = &model_air, .source = request.model };
-    try builder.build(if (baseline) |*b| b else null);
-    const session: Session = .{ .gpa = gpa, .a = a, .request = request, .catalog = catalog_state.catalog(), .views = &views, .builder = &builder, .inputs = &inputs, .prelude = builder.prelude.written(), .loaded = &loaded };
+    var builder: Builder = .{ .a = a, .views = &views, .loaded = loaded, .model = &model_air, .source = request.model };
+    try builder.build(evaluated.baseline);
+    const session: Session = .{
+        .gpa = gpa,
+        .a = a,
+        .request = request,
+        .catalog = catalog_state.catalog(),
+        .views = &views,
+        .builder = &builder,
+        .inputs = evaluated.inputs,
+        .prelude = builder.prelude.written(),
+        .loaded = loaded,
+        .after_solve = if (request.mode == .outputs) model_air.after_solve else &.{},
+    };
 
     if (request.mode == .query or request.mode == .outputs) {
         const in_query = request.mode == .query;
         var analyzed = (try session.analyze(if (in_query) request.query else "", request.query_path, err)) orelse return false;
         defer analyzed.deinit(gpa);
         const outputs = try outputRelations(a, &analyzed.air, in_query);
-        if (outputs.len == 0) {
+        const expectations = try expectationRelations(a, &analyzed.air, &model_air);
+        if (outputs.len == 0 and expectations.len == 0) {
             if (!in_query) return true;
             try err.writeAll("The expression must declare an output, e.g. `output shipped(w, s, n) { ... }`.\n");
             return false;
@@ -131,7 +168,7 @@ pub fn run(gpa: Allocator, io: std.Io, request: Request, out: *std.Io.Writer, er
             try err.writeAll("--csv prints a single table; declare one output.\n");
             return false;
         }
-        var grounded = (try session.ground(&analyzed, outputs, err)) orelse return false;
+        var grounded = (try session.ground(&analyzed, outputs, expectations, err)) orelse return false;
         defer grounded.deinit(gpa);
         for (outputs, 0..) |output, i| {
             if (request.relation_sink) |sink| {
@@ -140,7 +177,8 @@ pub fn run(gpa: Allocator, io: std.Io, request: Request, out: *std.Io.Writer, er
         }
         const complete = !request.strict or grounded.undefined_rows == 0;
         if (!complete) try err.writeAll("Rows are missing above: operations without a result are errors with .strict = true; guard them (e.g. `c != 0.0 and r = l / c`).\n");
-        if (request.output_dir) |path| {
+        const held = try session.reportExpectations(&analyzed, &grounded, expectations, err);
+        if (request.output_dir) |path| if (outputs.len != 0) {
             var dir = try std.Io.Dir.cwd().createDirPathOpen(io, path, .{});
             defer dir.close(io);
             for (outputs) |output| {
@@ -149,14 +187,14 @@ pub fn run(gpa: Allocator, io: std.Io, request: Request, out: *std.Io.Writer, er
                 const file = try std.mem.replaceOwned(u8, a, output.title, "::", ".");
                 try dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}.csv", .{file}), .data = csv.written() });
             }
-        }
-        return complete;
+        };
+        return complete and held;
     }
     var base = (try session.analyze("", request.query_path, err)) orelse return false;
     defer base.deinit(gpa);
     const relations = try catalog(a, &base.air, &model_air, builder.entries.items);
-    var info = runInfo(&loaded);
-    info.has_baseline = request.baseline_path != null;
+    var info = runInfo(loaded);
+    info.has_baseline = evaluated.baseline != null;
     return switch (request.mode) {
         .query, .outputs => unreachable,
         .overview => overview(session, &builder, info, relations, out),
@@ -166,8 +204,9 @@ pub fn run(gpa: Allocator, io: std.Io, request: Request, out: *std.Io.Writer, er
     };
 }
 
-/// Analyzes the model's outputs before a run exists, against the project's
-/// sources (`live`) and a run without rows. Returns the external sources the
+/// Analyzes the model's outputs, and its expectations that hold after
+/// solving, before a run exists, against the project's sources (`live`) and
+/// a run without rows. Returns the external sources the
 /// outputs read, allocated in `owned`, for the run to snapshot; null after
 /// printing diagnostics. Only `model`, `model_path`, `model_diagnostics`,
 /// and `color` of `request` are used.
@@ -186,14 +225,13 @@ pub fn checkOutputs(gpa: Allocator, owned: Allocator, request: Request, live: Ca
     var empty = emptyRun();
     var builder: Builder = .{ .a = a, .views = &views, .loaded = &empty, .model = &model_air, .source = request.model };
     try builder.build(null);
-    const session: Session = .{ .gpa = gpa, .a = a, .request = request, .catalog = catalog_state.catalog(), .views = &views, .builder = &builder, .inputs = null, .prelude = builder.prelude.written(), .loaded = &empty };
+    const session: Session = .{ .gpa = gpa, .a = a, .request = request, .catalog = catalog_state.catalog(), .views = &views, .builder = &builder, .inputs = null, .prelude = builder.prelude.written(), .loaded = &empty, .after_solve = model_air.after_solve };
     var analyzed = (try session.analyze("", request.query_path, err)) orelse return null;
     defer analyzed.deinit(gpa);
     const outputs = try outputRelations(a, &analyzed.air, false);
-    if (outputs.len == 0) return &.{};
-    const roots = try a.alloc(Air.RelationId, outputs.len);
-    for (roots, outputs) |*root, output| root.* = output.relation;
-    try analyzed.air.retainReachable(gpa, roots);
+    const expectations = try expectationRelations(a, &analyzed.air, &model_air);
+    if (outputs.len == 0 and expectations.len == 0) return &.{};
+    try analyzed.air.retainReachable(gpa, try groundedRoots(a, outputs, expectations));
     var sources: std.ArrayList(Air.ExternalSource) = .empty;
     // Table names and columns point into `analyzed`, freed on return.
     for (try optimize.externalSources(owned, &analyzed.air)) |source| {
@@ -205,10 +243,9 @@ pub fn checkOutputs(gpa: Allocator, owned: Allocator, request: Request, live: Ca
 
 /// A run without a model, solution, or diagnosis, so `Builder.build` can
 /// declare every view before solving. Only its slices and scalars are read:
-/// `arena` and `model.matrix` stay undefined and it is never deinitialized.
-fn emptyRun() run_results.Loaded {
+/// `model.arena` and `model.matrix` stay undefined.
+fn emptyRun() run_results.Results {
     return .{
-        .arena = undefined,
         .model = .{ .arena = undefined, .variables = &.{}, .roots = &.{}, .matrix = undefined },
         .solver = "",
         .solver_version = "",
@@ -228,7 +265,7 @@ fn emptyRun() run_results.Loaded {
     };
 }
 
-fn runInfo(loaded: *const run_results.Loaded) RunInfo {
+fn runInfo(loaded: *const run_results.Results) RunInfo {
     const name: ?[]const u8 = if (loaded.selected) |root| loaded.model.getRoot(root).name else null;
     return .{
         .status = Solver.statusName(loaded.status),
@@ -325,8 +362,8 @@ const Views = struct {
 /// the model read; other columns are `missing`.
 const QueryCatalog = struct {
     inputs: union(enum) {
-        /// A saved run's input snapshot.
-        snapshot: *const DatabaseFile,
+        /// The run's input snapshot; null for a run without external sources.
+        snapshot: ?*const DatabaseFile,
         /// The project's sources, before a run exists (`checkOutputs`).
         live: Catalog,
     },
@@ -348,8 +385,9 @@ const QueryCatalog = struct {
             .live => |live| return live.lookup(live.context, scratch, table),
             .snapshot => |snapshot| snapshot,
         };
+        const entries = if (snapshot) |file| file.entries else &.{};
         var columns: ?[]Catalog.Column = null;
-        for (snapshot.entries) |entry| {
+        for (entries) |entry| {
             const parsed = try external.parseEntryName(scratch, entry.name) orelse continue;
             if (!std.mem.eql(u8, parsed.table, table)) continue;
             const list = columns orelse blk: {
@@ -376,11 +414,11 @@ const QueryCatalog = struct {
 const Builder = struct {
     a: Allocator,
     views: *Views,
-    loaded: *const run_results.Loaded,
+    loaded: *const run_results.Results,
     model: *const Air,
     source: []const u8,
     /// The `--baseline` run for `solution::domainChange`.
-    baseline: ?*const run_results.Loaded = null,
+    baseline: ?*const run_results.Results = null,
     prelude: std.Io.Writer.Allocating = undefined,
     entries: std.ArrayList(Entry) = .empty,
     /// Per root, set by `statuses`.
@@ -397,7 +435,7 @@ const Builder = struct {
 
     const Status = struct { slack: f64, status: []const u8 };
 
-    fn build(b: *Builder, baseline: ?*const run_results.Loaded) !void {
+    fn build(b: *Builder, baseline: ?*const run_results.Results) !void {
         const a = b.a;
         b.baseline = baseline;
         b.prelude = .init(a);
@@ -746,6 +784,8 @@ const Builder = struct {
         const a = b.a;
         for (b.model.relations, 0..) |relation, index| {
             if (relation.kind != .variable and relation.kind != .requirement) continue;
+            // An expectation constrains nothing: it has no solver rows.
+            if (relation.expect) continue;
             const id: Air.RelationId = @intCast(index);
             const names = try parameterNames(a, b.model, id);
             if (relation.kind == .variable) {
@@ -810,7 +850,7 @@ const Lookup = struct {
     /// Per objective, per variable: its objective coefficient, if any.
     coefficients: []const []const ?f64,
 
-    fn init(a: Allocator, loaded: *const run_results.Loaded) !Lookup {
+    fn init(a: Allocator, loaded: *const run_results.Results) !Lookup {
         const model = &loaded.model;
         const m = model.matrix;
         const roots = model.roots.len;
@@ -1052,10 +1092,14 @@ const Session = struct {
     views: *Views,
     /// Computes view rows on first use (`Builder.rows`).
     builder: *Builder,
-    /// Null when checking outputs before a run exists (`checkOutputs`).
+    /// Null when checking outputs before a run exists (`checkOutputs`), and
+    /// for a run without external sources (`Run.inputs`).
     inputs: ?*const DatabaseFile,
     prelude: []const u8,
-    loaded: *const run_results.Loaded,
+    loaded: *const run_results.Results,
+    /// The saved model's expectations to analyze with its outputs
+    /// (`Air.Options.after_solve`); empty for a query.
+    after_solve: []const []const u8 = &.{},
 
     /// Analyzes model, prelude, and `query` as one source. Returns null after
     /// printing diagnostics.
@@ -1076,7 +1120,7 @@ const Session = struct {
             tree.deinit(self.gpa);
             return null;
         }
-        var air = try Air.analyzeWithOptions(self.gpa, &tree, .{ .catalog = self.catalog, .query_start = query_start, .prelude_start = prelude_start });
+        var air = try Air.analyzeWithOptions(self.gpa, &tree, .{ .catalog = self.catalog, .query_start = query_start, .prelude_start = prelude_start, .after_solve = self.after_solve });
         if (air.diagnostics.len != 0) {
             for (air.diagnostics) |diagnostic| try located.render(err, diagnostic.location.start, diagnostic.location.end, diagnostic.message, diagnostic.notes, diagnostic.help);
             air.deinit();
@@ -1086,13 +1130,12 @@ const Session = struct {
         return .{ .tree = tree, .air = air, .located = located };
     }
 
-    /// Drops the definitions `outputs` do not reach, fills the computed views
-    /// the rest uses, then evaluates. Returns null after printing diagnostics.
-    fn ground(self: Session, analyzed: *Analyzed, outputs: []const Output, err: *std.Io.Writer) !?Grounded {
-        assert(outputs.len != 0);
-        const roots = try self.a.alloc(Air.RelationId, outputs.len);
-        for (roots, outputs) |*root, output| root.* = output.relation;
-        try analyzed.air.retainReachable(self.gpa, roots);
+    /// Drops the definitions `outputs` and `expectations` do not reach, fills
+    /// the computed views the rest uses, then evaluates. Returns null after
+    /// printing diagnostics.
+    fn ground(self: Session, analyzed: *Analyzed, outputs: []const Output, expectations: []const Expectation, err: *std.Io.Writer) !?Grounded {
+        assert(outputs.len + expectations.len != 0);
+        try analyzed.air.retainReachable(self.gpa, try groundedRoots(self.a, outputs, expectations));
         try self.fillComputed(&analyzed.air, err);
         var diagnostic: Plan.Diagnostic = .{};
         var plan = Plan.initWithDiagnostic(self.gpa, &analyzed.air, &diagnostic) catch |e| {
@@ -1135,6 +1178,44 @@ const Session = struct {
         };
         grounded.undefined_rows = try self.reportUndefined(&grounded.plan, analyzed.located, counts, err);
         return grounded;
+    }
+
+    /// Reports the failing instances of `expectations` in `grounded`, as a
+    /// run reports those of the expectations it checks before solving:
+    /// errors where strict, warnings otherwise. A run without a saved
+    /// assignment has no decision values, so the expectations that read
+    /// them are left out, with a note. False after an error.
+    fn reportExpectations(self: Session, analyzed: *const Analyzed, grounded: *Grounded, expectations: []const Expectation, err: *std.Io.Writer) !bool {
+        const air = &analyzed.air;
+        var held = true;
+        var unchecked: std.ArrayList([]const u8) = .empty;
+        for (expectations) |expectation| {
+            const relation = air.relations[expectation.relation];
+            const name = std.mem.cutPrefix(u8, relation.name, "model::").?;
+            if (expectation.reads_decisions and !self.loaded.has_primal) {
+                const own = Air.displayName(name);
+                if (unchecked.items.len == 0 or !std.mem.eql(u8, unchecked.items[unchecked.items.len - 1], own)) try unchecked.append(self.a, own);
+                continue;
+            }
+            const failure = (try expectationFailure(self.gpa, self.a, &grounded.state, expectation, name)) orelse continue;
+            var message: std.Io.Writer.Allocating = .init(self.a);
+            try failure.write(&message.writer, relation.names, if (relation.entity) |entity| air.relations[entity].name else null);
+            // Where a run reports it before solving (`main.reportExpectFailures`).
+            const location = for (grounded.plan.rules) |rule| {
+                if (rule.target == expectation.relation) break grounded.plan.graph.get(rule.root).location;
+            } else unreachable;
+            if (self.request.strict) {
+                try analyzed.located.render(err, location.start, location.end, message.written(), &.{}, null);
+                held = false;
+            } else try analyzed.located.warn(err, location.start, location.end, message.written());
+        }
+        if (unchecked.items.len != 0) {
+            try err.writeAll("note: the run has no saved assignment, so these expectations of decision values were not checked: ");
+            for (unchecked.items, 0..) |name, i| try err.print("{s}{s}", .{ if (i == 0) "" else ", ", name });
+            try err.writeByte('\n');
+        }
+        if (!held) try err.writeAll("Expectations fail after solving (see above), which are errors with .strict = true.\n");
+        return held;
     }
 
     /// Reports each operation without a result for some rows, as grounding
@@ -1531,7 +1612,7 @@ fn show(session: Session, info: RunInfo, relations: []const Listed, names: []con
     }
     var explored = (try session.explore(relations, picked, err)) orelse return false;
     defer explored.analyzed.deinit(session.gpa);
-    var grounded = (try session.ground(&explored.analyzed, explored.outputs, err)) orelse return false;
+    var grounded = (try session.ground(&explored.analyzed, explored.outputs, &.{}, err)) orelse return false;
     defer grounded.deinit(session.gpa);
     for (explored.outputs, picked, 0..) |output, index, i| {
         if (session.request.relation_sink) |sink| {
@@ -1562,7 +1643,7 @@ fn listRelations(session: Session, info: RunInfo, relations: []const Listed, pre
     if (countable.items.len != 0) if (try session.explore(relations, countable.items, &failure.writer)) |found| {
         var explored = found;
         defer explored.analyzed.deinit(session.gpa);
-        if (session.ground(&explored.analyzed, explored.outputs, &failure.writer) catch |e| if (e == error.OutOfMemory) return e else null) |grounded_value| {
+        if (session.ground(&explored.analyzed, explored.outputs, &.{}, &failure.writer) catch |e| if (e == error.OutOfMemory) return e else null) |grounded_value| {
             var grounded = grounded_value;
             defer grounded.deinit(session.gpa);
             for (countable.items, explored.outputs) |index, output| counts[index] = grounded.relation(output).row_count;
@@ -1627,7 +1708,7 @@ fn describe(session: Session, info: RunInfo, relations: []const Listed, name: []
     const relation = relations[index];
     var explored = (try session.explore(relations, &.{index}, err)) orelse return false;
     defer explored.analyzed.deinit(session.gpa);
-    var grounded = (try session.ground(&explored.analyzed, explored.outputs, err)) orelse return false;
+    var grounded = (try session.ground(&explored.analyzed, explored.outputs, &.{}, err)) orelse return false;
     defer grounded.deinit(session.gpa);
     const output_relation = grounded.relation(explored.outputs[0]);
     const total: u64 = output_relation.row_count;
@@ -1982,6 +2063,106 @@ pub fn outputRelations(a: Allocator, air: *const Air, in_query: bool) ![]Output 
         try outputs.append(a, .{ .relation = output.relation, .title = title, .columns = try air.columnNames(a, output.relation), .types = relation.columns });
     };
     return outputs.items;
+}
+
+/// An expectation of the saved model that holds after solving
+/// (`Air.after_solve`), as the model analyzed with its outputs has it: each
+/// conjunct of one is an expectation of its own (`{name}${i}`).
+const Expectation = struct {
+    relation: Air.RelationId,
+    /// Its instances, `{name}$domain`; null when it quantifies nothing, so
+    /// it has one instance, which holds when the relation has its row.
+    domain: ?Air.RelationId,
+    /// Whether it reads a decision's saved values, which a run without an
+    /// assignment does not have.
+    reads_decisions: bool,
+};
+
+/// The expectations in `air` (the saved model `model` with its outputs), in
+/// declaration order. Allocated in `a`.
+fn expectationRelations(a: Allocator, air: *const Air, model: *const Air) ![]const Expectation {
+    if (model.after_solve.len == 0) return &.{};
+    // The model's decisions: the query reads their saved values under the
+    // same names, in `model::`.
+    var decision_names: std.StringHashMapUnmanaged(void) = .empty;
+    for (model.relations) |relation| if (relation.kind == .variable) try decision_names.put(a, relation.name, {});
+    var decisions: std.ArrayList(Air.RelationId) = .empty;
+    var expectations: std.ArrayList(Expectation) = .empty;
+    for (air.relations, 0..) |relation, index| {
+        const id: Air.RelationId = @intCast(index);
+        const own = std.mem.cutPrefix(u8, relation.name, "model::") orelse continue;
+        if (relation.expect) try expectations.append(a, .{ .relation = id, .domain = null, .reads_decisions = false });
+        if (decision_names.contains(own)) try decisions.append(a, id);
+    }
+    const reads = try air.calls.callers.reach(a, decisions.items);
+    for (expectations.items) |*expectation| {
+        const name = air.relations[expectation.relation].name;
+        expectation.reads_decisions = reads[expectation.relation];
+        for (air.relations, 0..) |relation, id| {
+            if (!relation.instances) continue;
+            const of = std.mem.cutSuffix(u8, relation.name, "$domain") orelse continue;
+            if (std.mem.eql(u8, of, name)) expectation.domain = @intCast(id);
+        }
+    }
+    return expectations.items;
+}
+
+/// What evaluating `outputs` and `expectations` needs: their relations and
+/// the instances of the expectations. Allocated in `a`.
+fn groundedRoots(a: Allocator, outputs: []const Output, expectations: []const Expectation) ![]const Air.RelationId {
+    var list: std.ArrayList(Air.RelationId) = try .initCapacity(a, outputs.len + 2 * expectations.len);
+    for (outputs) |output| list.appendAssumeCapacity(output.relation);
+    for (expectations) |expectation| {
+        list.appendAssumeCapacity(expectation.relation);
+        if (expectation.domain) |domain| list.appendAssumeCapacity(domain);
+    }
+    return list.items;
+}
+
+/// The instances of `expectation` that do not hold in `state`, as
+/// evaluation reports those of an expectation before solving
+/// (`evaluation/model.zig`); null when all hold. Sorts the relations it
+/// reads. Samples are allocated in `a`.
+fn expectationFailure(gpa: Allocator, a: Allocator, state: *Database, expectation: Expectation, name: []const u8) !?SolverModel.ExpectFailure {
+    const holding = &state.relations[expectation.relation];
+    const domain_id = expectation.domain orelse {
+        if (holding.row_count != 0) return null;
+        return .{ .declaration = expectation.relation, .expectation = name, .count = 1, .samples = &.{} };
+    };
+    const domain = &state.relations[domain_id];
+    const width = holding.schema.len;
+    assert(domain.schema.len == width);
+    if (!holding.sorted_unique) try holding.sortAndDeduplicate(gpa);
+    if (!domain.sorted_unique) try domain.sortAndDeduplicate(gpa);
+    var count: u64 = 0;
+    var samples: std.ArrayList([]const Value) = .empty;
+    var matched: usize = 0;
+    for (0..domain.row_count) |row| {
+        // Both are sorted by their columns; merge.
+        const order: std.math.Order = while (matched < holding.row_count) : (matched += 1) {
+            const order = compareRows(holding, matched, domain, row, width);
+            if (order != .lt) break order;
+        } else .gt;
+        if (order == .eq) continue;
+        count += 1;
+        if (samples.items.len == SolverModel.ExpectFailure.sample_limit) continue;
+        const keys = try a.alloc(Value, width);
+        for (keys, 0..) |*key, col| key.* = switch (domain.value(row, col)) {
+            .string => |text| .{ .string = try a.dupe(u8, text) },
+            else => |value| value,
+        };
+        try samples.append(a, keys);
+    }
+    if (count == 0) return null;
+    return .{ .declaration = expectation.relation, .expectation = name, .count = count, .samples = samples.items };
+}
+
+fn compareRows(left: *const Relation, left_row: usize, right: *const Relation, right_row: usize, width: usize) std.math.Order {
+    for (0..width) |col| {
+        const order = compareValues(left.value(left_row, col), right.value(right_row, col));
+        if (order != .eq) return order;
+    }
+    return .eq;
 }
 
 /// The first `limit` of `total` rows, for `--describe`.

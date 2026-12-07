@@ -227,7 +227,7 @@ fn expectDeclaration(p: *Parse) Error!Node.Index {
         const fields = try p.expectEntityFields();
         const top = p.scratch.items.len;
         defer p.scratch.shrinkRetainingCapacity(top);
-        while (p.tokenTag(p.tok_i) == .keyword_check) try p.scratch.append(p.gpa, try p.expectEntityCheck(name, fields));
+        while (p.tokenTag(p.tok_i) == .keyword_expect) try p.scratch.append(p.gpa, try p.expectEntityExpectation(name, fields));
         const end = try p.expectToken(.brace_close);
         return p.addNode(.{ .tag = .entity_decl, .main_token = main, .data = .{ .definition = .{ .name = name, .variables = fields, .body = 0, .decisions = try p.listToSpan(p.scratch.items[top..]), .end = end } } });
     }
@@ -235,7 +235,7 @@ fn expectDeclaration(p: *Parse) Error!Node.Index {
 }
 
 /// EntityFields <- Parameter (',' Parameter)* ','?
-/// The fields end at the entity's `}` or at its first `check`.
+/// The fields end at the entity's `}` or at its first `expect`.
 fn expectEntityFields(p: *Parse) Error!Node.Index {
     const main = p.tok_i;
     const top = p.scratch.items.len;
@@ -243,28 +243,28 @@ fn expectEntityFields(p: *Parse) Error!Node.Index {
     while (true) {
         try p.scratch.append(p.gpa, try p.expectParameter());
         if (p.eatToken(.comma) == null) break;
-        if (p.tokenTag(p.tok_i) == .brace_close or p.tokenTag(p.tok_i) == .keyword_check) break;
+        if (p.tokenTag(p.tok_i) == .brace_close or p.tokenTag(p.tok_i) == .keyword_expect) break;
     }
     return p.addNode(.{ .tag = .variables, .main_token = main, .data = .{ .extra_range = try p.listToSpan(p.scratch.items[top..]) } });
 }
 
 /// EntityCheck <- 'check' RelationName '{' Predicate '}'
-/// A check of every row of the entity, its fields in scope as variables.
-/// It is the check `forall keys in E { exists others { E(fields) and body } }`
+/// An expectation of every row of the entity, its fields in scope as variables.
+/// It is the expectation `forall keys in E { exists others { E(fields) and body } }`
 /// (`forall keys in E { body }` without other fields), whose instances are
 /// the keys. The quantifiers, the call and their variables are made here,
 /// from the entity's tokens: the `forall` and the call are at the entity's
-/// name, the `exists` at the check's name, and the variables at the fields,
-/// in scope from there to the check's `}` (`Air.collectBinders`).
-fn expectEntityCheck(p: *Parse, entity: Node.Index, fields: Node.Index) Error!Node.Index {
-    const main = try p.expectToken(.keyword_check);
+/// name, the `exists` at the expectation's name, and the variables at the fields,
+/// in scope from there to the expectation's `}` (`Air.collectBinders`).
+fn expectEntityExpectation(p: *Parse, entity: Node.Index, fields: Node.Index) Error!Node.Index {
+    const main = try p.expectToken(.keyword_expect);
     const name = try p.expectRelationName();
     if (p.tokenTag(p.tok_i) == .paren_open) return p.fail(.instances_head);
     const variables = try p.addNode(.{ .tag = .variables, .main_token = p.tok_i, .data = .{ .extra_range = try p.listToSpan(&.{}) } });
     const open = try p.expectToken(.brace_open);
     if (p.tokenTag(p.tok_i) == .brace_close) {
         const end = p.nextToken();
-        return p.addNode(.{ .tag = .check_decl, .main_token = main, .data = .{ .definition = .{ .name = name, .variables = variables, .body = 0, .end = end } } });
+        return p.addNode(.{ .tag = .expect_decl, .main_token = main, .data = .{ .definition = .{ .name = name, .variables = variables, .body = 0, .end = end } } });
     }
     const body = try p.expectPredicate();
     const end = try p.expectToken(.brace_close);
@@ -291,13 +291,13 @@ fn expectEntityCheck(p: *Parse, entity: Node.Index, fields: Node.Index) Error!No
         const call = try p.addNode(.{ .tag = .call, .main_token = at, .data = .{ .call = .{ .name = callee, .arguments = try p.listToSpan(named[items.len..]), .end = open - 1 } } });
         const both = try p.addNode(.{ .tag = .logical_and, .main_token = open, .data = .{ .node_and_node = .{ call, body } } });
         const others = try p.addNode(.{ .tag = .variables, .main_token = at, .data = .{ .extra_range = try p.listToSpan(named[key_count..items.len]) } });
-        // At the check's name: a failing instance is reported there (a
+        // At the expectation's name: a failing instance is reported there (a
         // check of keys alone, at its failing condition).
         break :blk try p.addNode(.{ .tag = .exists, .main_token = p.nodes.items(.main_token)[name], .data = .{ .forall = .{ .variables = others, .relation = 0, .filter = 0, .body = both } } });
     };
     const grouped = try p.addNode(.{ .tag = .grouped, .main_token = open, .data = .{ .node = inner } });
     const forall = try p.addNode(.{ .tag = .forall, .main_token = at, .data = .{ .forall = .{ .variables = key_vars, .relation = domain, .filter = 0, .body = grouped } } });
-    return p.addNode(.{ .tag = .check_decl, .main_token = main, .data = .{ .definition = .{ .name = name, .variables = variables, .body = forall, .end = end } } });
+    return p.addNode(.{ .tag = .expect_decl, .main_token = main, .data = .{ .definition = .{ .name = name, .variables = variables, .body = forall, .end = end } } });
 }
 
 /// ImportTree <- QualifiedName ('::' '{' ImportTree (',' ImportTree)* ','? '}'
@@ -343,7 +343,7 @@ fn expectDefinition(p: *Parse) Error!Node.Index {
         .keyword_minimize => .minimize_decl,
         .keyword_maximize => .maximize_decl,
         .keyword_output => .output_decl,
-        .keyword_check => .check_decl,
+        .keyword_expect => .expect_decl,
         .keyword_insert => .insert_decl,
         .keyword_remove => .remove_decl,
         .keyword_update => .update_decl,
@@ -375,9 +375,9 @@ fn expectDefinition(p: *Parse) Error!Node.Index {
         const body = try p.addNode(.{ .tag = .objective_value, .main_token = first, .data = .{ .reducer = .{ .value = value, .variables = 0, .body = 0, .groups = 0, .default = 0, .end = end - 1 } } });
         return p.addNode(.{ .tag = kind, .main_token = main, .data = .{ .definition = .{ .name = name, .variables = variables, .body = body, .end = end } } });
     }
-    // `check name { formula }`, `require name { formula }`: a closed
+    // `expect name { formula }`, `require name { formula }`: a closed
     // formula, no head. `forall` states the instances.
-    const bare = kind == .check_decl or kind == .require_decl;
+    const bare = kind == .expect_decl or kind == .require_decl;
     if (bare and p.tokenTag(p.tok_i) == .paren_open) return p.fail(.instances_head);
     if (!bare and kind != .var_decl) _ = try p.expectToken(.paren_open);
     // Nothing calls an output or a change: their column types come from
@@ -1105,8 +1105,8 @@ test "a name before a brace in a term is an aggregate, except in a quantifier's 
     var tree = try Ast.parse(gpa,
         \\def total(n: u64) { n = count { for k where item(k) } }
         \\def mode(t: f64) { t = std::max { v for k, v where reading(k, v) by k } }
-        \\check bounded { forall x, cap where bound(x, cap) and x > cap { (max { v for v where reading(x, v) }) <= cap } }
-        \\check filtered { forall x where (sum { v for v where reading(x, v) }) > 0.0 { bound(x, _) } }
+        \\expect bounded { forall x, cap where bound(x, cap) and x > cap { (max { v for v where reading(x, v) }) <= cap } }
+        \\expect filtered { forall x where (sum { v for v where reading(x, v) }) > 0.0 { bound(x, _) } }
     );
     defer tree.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), tree.errors.items.len);
@@ -1133,8 +1133,8 @@ test "a name before a brace in a term is an aggregate, except in a quantifier's 
     for ([_][:0]const u8{
         "def out(s: i64) { s = mode { x for x where p(x) } }",
         "def out(s: i64) { s = mode { x } }",
-        "check c { forall x where p(x) and sum { v for v where q(x, v) } > 0 { r(x) } }",
-        "check c { forall x where p(x) and x > sum { v for v where q(x, v) } { r(x) } }",
+        "expect c { forall x where p(x) and sum { v for v where q(x, v) } > 0 { r(x) } }",
+        "expect c { forall x where p(x) and x > sum { v for v where q(x, v) } { r(x) } }",
     }) |source| {
         var bad = try Ast.parse(gpa, source);
         defer bad.deinit(gpa);
@@ -1159,9 +1159,9 @@ test "forall, exists and a reducer's for share one binder" {
     var tree = try Ast.parse(gpa,
         \\use std::{sum, min};
         \\def a(t: f64) { t = sum { r[k] for k } + sum { r[k] for k in d } + sum { p[i, j] for (i, j) in p where i > 1 } + min { r[k] for k } else 0.0 }
-        \\check b { exists k in d where k > 1 { r[k] > 0.0 } }
-        \\check c { exists (i, j) in p { p[i, j] > 0.0 } }
-        \\check e { forall (i, j) in p where i > 1 { p[i, j] > 0.0 } }
+        \\expect b { exists k in d where k > 1 { r[k] > 0.0 } }
+        \\expect c { exists (i, j) in p { p[i, j] > 0.0 } }
+        \\expect e { forall (i, j) in p where i > 1 { p[i, j] > 0.0 } }
     );
     defer tree.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), tree.errors.items.len);
@@ -1169,9 +1169,9 @@ test "forall, exists and a reducer's for share one binder" {
     defer err.deinit();
     // A `forall` states its domain; `in` binds one variable or a tuple.
     for ([_][:0]const u8{
-        "check c { forall k { r[k] > 0.0 } }",
+        "expect c { forall k { r[k] > 0.0 } }",
         "use std::{sum}; def a(t: f64) { t = sum { r[i] for i, j in p } }",
-        "check c { exists i, j in p { i < j } }",
+        "expect c { exists i, j in p { i < j } }",
     }) |source| {
         var bad = try Ast.parse(gpa, source);
         defer bad.deinit(gpa);
@@ -1217,8 +1217,8 @@ test "membership takes terms, a binder names, a reducer's default follows its br
         "def a(k: i64) { p(k) in d }",
         "def a(k: i64) { k in d in e }",
         "def a(k: i64) { (k, 1) }",
-        "check c { forall k + 1 in d { true } }",
-        "check c { exists (k, 1) in u { true } }",
+        "expect c { forall k + 1 in d { true } }",
+        "expect c { exists (k, 1) in u { true } }",
         "use std::{sum}; def a(t: f64) { t = sum { 1.0 for r[k] } }",
         "use std::{min}; def a(t: f64) { t = min { r[k] for k else 0.0 } else 0.0 }",
     }) |source| {

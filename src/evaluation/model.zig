@@ -109,7 +109,7 @@ pub fn build(gpa: Allocator, plan: *const Plan, state: *const Database, groundin
             .objective_values = try a.dupe(f64, builder.objective_values.items),
         },
         .drops = try a.dupe(SolverModel.Drop, builder.drops.items),
-        .check_failures = try a.dupe(SolverModel.CheckFailure, builder.check_failures.items),
+        .expect_failures = try a.dupe(SolverModel.ExpectFailure, builder.expect_failures.items),
         .alternatives = try a.dupe(SolverModel.Alternative, builder.alternatives.items),
         .largest_big_m = .{ .value = builder.largest_big_m.value, .root = builder.largest_big_m.root },
     };
@@ -154,7 +154,7 @@ const Builder = struct {
     objective_values: std.ArrayList(f64) = .empty,
     /// Contents in the model arena `a`.
     drops: std.ArrayList(SolverModel.Drop) = .empty,
-    check_failures: std.ArrayList(SolverModel.CheckFailure) = .empty,
+    expect_failures: std.ArrayList(SolverModel.ExpectFailure) = .empty,
     /// Disjunctive instances, lowered once every unconditional row is known
     /// (`lowerDisjunctions`). Their alternatives live in `pending_arena`.
     pending: std.ArrayList(Pending) = .empty,
@@ -172,7 +172,7 @@ const Builder = struct {
     const Pending = struct { declaration: Plan.RelationId, root: u64, alternatives: []const []const Grounding.RowId };
 
     fn deinit(b: *Builder) void {
-        inline for (.{ "roots", "lower", "upper", "starts", "columns", "values", "row_roots", "objectives", "objective_columns", "objective_values", "drops", "check_failures", "pending", "indicators", "alternatives" }) |name| @field(b, name).deinit(b.gpa);
+        inline for (.{ "roots", "lower", "upper", "starts", "columns", "values", "row_roots", "objectives", "objective_columns", "objective_values", "drops", "expect_failures", "pending", "indicators", "alternatives" }) |name| @field(b, name).deinit(b.gpa);
         b.pending_arena.deinit();
         b.scratch.deinit();
     }
@@ -214,8 +214,8 @@ const Builder = struct {
         const keys = try b.gpa.alloc(types.Value, width);
         defer b.gpa.free(keys);
         var matched: usize = 0;
-        // A check adds no roots: its instances without a row are failures.
-        const check = b.plan.relations[rule.target].check;
+        // An expectation adds no roots: its instances without a row are failures.
+        const expect = b.plan.relations[rule.target].expect;
         var failures: u64 = 0;
         var samples: std.ArrayList([]const types.Value) = .empty;
         const constant = [2]u64{ Grounding.false_set, Grounding.true_set };
@@ -226,12 +226,12 @@ const Builder = struct {
             var end = matched;
             while (end < relation.row_count and compareKeys(relation, end, &domain, row, width) == .eq) end += 1;
             const sets: []const u64 = if (end == matched) constant[0..1] else if (guarded) relation.column(width).u64[matched..end] else constant[1..2];
-            if (check) {
+            if (expect) {
                 // No decisions: a guard set is constant, and a true one
                 // absorbs the others (`evaluator.mergeGuards`).
                 if (sets[0] != Grounding.false_set) continue;
                 failures += 1;
-                if (samples.items.len < SolverModel.CheckFailure.sample_limit) {
+                if (samples.items.len < SolverModel.ExpectFailure.sample_limit) {
                     for (keys, 0..) |*key, col| key.* = domain.value(row, col);
                     try samples.append(b.a, try copyValues(b.a, keys));
                 }
@@ -241,8 +241,8 @@ const Builder = struct {
             const root = try b.addRoot(rule, .requirement, keys);
             try b.instance(rule.target, root, sets);
         }
-        if (check) {
-            if (failures != 0) try b.check_failures.append(b.gpa, .{ .declaration = rule.target, .check = try b.a.dupe(u8, b.plan.relations[rule.target].name), .count = failures, .samples = samples.items });
+        if (expect) {
+            if (failures != 0) try b.expect_failures.append(b.gpa, .{ .declaration = rule.target, .expectation = try b.a.dupe(u8, b.plan.relations[rule.target].name), .count = failures, .samples = samples.items });
             return;
         }
         try b.dropped(rule, &domain);

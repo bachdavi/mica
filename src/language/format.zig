@@ -244,7 +244,7 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
         const start: State = .{ .token = i, .output = p.output.items.len, .indent = p.indent, .blocks = blocks.items.len, .bracket_depth = bracket_depth, .paren_depth = paren_depth, .end = end, .using = using, .external_name = external_name, .previous = previous };
         // These keywords start declarations, as `def` does.
         const check_keyword = switch (token.tag) {
-            .keyword_check, .keyword_entity, .keyword_insert, .keyword_remove, .keyword_update => true,
+            .keyword_expect, .keyword_entity, .keyword_insert, .keyword_remove, .keyword_update => true,
             else => false,
         };
         const declaration = check_keyword or bracket_depth == 0 and switch (token.tag) {
@@ -305,7 +305,7 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
                 // trailing comma, as in Zig.
                 const fields = entity_header;
                 entity_header = false;
-                // A check of one condition in an entity: on one line, if
+                // An expectation of one condition in an entity: on one line, if
                 // it fits.
                 const short = short_checks[i] != 0 and lineWidth(p.output.items) + 2 + short_checks[i] + 2 <= max_reducer_width;
                 const spaced = (fields and !multiline[i]) or short;
@@ -444,8 +444,8 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
                 }
             },
             else => if (check_keyword) {
-                // The fields before an entity's checks end in a comma.
-                if (tag == .keyword_check and blocks.items.len > 0 and blocks.items[blocks.items.len - 1].fields and previous == .identifier) {
+                // The fields before an entity's expectations end in a comma.
+                if (tag == .keyword_expect and blocks.items.len > 0 and blocks.items[blocks.items.len - 1].fields and previous == .identifier) {
                     p.trim();
                     try p.write(",");
                 }
@@ -659,7 +659,7 @@ pub fn addTypes(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnost
     defer insertions.deinit(gpa);
     for (air.definitions) |definition| {
         const relation = air.relations[definition.relation];
-        // The instances of a check or requirement repeat its columns; its
+        // The instances of an expectation or requirement repeat its columns; its
         // own definition annotates them.
         if (relation.instances) continue;
         const columns = relation.columns;
@@ -670,7 +670,7 @@ pub fn addTypes(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnost
             const location = inst.location;
             // Headless rows name their columns k0, k1, ... at the `def` token.
             if (!std.mem.eql(u8, source[location.start..location.end], inst.data.arg)) continue;
-            // The columns of a check or requirement are its head, then the
+            // The columns of an expectation or requirement are its head, then the
             // variables of its `forall`s, which take no type: a head
             // parameter follows `(`.
             if (relation.kind == .requirement) {
@@ -719,7 +719,7 @@ fn shortEntityChecks(gpa: Allocator, tree: *const Ast) Allocator.Error![]usize {
     for (tokens, 0..) |token, i| switch (token.tag) {
         .paren_open, .brace_open, .bracket_open => try open.append(gpa, i),
         .paren_close, .brace_close, .bracket_close => _ = open.pop(),
-        .keyword_check => {
+        .keyword_expect => {
             const start = open.getLastOrNull() orelse continue;
             if (start < 2 or tokens[start - 2].tag != .keyword_entity) continue;
             var brace = i + 1;
@@ -745,7 +745,7 @@ fn shortEntityChecks(gpa: Allocator, tree: *const Ast) Allocator.Error![]usize {
 
 /// Per token: whether a `(` or an entity's `{` (and its closing token and
 /// the commas directly inside) lays out one item per line, as in Zig: when a
-/// comma precedes the closing token, or for an entity with checks. Owned by
+/// comma precedes the closing token, or for an entity with expectations. Owned by
 /// the caller.
 fn multilineLists(gpa: Allocator, tree: *const Ast) Allocator.Error![]bool {
     const tokens = tree.tokens.items;
@@ -764,7 +764,7 @@ fn multilineLists(gpa: Allocator, tree: *const Ast) Allocator.Error![]bool {
             multiline[i] = multiline[start];
         },
         // A check directly in an entity's braces.
-        .keyword_check => if (open.getLastOrNull()) |start| {
+        .keyword_expect => if (open.getLastOrNull()) |start| {
             if (start >= 2 and tokens[start - 2].tag == .keyword_entity) multiline[start] = true;
         },
         else => {},
@@ -914,8 +914,8 @@ test "binders: a domain and a filter stay with their variables" {
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
     const formatted = try format(gpa, "use std::{sum, min}; def f(t: f64) { t = sum { r[k]   for k } and t = sum { r[k] for k in d where k > 1 and k < 5 } and t = sum { p[a, b] for (a,b) in p } and t = min { r[k] for k } else 0.0 }\n" ++
-        "check c { exists (a, b) in p where a > 1 and b > 1 { p[a, b] > 2.5 and a > 0 } }\n" ++
-        "check d { forall k in d where k < 3 and k > 0 { r[k] > 1.0 } }\n" ++
+        "expect c { exists (a, b) in p where a > 1 and b > 1 { p[a, b] > 2.5 and a > 0 } }\n" ++
+        "expect d { forall k in d where k < 3 and k > 0 { r[k] > 1.0 } }\n" ++
         "def long(total: f64) { total = sum { assigned[nurse, day, shift] * weight[nurse, day, shift] * penalty[nurse, shift] * scale[] for nurse, day, shift } and total = sum { assigned[nurse, day, shift] * weight[nurse, day, shift] * penalty[nurse, shift] for day in horizon where day > 1 and day < 4 } else 0.0 }\n", "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
@@ -926,13 +926,13 @@ test "binders: a domain and a filter stay with their variables" {
         \\    t = sum { p[a, b] for (a, b) in p } and
         \\    t = min { r[k] for k } else 0.0
         \\}
-        \\check c {
+        \\expect c {
         \\    exists (a, b) in p where a > 1 and b > 1 {
         \\        p[a, b] > 2.5 and
         \\        a > 0
         \\    }
         \\}
-        \\check d {
+        \\expect d {
         \\    forall k in d where k < 3 and k > 0 {
         \\        r[k] > 1.0
         \\    }
@@ -1354,14 +1354,14 @@ test "add-types inserts inferred head types and changes nothing else" {
     try std.testing.expectEqualStrings("model:1:12: unknown relation 'missing'\n", diagnostics.written());
 }
 
-test "an entity with checks lists its fields one per line, and a check of one condition stays on its line" {
+test "an entity with expectations lists its fields one per line, and an expectation of one condition stays on its line" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
     const formatted = try format(gpa,
         \\entity Machine { key id: string, cpu: f64, memory: f64
-        \\check positiveCpu {cpu>0.0}
-        \\    check sane { memory >= cpu and cpu < 1000.0 } }
+        \\expect positiveCpu {cpu>0.0}
+        \\    expect sane { memory >= cpu and cpu < 1000.0 } }
         \\entity Op { key machine: Machine, key step: i64 }
         \\
     , "test", &err.writer);
@@ -1371,8 +1371,8 @@ test "an entity with checks lists its fields one per line, and a check of one co
         \\    key id: string,
         \\    cpu: f64,
         \\    memory: f64,
-        \\    check positiveCpu { cpu > 0.0 }
-        \\    check sane {
+        \\    expect positiveCpu { cpu > 0.0 }
+        \\    expect sane {
         \\        memory >= cpu and
         \\        cpu < 1000.0
         \\    }

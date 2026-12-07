@@ -15,7 +15,7 @@
 //! - key domains of `var` declarations (`Formula.instDom`): the
 //!   decision-independent calls connected to the keys and the comparisons
 //!   and definitions among keys, else also the keys of `var` calls.
-//!   A requirement or `check` states its instances instead: its domain is
+//!   A requirement or `expect` states its instances instead: its domain is
 //!   the call of its `{name}$domain` relation in its body (`true` when it
 //!   has no `forall`/`implies` chain, so one instance). Data its body reads
 //!   besides that call selects nothing.
@@ -107,16 +107,16 @@ pub const Formula = union(enum) {
     }
 };
 
-/// The instances of a requirement or `check`, or the keys of a `var`
+/// The instances of a requirement or `expect`, or the keys of a `var`
 /// declaration.
 pub const Domain = union(enum) {
-    /// Not a requirement, `check` or `var` declaration.
+    /// Not a requirement, `expect` or `var` declaration.
     none,
     /// Only for a `var` body: an `or` where its domain is read
     /// (`Formula.dom` is none). The planner then takes the keys from the
     /// body's rows.
     unsupported,
-    /// For a requirement or `check`: the call of its `{name}$domain`
+    /// For a requirement or `expect`: the call of its `{name}$domain`
     /// relation, a conjunct of its body, or `true` when it states no
     /// instances. For a `var` declaration: a formula of calls (of data
     /// relations, and possibly of `var` relations, read at their keys only),
@@ -810,7 +810,7 @@ fn instanceDomain(a: Allocator, air: *const Air, decision_relations: []const boo
     return .{ .formula = with_vars };
 }
 
-/// A requirement or check states its domain: the call of its instances
+/// A requirement or expectation states its domain: the call of its instances
 /// (`Air.Relation.instances`) in its body. One that does not quantify has
 /// the one empty instance.
 fn checkDomain(a: Allocator, air: *const Air, body: *const Formula) Allocator.Error!Domain {
@@ -1519,24 +1519,27 @@ test "a read is the value of the row with its keys, joined to the formula around
         \\def Site(k0: string, k1: f64)
         \\  facts
         \\
-        \\def price(s: string, cost: f64, tax: f64)
+        \\def cost(s: string, c: f64)
+        \\  facts
+        \\
+        \\def tax(s: string, t: f64)
         \\  facts
         \\
         \\def base(v: f64)
         \\  body: v := 1
         \\
         \\var x(s: string) -> (v: real)
-        \\  body: exists $read { exists _ { price(s, $read, _) } and Site$keys(s) and bound v <= $read }
-        \\  domain: exists $read { exists _ { price(s, $read, _) } and Site$keys(s) }
+        \\  body: exists $read { cost(s, $read) and Site$keys(s) and bound v <= $read }
+        \\  domain: exists $read { cost(s, $read) and Site$keys(s) }
         \\
         \\def total(s: string, t: f64)
-        \\  body: exists $read, $read, $read { x(s, $read) and exists _ { price(s, _, $read) } and base($read) and Site$keys(s) and t := (($read * $read) + $read) }
+        \\  body: exists $read, $read, $read { x(s, $read) and tax(s, $read) and base($read) and Site$keys(s) and t := (($read * $read) + $read) }
         \\
         \\def cheap(s: string)
-        \\  body: Site$keys(s) and not (exists $read { exists _ { price(s, $read, _) } and $read > 3 })
+        \\  body: Site$keys(s) and not (exists $read { cost(s, $read) and $read > 3 })
         \\
         \\def filled(s: string, c: f64)
-        \\  body: exists $cast, $read { $cast := s and (exists _ { price($cast, _, $read) } or not (exists _, _ { price($cast, _, _) }) and $read := 0) and Site$keys(s) and c := $read }
+        \\  body: exists $cast, $read { $cast := s and (tax($cast, $read) or not (exists _ { tax($cast, _) }) and $read := 0) and Site$keys(s) and c := $read }
         \\
         \\def root(s: string, r: f64)
         \\  body: exists $field, $field { Site(s, $field) and Site(s, $field) and Site$keys(s) and r := (sqrt($field) + max($field, 1)) }
@@ -1554,12 +1557,13 @@ test "a read is the value of the row with its keys, joined to the formula around
     , renderSource(
         \\entity Site { key id: string, cap: f64 }
         \\def Site { ("n", 4.0) }
-        \\def price(key s: Site, cost: f64, tax: f64) { ("n", 2.0, 0.5) }
+        \\def cost(key s: Site, c: f64) { ("n", 2.0) }
+        \\def tax(key s: Site, t: f64) { ("n", 0.5) }
         \\def base(v: f64) { v = 1.0 }
-        \\var x(s: Site) -> (v: real) { s in Site and v <= price[s].cost }
-        \\def total(key s: Site, t: f64) { s in Site and t = x[s] * price[s].tax + base[] }
-        \\def cheap(s: Site) { s in Site and not price[s].cost > 3.0 }
-        \\def filled(s: Site, c: f64) { s in Site and c = price[s as Site].tax else 0.0 }
+        \\var x(s: Site) -> (v: real) { s in Site and v <= cost[s] }
+        \\def total(key s: Site, t: f64) { s in Site and t = x[s] * tax[s] + base[] }
+        \\def cheap(s: Site) { s in Site and not cost[s] > 3.0 }
+        \\def filled(s: Site, c: f64) { s in Site and c = tax[s as Site] else 0.0 }
         \\def root(s: Site, r: f64) { s in Site and r = std::math::sqrt[s.cap] + std::math::max[s.cap, 1.0] }
         \\require r { forall s in Site { total[s] <= s.cap } }
     ));
@@ -1609,8 +1613,8 @@ test "`in` binds every column of a relation, or its keys" {
         \\def cost(key a: i64, key b: i64, c: f64) { (1, 2, 0.5) }
         \\var x(a: i64, b: i64) -> (v: real) { (a, b) in cost }
         \\def both(a: i64, b: i64) { (a, b) in pair and (a, b) in cost and (a, b) in x }
-        \\check positive { forall (a, b) in cost { cost[a, b] > 0.0 } }
-        \\check nested { forall a in 1..3 { forall (b, c) in pair { a != b or c > 0 } } }
+        \\expect positive { forall (a, b) in cost { cost[a, b] > 0.0 } }
+        \\expect nested { forall a in 1..3 { forall (b, c) in pair { a != b or c > 0 } } }
         \\require r { forall (a, b) in x { x[a, b] >= cost[a, b] } }
     ));
 }
@@ -1739,7 +1743,7 @@ test "a head parameter typed by an entity ranges over its keys where nothing els
     ));
 }
 
-test "a check in an entity is a check of each row, with the fields as variables" {
+test "an expectation in an entity is an expectation of each row, with the fields as variables" {
     try snaptest.snapOwned(@src(),
         \\def Machine(id: string, cpu: f64, memory: f64)
         \\  facts
@@ -1782,10 +1786,10 @@ test "a check in an entity is a check of each row, with the fields as variables"
         \\    key id: string,
         \\    cpu: f64,
         \\    memory: f64,
-        \\    check positiveCpu { cpu > 0.0 }
-        \\    check enoughMemory { memory >= cpu }
+        \\    expect positiveCpu { cpu > 0.0 }
+        \\    expect enoughMemory { memory >= cpu }
         \\}
-        \\entity Op { key machine: Machine, key step: i64, check firstStep { step >= 1 } }
+        \\entity Op { key machine: Machine, key step: i64, expect firstStep { step >= 1 } }
         \\def Machine { ("a", 2.0, 4.0) }
         \\def Op { ("a", 1) }
     ));

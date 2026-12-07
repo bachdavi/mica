@@ -155,38 +155,40 @@ const template_tail =
 pub const starter =
     \\// Run with: mica build run
     \\// Inspect the solution with: mica eval plan::make
+    \\use std::sum;
+    \\
     \\module source {
-    \\    // `key` marks what identifies a row: `product[p].hours` reads a value.
-    \\    def product(key p: string, margin: f64, hours: f64) {
+    \\    // An entity is a thing with a key: `p.hours` reads a field of the
+    \\    // product with key `p`.
+    \\    entity Product { key name: string, margin: f64, hours: f64 }
+    \\    def Product {
     \\        ("widget", 3.0, 2.0);
     \\        ("gizmo", 5.0, 4.0)
     \\    }
     \\}
     \\
     \\module plan {
-    \\    use source::{product};
+    \\    use source::{Product};
     \\
     \\    // One decision per product. Individual bounds go directly to the
     \\    // solver as variable bounds.
-    \\    var make(p: string) -> (units: integer) {
-    \\        p in product and
+    \\    var make(p: Product) -> (units: integer) {
     \\        units >= 0
     \\    }
     \\
     \\    // Requirements express relationships and shared resource limits.
-    \\    // This one is a single constraint; `forall p in product { ... }`
-    \\    // gives one per product.
+    \\    // This one is a single constraint; `forall p in Product { ... }`
+    \\    // gives one per product. `p.make` is `make[p]`.
     \\    require capacity {
-    \\        sum { product[p].hours * make[p] for p where p in product } <= 40.0
+    \\        sum { p.hours * p.make for p in Product } <= 40.0
     \\    }
     \\
     \\    maximize profit {
-    \\        sum { product[p].margin * make[p] for p where p in product }
+    \\        sum { p.margin * p.make for p in Product }
     \\    }
     \\
     \\    // Printed after the solve, decisions at their values.
     \\    output production(p, units) {
-    \\        p in product and
     \\        units = make[p]
     \\    }
     \\}

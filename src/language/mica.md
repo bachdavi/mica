@@ -105,7 +105,7 @@ effective settings, and `mica config --help` describes each one.
   (`highs.sol`).
 - `strict` (default `true`): problems that change what the model means are
   errors; `false` makes them warnings. They are operations without a result
-  for some rows (*Partial operations*), failing checks, and values that are
+  for some rows (*Partial operations*), failing expectations, and values that are
   not keys of their entity.
 - `keep_runs` (default `null`, keep all): after each run, delete the oldest
   runs beyond this many.
@@ -174,7 +174,7 @@ name the original file and line.
 - `//` starts a line comment.
 - Names are case-sensitive. Module qualification uses `::`.
 - Keywords are reserved and never names (of relations, variables, columns, or
-  modules): `def var require check minimize maximize output module
+  modules): `def var require expect minimize maximize output module
   use entity insert remove update key as by and or not implies exists
   forall in for where else true false`. Neither are the type names `u8 u32
   u64 u128 i32 i64 f32 f64 string bool binary integer real`, `std`, `super`, or `_`.
@@ -188,7 +188,7 @@ name the original file and line.
   scope declares but that names a unary relation reads that relation, rather
   than failing as an undeclared variable.
 - By convention entities are UpperCamelCase (`Plant`), relations declared
-  with `def`, `var`, `require`, `check`, `minimize`, `maximize`, and `output`
+  with `def`, `var`, `require`, `expect`, `minimize`, `maximize`, and `output`
   are lowerCamelCase (`meetDemand`), as are standard library functions
   (`std::numeric::toF64`), and variables, head parameters, and entity fields
   are snake_case (`max_units`). Modules are lowercase.
@@ -385,8 +385,16 @@ module source {
   end of an aggregate's body (`min { c for p where site(p) and c =
   p.capacity else 0.0 }` reads 0 for a site without a row), as an
   aggregate's own default follows its braces. Fields typed by
-  another entity chain: `s.plant.region`. Which entity is `p`'s type; a
-  field name that only one entity has also works on a value without one.
+  another entity chain: `s.plant.region`.
+- A dot reads only from a key of an entity, so a dot always means an entity:
+  which one is the value's type, known where the dot stands (from a head
+  type, an `in` before it, or a field or read whose value is a key). On any
+  other value, such as a `string` or a read's number (`price[k].cost`), a
+  dot is an error.
+- A dot reads only the fields the entity declares. A relation keyed by the
+  entity, such as `var make(p: Plant)` or `def load(key p: Plant, l: f64)`,
+  is read with brackets, `make[p]`, so a dot is always a column of the
+  entity's own rows.
 - `s as Plant` gives a `string` the type `Plant`, checking that it is a
   plant key: a value that is not a key of `Plant` has no result, like a
   division by zero (*Partial operations*), and a run reports it, e.g.
@@ -413,24 +421,25 @@ module source {
 - An entity type is named like a relation from the current module: in the
   entity's module, or brought into scope with `use source::Plant;`.
 
-An entity may state checks of its rows after its fields, with the fields
-in scope as variables:
+An entity may state expectations of its rows after its fields, with the
+fields in scope as variables:
 
 ```mica
 entity Machine {
     key id: string,
     cpu: f64,
     memory: f64,
-    check positiveCpu { cpu > 0.0 }
-    check enoughMemory { memory >= cpu }
+    expect positiveCpu { cpu > 0.0 }
+    expect enoughMemory { memory >= cpu }
 }
 ```
 
-`check positiveCpu { cpu > 0.0 }` is the check `forall id in Machine { exists
-cpu, memory { Machine(id, cpu, memory) and cpu > 0.0 } }` of the entity's
-module (*Checks*): it has an instance per key and reports a failing one by
-its key, `check positiveCpu fails for id = "m3"`. Its body is any check
-formula and may quantify over other rows too.
+`expect positiveCpu { cpu > 0.0 }` is the expectation `forall id in Machine {
+exists cpu, memory { Machine(id, cpu, memory) and cpu > 0.0 } }` of the
+entity's module (*Expectations*): it has an instance per key and reports a
+failing one by its key, `expectation Machine::positiveCpu fails for Machine
+"m3"`. Its body is any expectation's formula and may quantify over other
+rows, or read decisions to be checked after solving.
 
 #### Composite keys
 
@@ -788,21 +797,23 @@ Domain keys must be concrete data. Their scalar types survive into saved results
 ```mica
 use std::sum;
 
-def route(key w: i64, key s: i64, cost: f64, cap: f64) { (1, 101, 2.5, 8.0); (2, 101, 3.0, 4.0) }
+def route(key w: i64, key s: i64, cap: f64) { (1, 101, 8.0); (2, 101, 4.0) }
+def cost(key w: i64, key s: i64, c: f64) { (1, 101, 2.5); (2, 101, 3.0) }
 def demand(key s: i64, units: f64) { (101, 6.0) }
 def fee(f: f64) { f = 1.5 }
 var shipment(w: i64, s: i64) -> (pallets: real) {
-    (w, s) in route and pallets >= 0.0 and pallets <= route[w, s].cap
+    (w, s) in route and pallets >= 0.0 and pallets <= route[w, s]
 }
 require meet {
     forall s in demand { sum { shipment[w, s] for w } >= demand[s] }
 }
-minimize cost { fee + sum { route[w, s].cost * shipment[w, s] for w, s } }
+minimize spend { fee + sum { cost[w, s] * shipment[w, s] for w, s } }
 ```
 
 - The brackets take one term per column they select by, in order, and the
-  columns they leave are the value; at least one must be left (`r(...)` tests
-  a row with every column). Which columns they select by:
+  column they leave is the value: exactly one, or the columns of one key of
+  an entity with a composite key (`next[j]`). `r(...)` tests a row with every
+  column. Which columns they select by:
   - With keys (the columns before `->` of a decision, the `key` columns of a
     relation, the key of an entity), the brackets give every key. A relation
     whose `key` columns lead may go on with the columns after them:
@@ -810,13 +821,10 @@ minimize cost { fee + sum { route[w, s].cost * shipment[w, s] for w, s } }
     columns after its keys are decisions and select no row.
   - Without keys, the brackets select by the leading columns, as many as they
     hold: with `def price(item: string, cost: f64)`, `price[i]` is the cost of
-    `i`, and with `def route(w: i64, s: i64, cost: f64, cap: f64)`,
-    `route[w, s].cap` and `route[w].cost` read by one or two columns. The run
-    checks that these columns select at most one row, as for a key: `'price'
-    has several rows with ("a") in its first column, but `price[...]` reads
-    its value by them, which needs at most one row`. Only the shortest prefix
-    a model reads is checked, since longer ones follow from it, and the check
-    holds whatever the read selects, like a key's.
+    `i`. The run checks that these columns select at most one row, as for a
+    key: `'price' has several rows with ("a") in its first column, but
+    `price[...]` reads its value by them, which needs at most one row`. The
+    check holds whatever the read selects, like a key's.
   - No brackets, or `[]`, select by no column: a relation without keys has
     one value, read by its name alone (`fee`, `plan::total`; `mica fmt`
     writes `fee[]` as `fee`), and the run fails when it has several rows
@@ -827,15 +835,16 @@ minimize cost { fee + sum { route[w, s].cost * shipment[w, s] for w, s } }
   So every read has at most one value. To combine the rows of a relation,
   call it: `exists a, b { x(a) and y(b) and t = a + b }`. A `_` in the
   brackets is an error: a read has one value, and a call with `_` takes any
-  row (`route(w, _, cost, _)`). Marking `key` columns is still worth it: they
+  row (`cost(w, _, c)`). Marking `key` columns is still worth it: they
   are checked even where nothing reads them, state the data's shape at its
   head, and make rows changeable with `update`.
-- With one value column the read is that value (`demand[s]`,
-  `shipment[w, s]`); with several, `.name` selects one by its head name
-  (`route[w, s].cost`). `.name` selects the one value column too
-  (`demand[s].quantity`, `shipment[w, s].pallets` for a decision). Any other
-  name reads a field of the entity the value is a key of (`owner[k].region`);
-  a value column of that name wins over the field.
+- The read is the value of the column left (`demand[s]`, `shipment[w, s]`).
+  A relation with several value columns has no read (``'route' has several
+  value columns (cost, cap), and brackets read one value; bind them with a
+  call, `route(w, s, cost, cap)` ``): call it, or make its rows an entity
+  whose fields a dot reads. A dot after a read reads a field of the entity
+  the value is a key of (`owner[k].region`); after any other read it is an
+  error.
 - A read joins the comparison or call that reads it, like a call that
   binds a fresh variable: `demand[s] > 5.0` is `exists d { demand(s, d) and
   d > 5.0 }`. So without a row there is no value and that comparison does
@@ -851,7 +860,7 @@ minimize cost { fee + sum { route[w, s].cost * shipment[w, s] for w, s } }
   It has a value for every `s`, so it ranges nothing: bind `s` around it
   (`s in store and d = demand[s] else 0.0`, `for s in store`).
 - The call form, `demand(s, d)`, names the value with a variable and reads
-  any rows (`for w, s, c where route(w, s, c, _)`). `(w, s) in route` ranges
+  any rows (`for w, s, c where cost(w, s, c)`). `(w, s) in route` ranges
   over keys alone.
 - A read of the relation a recursive rule defines is not allowed (a read
   needs the relation complete, like `not`); call it.
@@ -958,7 +967,7 @@ where formula { body }`):
 - `forall x, y where formula { body }`: the `forall` variables are the keys,
   in order, and `formula` selects their values.
 
-A requirement or a check has no head: `require name(k: string) { ... }` is an
+A requirement or an expectation has no head: `require name(k: string) { ... }` is an
 error.
 
 A requirement has one instance per distinct binding of its keys that
@@ -972,7 +981,7 @@ has one instance per key of `make`, as has `forall (p, m) in make { make[p,
 m] <= 12.0 }`.
 
 The **body** (inside the braces of the `forall`) is the constraint. It must
-read a decision; to validate data, write a `check`. Variables bound in the
+read a decision; to validate data, write an `expect`. Variables bound in the
 selecting part are in scope in the body, so `meetDemand` uses `need` without
 reading `demand` again, and `capacity` reads `machine[m]` for its key. A
 variable the `forall` binds is part of the instance's key, so `meetDemand`'s
@@ -1000,50 +1009,87 @@ instance.
 A run warns about a requirement whose selecting part selects no instance at
 all, since it then constrains nothing.
 
-### Checks
+### Expectations
 
-`check name { formula }` is an integrity constraint on data: a formula that
-must be true. To say it of each row, quantify: `forall` names the rows the
-check is about (its instances) and its body is what each must satisfy.
+`expect name { formula }` states a formula that must be true: about the
+data, or about the solution. To say it of each row, quantify: `forall` names
+the rows the expectation is about (its instances) and its body is what each
+must satisfy.
 
 ```mica
 def machine(key m: string, hours: f64) { ("A", 40.0); ("B", 20.0) }
 def rate(key p: string, r: f64) { ("widget", 2.0); ("refund", -1.0) }
 
-check positiveCapacity { forall m in machine { machine[m] > 0.0 } }
-check knownRate { forall p, r where rate(p, r) and p != "refund" { r >= 0.0 } }
-check anyMachine { exists m { m in machine } }
+expect positiveCapacity { forall m in machine { machine[m] > 0.0 } }
+expect knownRate { forall p, r where rate(p, r) and p != "refund" { r >= 0.0 } }
+expect anyMachine { exists m { m in machine } }
 ```
 
-A check of each row of an entity can also stand in the entity, with its
-fields as variables (*Entities*).
+An expectation of each row of an entity can also stand in the entity, with
+its fields as variables (*Entities*).
 
 A requirement states its instances with the same `forall`; its body
-constrains decisions, while a check's body reads only data. `a implies b` is
-`not a or b`. Leading a `forall`'s body it narrows the instances instead,
-which holds for the same data (in a requirement, an antecedent that reads
-decision values is part of the constraint instead, see *Logic over
-decisions*): `forall m, h where machine(m, h) { h < 24.0
-implies h > 0.0 }` has an instance for each machine under 24 hours, and
-every variable the `forall`s quantify names the instance. A check that joins
-several formulas with `and` is checked formula by formula, each with its own
-instances: `forall m, h where machine(m, h) { h > 0.0 } and forall p, r where
-rate(p, r) { r >= 0.0 }` reports the failing machines and the failing rates.
-A `forall` anywhere else in the formula (under `or`, `not` or `exists`) is
-only true or false.
+constrains decisions, while an expectation constrains nothing: it holds or
+the run reports it. `a implies b` is `not a or b`. Leading a `forall`'s body
+it narrows the instances instead, which holds for the same data (in a
+requirement, an antecedent that reads decision values is part of the
+constraint instead, see *Logic over decisions*): `forall m, h where
+machine(m, h) { h < 24.0 implies h > 0.0 }` has an instance for each machine
+under 24 hours, and every variable the `forall`s quantify names the
+instance. An expectation that joins several formulas with `and` is checked
+formula by formula, each with its own instances: `forall m, h where
+machine(m, h) { h > 0.0 } and forall p, r where rate(p, r) { r >= 0.0 }`
+reports the failing machines and the failing rates. A `forall` anywhere else
+in the formula (under `or`, `not` or `exists`) is only true or false.
 
 The instances are listed, so the ranges, filters and antecedents must give
 every quantified variable a finite range, as a `def` body does for its head:
 `forall x where x > 5 { ... }` is an error, `forall x where p(x) and x > 5
 { ... }` is not.
 
-A run reports the failing instances (with `("B", 0.0)` instead:
-`check positiveCapacity fails for m = "B"`) as errors before solving
-(warnings with `.strict = false`); a check that quantifies nothing just
-fails. An operation without a result (`1 / x` at `x = 0`) fails the
-comparison that reads it, so the instance fails too, and is reported with the
-operation. A check cannot read decisions. Keys (duplicate keys) and entity-typed data
-columns (values that are not keys of their entity) are checked the same way.
+An expectation of data is checked before solving. A run reports the failing
+instances (with `("B", 0.0)` instead: `expectation positiveCapacity fails for
+m = "B"`) as errors and stops before solving (warnings with `.strict =
+false`); an expectation that quantifies nothing just fails. An operation
+without a result (`1 / x` at `x = 0`) fails the comparison that reads it, so
+the instance fails too, and is reported with the operation. Keys (duplicate
+keys) and entity-typed data columns (values that are not keys of their
+entity) are checked the same way.
+
+#### Expectations after solving
+
+An expectation that reads a decision, directly or through a `def`, or a
+`solution` relation (*Evaluating a saved run*) states what the solution must
+satisfy. It is checked after the last solve, with the outputs: as in an
+output, every decision reads as its solved value, so the formula is about
+numbers. It may select its instances by solved values, multiply decisions or
+take their median, which a requirement may not.
+
+```mica
+use std::sum;
+
+def item(key k: i64, value: f64, weight: f64) { (1, 4.0, 2.0); (2, 3.0, 2.0); (3, 5.0, 3.0) }
+var take(k: i64) -> (x: binary) { item(k, _, _) }
+def weight(w: f64) { w = sum { x * wt for k, x, wt where take(k, x) and item(k, _, wt) } }
+require limit { weight[] <= 5.0 }
+maximize value { sum { x * v for k, x, v where take(k, x) and item(k, v, _) } }
+
+expect solved { solution::status("optimal") }
+expect worthIt { exists v { solution::objective(v) and v >= 8.0 } }
+expect light { weight[] <= 5.0 }
+expect takenAreLight { forall k where take[k] > 0.5 { exists w { item(k, _, w) and w <= 3.0 } } }
+```
+
+`mica build` analyzes them with the outputs, before anything is solved, and
+counts them (`5 expectations (4 after solving)`). A failing instance after
+solving is reported like one before (`expectation takenAreLight fails for
+k = 3`), as an error that makes the run fail (a warning with `.strict =
+false`); the run's results are saved either way. A run without a saved
+assignment (infeasible, failed, a time limit without a solution) has no
+decision values: the expectations that read them are not checked, and a note
+names them, while those of `solution` relations alone are, so `solved` above
+reports an infeasible run. An objective is read as `solution::objective`,
+not by its name.
 
 Requirement names and keys identify instances in the `solution` relations
 (`solution::<requirement>::status`, `inConflict`, and the others).
