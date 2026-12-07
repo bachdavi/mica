@@ -2,6 +2,34 @@
 //! the Lean oracle. Self-contained: no DuckDB tables. Models the
 //! planner finds non-affine must be rejected by grounding.
 pub const models = [_][:0]const u8{
+    // Sibling aggregates over the same rows share one reduce: different
+    // `_` positions, a group without contributions ("C": zeros and
+    // defaults), and a key that makes the contributions distinct.
+    \\use std::{avg, count, sum};
+    \\def item(key o: i64, key l: i64, q: i64, p: f64, flag: string) { (1, 1, 2, 10.5, "A"); (1, 2, 3, 20.25, "B"); (2, 1, 4, 0.1, "A") }
+    \\def flag { "A"; "B"; "C" }
+    \\def report(key g: string, total: i64, mean: f64, n: u64) {
+    \\    flag(g) and
+    \\    total = sum { q for o, l, q where item(o, l, q, _, g) } and
+    \\    mean = avg { p for o, l, p where item(o, l, _, p, g) } else 0.0 and
+    \\    n = count { for o, l where item(o, l, _, _, g) }
+    \\}
+    ,
+    // A constant argument, and contributions that repeat (`q` alone).
+    \\use std::{count, max, sum};
+    \\def item(o: i64, q: i64, flag: string) { (1, 4, "A"); (2, 4, "A"); (3, 2, "B") }
+    \\def flag { "A"; "B" }
+    \\def report(g: string, high: i64, fours: u64, distinct: i64) {
+    \\    flag(g) and
+    \\    high = max { q for o, q where item(o, q, g) } else 0 and
+    \\    fours = count { for o where item(o, 4, g) } and
+    \\    distinct = sum { q for q where item(_, q, g) }
+    \\}
+    ,
+    // Siblings without groups, one of them over repeated contributions.
+    "use std::{count, sum}; def item(k: i64, v: i64) { (1, 2); (2, 3); (3, 3) } def stats(t: i64, n: u64, d: i64) { t = sum { v for k, v where item(k, v) } and n = count { for k where item(k, _) } and d = sum { v for v where item(_, v) } }",
+    // One sibling's total is out of range for group 1: the group has no row.
+    "use std::{count, sum}; def item(k: i64, g: i64, v: i64) { (1, 1, 9223372036854775807); (2, 1, 1); (3, 2, 5) } def grp(g: i64) { g in 1..3 } def r(g: i64, t: i64, n: u64) { grp(g) and t = sum { v for k, v where item(k, g, v) } and n = count { for k where item(k, g, _) } }",
     // Statistics of data: ties, groups of one (no deviation), integers read
     // as f64, and values that sum differently in different orders.
     "use std::{argmin, argmax, median, quantile, stddev, stringAgg}; def quote { (\"north\", \"fast\", 7.0); (\"north\", \"cheap\", 5.0); (\"north\", \"slow\", 5.0); (\"south\", \"fast\", 6.0); (\"east\", \"a\", 0.1); (\"east\", \"b\", 0.2); (\"east\", \"c\", 0.3); (\"east\", \"d\", 1e16); (\"east\", \"e\", -1e16) } def location { \"north\"; \"south\"; \"east\"; \"west\" } def best(l: string, b: string) { location(l) and b = argmin { c, cost for c, cost where quote(l, c, cost) } else \"\" } def worst(l: string, b: string) { location(l) and b = argmax { c, cost for c, cost where quote(l, c, cost) } else \"\" } def typical(l: string, m: f64) { location(l) and m = median { cost for c, cost where quote(l, c, cost) } else 0.0 } def high(l: string, m: f64) { location(l) and m = quantile { cost, 0.9 for c, cost where quote(l, c, cost) } else 0.0 } def spread(l: string, m: f64) { location(l) and m = stddev { cost for c, cost where quote(l, c, cost) } else 0.0 } def carriers(l: string, m: string) { location(l) and m = stringAgg { c, \", \" for c where quote(l, c, _) } else \"\" }",

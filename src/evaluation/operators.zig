@@ -250,7 +250,7 @@ pub const Graph = struct {
                 .reduce => |r| {
                     inputs[0] = r.input;
                     count = 1;
-                    repeat = @intCast(@max(r.aggregates.len, 1));
+                    repeat = if (graph.hashedReduce(id)) 1 else @intCast(@max(r.aggregates.len, 1));
                     if (r.domain) |domain| {
                         inputs[count] = domain;
                         count += 1;
@@ -326,7 +326,7 @@ pub const Graph = struct {
                 // Guarded contributions are rejected by the affine gate
                 // (`affine.wholeModel`, reduce).
                 assert(!graph.plan.get(definition.input).guarded);
-                const inputs = try a.alloc(*Operator, definition.aggregates.len);
+                const inputs = try a.alloc(*Operator, if (graph.hashedReduce(id)) 1 else definition.aggregates.len);
                 for (inputs) |*input| input.* = try graph.open(definition.input);
                 const statistic = for (definition.aggregates) |agg| {
                     if (agg.kind.dataOnly()) break true;
@@ -624,6 +624,15 @@ pub const Graph = struct {
         };
     }
 
+    /// Whether reduction `id` reads its input once, folding it by hash
+    /// (`Reduce.hashable`), rather than once per aggregate.
+    fn hashedReduce(graph: *const Graph, id: Plan.OpId) bool {
+        const program = graph.options.program orelse return false;
+        const logical = graph.plan.get(id);
+        const definition = logical.data.reduce;
+        return Reduce.hashable(definition, logical.columns, program.properties.operators[definition.input]);
+    }
+
     /// The domain anchoring empty groups, which binds every group variable
     /// (the planner sets it only then).
     fn reduceDomain(graph: *Graph, definition: Plan.Operator.Reduce) Error!?Reduce.Domain {
@@ -888,7 +897,11 @@ pub const Graph = struct {
             .join => |join| join.provisional == null and !join.partial_keys,
             .filter => !graph.recipeGuard(id),
             .project => |project| blk: {
-                if (project.unguard) break :blk false;
+                // A distinct projection removes repeated rows, which readers
+                // above it rely on (`Properties.Facts.distinct`); a region
+                // reordered through it would repeat each row once per
+                // dropped binding.
+                if (project.unguard or project.distinct) break :blk false;
                 const input = graph.plan.get(project.input).columns;
                 for (project.indices, op.columns) |index, column| {
                     if (column.symbolic != input[index].symbolic) break :blk false;

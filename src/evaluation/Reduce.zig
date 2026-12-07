@@ -2,6 +2,12 @@
 //! Each aggregate owns an independent ordered cursor. Sort establishes missing
 //! ordering; the fold retains just one tuple and one accumulator per aggregate.
 //!
+//! Where every contribution is a distinct row of the input and every
+//! aggregate an exact sum, count, minimum, maximum or mean (`hashable`), the
+//! input is instead read once and each row folded into its group's
+//! accumulator as it arrives (`Hashed`): nothing is materialized or sorted
+//! but the groups. Exact totals do not depend on the order of the rows.
+//!
 //! Empty groups (`mica.md`): sum and count are zero, an aggregate with a
 //! `default` (`else`) has it, the others have no value, and a row without a
 //! value is not emitted. A group whose contributions are all undefined is
@@ -26,11 +32,16 @@ const Aggregates = @import("aggregates.zig");
 const Grounding = @import("Grounding.zig");
 const exact = @import("exact.zig");
 const Statistics = @import("statistics.zig");
+const Groups = @import("Groups.zig");
+const profile = @import("../diagnostics/profile.zig");
+const Air = @import("../language/Air.zig");
 const Allocator = std.mem.Allocator;
 
 definition: Plan.Operator.Reduce,
 output: kernels.Buffer,
+/// One per aggregate; empty when the input is folded by hash (`hashed`).
 streams: []Stream,
+hashed: ?Hashed = null,
 /// Per aggregate, the status of each group of the batch being filled.
 status: [][]Status,
 /// Reduced groups awaiting a merge with the domain: rows
@@ -60,6 +71,141 @@ pub const Domain = struct {
     /// The key columns of `keys`, once loaded.
     views: []Relation.ColumnSlice = &.{},
     position: usize = 0,
+};
+
+/// A reduction folding each input row into its group's accumulators
+/// (`hashable`). The groups get IDs as they appear (`Groups`); once the
+/// input is consumed, they are emitted in key order (`order`), as the sorted
+/// streams emit them.
+const Hashed = struct {
+    input: *operators.Operator,
+    /// The group ID of each row of the batch being folded.
+    ids: []u32,
+    /// Built from the whole input on the first `fill`.
+    groups: ?Groups = null,
+    accumulators: []Accumulator,
+    /// The group IDs in key order, owned by the graph's allocator, and the
+    /// next one to emit.
+    order: []u32 = &.{},
+    position: usize = 0,
+};
+
+/// One aggregate's state per group: a `Reducer(M)` per group ID, stored as
+/// bytes; `M` follows from the aggregate's kind and `input_type`
+/// (`withMonoid`).
+const Accumulator = struct {
+    bytes: std.array_list.Aligned(u8, .fromByteUnits(state_alignment)) = .empty,
+    /// The input column holding the value; null for a count.
+    value: ?u32,
+    input_type: Relation.Type,
+};
+
+const state_alignment = 16;
+
+/// Whether a reduction with input `facts` folds its input by hash: every
+/// aggregate's contributions are distinct rows of the input (so each row
+/// contributes once, without deduplication) and its value a column, and
+/// every aggregate is a data sum, count, minimum, maximum or mean. `logical`
+/// is the reduction's output, which marks decision-valued aggregates.
+pub fn hashable(definition: Plan.Operator.Reduce, logical: []const Plan.Column, facts: Properties.Facts) bool {
+    var identifying: [64]u32 = undefined;
+    for (definition.aggregates, logical[definition.groups.len..]) |agg, output| {
+        if (output.symbolic) return false;
+        switch (agg.kind) {
+            .sum, .count, .min, .max, .avg => {},
+            else => return false,
+        }
+        if (definition.groups.len + agg.arguments.len > identifying.len) return false;
+        @memcpy(identifying[0..definition.groups.len], definition.groups);
+        for (agg.arguments, identifying[definition.groups.len..][0..agg.arguments.len]) |argument, *column| {
+            if (argument != .column) return false;
+            column.* = argument.column;
+        }
+        if (agg.kind != .count and agg.arguments.len == 0) return false;
+        if (!Properties.distinctOn(facts, identifying[0 .. definition.groups.len + agg.arguments.len])) return false;
+    }
+    return true;
+}
+
+/// Calls `context.run(M)` with the monoid of an aggregate of `kind` over
+/// values of `input_type` (`aggregates.zig`), one of those `hashable` admits.
+fn withMonoid(kind: Air.Aggregate.Kind, input_type: Relation.Type, context: anytype) operators.Error!void {
+    if (kind == .count) return context.run(Aggregates.Count);
+    switch (input_type) {
+        inline .u8, .u32, .u64, .u128, .i32, .i64, .f32, .f64 => |tag| {
+            const T = @FieldType(Relation.Value, @tagName(tag));
+            return switch (kind) {
+                .sum => context.run(Aggregates.Sum(T)),
+                .min => context.run(Aggregates.Min(T)),
+                .max => context.run(Aggregates.Max(T)),
+                .avg => context.run(Aggregates.Avg(T)),
+                else => unreachable,
+            };
+        },
+        else => unreachable,
+    }
+}
+
+fn states(comptime M: type, accumulator: *Accumulator) []Reducer(M) {
+    comptime assert(@alignOf(Reducer(M)) <= state_alignment);
+    return @alignCast(std.mem.bytesAsSlice(Reducer(M), accumulator.bytes.items));
+}
+
+/// Adds the empty state of every group up to `count`.
+const Grow = struct {
+    accumulator: *Accumulator,
+    gpa: Allocator,
+    count: usize,
+
+    fn run(grow: Grow, comptime M: type) operators.Error!void {
+        const R = Reducer(M);
+        const have = grow.accumulator.bytes.items.len / @sizeOf(R);
+        if (have == grow.count) return;
+        try grow.accumulator.bytes.ensureTotalCapacity(grow.gpa, grow.count * @sizeOf(R));
+        for (have..grow.count) |_| {
+            const empty: R = .{ .state = M.identity(null) };
+            grow.accumulator.bytes.appendSliceAssumeCapacity(std.mem.asBytes(&empty));
+        }
+    }
+};
+
+/// Folds every row of `batch` into the state of its group (`ids`).
+/// `storage` holds the slow path of exact float sums.
+const Fold = struct {
+    accumulator: *Accumulator,
+    batch: Relation.Batch,
+    ids: []const u32,
+    storage: Allocator,
+
+    fn run(fold: Fold, comptime M: type) operators.Error!void {
+        const all = states(M, fold.accumulator);
+        // The monoid reads the value from the last column of a batch.
+        var value = [1]Relation.ColumnSlice{if (fold.accumulator.value) |column| fold.batch.columns[column] else undefined};
+        const input = Reducer(M).bind(if (fold.accumulator.value != null) .{ .columns = &value, .row_count = fold.batch.row_count } else fold.batch);
+        for (fold.ids, 0..) |id, row| try all[id].add(input, row, fold.storage);
+    }
+};
+
+/// The totals of the groups `ids`, in this order, into rows `0..` of
+/// `column`, and their status into `status`.
+const Finish = struct {
+    accumulator: *Accumulator,
+    ids: []const u32,
+    column: Relation.ColumnSlice,
+    status: []Status,
+    gpa: Allocator,
+
+    fn run(finish: Finish, comptime M: type) operators.Error!void {
+        const all = states(M, finish.accumulator);
+        for (finish.ids, finish.status, 0..) |id, *status, row| status.* = switch (try all[id].finish(finish.gpa)) {
+            .value => |value| blk: {
+                setCell(finish.column, row, value);
+                break :blk .value;
+            },
+            .absent => .absent,
+            .undefined => .undefined,
+        };
+    }
 };
 
 /// An output row of a merge with the domain: a reduced group (row of
@@ -314,17 +460,19 @@ const Stream = struct {
 const Cell = union(enum) { value: Relation.Value, absent, undefined };
 
 /// `columns` is the physical output layout; `logical` marks decision-valued
-/// aggregates, which need `grounding`. `strings`, needed by a
+/// aggregates, which need `grounding`. `inputs` holds one cursor over the
+/// input per aggregate, or a single one where `hashable` holds. `strings`, needed by a
 /// statistic, must outlive the reduction's output. `input` describes the
 /// input's rows: a sum, count, min, max or mean over contributions it proves
 /// distinct needs no deduplication, so it sorts groups and the value only.
 pub fn init(a: Allocator, inputs: []const *operators.Operator, definition: Plan.Operator.Reduce, columns: []const Plan.Column, logical: []const Plan.Column, batch_size: usize, domain: ?Domain, grounding: ?*Grounding, strings: ?Allocator, input: Properties.Facts) error{ OutOfMemory, MissingGrounding }!Reduce {
     assert(domain == null or (definition.groups.len > 0 and domain.?.columns.len == definition.groups.len));
-    assert(inputs.len == definition.aggregates.len);
+    const hashed = hashable(definition, logical, input);
+    assert(inputs.len == if (hashed) 1 else definition.aggregates.len);
     const schema = try a.alloc(Relation.Type, columns.len);
     for (columns, schema) |col, *ty| ty.* = col.type;
-    const streams = try a.alloc(Stream, inputs.len);
-    for (definition.aggregates, inputs, streams, logical[definition.groups.len..]) |agg, source, *stream, output| {
+    const streams = try a.alloc(Stream, if (hashed) 0 else inputs.len);
+    if (!hashed) for (definition.aggregates, inputs, streams, logical[definition.groups.len..]) |agg, source, *stream, output| {
         var identifying: std.ArrayList(u32) = .empty;
         try identifying.appendSlice(a, definition.groups);
         for (agg.arguments) |argument| if (argument == .column) try identifying.append(a, argument.column);
@@ -349,9 +497,17 @@ pub fn init(a: Allocator, inputs: []const *operators.Operator, definition: Plan.
             .grounding = if (output.symbolic) grounding orelse return error.MissingGrounding else null,
             .distinct_contributions = distinct,
         };
-    }
+    };
     var zeroable = true;
     for (definition.aggregates) |agg| zeroable = zeroable and (agg.kind == .sum or agg.kind == .count or agg.default != null);
+    const folded: ?Hashed = if (hashed) blk: {
+        const accumulators = try a.alloc(Accumulator, definition.aggregates.len);
+        for (accumulators, definition.aggregates) |*accumulator, agg| {
+            const value: ?u32 = if (agg.kind == .count) null else agg.arguments[agg.arguments.len - 1].column;
+            accumulator.* = .{ .value = value, .input_type = if (value) |column| inputs[0].columns[column].type else .u64 };
+        }
+        break :blk .{ .input = inputs[0], .ids = try a.alloc(u32, batch_size), .accumulators = accumulators };
+    } else null;
     const status = try a.alloc([]Status, definition.aggregates.len);
     for (status) |*column| column.* = try a.alloc(Status, batch_size);
     return .{
@@ -364,6 +520,7 @@ pub fn init(a: Allocator, inputs: []const *operators.Operator, definition: Plan.
         .zeros = if (domain != null) try a.alloc(Relation.Value, definition.aggregates.len) else &.{},
         .domain = domain,
         .zeroable = zeroable,
+        .hashed = folded,
     };
 }
 
@@ -371,6 +528,11 @@ pub fn deinit(reduce: *Reduce, gpa: Allocator) void {
     for (reduce.streams) |*stream| {
         stream.sort.deinit(gpa);
         stream.members.deinit(gpa);
+    }
+    if (reduce.hashed) |*hashed| {
+        if (hashed.groups) |*groups| groups.deinit(gpa);
+        for (hashed.accumulators) |*accumulator| accumulator.bytes.deinit(gpa);
+        gpa.free(hashed.order);
     }
     if (reduce.domain) |*domain| if (domain.keys) |*keys| keys.deinit(gpa);
 }
@@ -398,6 +560,16 @@ pub fn next(reduce: *Reduce, graph: *operators.Graph) operators.Error!?Relation.
 /// produce the same groups. Returns their number, 0 at the end.
 fn fill(reduce: *Reduce, graph: *operators.Graph, buffer: *kernels.Buffer, limit: usize) operators.Error!usize {
     const groups = reduce.definition.groups.len;
+    if (reduce.hashed) |*hashed| {
+        const produced = try reduce.fillHashed(graph, hashed, buffer, limit);
+        for (reduce.definition.aggregates, reduce.status, 0..) |agg, status, i| if (agg.default) |default| {
+            for (status[0..produced], 0..) |*s, row| if (s.* == .absent) {
+                setCell(buffer.columns[groups + i], row, default);
+                s.* = .value;
+            };
+        };
+        return produced;
+    }
     var count: ?usize = null;
     for (reduce.streams, reduce.definition.aggregates, reduce.status, 0..) |*stream, agg, status, i| {
         const keys: ?[]const Relation.ColumnSlice = if (i == 0) buffer.columns[0..groups] else null;
@@ -406,11 +578,60 @@ fn fill(reduce: *Reduce, graph: *operators.Graph, buffer: *kernels.Buffer, limit
         // A group without a value takes the default (`else`): without
         // groups, the one row of an empty input.
         if (agg.default) |default| for (status[0..produced], 0..) |*s, row| if (s.* == .absent) {
-            setCell(buffer.columns[groups + i], row, try reduce.emptyValue(agg, stream, default));
+            setCell(buffer.columns[groups + i], row, try emptyValue(agg, stream.grounding, default));
             s.* = .value;
         };
     }
     return count orelse 0;
+}
+
+/// `fill` for a hashed reduction: folds the whole input on the first call
+/// (`build`), then emits the next groups in key order.
+fn fillHashed(reduce: *Reduce, graph: *operators.Graph, hashed: *Hashed, buffer: *kernels.Buffer, limit: usize) operators.Error!usize {
+    if (hashed.groups == null) try reduce.build(graph, hashed);
+    const groups = &hashed.groups.?;
+    const width = reduce.definition.groups.len;
+    const end = @min(hashed.order.len, hashed.position + limit);
+    const ids = hashed.order[hashed.position..end];
+    for (buffer.columns[0..width], 0..) |dest, c| {
+        const source = groups.column(c);
+        for (ids, 0..) |id, row| copyCell(dest, row, source, id);
+    }
+    for (hashed.accumulators, reduce.definition.aggregates, reduce.status, buffer.columns[width..]) |*accumulator, agg, status, column| {
+        try withMonoid(agg.kind, accumulator.input_type, Finish{ .accumulator = accumulator, .ids = ids, .column = column, .status = status[0..ids.len], .gpa = graph.gpa });
+    }
+    hashed.position = end;
+    return ids.len;
+}
+
+/// Reads the whole input, folding each row into the accumulators of its
+/// group, and orders the groups. Without groups there is one, even for an
+/// empty input.
+fn build(reduce: *Reduce, graph: *operators.Graph, hashed: *Hashed) operators.Error!void {
+    const block = profile.beginBlock("eval.reduce_hash");
+    defer profile.endBlock(block);
+    const keys = reduce.definition.groups;
+    const schema = try graph.arena.allocator().alloc(Relation.Type, keys.len);
+    for (schema, keys) |*ty, key| ty.* = hashed.input.columns[key].type;
+    hashed.groups = try Groups.init(graph.gpa, schema, graph.options.batch_size);
+    const groups = &hashed.groups.?;
+    const storage = graph.arena.allocator();
+    while (try hashed.input.next(graph)) |batch| {
+        if (batch.row_count == 0) continue;
+        const ids = hashed.ids[0..batch.row_count];
+        try groups.assign(graph.gpa, batch, keys, ids);
+        for (hashed.accumulators, reduce.definition.aggregates) |*accumulator, agg| {
+            try withMonoid(agg.kind, accumulator.input_type, Grow{ .accumulator = accumulator, .gpa = graph.gpa, .count = groups.count() });
+            try withMonoid(agg.kind, accumulator.input_type, Fold{ .accumulator = accumulator, .batch = batch, .ids = ids, .storage = storage });
+        }
+    }
+    if (keys.len == 0 and groups.count() == 0) {
+        try groups.addEmptyKey(graph.gpa);
+        for (hashed.accumulators, reduce.definition.aggregates) |*accumulator, agg| {
+            try withMonoid(agg.kind, accumulator.input_type, Grow{ .accumulator = accumulator, .gpa = graph.gpa, .count = 1 });
+        }
+    }
+    hashed.order = try groups.sorted(graph.gpa);
 }
 
 /// The status of group `row` of the filled batch: undefined when any
@@ -564,20 +785,24 @@ fn loadDomain(reduce: *Reduce, graph: *operators.Graph, domain: *Domain) operato
     for (domain.views, 0..) |*view, col| view.* = domain.keys.?.column(col);
     // The value of each aggregate for a group without contributions: sum
     // and count have one, the others their default if any (`zeroable`).
-    for (reduce.zeros, reduce.definition.aggregates, reduce.streams) |*zero, agg, *stream| zero.* = switch (agg.kind) {
-        .count => .{ .u64 = 0 },
-        .sum => if (stream.grounding) |grounding| .{ .u64 = try grounding.constant(0) } else switch (agg.type) {
-            inline .u8, .u32, .u64, .u128, .i32, .i64, .f32, .f64 => |tag| @unionInit(Relation.Value, @tagName(tag), 0),
-            else => unreachable,
-        },
-        else => if (agg.default) |default| try reduce.emptyValue(agg, stream, default) else .{ .u64 = 0 },
-    };
+    for (reduce.zeros, reduce.definition.aggregates, 0..) |*zero, agg, i| {
+        // A hashed reduction has no decision-valued aggregate.
+        const grounding = if (reduce.streams.len != 0) reduce.streams[i].grounding else null;
+        zero.* = switch (agg.kind) {
+            .count => .{ .u64 = 0 },
+            .sum => if (grounding) |g| .{ .u64 = try g.constant(0) } else switch (agg.type) {
+                inline .u8, .u32, .u64, .u128, .i32, .i64, .f32, .f64 => |tag| @unionInit(Relation.Value, @tagName(tag), 0),
+                else => unreachable,
+            },
+            else => if (agg.default) |default| try emptyValue(agg, grounding, default) else .{ .u64 = 0 },
+        };
+    }
 }
 
 /// The cell of a default for an empty group: the value, or for a
 /// decision-dependent aggregate (an average) the form of that constant.
-fn emptyValue(_: *const Reduce, agg: Plan.Operator.Reduce.Aggregate, stream: *const Stream, default: Relation.Value) operators.Error!Relation.Value {
-    const grounding = stream.grounding orelse return default;
+fn emptyValue(agg: Plan.Operator.Reduce.Aggregate, decisions: ?*Grounding, default: Relation.Value) operators.Error!Relation.Value {
+    const grounding = decisions orelse return default;
     const number: f64 = switch (default) {
         inline .u8, .u32, .u64, .u128, .i32, .i64 => |v| @floatFromInt(v),
         inline .f32, .f64 => |v| @floatCast(v),

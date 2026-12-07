@@ -47,7 +47,10 @@ pub fn run(a: Allocator, plan: *const Plan) Allocator.Error!Result {
             for (rule.start..rule.end) |id| _ = try facts.infer(@intCast(id));
         }
         for (stage.relations) |rel| {
-            if (stage.recursive) facts.relations[rel] = .{ .key = try facts.allColumns(plan.relations[rel].columns.len), .unconditional = true } else _ = try facts.commit(rel, stage.initial_rules);
+            if (stage.recursive) {
+                facts.relations[rel] = .{ .key = try facts.allColumns(plan.relations[rel].columns.len), .unconditional = true };
+                try facts.declaredKey(rel);
+            } else _ = try facts.commit(rel, stage.initial_rules);
         }
     }
     return .{ .operators = facts.operators, .relations = facts.relations };
@@ -274,7 +277,13 @@ pub fn infer(p: *Properties, id: Plan.OpId) Allocator.Error!Facts {
                 for (input.key.?, mapped) |col, *dest| dest.* = @intCast(std.mem.indexOfScalar(u32, q.indices, col).?);
                 key = mapped;
             }
-            break :blk .{ .key = key, .unconditional = input.unconditional, .distinct = input.distinct and kept };
+            // Evaluation removes the repeats of a distinct projection whose
+            // output is data (`operators.Graph.openProject`).
+            const input_columns = p.plan.graph.get(q.input).columns;
+            const deduplicated = q.distinct and !op.guarded and for (q.indices, op.columns) |index, column| {
+                if (column.symbolic and !input_columns[index].symbolic) break false;
+            } else true;
+            break :blk .{ .key = key, .unconditional = input.unconditional, .distinct = (input.distinct and kept) or deduplicated };
         },
         .decisions => |d| .{ .key = try p.allColumns(d.key_count), .unconditional = true, .distinct = true },
         .reduce => |r| .{ .key = try p.allColumns(r.groups.len), .unconditional = true, .distinct = true },
@@ -352,5 +361,27 @@ pub fn commit(p: *Properties, rel: Plan.RelationId, rules: []const Plan.RuleId) 
         result.bounds = only.bounds;
     }
     p.relations[rel] = result;
-    return result;
+    try p.declaredKey(rel);
+    return p.relations[rel];
 }
+
+/// A key the program declares for `rel` (`key` columns, or the prefix it
+/// is read by), where it is shorter than the inferred one. Evaluation
+/// checks it once the relation's stage is complete (`evaluator.checkKeys`)
+/// and fails the run on two rows with the same key, so whatever reads the
+/// relation may rely on it; collecting every duplicate before failing
+/// evaluates later stages too, but their rows are never used. Rows of a
+/// guarded relation hold under conditions on decisions and are not checked.
+fn declaredKey(p: *Properties, rel: Plan.RelationId) Allocator.Error!void {
+    const relation = p.plan.relations[rel];
+    if (relation.guarded) return;
+    const declared: []const u32 = if (relation.read_prefix) |width|
+        try p.allColumns(width)
+    else if (relation.key_columns.len != 0)
+        relation.key_columns
+    else
+        return;
+    const facts = &p.relations[rel];
+    if (facts.key == null or declared.len < facts.key.?.len) facts.key = declared;
+}
+

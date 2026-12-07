@@ -795,7 +795,6 @@ fn internSet(self: *Grounding, rows: []const RowId) Error!SetId {
     if (rows.len == 1) return singleton(rows[0]);
     const start = self.set_member.items.len;
     const candidate: u32 = std.math.cast(u32, self.set_start.items.len - 1) orelse return error.TooManyAffineValues;
-    std.debug.print("internSet {d}", .{candidate});
     const end = std.math.cast(u32, start + rows.len) orelse return error.TooManyAffineValues;
     try self.set_start.ensureUnusedCapacity(self.gpa, 1);
     try self.set_member.appendSlice(self.gpa, rows);

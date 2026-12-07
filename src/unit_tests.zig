@@ -34,6 +34,7 @@ const strings = @import("evaluation/strings.zig");
 const kernels = @import("evaluation/kernels.zig");
 const conversion = @import("evaluation/conversion.zig");
 const exact = @import("evaluation/exact.zig");
+const Groups = @import("evaluation/Groups.zig");
 const aggregates = @import("evaluation/aggregates.zig");
 const Leapfrog = @import("evaluation/Leapfrog.zig");
 const Grounding = @import("evaluation/Grounding.zig");
@@ -105,6 +106,7 @@ comptime {
     _ = kernels;
     _ = conversion;
     _ = exact;
+    _ = Groups;
     _ = aggregates;
     _ = Grounding;
     _ = affine;

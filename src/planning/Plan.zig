@@ -416,6 +416,22 @@ const Builder = struct {
     /// Indexed by relation: whether its definitions reach a change's target
     /// (`Air.changes`), the targets included. Built on first use.
     change_readers: ?[]const bool = null,
+    /// While `lowerReduces` lowers fused aggregates: a sibling's own
+    /// variable and the variable whose column it reads (`scalar`).
+    renames: []const Rename = &.{},
+    /// The body of the relation being lowered, when it is an ordinary
+    /// relation (`lowerRule`), and the variables its head reads: its
+    /// conjunction drops every other variable once no pending clause
+    /// mentions it (`prune`).
+    body: ?*const Core.Formula = null,
+    head: []const Air.Ref = &.{},
+
+    const Rename = struct { from: Air.Ref, to: Air.Ref };
+
+    fn renamed(b: *const Builder, ref: Air.Ref) Air.Ref {
+        for (b.renames) |rename| if (rename.from == ref) return rename.to;
+        return ref;
+    }
 
     /// Records the first failure's location and explanation, then returns `err`.
     fn fail(b: *Builder, err: Error, ref: Air.Ref, comptime format: []const u8, args: anytype) Error {
@@ -722,7 +738,8 @@ const Builder = struct {
     fn scalar(b: *Builder, ref: Air.Ref, input: OpId) Error!Scalar {
         return switch (b.air.instructions[ref].data) {
             .constant => |value| .{ .constant = try b.copyValue(value) },
-            .arg, .variable, .add, .subtract, .multiply, .divide, .remainder, .math, .convert, .string_match, .builtin => .{ .column = position(b.ops.items[input].columns, ref) orelse return b.fail(error.UnplannablePredicate, ref, "'{s}' is not bound where it is used; bind it with a data call, range, or equality", .{b.nameOf(ref)}) },
+            .arg, .variable => .{ .column = position(b.ops.items[input].columns, b.renamed(ref)) orelse return b.fail(error.UnplannablePredicate, ref, "'{s}' is not bound where it is used; bind it with a data call, range, or equality", .{b.nameOf(ref)}) },
+            .add, .subtract, .multiply, .divide, .remainder, .math, .convert, .string_match, .builtin => .{ .column = position(b.ops.items[input].columns, ref) orelse return b.fail(error.UnplannablePredicate, ref, "'{s}' is not bound where it is used; bind it with a data call, range, or equality", .{b.nameOf(ref)}) },
             else => unreachable,
         };
     }
@@ -795,6 +812,14 @@ const Builder = struct {
             .empty => try b.add(definition.body, columns, .{ .scan = .{ .source = .empty } }),
             else => blk: {
                 const unit = try b.add(definition.body, &.{}, .{ .scan = .{ .source = .unit } });
+                if (relation.kind == .relation) {
+                    b.body = declaration.body.?;
+                    b.head = definition.parameters;
+                }
+                defer {
+                    b.body = null;
+                    b.head = &.{};
+                }
                 const body = try b.lower(declaration.body.?, unit);
                 break :blk try b.project(definition.body, body, columns);
             },
@@ -1409,24 +1434,11 @@ const Builder = struct {
                 // decisions.
                 // (A stream without columns has nothing to inherit.)
                 var correlated = b.ops.items[input].columns.len == 0;
-                for (b.ops.items[input].columns) |col| {
-                    if (reduce.input) |r| correlated = correlated or b.mentions(r, col.variable);
-                    for (reduce.aggregates) |agg| for (agg.arguments) |arg| {
-                        correlated = correlated or b.mentionsTerm(arg, col.variable);
-                    };
-                }
-                // A correlated aggregate on a guarded stream (e.g. after a
-                // requirement's data assertion) is computed over the same rows
-                // without their guards and joined back: its contributions do
-                // not depend on the guards, which the join keeps for the result.
+                for (b.ops.items[input].columns) |col| correlated = correlated or b.readsVariable(reduce, col.variable);
                 const base = if (!correlated)
                     try b.add(ref, &.{}, .{ .scan = .{ .source = .unit } })
-                else if (b.ops.items[input].guarded) unguarded: {
-                    const columns = b.ops.items[input].columns;
-                    const indices = try b.gpa.alloc(u32, columns.len);
-                    for (indices, 0..) |*index, i| index.* = @intCast(i);
-                    break :unguarded try b.add(ref, columns, .{ .project = .{ .input = input, .indices = indices, .unguard = true } });
-                } else input;
+                else
+                    try b.outline(ref, input, reduce);
                 const requirement = b.requirement;
                 b.requirement = false;
                 const lowered = if (reduce.input) |r| b.lower(r, base) else base;
@@ -1542,10 +1554,16 @@ const Builder = struct {
                         if (clause.* == .reduce and !boundAll(columns, clause.reduce.groups)) continue;
                         if (anchoring and try b.postpone(clause, b.ops.items[current].columns, clauses, done)) continue;
                         if (anchoring and keyed == null and try b.awaitsEquality(index, clauses, done, columns)) continue;
+                        if (clause.* == .reduce) if (b.body) |body| if (f == body or (body.* == .exists and body.exists.body == f)) {
+                            current = try b.prune(ref, current, clauses, done);
+                        };
                         if (keyed) |call| {
                             current = try b.lowerKeyedEquality(clause, clauses[call], current);
                             done[call] = true;
                             remaining -= 1;
+                        } else if (clause.* == .reduce) {
+                            // Sibling aggregates over the same rows share one reduce.
+                            current = try b.lowerReduces(index, clauses, done, &remaining, current);
                         } else current = try b.lower(clause, current);
                         finished.* = true;
                         remaining -= 1;
@@ -1635,6 +1653,214 @@ const Builder = struct {
                 return b.join(ref, input, try b.projectMentioned(ref, missing, f, input_cols), true);
             },
         }
+    }
+
+    /// `input` without the variables the relation being lowered no longer
+    /// needs: neither its head nor an unfinished clause of its body's
+    /// conjunction (`clauses`) mentions them. Dropping them removes the rows
+    /// that differ only in them (`projectDistinct`), so what follows runs
+    /// once per binding it reads, as when they were quantified in a
+    /// relation of their own: the bindings of a call's `_` columns, or of a
+    /// body inlined from such a relation (`optimize.zig`), would otherwise
+    /// multiply the context of every later aggregate and its join back.
+    /// Done before an aggregate only: a distinct projection bounds the joins
+    /// evaluation may reorder (`operators.Graph.regionMember`), so between
+    /// joins it would cost more than it saves.
+    fn prune(b: *Builder, ref: Air.Ref, input: OpId, clauses: []const *const Core.Formula, done: []const bool) Error!OpId {
+        const columns = b.ops.items[input].columns;
+        var live: std.ArrayList(Column) = .empty;
+        for (columns) |col| {
+            const needed = std.mem.indexOfScalar(Air.Ref, b.head, col.variable) != null or for (clauses, done) |clause, finished| {
+                if (!finished and b.mentions(clause, col.variable)) break true;
+            } else false;
+            if (needed) try live.append(b.gpa, col);
+        }
+        if (live.items.len == columns.len) return input;
+        return b.projectDistinct(ref, input, live.items);
+    }
+
+    /// Whether the aggregate `reduce` reads variable `target` bound around
+    /// it: in its input formula or its arguments (its results do not count).
+    fn readsVariable(b: *const Builder, reduce: Core.Reduce, target: Air.Ref) bool {
+        if (reduce.input) |r| if (b.mentions(r, target)) return true;
+        for (reduce.aggregates) |agg| for (agg.arguments) |arg| {
+            if (b.mentionsTerm(arg, target)) return true;
+        };
+        return false;
+    }
+
+    /// The stream a correlated aggregate over `input` is computed on: the
+    /// distinct bindings of the variables of `input` it reads (its groups),
+    /// without guards. The aggregate's value depends on nothing else, so it
+    /// is computed once per group and joined back to `input`, which keeps
+    /// the guards and the other columns; computed on `input` itself, it
+    /// would be computed once per row of `input`, each time over every
+    /// contribution of the row's group. A guard of `input` (e.g. a
+    /// requirement's data assertion) does not change the contributions.
+    /// A decision value it reads cannot group it (`SymbolicGroupingKey`
+    /// below): then the whole stream, unguarded.
+    fn outline(b: *Builder, ref: Air.Ref, input: OpId, reduce: Core.Reduce) Error!OpId {
+        const op = b.ops.items[input];
+        var columns: std.ArrayList(Column) = .empty;
+        var indices: std.ArrayList(u32) = .empty;
+        var symbolic = false;
+        for (op.columns, 0..) |col, i| {
+            if (!b.readsVariable(reduce, col.variable)) continue;
+            symbolic = symbolic or col.symbolic;
+            try columns.append(b.gpa, col);
+            try indices.append(b.gpa, @intCast(i));
+        }
+        if (symbolic or columns.items.len == op.columns.len) {
+            if (!op.guarded) return input;
+            const all = try b.gpa.alloc(u32, op.columns.len);
+            for (all, 0..) |*index, i| index.* = @intCast(i);
+            return b.add(ref, op.columns, .{ .project = .{ .input = input, .indices = all, .unguard = true } });
+        }
+        return b.add(ref, columns.items, .{ .project = .{ .input = input, .indices = indices.items, .unguard = op.guarded, .distinct = true } });
+    }
+
+    /// The call an aggregate's input consists of, `r(args)` or
+    /// `exists W { r(args) }`, where `r` is a relation of data and every
+    /// argument a constant, a variable of `columns` (bound around the
+    /// aggregate) or a variable of the aggregate's own that occurs once:
+    /// the aggregates `lowerReduces` fuses. Null for any other aggregate.
+    fn soleCall(b: *const Builder, f: *const Core.Formula, columns: []const Column) ?Core.Atom {
+        const reduce = f.reduce;
+        if (reduce.post != null or reduce.unbound.len != 0) return null;
+        const input = reduce.input orelse return null;
+        const atom = switch (input.*) {
+            .atom => |atom| atom,
+            .exists => |q| if (q.body.* == .atom) q.body.atom else return null,
+            else => return null,
+        };
+        const relation = switch (atom.source) {
+            .relation => |relation| relation,
+            .external => return null,
+        };
+        if (b.guarded_relations[relation] or std.mem.indexOfScalar(bool, b.symbolic_columns[relation], true) != null) return null;
+        for (atom.args, 0..) |arg, i| {
+            if (b.air.instructions[arg].data == .constant or position(columns, arg) != null) continue;
+            if (std.mem.indexOfScalar(Air.Ref, atom.args[0..i], arg) != null) return null;
+        }
+        return atom;
+    }
+
+    fn sameValue(x: types.Value, y: types.Value) bool {
+        if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+        return switch (x) {
+            .string => |text| std.mem.eql(u8, text, y.string),
+            inline else => |value, tag| value == @field(y, @tagName(tag)),
+        };
+    }
+
+    /// Whether the aggregates of `first` and `other`, inputs `a` and
+    /// `other_atom` (`soleCall`), read the same rows: the same relation with
+    /// the same constants and variables of `columns` at the same positions,
+    /// and the same variables of `columns` in all.
+    fn sameRows(b: *const Builder, first: Core.Reduce, a: Core.Atom, other: Core.Reduce, other_atom: Core.Atom, columns: []const Column) bool {
+        if (a.source.relation != other_atom.source.relation or a.args.len != other_atom.args.len) return false;
+        for (a.args, other_atom.args) |x, y| {
+            const x_constant = b.air.instructions[x].data == .constant;
+            if (x_constant != (b.air.instructions[y].data == .constant)) return false;
+            if (x_constant) {
+                if (!sameValue(b.air.instructions[x].data.constant, b.air.instructions[y].data.constant)) return false;
+                continue;
+            }
+            const outer = position(columns, x) != null;
+            if (outer != (position(columns, y) != null)) return false;
+            if (outer and x != y) return false;
+        }
+        for (columns) |col| if (b.readsVariable(first, col.variable) != b.readsVariable(other, col.variable)) return false;
+        return true;
+    }
+
+    /// Lowers the aggregate `clauses[index]` with every unfinished sibling
+    /// of its conjunction that reads the same rows (`sameRows`) and is ready,
+    /// as one reduce over one input: its call, joined to the aggregates'
+    /// groups (`outline`). Each sibling's own variables read the columns of
+    /// the first's at the same positions. The siblings are marked done
+    /// (`remaining` counts them); the caller marks `clauses[index]`.
+    ///
+    /// Each aggregate tells its contributions apart by its own `for`
+    /// variables (`Reduce` deduplicates by them), and its rows are the
+    /// call's rows projected on them, as before, so its value is unchanged.
+    /// The reduce has no result for a group where any of its aggregates has
+    /// none, as the conjunction of separate reduces has no row then. Only on
+    /// a data stream: a guard or a decision value around it is left to
+    /// `lowerInner`.
+    fn lowerReduces(b: *Builder, index: usize, clauses: []const *const Core.Formula, done: []bool, remaining: *usize, input: OpId) Error!OpId {
+        const clause = clauses[index];
+        const columns = b.ops.items[input].columns;
+        const plain = !b.ops.items[input].guarded and for (columns) |col| {
+            if (col.symbolic) break false;
+        } else true;
+        const atom = (if (plain) b.soleCall(clause, columns) else null) orelse return b.lower(clause, input);
+        var fused: std.ArrayList(usize) = .empty;
+        try fused.append(b.scratch, index);
+        for (clauses, done, 0..) |other, finished, j| {
+            if (finished or j == index or other.* != .reduce) continue;
+            const other_atom = b.soleCall(other, columns) orelse continue;
+            if (!b.sameRows(clause.reduce, atom, other.reduce, other_atom, columns)) continue;
+            if (!try b.ready(other, columns)) continue;
+            try fused.append(b.scratch, j);
+        }
+        if (fused.items.len == 1) return b.lower(clause, input);
+        const ref = clause.ref();
+        var correlated = columns.len == 0;
+        for (columns) |col| correlated = correlated or b.readsVariable(clause.reduce, col.variable);
+        const base = if (!correlated)
+            try b.add(ref, &.{}, .{ .scan = .{ .source = .unit } })
+        else
+            try b.outline(ref, input, clause.reduce);
+        const width = b.ops.items[base].columns.len;
+        var source = try b.join(ref, base, try b.scan(atom.ref, atom.source.relation, atom.args), false);
+        // A sibling's own variables read the first's columns, so that every
+        // aggregate tells its contributions apart by the same columns (a
+        // key of the call shows them distinct to all, `Reduce.hashable`).
+        var renames: std.ArrayList(Rename) = .empty;
+        for (fused.items[1..]) |j| {
+            const other = clauses[j].reduce;
+            const other_atom = b.soleCall(clauses[j], columns).?;
+            for (other_atom.args, atom.args) |arg, canonical| {
+                if (std.mem.indexOfScalar(Air.Ref, other.locals, arg) != null) try renames.append(b.scratch, .{ .from = arg, .to = canonical });
+            }
+        }
+        b.renames = renames.items;
+        defer b.renames = &.{};
+        var aggregates: std.ArrayList(Air.Aggregate) = .empty;
+        for (fused.items) |j| try aggregates.appendSlice(b.scratch, clauses[j].reduce.aggregates);
+        for (aggregates.items) |agg| for (agg.arguments) |arg| {
+            source = try b.materialize(arg, source);
+        };
+        var result_columns: std.ArrayList(Column) = .empty;
+        try result_columns.appendSlice(b.gpa, b.ops.items[base].columns);
+        const lowered = try b.gpa.alloc(Operator.Reduce.Aggregate, aggregates.items.len);
+        for (aggregates.items, lowered) |agg, *dest| {
+            const args = try b.gpa.alloc(Scalar, agg.arguments.len);
+            for (agg.arguments, args) |arg, *value| value.* = try b.scalar(arg, source);
+            dest.* = .{
+                .kind = agg.kind,
+                .arguments = args,
+                .type = b.air.instructions[agg.result].result_kind.scalar,
+                .parameter = if (agg.parameter) |p| try b.copyValue(p) else null,
+                .default = if (agg.default) |d| try b.copyValue(d) else null,
+            };
+            try result_columns.append(b.gpa, b.variable(agg.result));
+        }
+        // The base's columns come first in the join.
+        const groups = try b.gpa.alloc(u32, width);
+        for (groups, 0..) |*group, i| group.* = @intCast(i);
+        const reduced = try b.add(ref, result_columns.items, .{ .reduce = .{
+            .input = source,
+            .groups = groups,
+            .aggregates = lowered,
+            .domain = if (correlated) base else null,
+        } });
+        const result = try b.join(ref, input, reduced, false);
+        if (!correlated and result != reduced) b.ops.items[result].data.join.provisional = .{ .start = base, .end = reduced + 1 };
+        for (fused.items[1..]) |j| done[j] = true;
+        remaining.* -= fused.items.len - 1;
+        return result;
     }
 
     /// Lower the AIR comparison `ref` (a test, a definition, or a decision
@@ -2916,18 +3142,19 @@ test "an anchored reduce waits for a group that only candidates bind" {
         \\    %9 = scan(@1:b; [c0]) -> [$21:i64]
         \\    %10 = union_set(%8, %9) -> [$21:i64]
         \\    %11 = extend(%10; c0) -> [$21:i64, $22:i64]
-        \\    %12 = scan(@2:e; [c0, c1]) -> [$22:i64, $24:i64]
-        \\    %13 = join(%11, %12; keys=[c1=c0]; right=[c1]) -> [$21:i64, $22:i64, $24:i64]
-        \\    %14 = reduce(%13; groups=[c0, c1]; @sum(c2, c2)) -> [$21:i64, $22:i64, $23:i64]
-        \\    %15 = join(%11, %14; keys=[c0=c0, c1=c1]; right=[c2]) -> [$21:i64, $22:i64, $23:i64]
-        \\    %16 = scan(@0:a; [c0]) -> [$21:i64]
-        \\    %17 = join(%15, %16; keys=[c0=c0]; right=[]) -> [$21:i64, $22:i64, $23:i64]
-        \\    %18 = filter(%17; greater c2, 0) -> [$21:i64, $22:i64, $23:i64]
-        \\    %19 = scan(@1:b; [c0]) -> [$21:i64]
-        \\    %20 = join(%15, %19; keys=[c0=c0]; right=[]) -> [$21:i64, $22:i64, $23:i64]
-        \\    %21 = union_set(%18, %20) -> [$21:i64, $22:i64, $23:i64]
-        \\    %22 = project(%21; [c0]; distinct) -> [$21:i64]
-        \\    write @3 <- %22
+        \\    %12 = project(%11; [c1]; distinct) -> [$22:i64]
+        \\    %13 = scan(@2:e; [c0, c1]) -> [$22:i64, $24:i64]
+        \\    %14 = join(%12, %13; keys=[c0=c0]; right=[c1]) -> [$22:i64, $24:i64]
+        \\    %15 = reduce(%14; groups=[c0]; @sum(c1, c1)) -> [$22:i64, $23:i64]
+        \\    %16 = join(%11, %15; keys=[c1=c0]; right=[c1]) -> [$21:i64, $22:i64, $23:i64]
+        \\    %17 = scan(@0:a; [c0]) -> [$21:i64]
+        \\    %18 = join(%16, %17; keys=[c0=c0]; right=[]) -> [$21:i64, $22:i64, $23:i64]
+        \\    %19 = filter(%18; greater c2, 0) -> [$21:i64, $22:i64, $23:i64]
+        \\    %20 = scan(@1:b; [c0]) -> [$21:i64]
+        \\    %21 = join(%16, %20; keys=[c0=c0]; right=[]) -> [$21:i64, $22:i64, $23:i64]
+        \\    %22 = union_set(%19, %21) -> [$21:i64, $22:i64, $23:i64]
+        \\    %23 = project(%22; [c0]; distinct) -> [$21:i64]
+        \\    write @3 <- %23
         \\
     , renderSource(
         \\use std::{sum};
@@ -2938,7 +3165,7 @@ test "an anchored reduce waits for a group that only candidates bind" {
     ));
 }
 
-test "lowers each grouped reducer to a Reduce" {
+test "sibling aggregates over the same rows share one Reduce" {
     try snaptest.snapOwned(@src(),
         \\stage 0 (once): @0:p
         \\  rule 0:
@@ -2961,15 +3188,11 @@ test "lowers each grouped reducer to a Reduce" {
         \\    %10 = scan(@1:group; [c0]) -> [$26:string]
         \\    %11 = scan(@0:p; [c0, c1, c2]) -> [$26:string, $35:i64, $36:i64]
         \\    %12 = join(%10, %11; keys=[c0=c0]; right=[c1, c2]) -> [$26:string, $35:i64, $36:i64]
-        \\    %13 = reduce(%12; groups=[c0]; @count(c1, c2)) -> [$26:string, $28:u64]
-        \\    %14 = join(%10, %13; keys=[c0=c0]; right=[c1]) -> [$26:string, $28:u64]
-        \\    %15 = scan(@0:p; [c0, c1, c2]) -> [$26:string, $30:i64, $31:i64]
-        \\    %16 = join(%14, %15; keys=[c0=c0]; right=[c1, c2]) -> [$26:string, $28:u64, $30:i64, $31:i64]
-        \\    %17 = reduce(%16; groups=[c0, c1]; @sum(c2, c3, c3)) -> [$26:string, $28:u64, $27:i64]
-        \\    %18 = join(%14, %17; keys=[c0=c0, c1=c1]; right=[c2]) -> [$26:string, $28:u64, $27:i64]
-        \\    %19 = filter(%18; greater c2, 0) -> [$26:string, $28:u64, $27:i64]
-        \\    %20 = project(%19; [c0, c2, c1]) -> [$26:string, $27:i64, $28:u64]
-        \\    write @2 <- %20
+        \\    %13 = reduce(%12; groups=[c0]; @count(c1, c2); @sum(c1, c2, c2)) -> [$26:string, $28:u64, $27:i64]
+        \\    %14 = join(%10, %13; keys=[c0=c0]; right=[c1, c2]) -> [$26:string, $28:u64, $27:i64]
+        \\    %15 = filter(%14; greater c2, 0) -> [$26:string, $28:u64, $27:i64]
+        \\    %16 = project(%15; [c0, c2, c1]) -> [$26:string, $27:i64, $28:u64]
+        \\    write @2 <- %16
         \\
     , renderSource(
         \\use std::{sum, count};
@@ -3082,10 +3305,98 @@ test "scalar binding, union and empty relation" {
     ));
 }
 
+test "a correlated aggregate is computed once per group, not once per row of its context" {
+    // The context has a row per item, the sum reads only `flag`: it is
+    // reduced over the distinct flags and joined back to the items.
+    // Over the items themselves, each item would sum its whole flag again.
+    try snaptest.snapOwned(@src(),
+        \\stage 0 (once): @0:item
+        \\  rule 0:
+        \\    %0 = literals([1, "a", 2], [2, "a", 3], [3, "b", 4]) -> [$0:i64, $1:string, $2:i64]
+        \\    write @0 <- %0
+        \\stage 1 (once): @1:perItem
+        \\  rule 1:
+        \\    %1 = unit() -> []
+        \\    %2 = scan(@0:item; [c0, c1, c2]) -> [$16:i64, $17:string, $18:i64]
+        \\    %3 = project(%2; [c1]; distinct) -> [$17:string]
+        \\    %4 = scan(@0:item; [c0, c1, c2]) -> [$21:i64, $17:string, $22:i64]
+        \\    %5 = join(%3, %4; keys=[c0=c1]; right=[c0, c2]) -> [$17:string, $21:i64, $22:i64]
+        \\    %6 = reduce(%5; groups=[c0]; @sum(c1, c2, c2)) -> [$17:string, $19:i64]
+        \\    %7 = join(%2, %6; keys=[c1=c0]; right=[c1]) -> [$16:i64, $17:string, $18:i64, $19:i64]
+        \\    write @1 <- %7
+        \\
+    , renderSource(
+        \\use std::sum;
+        \\def item(o: i64, flag: string, q: i64) { (1, "a", 2); (2, "a", 3); (3, "b", 4) }
+        \\def perItem(o: i64, flag: string, q: i64, total: i64) { item(o, flag, q) and total = sum { q2 for o2, q2 where item(o2, flag, q2) } }
+    ));
+}
+
+test "variables nothing reads any more are dropped before an aggregate" {
+    // `o` and `q` of the first call are read by nothing after it: the
+    // context of the sum is the distinct flags, not the items.
+    try snaptest.snapOwned(@src(),
+        \\stage 0 (once): @0:item
+        \\  rule 0:
+        \\    %0 = literals([1, "a", 2], [2, "a", 3], [3, "b", 4]) -> [$0:i64, $1:string, $2:i64]
+        \\    write @0 <- %0
+        \\stage 1 (once): @1:flag
+        \\  rule 1:
+        \\    %1 = unit() -> []
+        \\    %2 = extend(%1; "a") -> [$16:string]
+        \\    %3 = extend(%1; "b") -> [$16:string]
+        \\    %4 = union_set(%2, %3) -> [$16:string]
+        \\    write @1 <- %4
+        \\stage 2 (once): @2:total
+        \\  rule 2:
+        \\    %5 = unit() -> []
+        \\    %6 = scan(@0:item; [c0, c1, c2]) -> [$24:i64, $22:string, $25:i64]
+        \\    %7 = scan(@1:flag; [c0]) -> [$22:string]
+        \\    %8 = join(%6, %7; keys=[c1=c0]; right=[]) -> [$24:i64, $22:string, $25:i64]
+        \\    %9 = project(%8; [c1]; distinct) -> [$22:string]
+        \\    %10 = scan(@0:item; [c0, c1, c2]) -> [$29:i64, $22:string, $30:i64]
+        \\    %11 = join(%9, %10; keys=[c0=c1]; right=[c0, c2]) -> [$22:string, $29:i64, $30:i64]
+        \\    %12 = reduce(%11; groups=[c0]; @sum(c1, c2, c2)) -> [$22:string, $23:i64]
+        \\    %13 = join(%9, %12; keys=[c0=c0]; right=[c1]) -> [$22:string, $23:i64]
+        \\    write @2 <- %13
+        \\
+    , renderSource(
+        \\use std::sum;
+        \\def item(key o: i64, flag: string, q: i64) { (1, "a", 2); (2, "a", 3); (3, "b", 4) }
+        \\def flag(f: string) { f = "a" or f = "b" }
+        \\def total(f: string, t: i64) { exists o, q { item(o, f, q) and flag(f) and t = sum { q2 for o2, q2 where item(o2, f, q2) } } }
+    ));
+}
+
+test "a declared key spares an aggregate's projection its deduplication" {
+    // The sum drops `b` (`_`), a projection that removes repeated rows.
+    // Only a key of `i` alone (declared, checked by evaluation) shows that
+    // the rows it keeps cannot repeat, so it need not sort them.
+    for ([_]struct { key: []const u8, distinct: bool }{ .{ .key = "key ", .distinct = true }, .{ .key = "", .distinct = false } }) |case| {
+        const source = try std.fmt.allocPrintSentinel(std.testing.allocator,
+            \\def item({s}i: i64, g: i64, a: i64, b: i64) {{ (1, 0, 5, 1); (2, 0, 5, 2); (3, 1, 7, 3) }}
+            \\def group(g: i64) {{ g in 0..2 }}
+            \\def total(g: i64, t: i64) {{ group(g) and t = std::sum {{ a for i, a where item(i, g, a, _) }} }}
+        , .{case.key}, 0);
+        defer std.testing.allocator.free(source);
+        var plan = try fromSource(std.testing.allocator, source);
+        defer plan.deinit();
+        var projections: usize = 0;
+        for (plan.graph.operators) |op| {
+            if (op.data != .project or !op.data.project.distinct) continue;
+            const project = op.data.project;
+            try std.testing.expectEqual(case.distinct, Properties.distinctOn(plan.properties.operators[project.input], project.indices));
+            projections += 1;
+        }
+        try std.testing.expectEqual(1, projections);
+    }
+}
+
 test "an aggregate's contributions are distinct when its input repeats no row and they cover a key" {
     // `total` reads every for-variable of `item`'s rows, a set: its
     // contributions are rows of `item`. `values` keeps `a` only, which many
-    // items share, so its contributions still need deduplication.
+    // items share: the projection dropping `i` removes the repeats (it is
+    // the one that must), so the reduce need not.
     var plan = try fromSource(std.testing.allocator,
         \\def item(i: i64, g: i64, a: i64) { i in 0..10 and g = i / 5 and a = i / 3 }
         \\def group(g: i64) { g in 0..2 }
@@ -3093,26 +3404,22 @@ test "an aggregate's contributions are distinct when its input repeats no row an
         \\def values(g: i64, t: i64) { group(g) and t = std::sum { a for a where item(_, g, a) } }
     );
     defer plan.deinit();
-    var checked: usize = 0;
-    var distinct: usize = 0;
-    for (plan.graph.operators) |op| {
-        const reduce = switch (op.data) {
-            .reduce => |r| r,
-            else => continue,
-        };
-        var columns: std.ArrayList(u32) = .empty;
-        defer columns.deinit(std.testing.allocator);
-        try columns.appendSlice(std.testing.allocator, reduce.groups);
-        for (reduce.aggregates[0].arguments) |argument| if (argument == .column) try columns.append(std.testing.allocator, argument.column);
-        const facts = plan.properties.operators[reduce.input];
-        // `total` scans `item`, keyed by `i` (column 0), and its
-        // contributions include `i`. `values`' input drops `i`, so it may
-        // repeat rows.
-        const keyed = std.mem.indexOfScalar(u32, columns.items, 0) != null and facts.distinct;
-        try std.testing.expectEqual(keyed, Properties.distinctOn(facts, columns.items));
-        distinct += @intFromBool(keyed);
-        checked += 1;
-    }
-    try std.testing.expectEqual(2, checked);
-    try std.testing.expectEqual(1, distinct);
+    var reduces: usize = 0;
+    var deduplicating: usize = 0;
+    for (plan.graph.operators) |op| switch (op.data) {
+        .reduce => |reduce| {
+            var columns: std.ArrayList(u32) = .empty;
+            defer columns.deinit(std.testing.allocator);
+            try columns.appendSlice(std.testing.allocator, reduce.groups);
+            for (reduce.aggregates[0].arguments) |argument| if (argument == .column) try columns.append(std.testing.allocator, argument.column);
+            try std.testing.expect(Properties.distinctOn(plan.properties.operators[reduce.input], columns.items));
+            reduces += 1;
+        },
+        .project => |project| if (project.distinct and !Properties.distinctOn(plan.properties.operators[project.input], project.indices)) {
+            deduplicating += 1;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(2, reduces);
+    try std.testing.expectEqual(1, deduplicating);
 }
