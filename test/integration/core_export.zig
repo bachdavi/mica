@@ -4,9 +4,6 @@
 //! Elaboration itself is `language/Core.zig`, shared with the planner; this
 //! file only encodes Core as Lean expects it:
 //!
-//! - an unanchored reduce conjoins `not not exists locals { body }`, so only
-//!   groups with contributions exist; the double negation keeps the anchor
-//!   out of instance domains (`Mica.Syntax`);
 //! - `forall v in r { φ }` is `not (exists v { r(v) and not φ })`;
 //! - a decision bound is a comparison of its decision column;
 //! - a constant in a decision column of a `var` call is a fresh variable
@@ -369,10 +366,30 @@ const Elaborator = struct {
                     dest.* = .{ .kind = agg.kind, .type = @tagName(e.air.instructions[agg.result].result_kind.scalar), .args = args, .result = agg.result, .parameter = agg.parameter };
                 }
                 var result = try e.new(.{ .reduce = .{ .locals = r.locals, .body = body, .aggregates = aggregates } });
-                if (!r.anchored) {
-                    const anchor = try e.new(.{ .neg = try e.new(.{ .neg = try e.quantify(r.locals, body) }) });
-                    result = try e.conj(result, anchor);
-                }
+                // A constant `else` (`Air.Aggregate.default`): the reduce where a
+                // contribution has a value, the default where none has, as
+                // `(exists locals, w { body and w := value } and reduce) or
+                // (not exists ... and result := default)`.
+                for (r.aggregates) |agg| assert(agg.default == null or r.aggregates.len == 1);
+                if (r.aggregates.len == 1) if (r.aggregates[0].default) |default| {
+                    const agg = r.aggregates[0];
+                    var variables: std.ArrayList(Ref) = .empty;
+                    try variables.appendSlice(e.a, r.locals);
+                    var valued = body;
+                    for (agg.arguments) |arg| {
+                        const t = try e.term(arg);
+                        if (t.* == .variable) continue;
+                        const fresh: Ref = @intCast(e.air.instructions.len + e.fresh);
+                        e.fresh += 1;
+                        try variables.append(e.a, fresh);
+                        valued = try e.conj(valued, try e.new(.{ .bind = .{ .variable = fresh, .term = t } }));
+                    }
+                    const witness = try e.quantify(variables.items, valued);
+                    const value = try e.a.create(Term);
+                    value.* = .{ .constant = default };
+                    const fallback = try e.new(.{ .bind = .{ .variable = agg.result, .term = value } });
+                    result = try e.new(.{ .disj = .{ try e.conj(witness, result), try e.conj(try e.new(.{ .neg = witness }), fallback) } });
+                };
                 if (r.post) |post| result = try e.conj(result, try e.formula(post));
                 break :blk result;
             },

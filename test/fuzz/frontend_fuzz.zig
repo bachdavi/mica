@@ -53,7 +53,7 @@ const seeds = [_][]const u8{
     "def p(x: u128, y: u64) { x = 340282366920938463463374607431768211455 and std::numeric::toU64(x, y) }",
     "def p(x: i32, y: u32) { x in -2..3 and std::numeric::toU32(x, y) and x * 2147483647 > -2147483648 }",
     "def p(x: f32, y: f64, z: f32) { x = 0.1 and std::numeric::toF64(x, y) and std::numeric::toF32(y, z) and z + 3.4028234663852886e38 > x }",
-    "use std::{sum, count, avg}; def t { (1, 200); (2, 100) } def s(z: u8, n: u64, m: f64) { z = sum { v for k, v where t(k, v) } and n = count { for k, v where t(k, v) } and m = avg { v for k, v where t(k, v) } }",
+    "use std::{sum, count, avg}; def t { (1, 200); (2, 100) } def s(z: u8, n: u64, m: f64) { z = sum { v for k, v where t(k, v) } and n = count { for k, v where t(k, v) } and m = avg { v for k, v where t(k, v) } else 0.0 }",
     "def d(x: u8) { x in 0..4 } def f(x: u8, b: bool) { d(x) and (b = true or b = false) and x * 64 >= 128 }",
     "def bad(x: u8) { x = 256 }",
     "def bad(x: u8) { x = -1 }",

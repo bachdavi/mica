@@ -372,7 +372,7 @@ fn expectDefinition(p: *Parse) Error!Node.Index {
         const value = try p.expectTerm();
         if (p.tokenTag(p.tok_i) == .keyword_for or p.tokenTag(p.tok_i) == .keyword_where) return p.fail(.objective_formula);
         const end = try p.expectToken(.brace_close);
-        const body = try p.addNode(.{ .tag = .objective_value, .main_token = first, .data = .{ .reducer = .{ .value = value, .variables = 0, .body = 0, .groups = 0, .default = 0, .end = end - 1 } } });
+        const body = try p.addNode(.{ .tag = .objective_value, .main_token = first, .data = .{ .reducer = .{ .value = value, .variables = 0, .body = 0, .default = 0, .end = end - 1 } } });
         return p.addNode(.{ .tag = kind, .main_token = main, .data = .{ .definition = .{ .name = name, .variables = variables, .body = body, .end = end } } });
     }
     // `expect name { formula }`, `require name { formula }`: a closed
@@ -729,7 +729,7 @@ fn expectRead(p: *Parse, main: TokenIndex, name: Node.Index) Error!Node.Index {
 }
 
 /// Aggregate <- QualifiedName '{' (Term (',' Term)?)? 'for' Binder
-///              ('by' Variables)? '}' ('else' ScalarPrimary)?
+///              '}' ('else' ScalarPrimary)?
 /// The default follows the braces, as a read's follows its brackets, so an
 /// `else` inside them always belongs to the field or read before it.
 /// A term: the reduction of `Term` over every assignment of the variables
@@ -760,13 +760,12 @@ fn expectAggregate(p: *Parse, main: TokenIndex) Error!Node.Index {
         const membership = try p.addNode(.{ .tag = .range_binding, .main_token = binder.in, .data = .{ .node_and_node = .{ p.boundBy(variables), binder.relation } } });
         body = if (body == 0) membership else try p.addNode(.{ .tag = .logical_and, .main_token = binder.in, .data = .{ .node_and_node = .{ membership, body } } });
     }
-    const groups: Node.Index = if (p.eatToken(.keyword_by) != null) try p.expectVariables() else 0;
     if (p.tokenTag(p.tok_i) == .keyword_else) return p.fail(.reducer_default_inside);
     const end = try p.expectToken(.brace_close);
     // `min { ... } else 0.0`: the default after the braces, as a read's
     // follows its brackets. It binds as tightly as a read's.
     const default: Node.Index = if (p.eatToken(.keyword_else) != null) try p.expectScalarPrimary() else 0;
-    return p.addNode(.{ .tag = .reducer, .main_token = main, .data = .{ .reducer = .{ .value = value, .variables = variables, .body = body, .groups = groups, .default = default, .end = end } } });
+    return p.addNode(.{ .tag = .reducer, .main_token = main, .data = .{ .reducer = .{ .value = value, .variables = variables, .body = body, .default = default, .end = end } } });
 }
 
 /// The variables a quantifier or a reducer's `for` declares, with the
@@ -1104,7 +1103,7 @@ test "a name before a brace in a term is an aggregate, except in a quantifier's 
     const gpa = std.testing.allocator;
     var tree = try Ast.parse(gpa,
         \\def total(n: u64) { n = count { for k where item(k) } }
-        \\def mode(t: f64) { t = std::max { v for k, v where reading(k, v) by k } }
+        \\def mode(k: i64, t: f64) { sensor(k) and t = std::max { v for v where reading(k, v) } else 0.0 }
         \\expect bounded { forall x, cap where bound(x, cap) and x > cap { (max { v for v where reading(x, v) }) <= cap } }
         \\expect filtered { forall x where (sum { v for v where reading(x, v) }) > 0.0 { bound(x, _) } }
     );

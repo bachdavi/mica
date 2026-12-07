@@ -13,9 +13,9 @@
 //! - rules: joins with constants, `_` and repeated variables; definitions by
 //!   arithmetic in each numeric type (division by zero, overflow at the
 //!   type's range, non-finite floats, integer remainders), conversions between every pair of
-//!   numeric types (out of range, inexact) and `std::math`; grouped, anchored
-//!   and unanchored reducers (`sum`, `count`, `min`, `max`, `avg`, with
-//!   and without `else`) over each numeric type, identified by all or some of
+//!   numeric types (out of range, inexact) and `std::math`; reducers with
+//!   and without groups (`sum` and `count`, and `min`, `max` and `avg` with
+//!   `else`) over each numeric type, identified by all or some of
 //!   their variables; filters built from
 //!   comparisons, string tests, negated calls, `not`, `or`, nested `exists`
 //!   and `forall`; positive recursion (values only from calls, so it ends);
@@ -149,11 +149,10 @@ const Node = union(enum) {
     forall_where: struct { vars: []const []const u8, filter: *const Node, body: *const Node },
     /// `a implies b`, at the top of a `forall`'s body.
     implies: [2]*const Node,
-    /// `result = @kind { value for vars where body by groups } else default`;
-    /// `value` is null for `count`, `groups` lists the groups only the body
-    /// binds (never with `default`). Reversed, the reducer is on the left of
-    /// `=` and its body is reversed.
-    reducer: struct { result: []const u8, kind: []const u8, value: ?[]const u8, vars: []const []const u8, body: *const Node, groups: []const []const u8 = &.{}, default: ?[]const u8 = null },
+    /// `result = @kind { value for vars where body } else default`; `value`
+    /// is null for `count`, `default` for `sum` and `count`. Reversed, the
+    /// reducer is on the left of `=` and its body is reversed.
+    reducer: struct { result: []const u8, kind: []const u8, value: ?[]const u8, vars: []const []const u8, body: *const Node, default: ?[]const u8 = null },
 
     fn render(n: Node, w: *std.Io.Writer, reversed: bool) !void {
         switch (n) {
@@ -218,7 +217,6 @@ const Node = union(enum) {
                 for (r.vars, 0..) |v, i| try w.print("{s}{s}", .{ if (i == 0) "" else ", ", v });
                 try w.writeAll(" where ");
                 try r.body.render(w, reversed);
-                for (r.groups, 0..) |group, i| try w.print("{s}{s}", .{ if (i == 0) " by " else ", ", group });
                 try w.writeAll(" }");
                 if (r.default) |default| try w.print(" else {s}", .{default});
                 if (reversed) try w.print(" = {s}", .{r.result});
@@ -574,13 +572,11 @@ const Generator = struct {
     /// defining a fresh `t`. Of the variables the body binds, `identity`
     /// tells contributions apart; `others` are quantified in the body, and
     /// the value they compute becomes a variable of `identity` (`w = e`), so
-    /// contributions collapse on equal identities. Variables the body binds
-    /// that are neither are groups the reducer binds itself (`by`,
-    /// declared by the enclosing quantifier): fresh, so nothing outside binds
-    /// them. Variables of `scope` it reads are bound outside (calls,
-    /// definitions, quantifiers): groups from the enclosing bindings. `else`
-    /// only without `by`, outside instance domains (it is an `or` with
-    /// a `not`).
+    /// contributions collapse on equal identities. Variables of `scope` it
+    /// reads are bound outside (calls, definitions, quantifiers): its groups.
+    /// `min`, `max` and `avg` need `else`, which stands only outside
+    /// instance domains (it is an `or` with a `not`); elsewhere they become
+    /// a `sum`.
     fn aggregate(g: *Generator, scope: *Scope, mode: Mode) !?Node {
         var inner: Scope = .empty;
         try inner.appendSlice(g.a, scope.items);
@@ -589,22 +585,14 @@ const Generator = struct {
         const added = inner.items[scope.items.len..];
         if (added.len == 0) return null;
         var locals: std.ArrayList([]const u8) = .empty;
-        var groups: std.ArrayList(Var) = .empty;
-        // Some variables become groups the reducer binds itself (`by`):
-        // no call of this scope binds them, so they are never keys.
-        // Only variables a call binds: a group that a definition of the
-        // body computes is outside the oracle's verified fragment.
-        for (added) |v| if (!v.called or g.chance(75)) try locals.append(g.a, v.name) else try groups.append(g.a, .{ .name = v.name, .ty = v.ty });
-        if (locals.items.len == 0) {
-            try locals.append(g.a, groups.items[groups.items.len - 1].name);
-            _ = groups.pop();
-        }
-        const kind = g.pickOf([]const u8, &.{ "sum", "sum", "count", "min", "max", "avg" });
+        for (added) |v| try locals.append(g.a, v.name);
+        var kind = g.pickOf([]const u8, &.{ "sum", "sum", "count", "min", "max", "avg" });
         var identity: std.ArrayList([]const u8) = .empty;
         var others: std.ArrayList([]const u8) = .empty;
         for (locals.items) |l| if (g.chance(60)) try identity.append(g.a, l) else try others.append(g.a, l);
         const result = try g.fresh();
         var ty: Ty = .u64;
+        var sum_ty: Ty = .u64;
         var value: ?[]const u8 = null;
         var conjuncts: std.ArrayList(Node) = .empty;
         try conjuncts.appendSlice(g.a, body.conj);
@@ -632,23 +620,25 @@ const Generator = struct {
                 value = w;
             }
             ty = if (std.mem.eql(u8, kind, "avg")) .f64 else value_ty;
+            // The value is `value_ty`, which a `sum` keeps.
+            if (!std.mem.eql(u8, kind, "sum")) sum_ty = value_ty;
         }
         const body_node: Node = .{ .conj = conjuncts.items };
         const where: Node = if (others.items.len > 0) .{ .exists = .{ .vars = others.items, .body = try g.node(body_node) } } else body_node;
-        // No `else` and no `by` where the body reads a variable of the
-        // enclosing scope that a definition or an aggregate binds: the
-        // oracle's check of that definition's guards is outside its verified
-        // fragment.
+        // No `else` where the body reads a variable of the enclosing scope
+        // that a definition or an aggregate binds: the oracle's check of
+        // that definition's guards is outside its verified fragment.
         const reads_defined = for (scope.items) |v| {
             if (!v.called and try g.reads(where, v.name)) break true;
         } else false;
-        if (reads_defined and groups.items.len > 0) return null;
-        const default = if (groups.items.len == 0 and mode.disjunction and mode.negation and g.chance(25) and !reads_defined) try g.literal(ty, true) else null;
-        try scope.appendSlice(g.a, groups.items);
+        const zero = std.mem.eql(u8, kind, "sum") or std.mem.eql(u8, kind, "count");
+        if (!zero and !(mode.disjunction and mode.negation and !reads_defined)) {
+            kind = "sum";
+            ty = sum_ty;
+        }
+        const default = if (std.mem.eql(u8, kind, "sum") or std.mem.eql(u8, kind, "count")) null else try g.literal(ty, true);
         try scope.append(g.a, .{ .name = result, .ty = ty });
-        const by = try g.a.alloc([]const u8, groups.items.len);
-        for (by, groups.items) |*name, v| name.* = v.name;
-        return .{ .reducer = .{ .result = result, .kind = kind, .value = value, .vars = identity.items, .body = try g.node(where), .groups = by, .default = default } };
+        return .{ .reducer = .{ .result = result, .kind = kind, .value = value, .vars = identity.items, .body = try g.node(where), .default = default } };
     }
 
     /// A test over variables of `scope` that binds nothing visible.

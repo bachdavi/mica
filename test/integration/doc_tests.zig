@@ -128,8 +128,11 @@ const expectations = [_]Expectation{
     .{ .anchor = "def itemCount(n: u64)", .arguments = &.{ "--expr", "use std::{sum}; output distinct(t: i64) { t = sum { cost for cost where model::price(_, cost) } }" }, .csv = "t\n13\n" },
     // `cheapest` is 5 for a and b, and 0 for c.
     .{ .anchor = "def cheapest(g: string, c: i64)", .arguments = &.{"cheapest"}, .csv = "g,c\na,5\nb,5\nc,0\n" },
-    // `perTag` has rows for a (13) and b (5) only.
-    .{ .anchor = "def perTag(g: string, t: i64)", .arguments = &.{"perTag"}, .csv = "g,t\na,13\nb,5\n" },
+    // `total` is 13, 5 and 0.
+    .{ .anchor = "def total(g: string, t: i64)", .arguments = &.{"total"}, .csv = "g,t\na,13\nb,5\nc,0\n" },
+    // A read over a stated domain: `total` and `priced` are 9.
+    .{ .anchor = "def total(t: f64) { t = sum { cost[k] else 0.0 for k in item } }", .arguments = &.{"total"}, .csv = "t\n9\n" },
+    .{ .anchor = "def priced(t: f64)", .arguments = &.{"priced"}, .csv = "t\n9\n" },
     // Statistics: `best` is cheap for north and fast for south.
     .{ .anchor = "def summary(l: string, best: string", .arguments = &.{ "--expr", "output best(l: string, b: string) { model::summary(l, b, _, _) }" }, .csv = "l,b\nnorth,cheap\nsouth,fast\n" },
     // `std::string`: `cleaned` has a row for 1 only.

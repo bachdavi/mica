@@ -50,7 +50,6 @@ pub const Token = struct {
         keyword_update,
         keyword_key,
         keyword_as,
-        keyword_by,
         brace_open,
         brace_close,
         paren_open,
@@ -107,7 +106,6 @@ const keywords = std.StaticStringMap(Token.Tag).initComptime(.{
     .{ "update", .keyword_update },
     .{ "key", .keyword_key },
     .{ "as", .keyword_as },
-    .{ "by", .keyword_by },
 });
 
 pub fn init(buffer: [:0]const u8) Tokenizer {

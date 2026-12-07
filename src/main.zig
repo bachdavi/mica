@@ -1324,6 +1324,38 @@ fn reportEntityCasts(gpa: std.mem.Allocator, err: *std.Io.Writer, sources: *cons
     return any;
 }
 
+/// Warns (errors with `strict`) about reads in the value of an aggregate
+/// over a stated domain that have no row for some of its keys
+/// (`Air.read_checks`): their contributions would be left out of the total.
+/// True when there are any.
+fn reportReadChecks(gpa: std.mem.Allocator, err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, air: *const compiler.Air, state: *const compiler.Database, strict: bool, color: bool) !bool {
+    var any = false;
+    for (air.read_checks) |read| {
+        const evaluated = for (plan.stages) |stage| {
+            if (std.mem.indexOfScalar(compiler.Plan.RelationId, stage.relations, read.report) != null) break true;
+        } else false;
+        if (!evaluated) continue;
+        const columns = try gpa.alloc(u32, plan.relations[read.check].columns.len);
+        defer gpa.free(columns);
+        for (columns, 0..) |*column, i| column.* = @intCast(i);
+        const missing = try compiler.evaluator.missingKeys(gpa, &state.relations[read.report], columns, &state.relations[read.check], columns) orelse continue;
+        defer gpa.free(missing.sample);
+        any = true;
+        const name = plan.relations[read.relation].name;
+        var buffer: [768]u8 = undefined;
+        const message = std.fmt.bufPrint(&buffer, "'{s}' has no row for {d} key{s} the aggregate's `in` or `where` ranges, e.g. {s}, so {s} would be left out; give the read a default (`{s}[...] else 0.0`), or drop `in` and `where` to range only the rows it has", .{
+            name,
+            missing.count,
+            if (missing.count == 1) "" else "s",
+            missing.sample,
+            if (missing.count == 1) "its contribution" else "their contributions",
+            name,
+        }) catch continue;
+        if (strict) try sources.render(err, read.location.start, read.location.end, message, color) else try sources.warn(err, read.location.start, read.location.end, message, color);
+    }
+    return any;
+}
+
 /// Literals in formulas used as keys of an entity that are not keys of it
 /// (`Air.entity_literals`), such as a misspelled id: the equality or call
 /// never holds for them. Warnings only, even when strict: a literal may be a
@@ -1416,6 +1448,7 @@ fn reportGroundingFailure(err: *std.Io.Writer, sources: *const compiler.SourceSe
         error.UndefinedOperation => "operations without a result (see above) are errors with .strict = true",
         error.DuplicateKey => "two rows have the same key, but a relation with `key` columns has one row per key",
         error.MissingKey => "values that are not keys of their entity (see above) are errors with .strict = true",
+        error.MissingRead => "reads without a row in an aggregate's domain (see above) are errors with .strict = true",
         else => @errorName(e),
     };
     if (e == error.DuplicateKey and duplicates.len != 0) {
@@ -1754,7 +1787,9 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pl
         }
         const missing_keys = try reportMissingKeys(gpa, err, source.files.?, plan, &state, strict, color);
         const missing_casts = try reportEntityCasts(gpa, err, source.files.?, plan, source.air, &state, strict, color);
+        const missing_reads = try reportReadChecks(gpa, err, source.files.?, plan, source.air, &state, strict, color);
         if ((missing_keys or missing_casts) and strict) break :blk error.MissingKey;
+        if (missing_reads and strict) break :blk error.MissingRead;
         try reportEntityLiterals(err, source.files.?, plan, source.air, &state, color);
         artifact.metadata.idle_changes = try idleChanges(artifact.allocator, plan, source.air, &state);
         try reportIdleChanges(err, source.files.?, plan, source.air, artifact.metadata.idle_changes, color);

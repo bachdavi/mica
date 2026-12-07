@@ -4,14 +4,14 @@
 //!
 //! - definitions and tests: an equality `v = e` *defines* `v` (`bind`) when
 //!   nothing else in its scope binds `v` (no enclosing scope, no positive
-//!   call, no aggregate result or `by` group its body binds, no
-//!   earlier definition) and `e` does not read `v`; otherwise it *tests*
-//!   (`cmp`);
+//!   call, no aggregate result, no earlier definition) and `e` does not
+//!   read `v`; otherwise it *tests* (`cmp`);
 //! - decision bounds of a `var` body (`bound`, a comparison of a decision
 //!   column with a data value);
-//! - anchoring: a reduce whose groups the rest of its conjunction (or an
-//!   enclosing scope) does not bind is unanchored, so only groups with
-//!   contributions exist (Lean conjoins `not not exists locals { body }`);
+//! - groups: a reduce has a result for every binding of its groups that
+//!   the rest of its conjunction or an enclosing scope supplies. A group
+//!   bound by neither (`Reduce.unbound`), or bound only by a projection
+//!   (`Reduce.undomained`), is an error (`decisions`);
 //! - key domains of `var` declarations (`Formula.instDom`): the
 //!   decision-independent calls connected to the keys and the comparisons
 //!   and definitions among keys, else also the keys of `var` calls.
@@ -77,12 +77,12 @@ pub const Reduce = struct {
     input: ?*const Formula,
     post: ?*const Formula,
     aggregates: []const Air.Aggregate,
-    /// Whether the enclosing scope or another conjunct binds every group.
-    anchored: bool,
-    /// The groups neither binds: their groups come from the input's rows.
+    /// The groups neither the enclosing scope nor another conjunct binds.
     unbound: []const Ref,
-    /// The `by` variables (`Air`): the groups meant to be unbound.
-    by: []const Ref,
+    /// The groups bound around the reduce, but not by a domain
+    /// (`Elaborator.domainBinds`): only by a projection such as
+    /// `tag(_, g)`, whose values are those its data happens to have.
+    undomained: []const Ref,
 };
 
 pub const Formula = union(enum) {
@@ -143,6 +143,7 @@ pub fn elaborate(gpa: Allocator, air: *const Air) Allocator.Error!Core {
     errdefer arena.deinit();
     const a = arena.allocator();
     const decision_relations = try decisionRelations(a, air);
+    const projecting = try projectingInstances(a, air);
     const declarations = try a.alloc(Declaration, air.definitions.len);
     for (air.definitions, declarations) |d, *dest| {
         const relation = air.relations[d.relation];
@@ -154,7 +155,8 @@ pub fn elaborate(gpa: Allocator, air: *const Air) Allocator.Error!Core {
             dest.* = .{ .definition = d, .body = null };
             continue;
         }
-        var e: Elaborator = .{ .a = a, .air = air };
+        var e: Elaborator = .{ .a = a, .air = air, .projecting = projecting };
+        try e.domains.appendSlice(a, d.domains);
         if (relation.kind == .variable) {
             e.bounds = d.bounds;
             e.columns = d.parameters[@min(relation.key_count, d.parameters.len)..];
@@ -174,6 +176,24 @@ pub fn elaborate(gpa: Allocator, air: *const Air) Allocator.Error!Core {
     return .{ .arena = arena, .air = air, .declarations = declarations, .decision_relations = decision_relations };
 }
 
+/// Per relation: whether it is the instances of a requirement or `expect`
+/// (`{name}$domain`) whose definition binds some column only by a
+/// projection (`Elaborator.domainBinds`), as `forall n where edges(n, ..)`
+/// does. A call of it is then no domain for its arguments.
+fn projectingInstances(a: Allocator, air: *const Air) Allocator.Error![]const bool {
+    const result = try a.alloc(bool, air.relations.len);
+    @memset(result, false);
+    for (air.definitions) |d| {
+        if (!air.relations[d.relation].instances) continue;
+        var e: Elaborator = .{ .a = a, .air = air, .projecting = result };
+        try e.domainBinds(d.body, &e.domains, &.{});
+        for (d.parameters) |param| {
+            if (e.isVariable(param) and std.mem.indexOfScalar(Ref, e.domains.items, param) == null) result[d.relation] = true;
+        }
+    }
+    return result;
+}
+
 /// Relations that read decisions (`Air.Relation.reads_decisions`).
 fn decisionRelations(a: Allocator, air: *const Air) Allocator.Error![]const bool {
     const result = try a.alloc(bool, air.relations.len);
@@ -187,6 +207,12 @@ const Elaborator = struct {
     /// The `var` declaration being elaborated: its bounds and decision columns.
     bounds: []const Air.Definition.Bound = &.{},
     columns: []const Ref = &.{},
+    /// Per relation: `projectingInstances`.
+    projecting: []const bool,
+    /// The variables bound by a domain in the scopes around the formula
+    /// being elaborated: the definition's entity-typed head parameters,
+    /// then those of each enclosing conjunction (`domainBinds`).
+    domains: std.ArrayList(Ref) = .empty,
 
     fn isVariable(e: *const Elaborator, ref: Ref) bool {
         return switch (e.air.instructions[ref].data) {
@@ -202,20 +228,18 @@ const Elaborator = struct {
     }
 
     /// Variables a conjunct binds by itself: arguments of positive calls,
-    /// aggregate results, variables bound on both sides of `or`. With
-    /// `groups`, also the groups an aggregate's own body binds (its anchor
-    /// binds them): they make an equality a test, but do not anchor.
-    fn binds(e: *Elaborator, ref: Ref, out: *std.ArrayList(Ref), groups: bool) Allocator.Error!void {
+    /// aggregate results, variables bound on both sides of `or`.
+    fn binds(e: *Elaborator, ref: Ref, out: *std.ArrayList(Ref)) Allocator.Error!void {
         switch (e.air.instructions[ref].data) {
             .call => |call| for (call.arguments) |arg| if (e.isVariable(arg)) try out.append(e.a, arg),
             .external => |ext| for (ext.arguments) |arg| if (e.isVariable(arg)) try out.append(e.a, arg),
             .logical_and => |pair| {
-                try e.binds(pair.lhs, out, groups);
-                try e.binds(pair.rhs, out, groups);
+                try e.binds(pair.lhs, out);
+                try e.binds(pair.rhs, out);
             },
             .exists => |q| {
                 var inner: std.ArrayList(Ref) = .empty;
-                try e.binds(q.body, &inner, groups);
+                try e.binds(q.body, &inner);
                 for (inner.items) |v| if (std.mem.indexOfScalar(Ref, q.variables, v) == null) try out.append(e.a, v);
             },
             .logical_or => |pair| {
@@ -224,26 +248,119 @@ const Elaborator = struct {
                 // r(k, _) and v = d)`, which gives `v` a value either way.
                 var left: std.ArrayList(Ref) = .empty;
                 var right: std.ArrayList(Ref) = .empty;
-                try e.binds(pair.lhs, &left, groups);
+                try e.binds(pair.lhs, &left);
                 try e.equated(pair.lhs, &left);
-                try e.binds(pair.rhs, &right, groups);
+                try e.binds(pair.rhs, &right);
                 try e.equated(pair.rhs, &right);
                 for (left.items) |v| if (std.mem.indexOfScalar(Ref, right.items, v) != null) try out.append(e.a, v);
             },
-            .reduce => |r| {
-                for (r.aggregates) |agg| try out.append(e.a, agg.result);
-                // Its `by` groups, when its own body binds them: the
-                // anchor binds them positively. Any other group is bound
-                // outside (`decisions` rejects one that is not), so an
-                // equality on it defines it.
-                if (groups) if (r.input) |input| {
-                    var inner: std.ArrayList(Ref) = .empty;
-                    try e.binds(input, &inner, true);
-                    for (inner.items) |v| if (std.mem.indexOfScalar(Ref, r.by, v) != null) try out.append(e.a, v);
-                };
+            // Its groups are bound outside (`decisions` rejects one that
+            // is not), so an equality on one defines it.
+            .reduce => |r| for (r.aggregates) |agg| try out.append(e.a, agg.result),
+            else => {},
+        }
+    }
+
+    /// Adds to `known` the variables formula `ref` binds by a *domain*: a
+    /// call whose key columns (`keyColumn`) hold constants, variables it
+    /// enumerates, or variables `known` already determines, and what
+    /// equalities define from those. Inside `exists`, a quantified variable
+    /// (`hidden`) in a key column that nothing determines makes the call a
+    /// projection: `exists item { tag(item, g) }` and `tag(_, g)` keep the
+    /// values of `g` the data happens to have, so they bind `g` by no
+    /// domain. A quantified variable in a key column `known` determines, or
+    /// in another column (`exists c { Plant(p, _, c) }`), is no projection.
+    /// `known` holds variables of enclosing scopes too.
+    fn domainBinds(e: *Elaborator, ref: Ref, known: *std.ArrayList(Ref), hidden: []const Ref) Allocator.Error!void {
+        var conjuncts: std.ArrayList(Ref) = .empty;
+        try e.flatten(ref, &conjuncts);
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (conjuncts.items) |c| changed = try e.domainConjunct(c, known, hidden) or changed;
+        }
+    }
+
+    /// One conjunct of `domainBinds`: whether it added to `known`.
+    fn domainConjunct(e: *Elaborator, ref: Ref, known: *std.ArrayList(Ref), hidden: []const Ref) Allocator.Error!bool {
+        const isKnown = struct {
+            fn f(list: []const Ref, v: Ref) bool {
+                return std.mem.indexOfScalar(Ref, list, v) != null;
+            }
+        }.f;
+        const before = known.items.len;
+        switch (e.air.instructions[ref].data) {
+            .call => |call| {
+                if (e.projecting[call.relation]) return false;
+                for (call.arguments, 0..) |arg, column| {
+                    if (!e.isVariable(arg) or !e.keyColumn(call.relation, column)) continue;
+                    if (isKnown(hidden, arg) and !isKnown(known.items, arg)) return false;
+                }
+                for (call.arguments) |arg| if (e.isVariable(arg) and !isKnown(known.items, arg)) try known.append(e.a, arg);
+            },
+            .external => |ext| {
+                for (ext.arguments) |arg| if (isKnown(hidden, arg) and !isKnown(known.items, arg)) return false;
+                for (ext.arguments) |arg| if (e.isVariable(arg) and !isKnown(known.items, arg)) try known.append(e.a, arg);
+            },
+            .equal => |pair| for ([_]Ref{ pair.lhs, pair.rhs }) |side| {
+                if (!e.isVariable(side) or isKnown(known.items, side)) continue;
+                if (e.determined(if (side == pair.lhs) pair.rhs else pair.lhs, known.items)) try known.append(e.a, side);
+            },
+            .exists => |q| {
+                var inner: std.ArrayList(Ref) = .empty;
+                try inner.appendSlice(e.a, known.items);
+                var quantified: std.ArrayList(Ref) = .empty;
+                try quantified.appendSlice(e.a, hidden);
+                try quantified.appendSlice(e.a, q.variables);
+                try e.domainBinds(q.body, &inner, quantified.items);
+                for (inner.items[known.items.len..]) |v| {
+                    if (!isKnown(q.variables, v) and !isKnown(known.items, v)) try known.append(e.a, v);
+                }
+            },
+            .logical_or => |pair| {
+                var left: std.ArrayList(Ref) = .empty;
+                try left.appendSlice(e.a, known.items);
+                try e.domainBinds(pair.lhs, &left, hidden);
+                var right: std.ArrayList(Ref) = .empty;
+                try right.appendSlice(e.a, known.items);
+                try e.domainBinds(pair.rhs, &right, hidden);
+                for (left.items[known.items.len..]) |v| {
+                    if (isKnown(right.items, v) and !isKnown(known.items, v)) try known.append(e.a, v);
+                }
+            },
+            // A result is one per binding of the groups.
+            .reduce => |r| for (r.aggregates) |agg| {
+                if (!isKnown(known.items, agg.result)) try known.append(e.a, agg.result);
             },
             else => {},
         }
+        return known.items.len != before;
+    }
+
+    /// Whether column `column` of `relation` is a key: at most one row per
+    /// value of the keys. A relation without keys is keyed by every column.
+    fn keyColumn(e: *const Elaborator, relation: Air.RelationId, column: usize) bool {
+        const r = e.air.relations[relation];
+        if (r.kind == .variable) return column < r.key_count;
+        if (r.key_columns.len != 0) return std.mem.indexOfScalar(u32, r.key_columns, @intCast(column)) != null;
+        if (r.read_prefix) |prefix| return column < prefix;
+        return true;
+    }
+
+    /// Whether the value `ref` reads only constants and `known` variables.
+    fn determined(e: *const Elaborator, ref: Ref, known: []const Ref) bool {
+        return switch (e.air.instructions[ref].data) {
+            .arg, .variable => std.mem.indexOfScalar(Ref, known, ref) != null,
+            .constant => true,
+            .add, .subtract, .multiply, .divide, .remainder => |pair| e.determined(pair.lhs, known) and e.determined(pair.rhs, known),
+            .math => |math| e.determined(math.input, known),
+            .convert => |convert| e.determined(convert.input, known),
+            .builtin => |b| for (b.inputs) |input| {
+                if (!e.determined(input, known)) break false;
+            } else true,
+            .string_match => |m| e.determined(m.lhs, known) and e.determined(m.rhs, known),
+            else => false,
+        };
     }
 
     /// Variables an equality among the conjuncts of `ref` (through `and`
@@ -307,17 +424,12 @@ const Elaborator = struct {
         const bound = try e.a.alloc([]const Ref, conjuncts.items.len);
         var scope: std.ArrayList(Ref) = .empty;
         try scope.appendSlice(e.a, context);
-        // `tests`: the scope plus groups aggregates bind themselves, which
-        // make an equality on them a test but do not anchor.
-        var tests: std.ArrayList(Ref) = .empty;
         for (conjuncts.items, bound) |c, *dest| {
             var list: std.ArrayList(Ref) = .empty;
-            try e.binds(c, &list, false);
+            try e.binds(c, &list);
             dest.* = list.items;
             try scope.appendSlice(e.a, list.items);
-            try e.binds(c, &tests, true);
         }
-        try tests.appendSlice(e.a, scope.items);
         // Equalities define variables nothing else binds, first one wins.
         const defines = try e.a.alloc(?Ref, conjuncts.items.len);
         for (conjuncts.items, defines) |c, *dest| {
@@ -328,15 +440,20 @@ const Elaborator = struct {
             };
             if (e.boundOf(c) != null) continue;
             for ([_]Ref{ pair.lhs, pair.rhs }) |side| {
-                if (!e.isVariable(side) or std.mem.indexOfScalar(Ref, tests.items, side) != null) continue;
+                if (!e.isVariable(side) or std.mem.indexOfScalar(Ref, scope.items, side) != null) continue;
                 // `x = x + 1` (or `x = x`) cannot define `x`.
                 if (e.reads(if (side == pair.lhs) pair.rhs else pair.lhs, side)) continue;
                 dest.* = side;
                 try scope.append(e.a, side);
-                try tests.append(e.a, side);
                 break;
             }
         }
+        // What the conjunction binds by a domain, for its reduces' groups
+        // and the formulas inside it, and only those: a sibling's variables
+        // are not in scope here.
+        const mark = e.domains.items.len;
+        defer e.domains.shrinkRetainingCapacity(mark);
+        try e.domainBinds(ref, &e.domains, &.{});
         const items = try e.a.alloc(*const Formula, conjuncts.items.len);
         for (conjuncts.items, defines, items, 0..) |c, defined, *item, i| {
             item.* = if (defined) |v| blk: {
@@ -354,7 +471,7 @@ const Elaborator = struct {
                 } });
             } else switch (e.air.instructions[c].data) {
                 .reduce => |r| blk: {
-                    // Groups bound by the context or another conjunct anchor.
+                    // Groups are bound by the context or another conjunct.
                     // A variable defined from this reduce's results exists
                     // only per group, so it cannot bind a group.
                     var derived: std.ArrayList(Ref) = .empty;
@@ -382,10 +499,14 @@ const Elaborator = struct {
                         if (d) |v| if (std.mem.indexOfScalar(Ref, derived.items, v) == null) try others.append(e.a, v);
                     };
                     var unbound: std.ArrayList(Ref) = .empty;
+                    var undomained: std.ArrayList(Ref) = .empty;
                     for (r.groups) |g| {
-                        if (std.mem.indexOfScalar(Ref, others.items, g) == null) try unbound.append(e.a, g);
+                        if (std.mem.indexOfScalar(Ref, others.items, g) == null) {
+                            try unbound.append(e.a, g);
+                        } else if (std.mem.indexOfScalar(Ref, e.domains.items, g) == null) {
+                            try undomained.append(e.a, g);
+                        }
                     }
-                    const anchored = unbound.items.len == 0;
                     var inner: std.ArrayList(Ref) = .empty;
                     try inner.appendSlice(e.a, scope.items);
                     try inner.appendSlice(e.a, r.groups);
@@ -396,9 +517,8 @@ const Elaborator = struct {
                         .input = if (r.input) |input| try e.formula(input, scope.items) else null,
                         .post = if (r.post) |post| try e.formula(post, inner.items) else null,
                         .aggregates = r.aggregates,
-                        .anchored = anchored,
                         .unbound = unbound.items,
-                        .by = r.by,
+                        .undomained = undomained.items,
                     } });
                 },
                 // As a single conjunct: in the scope of the others.
@@ -979,7 +1099,6 @@ fn renderFormula(core: *const Core, f: *const Formula, w: *std.Io.Writer, domain
         },
         .reduce => |r| {
             try w.writeAll("reduce");
-            if (!r.anchored) try w.writeAll(" unanchored");
             if (r.groups.len != 0) {
                 try w.writeAll(" by ");
                 try core.renderNames(r.groups, w);
@@ -995,6 +1114,10 @@ fn renderFormula(core: *const Core, f: *const Formula, w: *std.Io.Writer, domain
                     try core.renderTerm(arg, w);
                 }
                 try w.print(") -> {s}", .{core.name(agg.result)});
+                if (agg.default) |value| {
+                    try w.writeAll(" else ");
+                    try renderValue(value, w);
+                }
             }
             if (r.post) |post| {
                 try w.writeAll(" then { ");
@@ -1016,15 +1139,19 @@ fn comparisonSymbol(op: Comparison) []const u8 {
     };
 }
 
+fn renderValue(value: Air.Value, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    switch (value) {
+        .string => |s| try w.print("\"{s}\"", .{s}),
+        .bool => |b| try w.print("{}", .{b}),
+        inline .f32, .f64 => |x| try w.print("{d}", .{x}),
+        inline else => |n| try w.print("{d}", .{n}),
+    }
+}
+
 fn renderTerm(core: *const Core, ref: Ref, w: *std.Io.Writer) std.Io.Writer.Error!void {
     switch (core.air.instructions[ref].data) {
         .arg, .variable => |text| try w.writeAll(text),
-        .constant => |value| switch (value) {
-            .string => |s| try w.print("\"{s}\"", .{s}),
-            .bool => |b| try w.print("{}", .{b}),
-            inline .f32, .f64 => |x| try w.print("{d}", .{x}),
-            inline else => |n| try w.print("{d}", .{n}),
-        },
+        .constant => |value| try renderValue(value, w),
         inline .add, .subtract, .multiply, .divide, .remainder => |pair, tag| {
             try w.writeAll("(");
             try core.renderTerm(pair.lhs, w);
@@ -1102,25 +1229,6 @@ test "equalities define unless something else binds the variable" {
     ));
 }
 
-test "a group bound only by the aggregate's own body makes an equality a test" {
-    try snaptest.snapOwned(@src(),
-        \\def t1(k0: i64, k1: i32)
-        \\  facts
-        \\
-        \\def t2(k0: i64, k1: i64, k2: f64)
-        \\  facts
-        \\
-        \\def r3(x1: i32, x3: f64)
-        \\  body: exists x0, x5 { t1(x0, x1) and x3 = sqrt((x0 - 8)) and reduce unanchored by x1, x3 { exists _ { t2(_, x4, x3) } and t1(0, x1) } max(x4, 7) -> x5 }
-        \\
-    , renderSource(
-        \\use std::{max};
-        \\def t1 { (7, 7) }
-        \\def t2 { (1, 0, 2.5); (7, 2, 1.5) }
-        \\def r3(x1: i32, x3: f64) { exists x0, x5 { t1(x0, x1) and std::math::sqrt((x0 - 8), x3) and x5 = max { 7 for x4 where t2(_, x4, x3) and t1(0, x1) by x3 } } }
-    ));
-}
-
 test "an objective is its value, a term" {
     try snaptest.snapOwned(@src(),
         \\def price(k0: i64, k1: f64)
@@ -1169,16 +1277,16 @@ test "an objective is its value, a term" {
     ));
 }
 
-test "aggregates are anchored by their enclosing conjunction or not" {
+test "a reduce has a result per binding of its groups around it" {
     try snaptest.snapOwned(@src(),
-        \\def edge(k0: u32, k1: u32)
+        \\def edge(k0: i64, k1: u32)
+        \\  facts
+        \\
+        \\def node(k0: u32)
         \\  facts
         \\
         \\def total(g: u32, t: u32)
-        \\  body: reduce unanchored by g { edge(k, y) and edge(k, g) } sum(k, y, (y - 2)) -> t
-        \\
-        \\def anchored(k: u32, g: u32, t: u32)
-        \\  body: exists _ { edge(k, _) } and reduce unanchored by k, g { edge(k, y) and edge(k, g) } sum(y, (y - 2)) -> t
+        \\  body: node(g) and reduce by g { edge(k, y) and edge(k, g) } sum(k, y, (y - 2)) -> t
         \\
         \\def big(g: u32)
         \\  body: exists t { total(g, t) and t > 1 }
@@ -1186,8 +1294,8 @@ test "aggregates are anchored by their enclosing conjunction or not" {
     , renderSource(
         \\use std::{sum};
         \\def edge { (2, 1); (3, 3); (3, 4) }
-        \\def total(g: u32, t: u32) { t = sum { y - 2 for k, y where edge(k, y) and edge(k, g) by g } }
-        \\def anchored(k: u32, g: u32, t: u32) { edge(k, _) and t = sum { y - 2 for y where edge(k, y) and edge(k, g) by g } }
+        \\def node { 1; 2; 3; 4 }
+        \\def total(g: u32, t: u32) { node(g) and t = sum { y - 2 for k, y where edge(k, y) and edge(k, g) } }
         \\def big(g: u32) { exists t { total(g, t) and t > 1 } }
     ));
 }
@@ -1664,7 +1772,7 @@ test "a max or min bounding a requirement is one constraint per element; abs, ma
         \\  domain: under$domain(i)
         \\
         \\def data(m: f64)
-        \\  body: reduce { item(i, w) } max(i, w, w) -> m
+        \\  body: reduce { item(i, w) } max(i, w, w) -> m else 0
         \\
     , renderSource(
         \\use std::{min, max};
@@ -1675,7 +1783,7 @@ test "a max or min bounding a requirement is one constraint per element; abs, ma
         \\require bottom { forall k in 1..3 { min { x[i] for i where i in item and i != k } >= peak[] } }
         \\require near { forall i in item { peak[] >= std::math::abs[x[i] - item[i]] } }
         \\require under { forall i in item { x[i] <= std::math::min[item[i], peak[]] } }
-        \\def data(m: f64) { m = max { w for i, w where item(i, w) } }
+        \\def data(m: f64) { m = max { w for i, w where item(i, w) } else 0.0 }
     ));
 }
 
@@ -1794,3 +1902,4 @@ test "an expectation in an entity is an expectation of each row, with the fields
         \\def Op { ("a", 1) }
     ));
 }
+

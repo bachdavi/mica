@@ -40,6 +40,13 @@ const Smith = std.testing.Smith;
 const strings = [_][]const u8{ "a", "b", "ab", "ba", "c a", "" };
 const grouped = [_][]const u8{ "sum", "count", "min", "max", "avg" };
 const global = [_][]const u8{ "sum", "min", "max", "avg" };
+/// The `else` an aggregate needs for a group without contributions:
+/// none for `sum` and `count` (0), else `default` (`avg`'s is a float).
+fn emptyGroup(aggregate: []const u8, default: []const u8) []const u8 {
+    if (std.mem.eql(u8, aggregate, "sum") or std.mem.eql(u8, aggregate, "count")) return "";
+    if (std.mem.eql(u8, aggregate, "avg")) return " else -1.0";
+    return default;
+}
 const kinds = [_][]const u8{ "real", "integer", "binary" };
 /// `std::numeric::to<Type>` for `ty`, e.g. `toF64`, written into `buffer`.
 fn conversionName(buffer: *[8]u8, ty: Scalar) []const u8 {
@@ -315,19 +322,14 @@ const Generator = struct {
             },
             5 => {
                 const aggregate = grouped[g.pick(5)];
-                const anchored = g.coin();
                 const source = g.anyBinary();
-                const anchor = if (anchored) "node(k) and " else "";
-                const tail = if (anchored) " and node(k)" else "";
-                // Without the anchor, the groups are the values of `k` in the rows.
-                const group = if (anchored) "" else " by k";
+                // The groups are the keys of `node`; empty ones count 0 or
+                // take the default.
                 if (std.mem.eql(u8, aggregate, "count")) {
-                    try g.split("def r{d}(k, t) {{ {s}t = count {{ for y where {s}(k, y){s} }} }}\n", .{ id, anchor, source, group }, "def r{d}(k, t) {{ count {{ for y where {s}(k, y){s} }} = t{s} }}\n", .{ id, source, group, tail });
+                    try g.split("def r{d}(k, t) {{ node(k) and t = count {{ for y where {s}(k, y) }} }}\n", .{ id, source }, "def r{d}(k, t) {{ count {{ for y where {s}(k, y) }} = t and node(k) }}\n", .{ id, source });
                 } else {
-                    // An anchored min or max gives empty groups a default.
-                    const extremum = std.mem.eql(u8, aggregate, "min") or std.mem.eql(u8, aggregate, "max");
-                    const default: []const u8 = if (anchored and extremum and g.coin()) " else -1.0" else "";
-                    try g.split("def r{d}(k, t) {{ {s}t = {s} {{ w for y, w where {s}(k, y) and weight(y, w){s}{s} }} }}\n", .{ id, anchor, aggregate, source, group, default }, "def r{d}(k, t) {{ {s} {{ w for w, y where weight(y, w) and {s}(k, y){s}{s} }} = t{s} }}\n", .{ id, aggregate, source, group, default, tail });
+                    const default = emptyGroup(aggregate, " else -1.0");
+                    try g.split("def r{d}(k, t) {{ node(k) and t = {s} {{ w for y, w where {s}(k, y) and weight(y, w) }}{s} }}\n", .{ id, aggregate, source, default }, "def r{d}(k, t) {{ {s} {{ w for w, y where weight(y, w) and {s}(k, y) }}{s} = t and node(k) }}\n", .{ id, aggregate, source, default });
                 }
             },
             6 => {
@@ -417,10 +419,12 @@ const Generator = struct {
                     1 => "y - 3",
                     else => "3 - y * y",
                 };
+                const domain = g.anyUnary();
+                const default = emptyGroup(aggregate, " else 0");
                 if (g.coin()) {
-                    try g.split("def r{d}(k, t) {{ t = {s} {{ {s} for y where {s}(k, y) by k }} }}\n", .{ id, aggregate, value, source }, "def r{d}(k, t) {{ {s} {{ {s} for y where {s}(k, y) by k }} = t }}\n", .{ id, aggregate, value, source });
+                    try g.split("def r{d}(k, t) {{ {s}(k) and t = {s} {{ {s} for y where {s}(k, y) }}{s} }}\n", .{ id, domain, aggregate, value, source, default }, "def r{d}(k, t) {{ {s} {{ {s} for y where {s}(k, y) }}{s} = t and {s}(k) }}\n", .{ id, aggregate, value, source, default, domain });
                 } else {
-                    try g.split("def r{d}(k, t) {{ t = {s} {{ z for z where exists y {{ {s}(k, y) and z = {s} }} by k }} }}\n", .{ id, aggregate, source, value }, "def r{d}(k, t) {{ {s} {{ z for z where exists y {{ {s} = z and {s}(k, y) }} by k }} = t }}\n", .{ id, aggregate, value, source });
+                    try g.split("def r{d}(k, t) {{ {s}(k) and t = {s} {{ z for z where exists y {{ {s}(k, y) and z = {s} }} }}{s} }}\n", .{ id, domain, aggregate, source, value, default }, "def r{d}(k, t) {{ {s} {{ z for z where exists y {{ {s} = z and {s}(k, y) }} }}{s} = t and {s}(k) }}\n", .{ id, aggregate, value, source, default, domain });
                 }
             },
             // Overflowing contributions and totals; global counts.
@@ -774,11 +778,15 @@ const Generator = struct {
         } else h;
         // `count { for` takes no value; the others reduce `v`.
         const head = if (std.mem.eql(u8, aggregate, "count")) "count { for" else try std.fmt.allocPrint(g.a, "{s} {{ v for", .{aggregate});
+        const default = emptyGroup(aggregate, try std.fmt.allocPrint(g.a, " else {s}", .{all[0]}));
         if (g.coin()) {
-            try g.split("def r{d}(g, t: {s}) {{ t = {s} v where r{d}(g, v) by g }} }}\n", .{ id, result, head, source }, "def r{d}(g, t: {s}) {{ {s} v where r{d}(g, v) by g }} = t }}\n", .{ id, result, head, source });
+            // The groups are the rows' keys, 0, 1 and 2 (`g.int(3)`).
+            const groups = g.name();
+            try g.both("def r{d} {{ 0; 1; 2 }}\n", .{groups});
+            try g.split("def r{d}(g, t: {s}) {{ r{d}(g) and t = {s} v where r{d}(g, v) }}{s} }}\n", .{ id, result, groups, head, source, default }, "def r{d}(g, t: {s}) {{ {s} v where r{d}(g, v) }}{s} = t and r{d}(g) }}\n", .{ id, result, head, source, default, groups });
             try g.aggregated.append(g.a, id);
         } else {
-            try g.split("def r{d}(t: {s}) {{ t = {s} k, v where r{d}(k, v) }} }}\n", .{ id, result, head, source }, "def r{d}(t: {s}) {{ {s} v, k where r{d}(k, v) }} = t }}\n", .{ id, result, head, source });
+            try g.split("def r{d}(t: {s}) {{ t = {s} k, v where r{d}(k, v) }}{s} }}\n", .{ id, result, head, source, default }, "def r{d}(t: {s}) {{ {s} v, k where r{d}(k, v) }}{s} = t }}\n", .{ id, result, head, source, default });
         }
     }
 
@@ -815,27 +823,30 @@ const Generator = struct {
         const left = g.anyBinary();
         const right = g.anyBinary();
         const aggregate = grouped[g.pick(5)];
+        const default = emptyGroup(aggregate, " else -1.0");
         switch (g.pick(6)) {
             // Value on one side, group on the other.
             0 => if (std.mem.eql(u8, aggregate, "count")) {
-                try g.split("def r{d}(g, t) {{ t = count {{ for k, y where {s}(k, g) and {s}(k, y) by g }} }}\n", .{ id, left, right }, "def r{d}(g, t) {{ count {{ for y, k where {s}(k, y) and {s}(k, g) by g }} = t }}\n", .{ id, right, left });
+                try g.split("def r{d}(g, t) {{ node(g) and t = count {{ for k, y where {s}(k, g) and {s}(k, y) }} }}\n", .{ id, left, right }, "def r{d}(g, t) {{ count {{ for y, k where {s}(k, y) and {s}(k, g) }} = t and node(g) }}\n", .{ id, right, left });
             } else {
-                try g.split("def r{d}(g, t) {{ t = {s} {{ w for k, w where {s}(k, g) and weight(k, w) by g }} }}\n", .{ id, aggregate, left }, "def r{d}(g, t) {{ {s} {{ w for w, k where weight(k, w) and {s}(k, g) by g }} = t }}\n", .{ id, aggregate, left });
+                try g.split("def r{d}(g, t) {{ node(g) and t = {s} {{ w for k, w where {s}(k, g) and weight(k, w) }}{s} }}\n", .{ id, aggregate, left, default }, "def r{d}(g, t) {{ {s} {{ w for w, k where weight(k, w) and {s}(k, g) }}{s} = t and node(g) }}\n", .{ id, aggregate, left, default });
             },
             // Arguments from both sides: each value counts once per distinct
             // other-side tuple; decimals sum exactly.
             1 => if (std.mem.eql(u8, aggregate, "count")) {
-                try g.split("def r{d}(g, t) {{ t = count {{ for k, y, z where {s}(k, y) and {s}(k, z) and g = 0 by g }} }}\n", .{ id, left, right }, "def r{d}(g, t) {{ count {{ for z, y, k where 0 = g and {s}(k, z) and {s}(k, y) by g }} = t }}\n", .{ id, right, left });
+                try g.split("def r{d}(g, t) {{ g = 0 and t = count {{ for k, y, z where {s}(k, y) and {s}(k, z) }} }}\n", .{ id, left, right }, "def r{d}(g, t) {{ count {{ for z, y, k where {s}(k, z) and {s}(k, y) }} = t and 0 = g }}\n", .{ id, right, left });
             } else {
-                try g.split("def r{d}(g, t) {{ t = {s} {{ v for k, y, w, v where {s}(k, y) and weight(k, w) and v = w / 10.0 and g = 0 by g }} }}\n", .{ id, aggregate, left }, "def r{d}(g, t) {{ {s} {{ w / 10.0 for v, w, y, k where 0 = g and w / 10.0 = v and weight(k, w) and {s}(k, y) by g }} = t }}\n", .{ id, aggregate, left });
+                try g.split("def r{d}(g, t) {{ g = 0 and t = {s} {{ v for k, y, w, v where {s}(k, y) and weight(k, w) and v = w / 10.0 }}{s} }}\n", .{ id, aggregate, left, default }, "def r{d}(g, t) {{ {s} {{ w / 10.0 for v, w, y, k where w / 10.0 = v and weight(k, w) and {s}(k, y) }}{s} = t and 0 = g }}\n", .{ id, aggregate, left, default });
             },
             // A product grouped by both sides, or totalled.
             2 => {
                 const domain = g.anyUnary();
+                // `count` takes no value: it sums the weights instead.
+                const valued = if (std.mem.eql(u8, aggregate, "count")) "sum" else aggregate;
                 if (g.coin()) {
-                    try g.split("def r{d}(g, t) {{ t = {s} {{ w for k, w where weight(k, w) and {s}(g) by g }} }}\n", .{ id, aggregate, domain }, "def r{d}(g, t) {{ {s} {{ w for w, k where {s}(g) and weight(k, w) by g }} = t }}\n", .{ id, aggregate, domain });
+                    try g.split("def r{d}(g, t) {{ {s}(g) and t = {s} {{ w for k, w where weight(k, w) }}{s} }}\n", .{ id, domain, valued, default }, "def r{d}(g, t) {{ {s} {{ w for w, k where weight(k, w) }}{s} = t and {s}(g) }}\n", .{ id, valued, default, domain });
                 } else {
-                    try g.split("def r{d}(g, t) {{ t = {s} {{ w for k, w, h where weight(k, w) and {s}(h) and g = 0 by g }} }}\n", .{ id, aggregate, domain }, "def r{d}(g, t) {{ {s} {{ w for h, w, k where 0 = g and {s}(h) and weight(k, w) by g }} = t }}\n", .{ id, aggregate, domain });
+                    try g.split("def r{d}(g, t) {{ g = 0 and t = {s} {{ w for k, w, h where weight(k, w) and {s}(h) }}{s} }}\n", .{ id, valued, domain, default }, "def r{d}(g, t) {{ {s} {{ w for h, w, k where {s}(h) and weight(k, w) }}{s} = t and 0 = g }}\n", .{ id, valued, domain, default });
                 }
             },
             // Anchored groups: keys without joined rows count zero.
@@ -847,10 +858,14 @@ const Generator = struct {
             // only once the join repeats them.
             4 => {
                 const sixth = g.key.sixth();
-                try g.split("def r{d}(g, t) {{ t = sum {{ v for k, y, z, v where {s}(k, y) and v = y * {d} and {s}(k, z) and g = 0 by g }} }}\n", .{ id, left, sixth, right }, "def r{d}(g, t) {{ sum {{ v for v, z, y, k where 0 = g and {s}(k, z) and y * {d} = v and {s}(k, y) by g }} = t }}\n", .{ id, right, sixth, left });
+                try g.split("def r{d}(g, t) {{ g = 0 and t = sum {{ v for k, y, z, v where {s}(k, y) and v = y * {d} and {s}(k, z) }} }}\n", .{ id, left, sixth, right }, "def r{d}(g, t) {{ sum {{ v for v, z, y, k where {s}(k, z) and y * {d} = v and {s}(k, y) }} = t and 0 = g }}\n", .{ id, right, sixth, left });
             },
             // Integer values grouped on the other side.
-            else => try g.split("def r{d}(g, t) {{ t = {s} {{ y - 2 for k, y where {s}(k, y) and {s}(k, g) by g }} }}\n", .{ id, if (std.mem.eql(u8, aggregate, "count")) "sum" else aggregate, left, right }, "def r{d}(g, t) {{ {s} {{ y - 2 for y, k where {s}(k, g) and {s}(k, y) by g }} = t }}\n", .{ id, if (std.mem.eql(u8, aggregate, "count")) "sum" else aggregate, right, left }),
+            else => {
+                const valued = if (std.mem.eql(u8, aggregate, "count")) "sum" else aggregate;
+                const integer = emptyGroup(valued, " else 0");
+                try g.split("def r{d}(g, t) {{ node(g) and t = {s} {{ y - 2 for k, y where {s}(k, y) and {s}(k, g) }}{s} }}\n", .{ id, valued, left, right, integer }, "def r{d}(g, t) {{ {s} {{ y - 2 for y, k where {s}(k, g) and {s}(k, y) }}{s} = t and node(g) }}\n", .{ id, valued, right, left, integer });
+            },
         }
         try g.aggregated.append(g.a, id);
     }
@@ -860,15 +875,15 @@ const Generator = struct {
     /// depends on.
     fn statistic(g: *Generator) !void {
         switch (g.pick(6)) {
-            0 => try g.split("def stat(g, t) {{ t = median {{ w for k, w where weight(k, w) and edge(k, g) by g }} }}\n", .{}, "def stat(g, t) {{ median {{ w for w, k where edge(k, g) and weight(k, w) by g }} = t }}\n", .{}),
+            0 => try g.split("def stat(g, t) {{ node(g) and t = median {{ w for k, w where weight(k, w) and edge(k, g) }} else -1.0 }}\n", .{}, "def stat(g, t) {{ median {{ w for w, k where edge(k, g) and weight(k, w) }} else -1.0 = t and node(g) }}\n", .{}),
             1 => {
                 const p = ([_][]const u8{ "0.0", "0.25", "0.9", "1.0" })[g.pick(4)];
-                try g.split("def stat(g, t) {{ t = quantile {{ w, {s} for k, w where weight(k, w) and edge(k, g) by g }} }}\n", .{p}, "def stat(g, t) {{ quantile {{ w, {s} for w, k where edge(k, g) and weight(k, w) by g }} = t }}\n", .{p});
+                try g.split("def stat(g, t) {{ node(g) and t = quantile {{ w, {s} for k, w where weight(k, w) and edge(k, g) }} else -1.0 }}\n", .{p}, "def stat(g, t) {{ quantile {{ w, {s} for w, k where edge(k, g) and weight(k, w) }} else -1.0 = t and node(g) }}\n", .{p});
             },
-            2 => try g.split("def stat(g, t) {{ t = stddev {{ w for k, w where weight(k, w) and edge(k, g) by g }} }}\n", .{}, "def stat(g, t) {{ stddev {{ w for w, k where edge(k, g) and weight(k, w) by g }} = t }}\n", .{}),
-            3 => try g.split("def stat(g, t) {{ t = argmin {{ k, w for k, w where weight(k, w) and edge(k, g) by g }} }}\n", .{}, "def stat(g, t) {{ argmin {{ k, w for w, k where edge(k, g) and weight(k, w) by g }} = t }}\n", .{}),
-            4 => try g.split("def stat(g, t) {{ t = argmax {{ k, w for k, w where weight(k, w) and edge(k, g) by g }} }}\n", .{}, "def stat(g, t) {{ argmax {{ k, w for w, k where edge(k, g) and weight(k, w) by g }} = t }}\n", .{}),
-            else => try g.split("def stat(g, t) {{ t = stringAgg {{ s, \"|\" for k, s where label(k, s) and edge(k, g) by g }} }}\n", .{}, "def stat(g, t) {{ stringAgg {{ s, \"|\" for s, k where edge(k, g) and label(k, s) by g }} = t }}\n", .{}),
+            2 => try g.split("def stat(g, t) {{ node(g) and t = stddev {{ w for k, w where weight(k, w) and edge(k, g) }} else -1.0 }}\n", .{}, "def stat(g, t) {{ stddev {{ w for w, k where edge(k, g) and weight(k, w) }} else -1.0 = t and node(g) }}\n", .{}),
+            3 => try g.split("def stat(g, t) {{ node(g) and t = argmin {{ k, w for k, w where weight(k, w) and edge(k, g) }} else 0 }}\n", .{}, "def stat(g, t) {{ argmin {{ k, w for w, k where edge(k, g) and weight(k, w) }} else 0 = t and node(g) }}\n", .{}),
+            4 => try g.split("def stat(g, t) {{ node(g) and t = argmax {{ k, w for k, w where weight(k, w) and edge(k, g) }} else 0 }}\n", .{}, "def stat(g, t) {{ argmax {{ k, w for w, k where edge(k, g) and weight(k, w) }} else 0 = t and node(g) }}\n", .{}),
+            else => try g.split("def stat(g, t) {{ node(g) and t = stringAgg {{ s, \"|\" for k, s where label(k, s) and edge(k, g) }} else \"\" }}\n", .{}, "def stat(g, t) {{ stringAgg {{ s, \"|\" for s, k where edge(k, g) and label(k, s) }} else \"\" = t and node(g) }}\n", .{}),
         }
     }
 
@@ -999,10 +1014,10 @@ const Generator = struct {
                 const x = g.int(5);
                 const y = g.int(5);
                 switch (g.pick(4)) {
-                    0 => try g.split("require mean{d} {{ avg {{ v for k, v where q(k, v) }} >= {d:.1} }}\n", .{ i, limit }, "require mean{d}() {{ {d:.1} <= avg {{ v for k, v where q(k, v) }} }}\n", .{ i, limit }),
-                    1 => try g.split("require mean{d} {{ {s}({d}, {d}) implies avg {{ v for k, v where q(k, v) }} >= {d:.1} }}\n", .{ i, source, x, y, limit }, "require mean{d}() {{ (exists a {{ a = {d} and {s}(a, {d}) }}) implies {d:.1} <= avg {{ v for k, v where q(k, v) }} }}\n", .{ i, x, source, y, limit }),
-                    2 => try g.split("require mean{d}() {{ not {s}({d}, _) implies avg {{ v for k, v where q(k, v) }} >= {d:.1} }}\n", .{ i, source, x, limit }, "require mean{d} {{ not (exists w {{ {s}({d}, w) }}) implies {d:.1} <= avg {{ v for k, v where q(k, v) }} }}\n", .{ i, source, x, limit }),
-                    else => try g.split("require mean{d} {{ {s}({d}, {d}) and avg {{ v for k, v where q(k, v) }} >= {d:.1} }}\n", .{ i, source, x, y, limit }, "require mean{d}() {{ {d:.1} <= avg {{ v for k, v where q(k, v) }} and exists a {{ a = {d} and {s}(a, {d}) }} }}\n", .{ i, limit, x, source, y }),
+                    0 => try g.split("require mean{d} {{ avg {{ v for k, v where q(k, v) }} else 0.0 >= {d:.1} }}\n", .{ i, limit }, "require mean{d}() {{ {d:.1} <= avg {{ v for k, v where q(k, v) }} else 0.0 }}\n", .{ i, limit }),
+                    1 => try g.split("require mean{d} {{ {s}({d}, {d}) implies avg {{ v for k, v where q(k, v) }} else 0.0 >= {d:.1} }}\n", .{ i, source, x, y, limit }, "require mean{d}() {{ (exists a {{ a = {d} and {s}(a, {d}) }}) implies {d:.1} <= avg {{ v for k, v where q(k, v) }} else 0.0 }}\n", .{ i, x, source, y, limit }),
+                    2 => try g.split("require mean{d}() {{ not {s}({d}, _) implies avg {{ v for k, v where q(k, v) }} else 0.0 >= {d:.1} }}\n", .{ i, source, x, limit }, "require mean{d} {{ not (exists w {{ {s}({d}, w) }}) implies {d:.1} <= avg {{ v for k, v where q(k, v) }} else 0.0 }}\n", .{ i, source, x, limit }),
+                    else => try g.split("require mean{d} {{ {s}({d}, {d}) and avg {{ v for k, v where q(k, v) }} else 0.0 >= {d:.1} }}\n", .{ i, source, x, y, limit }, "require mean{d}() {{ {d:.1} <= avg {{ v for k, v where q(k, v) }} else 0.0 and exists a {{ a = {d} and {s}(a, {d}) }} }}\n", .{ i, limit, x, source, y }),
                 }
             },
             // A key copied by equality in the selecting part; a copy in the

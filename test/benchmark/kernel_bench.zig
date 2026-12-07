@@ -356,7 +356,11 @@ fn reduce(comptime location: std.builtin.SourceLocation, comptime aggregate: []c
     assert(group_count <= count);
     const input = try groupedReals(gpa, count, group_count);
     defer gpa.free(input.definition);
-    try measure(&bench, input, "def result(g: i64, t: f64) { t = std::" ++ aggregate ++ " { x for i, x where input(i, g, x) by g } }", "g, t", group_count);
+    // Every group has rows; `else` is the value an empty one would take.
+    const default = if (comptime std.mem.eql(u8, aggregate, "sum")) "" else " else 0.0";
+    const kernel = try std.fmt.allocPrint(gpa, "def result(g: i64, t: f64) {{ g in 0..{d} and t = std::" ++ aggregate ++ " {{ x for i, x where input(i, g, x) }}" ++ default ++ " }}", .{group_count});
+    defer gpa.free(kernel);
+    try measure(&bench, input, kernel, "g, t", group_count);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
@@ -424,7 +428,9 @@ test "benchmark: kernel reduce count" {
     const groups = bench.parameter("groups", 10, 1_000);
     const input = try groupedReals(gpa, rows, groups);
     defer gpa.free(input.definition);
-    try measure(&bench, input, "use std::{count}; def result(g: i64, n: u64) { n = count { for i where input(i, g, _) by g } }", "g, n", groups);
+    const kernel = try std.fmt.allocPrint(gpa, "use std::{{count}}; def result(g: i64, n: u64) {{ g in 0..{d} and n = count {{ for i where input(i, g, _) }} }}", .{groups});
+    defer gpa.free(kernel);
+    try measure(&bench, input, kernel, "g, n", groups);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
@@ -443,5 +449,7 @@ test "benchmark: kernel reduce i64 sum" {
     const groups = bench.parameter("groups", 10, 1_000);
     const definition = try std.fmt.allocPrint(gpa, "def input(i: i64, g: i64) {{ i in 0..{d} and g = i % {d} }}", .{ rows, groups });
     defer gpa.free(definition);
-    try measure(&bench, .{ .definition = definition, .columns = "i, g", .rows = rows }, "use std::{sum}; def result(g: i64, t: i64) { t = sum { i for i where input(i, g) by g } }", "g, t", groups);
+    const kernel = try std.fmt.allocPrint(gpa, "use std::{{sum}}; def result(g: i64, t: i64) {{ g in 0..{d} and t = sum {{ i for i where input(i, g) }} }}", .{groups});
+    defer gpa.free(kernel);
+    try measure(&bench, .{ .definition = definition, .columns = "i, g", .rows = rows }, kernel, "g, t", groups);
 }

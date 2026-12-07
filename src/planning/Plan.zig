@@ -165,18 +165,15 @@ pub const Operator = struct {
     pub const Project = struct { input: OpId, indices: []const u32, unguard: bool = false, distinct: bool = false };
     pub const Union = struct { left: OpId, right: OpId };
     pub const Reduce = struct {
-        pub const Aggregate = struct { kind: Air.Aggregate.Kind, arguments: []const Scalar, type: types.Type, parameter: ?types.Value = null };
+        /// `default`: the value of a group without contributions (`else`),
+        /// typed as the result; `sum` and `count` have 0 instead.
+        pub const Aggregate = struct { kind: Air.Aggregate.Kind, arguments: []const Scalar, type: types.Type, parameter: ?types.Value = null, default: ?types.Value = null };
         input: OpId,
         groups: []const u32,
         aggregates: []const Aggregate,
-        /// Enclosing concrete bindings anchor empty correlated sum/count groups.
+        /// Enclosing concrete bindings anchor empty correlated groups: 0 for
+        /// sum and count, an aggregate's `default` for the others.
         domain: ?OpId = null,
-        /// The members before their contributions are computed, when a
-        /// contribution may be undefined and `domain` does not bind every
-        /// group: an undefined contribution is absent, but its member still
-        /// makes the group exist (a zero sum or count; `Exec.aggK`). Unlike
-        /// `domain`, members never define a requirement's instances.
-        members: ?OpId = null,
         // Symbolic inputs become affine forms during evaluation.
         // Conditional members are selected by their row guard; count sums these
         // guards, sum adds guarded values, avg divides sum by guarded count.
@@ -826,8 +823,7 @@ const Builder = struct {
             .formula => |formula| {
                 const keys = definition.parameters[0..if (relation.kind == .variable) relation.key_count else definition.parameters.len];
                 if (relation.kind == .requirement or !try b.callsOnly(declaration.body.?, formula)) {
-                    // Without one (keys bound only by `by` groups of an
-                    // aggregate over decisions), the rows give the instances.
+                    // Without one, the rows give the instances.
                     if (try b.lowerDomain(formula, keys)) |op| domain = .{ .op = op };
                 }
                 if (relation.kind == .requirement and domain == .op and b.air.changes.len != 0) {
@@ -1459,17 +1455,9 @@ const Builder = struct {
                     if (b.references(arg, outer)) return b.fail(error.SymbolicGroupingKey, ref, "this reducer's contribution uses '{s}', a decision value bound outside it; a reducer can only group by data. Compute the reducer in its own def over data keys, then combine it with '{s}' outside", .{ b.nameOf(outer), b.nameOf(outer) });
                 };
                 const aggregates = try b.gpa.alloc(Operator.Reduce.Aggregate, reduce.aggregates.len);
-                // The members before their contributions are computed: an
-                // undefined contribution is absent (`Exec.aggK`), but its
-                // member still makes the group exist (a zero sum or count).
-                const members = source;
-                var partial_contribution = false;
                 for (reduce.aggregates) |agg| for (agg.arguments) |arg| {
-                    partial_contribution = partial_contribution or b.partial(arg);
                     source = try b.materialize(arg, source);
                 };
-                var zeroable = true;
-                for (reduce.aggregates) |agg| zeroable = zeroable and (agg.kind == .sum or agg.kind == .count);
                 for (reduce.aggregates, aggregates) |agg, *dest| {
                     const args = try b.gpa.alloc(Scalar, agg.arguments.len);
                     for (agg.arguments, args) |arg, *value| value.* = try b.scalar(arg, source);
@@ -1478,25 +1466,20 @@ const Builder = struct {
                         .arguments = args,
                         .type = b.air.instructions[agg.result].result_kind.scalar,
                         .parameter = if (agg.parameter) |p| try b.copyValue(p) else null,
+                        .default = if (agg.default) |d| try b.copyValue(d) else null,
                     };
                     try columns.append(b.gpa, b.variable(agg.result));
                 }
-                // Groups come from the enclosing bindings when they bind every
-                // group (members extend them), else, when a contribution may
-                // be undefined, from the members themselves.
-                // The elaboration decides whether the enclosing formula binds
-                // the groups (`Core.Reduce.anchored`): a `by` group is
-                // not anchored by a sibling reduce that produced it first.
-                const anchored = correlated and reduce.anchored and b.binds(base, source, groups.items);
-                // Groups bound outside are bound by now (`unanchors` waits).
-                assert(!correlated or !reduce.anchored or anchored);
-                const keep_members = !anchored and zeroable and partial_contribution and groups.items.len > 0;
+                // Groups come from the enclosing bindings (`Core` checks that
+                // they bind every group), and are bound by now (`unanchors`
+                // waits). An uncorrelated reduce has no groups.
+                const anchored = correlated and b.binds(base, source, groups.items);
+                assert(anchored or groups.items.len == 0);
                 const reduced = try b.add(ref, columns.items, .{ .reduce = .{
                     .input = source,
                     .groups = groups.items,
                     .aggregates = aggregates,
                     .domain = if (anchored) base else null,
-                    .members = if (keep_members) members else null,
                 } });
                 // An enclosing conjunction may already have constrained an
                 // output (e.g. s = 10). Preserve that constraint as a post-join,
@@ -1554,9 +1537,9 @@ const Builder = struct {
                         if (deferring > 0 and (b.decisionClause(clause, columns) or b.bindsDecision(clause, columns, clauses, done))) continue;
                         if (deferring > 1 and b.partialFormula(clause)) continue;
                         if (deferring > 2 and b.assertion(clause, columns)) continue;
-                        // A reduce this conjunction anchors (`Core`) waits for
-                        // its groups, however long: its siblings bind them.
-                        if (clause.* == .reduce and clause.reduce.anchored and !boundAll(columns, clause.reduce.groups)) continue;
+                        // A reduce waits for its groups, however long: its
+                        // siblings or the context bind them (`Core`).
+                        if (clause.* == .reduce and !boundAll(columns, clause.reduce.groups)) continue;
                         if (anchoring and try b.postpone(clause, b.ops.items[current].columns, clauses, done)) continue;
                         if (anchoring and keyed == null and try b.awaitsEquality(index, clauses, done, columns)) continue;
                         if (keyed) |call| {
@@ -1721,11 +1704,11 @@ const Builder = struct {
                 .external => try b.external(ref),
             }, false),
             .tt => return input,
-            // An anchored reduce has a result for every binding of its
-            // groups, so its own rows are not all the candidates.
+            // A reduce has a result for every binding of its groups, so its
+            // own rows are not all the candidates.
             .reduce => |reduce| {
                 const columns = b.ops.items[input].columns;
-                if (reduce.anchored and !boundAll(columns, reduce.groups)) return input;
+                if (!boundAll(columns, reduce.groups)) return input;
                 return if (try b.ready(f, columns)) b.lower(f, input) else input;
             },
             .cmp, .bind, .bound => switch (b.air.instructions[ref].data) {
@@ -1973,10 +1956,10 @@ const Builder = struct {
     /// `and`/`exists`) by a variable that is unbound in `columns` but bound by
     /// another unfinished clause of the same conjunction.
     /// Whether `clause` holds a reduce with a group neither bound yet nor
-    /// bound by the clause itself. A group outside `by` is bound outside
-    /// the reduce (analysis rejects it otherwise), maybe only after several
-    /// other clauses have run, so the reduce waits for it: run first, it
-    /// would take its groups from its own rows and lose the empty ones.
+    /// bound by the clause itself. A group is bound outside the reduce
+    /// (analysis rejects it otherwise), maybe only after several other
+    /// clauses have run, so the reduce waits for it: run first, it would
+    /// take its groups from its own rows and lose the empty ones.
     fn unanchors(b: *Builder, clause: *const Core.Formula, columns: []const Column) Allocator.Error!bool {
         var groups: std.ArrayList(Air.Ref) = .empty;
         defer groups.deinit(b.scratch);
@@ -2006,10 +1989,7 @@ const Builder = struct {
 
     fn reduceGroups(b: *Builder, f: *const Core.Formula, out: *std.ArrayList(Air.Ref)) Allocator.Error!void {
         switch (f.*) {
-            // `by` groups come from the reduce's own rows.
-            .reduce => |reduce| for (reduce.groups) |group| {
-                if (std.mem.indexOfScalar(Air.Ref, reduce.by, group) == null) try out.append(b.scratch, group);
-            },
+            .reduce => |reduce| try out.appendSlice(b.scratch, reduce.groups),
             .exists => |q| try b.reduceGroups(q.body, out),
             .conj => |c| for (c.items) |item| try b.reduceGroups(item, out),
             else => {},
@@ -2971,23 +2951,31 @@ test "lowers each grouped reducer to a Reduce" {
         \\    %6 = extend(%5; 10) -> [$0:string, $1:i64, $2:i64]
         \\    %7 = union_set(%3, %6) -> [$0:string, $1:i64, $2:i64]
         \\    write @0 <- %7
-        \\stage 1 (once): @1:out
+        \\stage 1 (once): @1:group
         \\  rule 1:
-        \\    %8 = unit() -> []
-        \\    %9 = scan(@0:p; [c0, c1, c2]) -> [$20:string, $27:i64, $28:i64]
-        \\    %10 = reduce(%9; groups=[c0]; @count(c1, c2)) -> [$20:string, $22:u64]
-        \\    %11 = scan(@0:p; [c0, c1, c2]) -> [$20:string, $23:i64, $24:i64]
-        \\    %12 = join(%10, %11; keys=[c0=c0]; right=[c1, c2]) -> [$20:string, $22:u64, $23:i64, $24:i64]
-        \\    %13 = reduce(%12; groups=[c0, c1]; @sum(c2, c3, c3)) -> [$20:string, $22:u64, $21:i64]
-        \\    %14 = join(%10, %13; keys=[c0=c0, c1=c1]; right=[c2]) -> [$20:string, $22:u64, $21:i64]
-        \\    %15 = filter(%14; greater c2, 0) -> [$20:string, $22:u64, $21:i64]
-        \\    %16 = project(%15; [c0, c2, c1]) -> [$20:string, $21:i64, $22:u64]
-        \\    write @1 <- %16
+        \\    %8 = literals(["a"], ["b"]) -> [$20:string]
+        \\    write @1 <- %8
+        \\stage 2 (once): @2:out
+        \\  rule 2:
+        \\    %9 = unit() -> []
+        \\    %10 = scan(@1:group; [c0]) -> [$26:string]
+        \\    %11 = scan(@0:p; [c0, c1, c2]) -> [$26:string, $35:i64, $36:i64]
+        \\    %12 = join(%10, %11; keys=[c0=c0]; right=[c1, c2]) -> [$26:string, $35:i64, $36:i64]
+        \\    %13 = reduce(%12; groups=[c0]; @count(c1, c2)) -> [$26:string, $28:u64]
+        \\    %14 = join(%10, %13; keys=[c0=c0]; right=[c1]) -> [$26:string, $28:u64]
+        \\    %15 = scan(@0:p; [c0, c1, c2]) -> [$26:string, $30:i64, $31:i64]
+        \\    %16 = join(%14, %15; keys=[c0=c0]; right=[c1, c2]) -> [$26:string, $28:u64, $30:i64, $31:i64]
+        \\    %17 = reduce(%16; groups=[c0, c1]; @sum(c2, c3, c3)) -> [$26:string, $28:u64, $27:i64]
+        \\    %18 = join(%14, %17; keys=[c0=c0, c1=c1]; right=[c2]) -> [$26:string, $28:u64, $27:i64]
+        \\    %19 = filter(%18; greater c2, 0) -> [$26:string, $28:u64, $27:i64]
+        \\    %20 = project(%19; [c0, c2, c1]) -> [$26:string, $27:i64, $28:u64]
+        \\    write @2 <- %20
         \\
     , renderSource(
         \\use std::{sum, count};
         \\def p(g: string,id: i64,v: i64) { (g = "a" and id = 1 and v = 10) or (g = "a" and id = 2 and v = 10) }
-        \\def out(g: string,s: i64,n: u64) { (s = sum { v for id, v where p(g,id,v) by g } and n = count { for id, v where p(g,id,v) by g } and s > 0) }
+        \\def group { "a"; "b" }
+        \\def out(g: string,s: i64,n: u64) { (group(g) and s = sum { v for id, v where p(g,id,v) } and n = count { for id, v where p(g,id,v) } and s > 0) }
     ));
 }
 
@@ -3100,8 +3088,9 @@ test "an aggregate's contributions are distinct when its input repeats no row an
     // items share, so its contributions still need deduplication.
     var plan = try fromSource(std.testing.allocator,
         \\def item(i: i64, g: i64, a: i64) { i in 0..10 and g = i / 5 and a = i / 3 }
-        \\def total(g: i64, t: i64) { t = std::sum { a for i, a where item(i, g, a) by g } }
-        \\def values(g: i64, t: i64) { t = std::sum { a for a where item(_, g, a) by g } }
+        \\def group(g: i64) { g in 0..2 }
+        \\def total(g: i64, t: i64) { group(g) and t = std::sum { a for i, a where item(i, g, a) } }
+        \\def values(g: i64, t: i64) { group(g) and t = std::sum { a for a where item(_, g, a) } }
     );
     defer plan.deinit();
     var checked: usize = 0;

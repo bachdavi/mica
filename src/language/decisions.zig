@@ -300,22 +300,21 @@ const Analysis = struct {
         found.* = .{ .tag = tag, .location = location, .message = message };
     }
 
-    /// Where a reducer's groups come from must be written: from the
-    /// bindings of the enclosing formula (one result per binding, empty
-    /// groups included), or from its own rows with `by`.
+    /// A reducer's groups come from a domain around it: one result per
+    /// member, empty groups included. Not from its own rows, nor from a
+    /// projection of data, whose values are only those the data happens
+    /// to have (`Core.Reduce.undomained`).
     fn groupErrors(an: *const Analysis, owned: Allocator, r: Core.Reduce, found: *?Air.Diagnostic) Allocator.Error!void {
         if (r.aggregates.len == 0) return;
         const location = r.aggregates[0].location;
         const kind = @tagName(r.aggregates[0].kind);
         for (r.unbound) |g| {
-            if (std.mem.indexOfScalar(Ref, r.by, g) != null) continue;
             const variable = an.variableName(g);
-            reportTag(found, .invalid_aggregate, location, try std.fmt.allocPrint(owned, "{s} reads '{s}', but nothing outside it binds '{s}'; bind it outside (e.g. with a domain relation) for one result per value, or add `by {s}` for the values its rows have", .{ kind, variable, variable, variable }));
+            reportTag(found, .invalid_aggregate, location, try std.fmt.allocPrint(owned, "{s} reads '{s}', but nothing outside it binds '{s}'; range '{s}' over its domain outside the aggregate, e.g. a head parameter `{s}: Entity` or `forall {s} in relation`", .{ kind, variable, variable, variable, variable, variable }));
         }
-        for (r.by) |g| {
-            if (std.mem.indexOfScalar(Ref, r.unbound, g) != null) continue;
+        for (r.undomained) |g| {
             const variable = an.variableName(g);
-            reportTag(found, .invalid_aggregate, location, try std.fmt.allocPrint(owned, "'{s}' is bound outside {s}, so its groups already come from there; drop it from `by`", .{ variable, kind }));
+            reportTag(found, .invalid_aggregate, location, try std.fmt.allocPrint(owned, "'{s}' takes its values from a call that leaves a key column open (`_` or a variable it hides), so {s} has groups only for the values the data happens to have; range '{s}' over its domain: an entity (`{s}: Entity`), a relation's keys (`{s} in relation`), or a call of every column", .{ variable, kind, variable, variable, variable }));
         }
     }
 

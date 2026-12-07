@@ -33,7 +33,7 @@ module.exports = grammar({
     global: (_) => [
       'def', 'var', 'require', 'minimize', 'maximize', 'output', 'module', 'use',
       'and', 'or', 'not', 'exists', 'forall', 'in', 'for', 'where', 'else', 'true', 'false',
-      'implies', 'entity', 'expect', 'insert', 'remove', 'update', 'key', 'as', 'by',
+      'implies', 'entity', 'expect', 'insert', 'remove', 'update', 'key', 'as',
     ],
   },
 
@@ -226,7 +226,7 @@ module.exports = grammar({
     // `@"duckdb://inputs.machines"(m, hours)`
     external: ($) => seq('@', field('source', $.string), $.arguments),
 
-    // `sum { value for binder by g }`; a second argument as in
+    // `sum { value for binder }`; a second argument as in
     // `argmin { item, cost for ... }`. Any plain or qualified name before
     // `{` names an aggregate (`std::sum { ... }`); analysis
     // resolves it.
@@ -237,7 +237,6 @@ module.exports = grammar({
         optional(seq(field('value', $._expression), optional(seq(',', field('argument', $._expression))))),
         'for',
         $._binder,
-        optional(seq('by', commaSep1($.identifier))),
         '}',
       ),
 

@@ -85,6 +85,11 @@ entity_literals: []const EntityLiteral = &.{},
 /// that reach the cast and are not keys of `E` (`buildCastReports`), so a
 /// run reports them, like data values that are no key.
 entity_casts: []const EntityCast = &.{},
+/// Every read `r[k]` in the value of an aggregate whose `for` variables
+/// its `in` or `where` ranges: `report` holds the keys of the domain that
+/// reach it without a row of `r` (`buildCastReports`), so a run reports
+/// them instead of leaving their contributions out.
+read_checks: []const ReadCheck = &.{},
 
 pub const Output = struct {
     relation: RelationId,
@@ -129,6 +134,8 @@ pub const ResultKind = union(enum) {
 pub const Location = struct { line: usize, column: usize, start: usize, end: usize };
 pub const EntityLiteral = struct { entity: RelationId, value: Value, location: Location };
 pub const EntityCast = struct { entity: RelationId, report: RelationId, location: Location };
+/// `check` holds the keys of `relation` the read selects its row by.
+pub const ReadCheck = struct { relation: RelationId, check: RelationId, report: RelationId, location: Location };
 pub const KeyGroup = struct { column: u32, entity: RelationId };
 pub const Relation = struct {
     name: []const u8,
@@ -193,6 +200,10 @@ pub const Definition = struct {
     start: Ref,
     end: Ref,
     body: Ref,
+    /// The head parameters typed by an entity (`p: Plant`), which range
+    /// over its keys: a domain for the groups of the body's aggregates
+    /// (`Core.Reduce.undomained`).
+    domains: []const Ref = &.{},
 };
 pub const Value = types.Value;
 /// The columns of an external source one scan reads: of `width` source
@@ -244,6 +255,10 @@ pub const Aggregate = struct {
     /// The constant second argument of `quantile` (an f64 in [0, 1]) and
     /// `stringAgg` (the separator).
     parameter: ?Value = null,
+    /// A constant `else`: the value of a group without contributions,
+    /// typed as the result (`resolveTypes`). A default that is no constant
+    /// is a disjunction around the reduce instead (`lowerReducer`).
+    default: ?Value = null,
 };
 /// Whether the value `ref` reads only variables `known` has (`known.get`):
 /// the one definition of a bound value, for the safety check and the planner.
@@ -278,10 +293,9 @@ pub const Inst = struct {
         /// column `columns[i]` (ascending), typed as the argument. Unread
         /// columns (`_`) are absent.
         external: struct { table: []const u8, width: u32, columns: []const u32, arguments: []const Ref },
-        /// `by`: the `by` variables, a subset of `groups` whose
-        /// groups come from the input's rows rather than from bindings
-        /// around the reducer (`decisions` checks which are which).
-        reduce: struct { input: ?Ref, post: ?Ref, groups: []const Ref, locals: []const Ref, aggregates: []const Aggregate, by: []const Ref = &.{} },
+        /// `groups`: the variables bound around the reducer that it reads,
+        /// one result per binding (`decisions` checks that they are bound).
+        reduce: struct { input: ?Ref, post: ?Ref, groups: []const Ref, locals: []const Ref, aggregates: []const Aggregate },
         equal: Binary,
         not_equal: Binary,
         less: Binary,
@@ -484,6 +498,14 @@ pub fn analyzeWithOptions(gpa: Allocator, tree: *const Ast, options: Options) Al
         .location = a.locations[site.token],
     });
     result.entity_casts = casts.items;
+    var read_checks: std.ArrayList(ReadCheck) = .empty;
+    for (a.read_sites.items) |site| try read_checks.append(result.arena.allocator(), .{
+        .relation = site.relation,
+        .check = site.check,
+        .report = site.report,
+        .location = a.locations[site.token],
+    });
+    result.read_checks = read_checks.items;
     result.output_count = a.outputs.items.len + a.skipped_outputs.count();
     result.after_solve = a.after_solve.items;
     if (result.diagnostics.len == 0) {
@@ -719,6 +741,7 @@ pub fn observable(air: *const Air, gpa: Allocator) Allocator.Error![]bool {
 
 fn isCastReport(air: *const Air, id: RelationId) bool {
     for (air.entity_casts) |cast| if (cast.report == id) return true;
+    for (air.read_checks) |read| if (read.report == id) return true;
     return false;
 }
 
@@ -1161,6 +1184,11 @@ const Analyzer = struct {
     /// and are not keys of `E` (`buildCastReports`). A redundant cast, of a
     /// value already of type `E`, keeps neither.
     const CastSite = struct { node: Ast.Node.Index, entity: u32, check: RelationId, report: RelationId, token: Ast.TokenIndex, redundant: bool = false };
+    /// A read in the value of an aggregate over a stated domain
+    /// (`Air.read_checks`): its call of `relation`, found again by its
+    /// location, selects a row by columns `keys`; `check` holds the keys
+    /// `relation` has, and `report` those that reach the read without one.
+    const ReadSite = struct { relation: RelationId, keys: []const u32, check: RelationId, report: RelationId, token: Ast.TokenIndex };
     const Edge = struct { from: RelationId, to: RelationId, negative: bool, token: Ast.TokenIndex };
     /// Scratch-owned CSR adjacency. Exact-sized offsets and targets permit
     /// sequential edge traversal without per-vertex allocations or hash maps.
@@ -1277,6 +1305,10 @@ const Analyzer = struct {
     casts: std.ArrayList(struct { lhs: Ref, rhs: Ref, token: Ast.TokenIndex, site: ?u32 = null, check: Ref = 0, formula: Ref = 0 }) = .empty,
     /// Every `x as E` to an entity `E`, by its AST node (`declareEntityKeys`).
     cast_sites: std.ArrayList(CastSite) = .empty,
+    read_sites: std.ArrayList(ReadSite) = .empty,
+    /// Whether the value of an aggregate whose binder ranges every `for`
+    /// variable is being lowered: its reads are `read_sites`.
+    stated_domain: bool = false,
     /// The parameters of each relation with a parameter of an entity with
     /// a composite key (`expandComposites`); absent when every parameter is
     /// one column.
@@ -3419,8 +3451,8 @@ const Analyzer = struct {
     /// at most (at least) the bound, which is linear, so the requirement
     /// has one instance per element with the constraint `bound >= value`.
     /// The `for` variables join its keys and the reducer's body its
-    /// selecting part. No element, no instance. A reducer with `by`
-    /// or `else` is an ordinary term.
+    /// selecting part. No element, no instance. A reducer with `else` is
+    /// an ordinary term.
     const Epigraph = struct { bound: Ast.Node.Index, reducer: Ast.Node.Index, upper: bool, token: Ast.TokenIndex };
 
     fn epigraph(a: *const Analyzer, index: Ast.Node.Index) ?Epigraph {
@@ -3434,7 +3466,7 @@ const Analyzer = struct {
             const kind = a.standardAggregate(reducer) orelse continue;
             if (kind != (if (upper) Aggregate.Kind.max else Aggregate.Kind.min)) continue;
             const r = a.tree.nodeData(reducer).reducer;
-            if (r.value == 0 or a.tree.nodeTag(r.value) == .reducer_arguments or r.groups != 0 or r.default != 0) continue;
+            if (r.value == 0 or a.tree.nodeTag(r.value) == .reducer_arguments or r.default != 0) continue;
             return .{ .bound = if (upper) larger else smaller, .reducer = reducer, .upper = upper, .token = n.main_token };
         }
         return null;
@@ -3650,9 +3682,23 @@ const Analyzer = struct {
         return null;
     }
 
-    /// `{entity}$keys(k) { exists fields { entity(k, fields) } }`, and the
-    /// same for the key relation of each cast to an entity.
+    /// `{entity}$keys(k) { exists fields { entity(k, fields) } }`, the
+    /// same for the key relation of each cast to an entity, and the keys
+    /// of the relation each read site reads.
     fn lowerEntityKeys(a: *Analyzer) Error!void {
+        for (a.read_sites.items) |site| {
+            a.current_relation = site.check;
+            a.bindings.clearRetainingCapacity();
+            const start: Ref = @intCast(a.instructions.items.len);
+            a.definition_start = start;
+            const params = try a.gpa.alloc(Ref, site.keys.len);
+            for (params, a.columns.items[site.check]) |*param, ty| param.* = try a.emit(site.token, .{ .arg = "$key" }, ty);
+            const row = try a.scratch.alloc(Ref, a.columns.items[site.relation].len);
+            @memset(row, params[0]);
+            for (site.keys, params) |column, param| row[column] = param;
+            const body = try a.keyCall(site.relation, row, site.keys, false, site.token);
+            try a.definitions.append(a.gpa, .{ .relation = site.check, .parameters = params, .start = start, .end = @intCast(a.instructions.items.len), .body = body });
+        }
         for (a.cast_sites.items) |site| {
             const e = a.entities.items[site.entity];
             a.current_relation = site.check;
@@ -3831,7 +3877,7 @@ const Analyzer = struct {
                 } else try a.lowerPredicate(current, false);
                 body = try a.emit(token, .{ .logical_and = .{ .lhs = instance, .rhs = constraint } }, null);
             }
-            try a.appendDefinition(if (selecting) domain else id, params, start, edges_start, body);
+            try a.appendDefinition(if (selecting) domain else id, params, &.{}, start, edges_start, body);
         }
     }
 
@@ -3880,16 +3926,16 @@ const Analyzer = struct {
         a.definition_start = start;
         a.body_tokens = .{ a.tree.firstToken(body), a.tree.lastToken(body) };
         const lowered = try a.lowerPredicate(body, false);
-        try a.appendDefinition(id, try a.gpa.alloc(Ref, 0), start, edges_start, lowered);
+        try a.appendDefinition(id, try a.gpa.alloc(Ref, 0), &.{}, start, edges_start, lowered);
     }
 
-    fn appendDefinition(a: *Analyzer, id: RelationId, params: []const Ref, start: Ref, edges_start: usize, body: Ref) Error!void {
+    fn appendDefinition(a: *Analyzer, id: RelationId, params: []const Ref, domains: []const Ref, start: Ref, edges_start: usize, body: Ref) Error!void {
         if (a.pending.items.len != 0) return a.fail(.invalid_aggregate, a.pending.items[0].token, "an aggregate is a value: read it in a formula, e.g. `total = sum {{ ... }}`; it cannot stand in a row or range", .{});
         for (a.instructions.items[start..]) |inst| if (inst.data == .reduce) {
             for (a.edges.items[edges_start..]) |*edge| edge.negative = true;
             break;
         };
-        try a.definitions.append(a.gpa, .{ .relation = id, .parameters = params, .bounds = try a.gpa.dupe(Definition.Bound, a.decision_bounds.items), .start = start, .end = @intCast(a.instructions.items.len), .body = body });
+        try a.definitions.append(a.gpa, .{ .relation = id, .parameters = params, .bounds = try a.gpa.dupe(Definition.Bound, a.decision_bounds.items), .start = start, .end = @intCast(a.instructions.items.len), .body = body, .domains = domains });
     }
 
     /// `minimize name { term }`: the relation `name(value)` with body
@@ -3924,7 +3970,7 @@ const Analyzer = struct {
         };
         formula = try a.wrapPending(mark, formula);
         a.bindings.clearRetainingCapacity();
-        try a.appendDefinition(id, params, start, edges_start, formula);
+        try a.appendDefinition(id, params, &.{}, start, edges_start, formula);
     }
 
     fn lowerDefinition(a: *Analyzer, index: Ast.Node.Index) Error!void {
@@ -4070,7 +4116,9 @@ const Analyzer = struct {
             }
             break :blk try a.emit(a.tree.nodeMainToken(body), .{ .facts = refs }, null);
         } else try a.emit(token, if (def.standalone) .unit else .empty, null);
-        try a.appendDefinition(id, params, start, edges_start, body);
+        var domains: std.ArrayList(Ref) = .empty;
+        for (ranged.items) |param| try domains.appendSlice(a.gpa, params[param.column..][0..a.entities.items[param.entity].width]);
+        try a.appendDefinition(id, params, domains.items, start, edges_start, body);
     }
 
     const RangedParam = struct { entity: u32, column: u32, token: Ast.TokenIndex };
@@ -5016,7 +5064,8 @@ const Analyzer = struct {
     /// otherwise a fresh result is returned and the formula waits in
     /// `pending` for the formula around the term.
     ///
-    /// `else default` (for groups without contributions) is
+    /// A constant `else default` (for groups without contributions) is the
+    /// aggregate's `default`. Any other is
     /// `(exists xs { body } and reduce) or (not exists xs { body } and result = default)`,
     /// so the core and the planner see only constructs they already have.
     fn lowerReducer(a: *Analyzer, index: Ast.Node.Index, into: ?Ref, negative: bool) Error!Ref {
@@ -5061,6 +5110,15 @@ const Analyzer = struct {
                 else => unreachable,
             };
         }
+        // Every group has a value: `sum` and `count` are 0 without
+        // contributions; the others say what they are with `else`.
+        const zero = kind == .sum or kind == .count;
+        if (zero and r.default != 0) return a.fail(.invalid_aggregate, a.tree.firstToken(r.default) - 1, "{s} of a group without contributions is 0, so it takes no `else`", .{name});
+        if (!zero and r.default == 0) {
+            const failure = a.fail(.invalid_aggregate, token, "{s} of a group without contributions has no value: give it one with `else`", .{name});
+            if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "Write the value of an empty group after the braces, e.g. `{s} {{ ... }} else 0.0`.", .{name});
+            return failure;
+        }
         const result = into orelse try a.emit(token, .{ .variable = try std.fmt.allocPrint(a.gpa, "@{s}", .{name}) }, try a.newType());
         const result_type = a.inst_types.items[result].?;
         var locals: std.ArrayList(Ref) = .empty;
@@ -5086,6 +5144,12 @@ const Analyzer = struct {
             // the `for` variables: a contribution per assignment that has
             // every row the value reads.
             var ranged: ?Ref = if (r.body == 0) null else try a.lowerPredicate(r.body, negative);
+            // With `in` or a `where` that ranges every `for` variable, the
+            // binder states the domain: each read of the value must have
+            // its row there (`read_sites`).
+            const stated = a.stated_domain;
+            defer a.stated_domain = stated;
+            a.stated_domain = if (ranged) |binder| try a.rangesAll(binder, locals.items) else false;
             if (r.value != 0) {
                 // Reducers in the value are computed per contribution: they
                 // join the body, and their results are locals.
@@ -5151,25 +5215,17 @@ const Analyzer = struct {
         var location = a.locations[token];
         location.end = a.locations[token].end;
         aggregates[0] = .{ .kind = kind, .arguments = arguments, .result = result, .location = location, .parameter = parameter };
-        var by: std.ArrayList(Ref) = .empty;
-        if (r.groups != 0) {
-            if (r.default != 0) return a.fail(.invalid_aggregate, a.tree.nodeMainToken(r.default), "`else` gives empty groups a value, but `by` groups are never empty; bind the groups outside the aggregate instead", .{});
-            for (a.tree.span(a.tree.nodeData(r.groups).extra_range)) |node| {
-                const group_token = a.tree.nodeMainToken(node);
-                const group_name = a.tree.tokenSlice(group_token);
-                const variable = a.lookup(group_name) orelse return a.fail(.unbound_variable, group_token, "variable '{s}' is not declared; `by` lists variables declared outside the aggregate", .{group_name});
-                if (std.mem.indexOfScalar(Ref, groups.items, variable) == null) return a.fail(.invalid_aggregate, group_token, "the body of {s} does not read '{s}', so it cannot group by it", .{ name, group_name });
-                if (std.mem.indexOfScalar(Ref, by.items, variable) != null) return a.fail(.duplicate_variable, group_token, "duplicate variable '{s}'", .{group_name});
-                try by.append(a.gpa, variable);
-            }
-        }
-        const reduce = try a.emit(token, .{ .reduce = .{ .input = input, .post = null, .groups = groups.items, .locals = locals.items, .aggregates = aggregates, .by = by.items } }, null);
-        const formula = if (r.default == 0) reduce else blk: {
-            const default = try a.lowerTerm(r.default);
-            try a.unify(a.inst_types.items[default].?, result_type, a.tree.nodeMainToken(r.default));
+        const default: ?Ref = if (r.default == 0) null else try a.lowerTerm(r.default);
+        if (default) |d| try a.unify(a.inst_types.items[d].?, result_type, a.tree.nodeMainToken(r.default));
+        // A constant default is the reduce's own: it gives empty groups
+        // their value as `sum` gives them 0.
+        const constant = if (default) |d| a.instructions.items[d].data == .constant else false;
+        if (constant) aggregates[0].default = a.instructions.items[default.?].data.constant;
+        const reduce = try a.emit(token, .{ .reduce = .{ .input = input, .post = null, .groups = groups.items, .locals = locals.items, .aggregates = aggregates } }, null);
+        const formula = if (default == null or constant) reduce else blk: {
             const some = try a.emit(token, .{ .logical_and = .{ .lhs = try a.reducerWitness(r, negative), .rhs = reduce } }, null);
             const none = try a.emit(token, .{ .logical_not = try a.reducerWitness(r, !negative) }, null);
-            const fallback = try a.emit(token, .{ .equal = .{ .lhs = result, .rhs = default } }, null);
+            const fallback = try a.emit(token, .{ .equal = .{ .lhs = result, .rhs = default.? } }, null);
             const empty = try a.emit(token, .{ .logical_and = .{ .lhs = none, .rhs = fallback } }, null);
             break :blk try a.emit(token, .{ .logical_or = .{ .lhs = some, .rhs = empty } }, null);
         };
@@ -5465,6 +5521,7 @@ const Analyzer = struct {
         // Negative, as for a field: a read needs the relation's rows
         // complete, and may stand under `not`.
         try a.dependency(id, true, token);
+        if (a.stated_domain and default == null) try a.declareReadSite(id, keys, token);
         var formula = try a.emit(token, .{ .call = .{ .relation = id, .arguments = arguments } }, null);
         if (others.items.len != 0) formula = try a.emit(token, .{ .exists = .{ .variables = try others.toOwnedSlice(a.gpa), .body = formula } }, null);
         if (default) |node| {
@@ -5485,6 +5542,22 @@ const Analyzer = struct {
         if (temporaries.items.len != 0) formula = try a.emit(token, .{ .exists = .{ .variables = try temporaries.toOwnedSlice(a.gpa), .body = formula } }, null);
         try a.pending.append(a.scratch, .{ .formula = formula, .result = result, .extra = results[1..], .token = token, .floats = true });
         return results;
+    }
+
+    /// Declares the key relation and the report of the read of `id` at
+    /// `token` by columns `keys` (`ReadSite`), once per read.
+    fn declareReadSite(a: *Analyzer, id: RelationId, keys: []const u32, token: Ast.TokenIndex) Error!void {
+        for (a.read_sites.items) |site| if (site.token == token and site.relation == id) return;
+        const number = a.read_sites.items.len;
+        const ids = [2]RelationId{ @intCast(a.relations.items.len), @intCast(a.relations.items.len + 1) };
+        for (ids, [_][]const u8{ "", "$missing" }) |declared, suffix| {
+            assert(declared == a.relations.items.len);
+            const columns = try a.scratch.alloc(TypeVar, keys.len);
+            for (columns, keys) |*column, key| column.* = a.columns.items[id][key];
+            try a.columns.append(a.scratch, columns);
+            try a.relations.append(a.gpa, .{ .name = try std.fmt.allocPrint(a.gpa, "{s}$read{d}{s}", .{ a.relations.items[id].name, number, suffix }), .columns = &.{} });
+        }
+        try a.read_sites.append(a.scratch, .{ .relation = id, .keys = try a.gpa.dupe(u32, keys), .check = ids[0], .report = ids[1], .token = token });
     }
 
     /// `d.field`: a fresh result bound by the entity row of key `d`, the
@@ -5706,6 +5779,15 @@ const Analyzer = struct {
         try a.casts.append(a.scratch, .{ .lhs = result, .rhs = operand, .token = token, .site = site, .check = check, .formula = formula });
         try a.pending.append(a.scratch, .{ .formula = formula, .result = result, .token = token, .floats = true });
         return result;
+    }
+
+    /// Whether formula `binder` binds every variable of `variables`.
+    fn rangesAll(a: *Analyzer, binder: Ref, variables: []const Ref) Error!bool {
+        const bound = try RefMask.init(a.scratch, a.definition_start, @intCast(a.instructions.items.len));
+        defer bound.deinit(a.scratch);
+        try a.saturate(binder, bound);
+        for (variables) |v| if (!bound.get(v)) return false;
+        return true;
     }
 
     /// `exists xs { body }` of reducer `r`, lowered afresh: whether its group
@@ -6337,6 +6419,10 @@ const Analyzer = struct {
                 if (inst.data == .constant) inst.data.constant = coerceConstant(inst.data.constant, inst.result_kind.scalar);
             }
         }
+        // A constant `else` takes the type of its aggregate's result.
+        for (a.instructions.items) |inst| if (inst.data == .reduce) for (@constCast(inst.data.reduce.aggregates)) |*agg| {
+            if (agg.default) |value| agg.default = coerceConstant(value, try a.resolvedType(a.inst_types.items[agg.result].?, inst.location));
+        };
         for (a.relations.items, a.columns.items) |*relation_item, cols| {
             const schema = try a.gpa.alloc(Type, cols.len);
             for (cols, schema) |col, *ty| ty.* = try a.resolvedType(col, a.locations[0]);
@@ -6668,6 +6754,7 @@ const Analyzer = struct {
                 .start = start,
                 .end = @intCast(a.instructions.items.len),
                 .body = body,
+                .domains = try expansion.refs(definition.domains, &mapping),
             });
         }
         // A standalone unsafe definition still has no caller supplying a domain.
@@ -6767,6 +6854,7 @@ const Analyzer = struct {
                         .result = try e.clone(agg.result, mapping),
                         .location = agg.location,
                         .parameter = agg.parameter,
+                        .default = agg.default,
                     };
                     break :blk .{ .reduce = .{
                         .input = if (r.input) |input| try e.clone(input, mapping) else null,
@@ -6774,7 +6862,6 @@ const Analyzer = struct {
                         .groups = try e.refs(r.groups, mapping),
                         .locals = try e.refs(r.locals, mapping),
                         .aggregates = aggregates,
-                        .by = try e.refs(r.by, mapping),
                     } };
                 },
                 .row => |values| .{ .row = try e.refs(values, mapping) },
@@ -6908,7 +6995,7 @@ const Analyzer = struct {
     /// conjunct binds. Built after bound relations are inlined, so a cast
     /// in a helper is reported in the context of each caller.
     fn buildCastReports(a: *Analyzer) Error!void {
-        if (a.cast_sites.items.len == 0) return;
+        if (a.cast_sites.items.len == 0 and a.read_sites.items.len == 0) return;
         var reports: CastReports = .{ .a = a, .decisions = try a.decisionReaders() };
         const count = a.definitions.items.len;
         for (0..count) |i| {
@@ -6950,7 +7037,9 @@ const Analyzer = struct {
             try r.path.append(r.a.scratch, ref);
             defer _ = r.path.pop();
             switch (r.a.instructions.items[ref].data) {
-                .call => |call| if (r.site(call.relation)) |s| try r.build(s.*),
+                .call => |call| if (r.site(call.relation)) |s| {
+                    try r.build(s.*);
+                } else if (r.readSite(ref)) |s| try r.buildRead(s.*),
                 .logical_and, .logical_or => |pair| {
                     try r.find(definition, pair.lhs);
                     try r.find(definition, pair.rhs);
@@ -6977,22 +7066,31 @@ const Analyzer = struct {
             }
         }
 
+        /// The conjuncts around the call that ends `path`: those of every
+        /// conjunction on the path, the domains of `forall`s, and a
+        /// reducer's input around its `post`.
+        fn context(r: *CastReports) Error!std.ArrayList(Atom) {
+            const insts = r.a.instructions.items;
+            const path = r.path.items;
+            var atoms: std.ArrayList(Atom) = .empty;
+            for (path[0 .. path.len - 1], path[1..]) |ref, child| switch (insts[ref].data) {
+                .logical_and => |pair| try r.conjuncts(if (pair.lhs == child) pair.rhs else pair.lhs, &atoms),
+                .forall => |q| try atoms.append(r.a.scratch, .{ .domain = q.relation, .variable = q.variable }),
+                .reduce => |reduce| if (reduce.post == child) if (reduce.input) |input| try r.conjuncts(input, &atoms),
+                else => {},
+            };
+            return atoms;
+        }
+
         /// The report of the cast whose check call ends `path`, in
         /// `definition`.
         fn build(r: *CastReports, s: CastSite) Error!void {
             const a = r.a;
             const insts = a.instructions.items;
-            const path = r.path.items;
-            const target = path[path.len - 1];
+            const target = r.path.items[r.path.items.len - 1];
             // One result per key column of the entity.
             const results = insts[target].data.call.arguments;
-            var atoms: std.ArrayList(Atom) = .empty;
-            for (path[0 .. path.len - 1], path[1..]) |ref, child| switch (insts[ref].data) {
-                .logical_and => |pair| try r.conjuncts(if (pair.lhs == child) pair.rhs else pair.lhs, &atoms),
-                .forall => |q| try atoms.append(a.scratch, .{ .domain = q.relation, .variable = q.variable }),
-                .reduce => |reduce| if (reduce.post == child) if (reduce.input) |input| try r.conjuncts(input, &atoms),
-                else => {},
-            };
+            const atoms = try r.context();
             // The cast's own equations `r = x` are replaced by `v = x`.
             const values = try a.scratch.alloc(Ref, results.len);
             for (results, values) |result, *value| {
@@ -7003,11 +7101,56 @@ const Analyzer = struct {
                     break insts[formula].data.equal.rhs;
                 } else return;
             }
-            // Emitting below may move the instructions.
-            const at = insts[target];
-            const result_insts = try a.scratch.alloc(Inst, results.len);
-            for (result_insts, results) |*inst, result| inst.* = insts[result];
+            try r.report(atoms.items, results, values, s.check, s.report, s.token);
+        }
+
+        /// The report of the read whose call ends `path`: the keys it
+        /// reads (`ReadSite.keys`) that reach it without a row. The
+        /// other reads of its value are no context: each is reported on
+        /// its own.
+        fn buildRead(r: *CastReports, s: ReadSite) Error!void {
+            const a = r.a;
+            const insts = a.instructions.items;
+            const target = r.path.items[r.path.items.len - 1];
+            const arguments = insts[target].data.call.arguments;
+            const keys = try a.scratch.alloc(Ref, s.keys.len);
+            for (keys, s.keys) |*key, column| key.* = arguments[column];
+            const atoms = try r.context();
             for (atoms.items) |*atom| {
+                const formula = atom.formula orelse continue;
+                if (r.readSite(formula) != null) atom.kept = false;
+            }
+            try r.report(atoms.items, &.{}, keys, s.check, s.report, s.token);
+        }
+
+        /// Whether `ref` is the call of a read site, or wraps one in the
+        /// `exists` of its other columns or computed keys.
+        fn readSite(r: *const CastReports, ref: Ref) ?*const ReadSite {
+            const inst = r.a.instructions.items[ref];
+            switch (inst.data) {
+                .call => |call| for (r.a.read_sites.items) |*s| {
+                    if (s.relation == call.relation and std.meta.eql(r.a.locations[s.token], inst.location)) return s;
+                },
+                .exists => |q| return r.readSite(q.body),
+                .logical_and => |pair| return r.readSite(pair.rhs),
+                else => {},
+            }
+            return null;
+        }
+
+        /// Defines `report($value, ...)`: the `values` that reach a site in
+        /// the context `atoms` and fail `check`. A conjunct that reads a
+        /// result of the site (`results`) or a decision is no context.
+        fn report(r: *CastReports, atoms: []Atom, results: []const Ref, values: []const Ref, check_id: RelationId, report_id: RelationId, token: Ast.TokenIndex) Error!void {
+            const a = r.a;
+            const insts = a.instructions.items;
+            // Emitting below may move the instructions. A parameter has the
+            // type of the check's column: a cast's result, else the value.
+            const at = insts[r.path.items[r.path.items.len - 1]];
+            const typed = try a.scratch.alloc(Inst, values.len);
+            for (typed, values, 0..) |*inst, value, i| inst.* = insts[if (results.len != 0) results[i] else value];
+            const s: struct { check: RelationId, report: RelationId, token: Ast.TokenIndex } = .{ .check = check_id, .report = report_id, .token = token };
+            for (atoms) |*atom| {
                 if (!atom.kept) continue;
                 if (atom.formula) |formula| {
                     var free: std.ArrayList(Ref) = .empty;
@@ -7032,9 +7175,9 @@ const Analyzer = struct {
             // until none does.
             var bound: std.ArrayList(Ref) = .empty;
             while (true) {
-                try r.boundBy(atoms.items, &bound);
+                try r.boundBy(atoms, &bound);
                 var changed = false;
-                for (atoms.items) |*atom| {
+                for (atoms) |*atom| {
                     if (!atom.kept) continue;
                     for (atom.free) |variable| if (!contains(bound.items, variable)) {
                         atom.kept = false;
@@ -7052,13 +7195,13 @@ const Analyzer = struct {
             a.current_relation = s.report;
             const start: Ref = @intCast(a.instructions.items.len);
             var mapping: std.AutoHashMapUnmanaged(Ref, Ref) = .empty;
-            const parameters = try a.gpa.alloc(Ref, results.len);
-            for (parameters, result_insts) |*parameter, inst| parameter.* = try r.emit(inst, .{ .arg = "$value" });
+            const parameters = try a.gpa.alloc(Ref, values.len);
+            for (parameters, typed) |*parameter, inst| parameter.* = try r.emit(inst, .{ .arg = "$value" });
             var outer: std.ArrayList(Ref) = .empty;
-            for (atoms.items) |atom| if (atom.kept) for (atom.free) |variable| try r.hoist(variable, &mapping, &outer);
+            for (atoms) |atom| if (atom.kept) for (atom.free) |variable| try r.hoist(variable, &mapping, &outer);
             for (operand_variables.items) |variable| try r.hoist(variable, &mapping, &outer);
             var formula: ?Ref = null;
-            for (atoms.items) |atom| {
+            for (atoms) |atom| {
                 if (!atom.kept) continue;
                 const conjunct = if (atom.formula) |f| try r.clone(f, &mapping) else blk: {
                     try a.dependency(atom.domain, false, s.token);
@@ -7635,6 +7778,25 @@ fn diagnosticsFor(sources: []const [:0]const u8) ![]u8 {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
         try std.testing.expectEqual(@as(usize, 1), air.diagnostics.len);
+        const diagnostic = air.diagnostics[0];
+        try writer.writer.print("{d}: {s}: ", .{ i + 1, @tagName(diagnostic.tag) });
+        try renderDiagnostic(diagnostic, &writer.writer);
+        try writer.writer.writeByte('\n');
+    }
+    return writer.toOwnedSlice();
+}
+
+/// Like `diagnosticsFor`, but a source may also have none: `{i}: ok`.
+fn outcomesFor(sources: []const [:0]const u8) ![]u8 {
+    var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer writer.deinit();
+    for (sources, 0..) |source, i| {
+        var air = try analyzeSource(std.testing.allocator, source);
+        defer air.deinit();
+        if (air.diagnostics.len == 0) {
+            try writer.writer.print("{d}: ok\n", .{i + 1});
+            continue;
+        }
         const diagnostic = air.diagnostics[0];
         try writer.writer.print("{d}: {s}: ", .{ i + 1, @tagName(diagnostic.tag) });
         try renderDiagnostic(diagnostic, &writer.writer);
@@ -8777,8 +8939,8 @@ test "an objective has no head, and its value is one number" {
 
 test "a group defined from the reducer's own result is not bound outside it" {
     try snaptest.snapOwned(@src(),
-        \\1: invalid_aggregate: 1:72: sum reads 'g', but nothing outside it binds 'g'; bind it outside (e.g. with a domain relation) for one result per value, or add `by g` for the values its rows have
-        \\2: invalid_aggregate: 1:107: sum reads 'g', but nothing outside it binds 'g'; bind it outside (e.g. with a domain relation) for one result per value, or add `by g` for the values its rows have
+        \\1: invalid_aggregate: 1:72: sum reads 'g', but nothing outside it binds 'g'; range 'g' over its domain outside the aggregate, e.g. a head parameter `g: Entity` or `forall g in relation`
+        \\2: invalid_aggregate: 1:107: sum reads 'g', but nothing outside it binds 'g'; range 'g' over its domain outside the aggregate, e.g. a head parameter `g: Entity` or `forall g in relation`
         \\
     , diagnosticsFor(&.{
         "use std::{sum}; def r { (5, 2); (3, 2) } def out(g: i64, t: i64) { t = sum { x for x where r(g, x) } and g = t + 1 }",
@@ -8799,10 +8961,10 @@ test "rejects invalid builtin aggregates" {
         \\9: invalid_aggregate: 1:43: an aggregate cannot stand under `not`, `or` or `forall`; compute it in a def and read that
         \\10: invalid_aggregate: 1:39: an aggregate cannot stand under `not`, `or` or `forall`; compute it in a def and read that
         \\11: invalid_aggregate: 1:89: an aggregate cannot stand under `not`, `or` or `forall`; compute it in a def and read that
-        \\12: invalid_aggregate: 1:89: sum reads 'k', but nothing outside it binds 'k'; bind it outside (e.g. with a domain relation) for one result per value, or add `by k` for the values its rows have
-        \\13: invalid_aggregate: 1:101: 'k' is bound outside sum, so its groups already come from there; drop it from `by`
-        \\14: invalid_aggregate: 1:135: the body of sum does not read 'k', so it cannot group by it
-        \\15: invalid_aggregate: 1:129: `else` gives empty groups a value, but `by` groups are never empty; bind the groups outside the aggregate instead
+        \\12: invalid_aggregate: 1:89: sum reads 'k', but nothing outside it binds 'k'; range 'k' over its domain outside the aggregate, e.g. a head parameter `k: Entity` or `forall k in relation`
+        \\13: invalid_aggregate: 1:101: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k: Entity`), a relation's keys (`k in relation`), or a call of every column
+        \\14: invalid_aggregate: 1:39: max of a group without contributions has no value: give it one with `else`
+        \\15: invalid_aggregate: 1:71: sum of a group without contributions is 0, so it takes no `else`
         \\16: recursion: 1:81: 'p' reads itself under a negation or aggregate: such a recursion has no well-defined result; break the cycle
         \\17: recursion: 1:81: 'q' reads 'p' under a negation or aggregate, and 'p' depends on 'q' again: such a recursion has no well-defined result; break the cycle
         \\18: invalid_aggregate: 1:42: argmin takes two arguments: argmin { result, criterion for x where ... }
@@ -8826,18 +8988,18 @@ test "rejects invalid builtin aggregates" {
         "use std::{sum}; def out(s: i64) { s = sum { x for x where x in 1..3 } or s = 1 }",
         "use std::{sum}; def p(x: i64) { x = 1 } def out(s: i64) { s = 1 and forall x in p { x = sum { y for y where p(y) } } }",
         "use std::{sum}; def e(k: i64, v: i64) { k = 1 and v = 2 } def out(k: i64, s: i64) { s = sum { v for v where e(k, v) } }",
-        "use std::{sum}; def e(k: i64, v: i64) { k = 1 and v = 2 } def out(k: i64, s: i64) { e(k, _) and s = sum { v for v where e(k, v) by k } }",
-        "use std::{sum}; def e(k: i64, v: i64) { k = 1 and v = 2 } def out(k: i64, s: i64) { e(k, _) and s = sum { v for j, v where e(j, v) by k } }",
-        "use std::{max}; def e(k: i64, v: i64) { k = 1 and v = 2 } def out(k: i64, s: i64) { s = max { v for v where e(k, v) by k } else 0 }",
+        "use std::{sum}; def e(k: i64, v: i64) { k = 1 and v = 2 } def out(k: i64, s: i64) { e(k, _) and s = sum { v for v where e(k, v) } }",
+        "use std::{max}; def out(s: i64) { s = max { x for x where x in 1..3 } }",
+        "use std::{sum}; def out(s: i64) { s = sum { x for x where x in 1..3 } else 0 }",
         "use std::{sum}; def p(x: i64) { x = 1 } def p(s: i64) { s = sum { x for x where p(x) } }",
         "use std::{sum}; def p(x: i64) { x = 1 } def q(s: i64) { s = sum { x for x where p(x) } } def p(x: i64) { q(x) }",
-        "use std::{argmin}; def out(s: i64) { s = argmin { x for x where x in 1..3 } }",
-        "use std::{median}; def out(s: f64) { s = median { x, 2 for x where x in 1..3 } }",
-        "use std::{quantile}; def out(s: f64) { s = quantile { x, x for x where x in 1..3 } }",
-        "use std::{quantile}; def out(s: f64) { s = quantile { x, 1.5 for x where x in 1..3 } }",
-        "use std::{stringAgg}; def out(s: string) { s = stringAgg { \"a\", 1 for x where x in 1..3 } }",
-        "use std::{median}; def out(s: f64) { s = median { \"a\" for x where x in 1..3 } }",
-        "use std::{argmax}; def out(s: i64) { s = argmax { x, true for x where x in 1..3 } }",
+        "use std::{argmin}; def out(s: i64) { s = argmin { x for x where x in 1..3 } else 0 }",
+        "use std::{median}; def out(s: f64) { s = median { x, 2 for x where x in 1..3 } else 0.0 }",
+        "use std::{quantile}; def out(s: f64) { s = quantile { x, x for x where x in 1..3 } else 0.0 }",
+        "use std::{quantile}; def out(s: f64) { s = quantile { x, 1.5 for x where x in 1..3 } else 0.0 }",
+        "use std::{stringAgg}; def out(s: string) { s = stringAgg { \"a\", 1 for x where x in 1..3 } else \"\" }",
+        "use std::{median}; def out(s: f64) { s = median { \"a\" for x where x in 1..3 } else 0.0 }",
+        "use std::{argmax}; def out(s: i64) { s = argmax { x, true for x where x in 1..3 } else 0 }",
     }));
 }
 
@@ -9158,16 +9320,27 @@ test "a definition of a decision value does not select rows" {
     try std.testing.expectEqualStrings("the filter of this sum decides which contributions it has, so it must be data (known before solving), but it is decision-dependent", tested.diagnostics[0].message);
 }
 
-test "group by takes the groups from the rows, bound groups from the enclosing formula" {
-    var air = try analyzeSource(std.testing.allocator,
-        \\use std::{sum};
-        \\def e(k: i64, v: i64) { (k = 1 and v = 2) or (k = 1 and v = 3) or (k = 2 and v = 4) }
-        \\def keys(k: i64) { k = 1 or k = 2 or k = 3 }
-        \\def present(k: i64, s: i64) { s = sum { v for v where e(k, v) by k } }
-        \\def every(k: i64, s: i64) { keys(k) and s = sum { v for v where e(k, v) } }
-    );
-    defer air.deinit();
-    try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
+test "a group ranges over a domain, not over a projection of data" {
+    try snaptest.snapOwned(@src(),
+        \\1: ok
+        \\2: invalid_aggregate: 1:93: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k: Entity`), a relation's keys (`k in relation`), or a call of every column
+        \\3: invalid_aggregate: 1:116: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k: Entity`), a relation's keys (`k in relation`), or a call of every column
+        \\4: ok
+        \\5: ok
+        \\6: ok
+        \\7: invalid_aggregate: 1:136: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k: Entity`), a relation's keys (`k in relation`), or a call of every column
+        \\8: ok
+        \\
+    , outcomesFor(&.{
+        "use std::{sum}; def e { (1, 2); (1, 3); (2, 4) } def keys(k: i64) { k = 1 or k = 2 or k = 3 } def every(k: i64, s: i64) { keys(k) and s = sum { v for v where e(k, v) } }",
+        "use std::{sum}; def e { (1, 2); (1, 3); (2, 4) } def some(k: i64, s: i64) { e(k, _) and s = sum { v for v where e(k, v) } }",
+        "use std::{sum}; def e { (1, 2); (1, 3); (2, 4) } def some(k: i64, s: i64) { exists v { e(k, v) and v > 2 } and s = sum { v for v where e(k, v) } }",
+        "use std::{sum}; def e { (1, 2); (1, 3); (2, 4) } def p(key k: i64, v: i64) { (1, 2); (2, 3) } def keyed(k: i64, s: i64) { p(k, _) and s = sum { v for v where e(k, v) } }",
+        "use std::{sum}; def e { (1, 2); (1, 3); (2, 4) } def p(key k: i64, v: i64) { (1, 2); (2, 3) } def derived(j: i64, s: i64) { exists k { p(k, _) and j = k + 1 and s = sum { v for v where e(j, v) } } }",
+        "use std::{sum}; entity Item { key id: i64 } def Item { 1; 2 } def e(k: Item, v: i64) { (1, 2) } def typed(k: Item, s: i64) { e(k, _) and s = sum { v for v where e(k, v) } }",
+        "use std::{sum}; def e { (1, 2); (2, 3) } def keys { 1; 2 } var x(k: i64) -> (v: real) { keys(k) } require r { forall k where e(k, _) { sum { x[j] for j where e(j, k) } <= 1.0 } }",
+        "use std::{sum}; def e { (1, 2); (2, 3) } def keys { 1; 2 } var x(k: i64) -> (v: real) { keys(k) } require r { forall k in keys where e(k, _) { sum { x[j] for j where e(j, k) } <= 1.0 } }",
+    }));
 }
 
 test "a decision-valued reducer variable must be used in the value" {
@@ -9408,7 +9581,7 @@ test "a dot after a read, terms before `in`, a reducer's default: diagnostics" {
         \\5: syntax_error: 1:234: `forall`, `exists` and `for` declare variables: write names here, e.g. forall k in r { ... } or forall (a, b) in r { ... }; to test a term, write `k + 1 in r` as a formula, e.g. after `where`
         \\6: type_mismatch: 1:219: incompatible types: i64 and E
         \\7: syntax_error: 1:249: a reducer's default follows its braces: `min { ... } else 0.0`
-        \\8: invalid_aggregate: 1:266: `else` gives empty groups a value, but `by` groups are never empty; bind the groups outside the aggregate instead
+        \\8: invalid_aggregate: 1:270: sum of a group without contributions is 0, so it takes no `else`
         \\
     , diagnosticsFor(&.{
         // A dot after a read reads a field of the entity its value is a key of.
@@ -9420,9 +9593,9 @@ test "a dot after a read, terms before `in`, a reducer's default: diagnostics" {
         prefix ++ "use std::{sum}; def p(t: f64) { t = sum { 1.0 for (i, 1) in owner } }",
         // A term before `in` is typed as a call's argument is.
         prefix ++ "def p(i: i64) { one(i, _) and i + 1 in E }",
-        // One default, inside the braces or after them; `by` takes none.
+        // One default, inside the braces or after them; a sum takes none.
         prefix ++ "use std::{min}; def p(t: f64) { t = min { w for i, w where one(i, w) else 0.0 } else 0.0 }",
-        prefix ++ "use std::{sum}; def p(i: i64, t: f64) { t = sum { w for w where one(i, w) by i } else 0.0 }",
+        prefix ++ "use std::{sum}; def p(i: i64, t: f64) { one(i, _) and t = sum { w for w where one(i, w) } else 0.0 }",
     }));
 }
 
@@ -9471,8 +9644,8 @@ test "reads, key iteration and bounding reducers: diagnostics" {
         // A bounding reducer's elements are named by data.
         prefix ++ "use std::{max}; require r { peak[] >= max { v for i, v where x(i, v) } }",
         // The other direction, an equation, and part of a constraint are not linear.
-        prefix ++ "use std::{max}; require r { peak[] <= max { x[i] for i where i in item } }",
-        prefix ++ "use std::{max}; require r { exists m { m = max { x[i] for i where i in item } and peak[] >= m } }",
+        prefix ++ "use std::{max}; require r { peak[] <= max { x[i] for i where i in item } else 0.0 }",
+        prefix ++ "use std::{max}; require r { exists m { m = max { x[i] for i where i in item } else 0.0 and peak[] >= m } }",
         prefix ++ "require r { peak[] = std::math::abs[x[1]] }",
         prefix ++ "require r { peak[] <= std::math::max[x[1], 2.0] }",
         // Without `where` or `in`, the reads of the value range the `for` variables.

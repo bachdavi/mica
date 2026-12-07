@@ -175,7 +175,7 @@ name the original file and line.
 - Names are case-sensitive. Module qualification uses `::`.
 - Keywords are reserved and never names (of relations, variables, columns, or
   modules): `def var require expect minimize maximize output module
-  use entity insert remove update key as by and or not implies exists
+  use entity insert remove update key as and or not implies exists
   forall in for where else true false`. Neither are the type names `u8 u32
   u64 u128 i32 i64 f32 f64 string bool binary integer real`, `std`, `super`, or `_`.
   Every other word is a name, wherever it stands.
@@ -383,8 +383,8 @@ module source {
   a row, else 0. The default binds as tightly as the field, so
   `p.capacity else 0.0 > 5.0` compares the defaulted capacity, also at the
   end of an aggregate's body (`min { c for p where site(p) and c =
-  p.capacity else 0.0 }` reads 0 for a site without a row), as an
-  aggregate's own default follows its braces. Fields typed by
+  p.capacity else 0.0 } else 0.0` reads 0 for a site without a row), as
+  an aggregate's own default follows its braces. Fields typed by
   another entity chain: `s.plant.region`.
 - A dot reads only from a key of an entity, so a dot always means an entity:
   which one is the value's type, known where the dot stands (from a head
@@ -1377,7 +1377,7 @@ minimize total { cost * used }
 
 ### Aggregates
 
-An aggregate is a term, `name { value for binder [by groups] } [else default]`.
+An aggregate is a term, `name { value for binder } [else default]`.
 The aggregates are `sum`, `count`, `min`, `max`, `avg`, `argmin`, `argmax`,
 `median`, `quantile`, `stddev` and `stringAgg`, in the module
 `std`. Like any other name, a file brings the ones it reads into scope,
@@ -1401,6 +1401,27 @@ takes the binder of the quantifiers:
   `sum { load[d] for d where d >= first and d <= last }`,
   `sum { cost for item, cost where price(item, cost) }` (the call names the
   value of a relation without keys).
+
+A domain the binder states is the domain: where `in`, or a `where` that
+ranges every `for` variable, gives one, each read of the value (`cost[k]`)
+must have its row for every assignment. A missing row would leave its
+contribution out of the total unnoticed, so a run reports it, with the count
+and an example key (an error unless `.strict = false`):
+
+```mica
+use std::sum;
+
+def item { 1; 2; 3 }
+def cost(key k: i64, c: f64) { (1, 5.0); (2, 4.0) }
+def total(t: f64) { t = sum { cost[k] else 0.0 for k in item } }
+def priced(t: f64) { t = sum { cost[k] for k } }
+```
+
+Without `else`, `total` fails the run: `cost` has no row for item 3. Say
+what the missing row is worth (`total` is 9 with 3 counting 0), or leave the
+domain out so the rows the value reads range it (`priced`, also 9). A read
+in the `where` filter is a condition, not a contribution: a missing row
+there only fails the condition.
 
 `count { for x, y where body }` counts the assignments. A `for` variable that
 nothing ranges is an error. Each distinct assignment of the `for`
@@ -1447,12 +1468,14 @@ assignments of `item, cost`. To add each distinct cost once, leave the item
 out: `sum { cost for cost where price(_, cost) }` is 13.
 
 Variables the value or the body reads that are not listed after `for` are
-bound outside the aggregate (the aggregate's reads do not range them): they are its groups, one result per binding the enclosing formula
-supplies. A group without contributions sums and counts to 0; its minimum,
-maximum and average have no value unless `else` gives one:
+its groups: one result per binding the formula around the aggregate
+supplies, so every member of the domain they range has one, also one
+without contributions. A group without contributions sums and counts to 0.
+Every other aggregate gives it a value with `else`, which it requires: the
+minimum, maximum or average of nothing is whatever the model says it is.
 
 ```mica
-use std::min;
+use std::{min, sum};
 
 def price { (1, 5); (2, 5); (3, 8) }
 // (item, tag)
@@ -1465,37 +1488,38 @@ def tags(g: string) { g = "a" or g = "b" or g = "c" }
 def cheapest(g: string, c: i64) {
     tags(g) and c = min { cost for item, cost where tag(item, g) and price(item, cost) } else 0
 }
-```
-
-`cheapest` is 5 for `a` and `b`, and 0 for `c`, which has no items: `else`
-applies to groups without contributions. It follows the braces, as a read's
-follows its brackets, and binds as tightly: `min { ... } else 0 + 1` adds 1
-to the defaulted minimum. An `else` inside the braces belongs to the field
-or read before it, a default per contribution: `min { c for s, c where
-site(s) and c = cap[s] else 0 }` is 0 if one site has no `cap` row. Like
-any `else`, an aggregate's gives a value where there is nothing to read: no
-row for a read or a field, no contribution for an aggregate, so
-`sum { ... } else 1.0` is 1 for an empty group, not 0.
-
-A group variable must be bound outside the aggregate, or listed after `by`.
-With `by`, the groups are the values the body's rows have, so every
-group has a contribution (and `else` does not apply):
-
-```mica
-use std::sum;
-
-def price { (1, 5); (2, 5); (3, 8) }
-def tag { (1, "a"); (3, "a"); (2, "b") }
-def perTag(g: string, t: i64) {
-    t = sum { cost for item, cost where tag(item, g) and price(item, cost) by g }
+def total(g: string, t: i64) {
+    tags(g) and t = sum { cost for item, cost where tag(item, g) and price(item, cost) }
 }
 ```
 
-`perTag` has rows for `a` (13) and `b` (5) only. Bind groups outside when every
-member of a domain needs a result, as requirements and flow balances usually
-do (`fac(f) and q = sum { ... }`); use `by` for "per value that occurs", as
-reports usually do. A `by` variable bound outside the aggregate is an
-error, as is a group variable bound by neither.
+`cheapest` is 5 for `a` and `b`, and 0 for `c`, which has no items; `total`
+is 13, 5 and 0. A `min` without `else` is an error (`min of a group without
+contributions has no value: give it one with else`), and so is `else` on a
+`sum` or `count`. The `else` follows the braces, as a read's follows its
+brackets, and binds as tightly: `min { ... } else 0 + 1` adds 1 to the
+defaulted minimum. An `else` inside the braces belongs to the field or read
+before it, a default per contribution: `min { c for s, c where site(s) and
+c = cap[s] else 0 } else 0` reads 0 for a site without a `cap` row. A
+contribution without a result (a division by zero, see *Partial
+operations*) is none, so a group of only such contributions takes the
+`else`.
+
+The groups come from a domain around the aggregate: an entity (a head
+parameter `g: Tag`, `forall g in Tag`), the keys of a relation (`(o, d) in
+route`), or a call of every column of a relation (`tags(g)`, `node(n)`),
+filtered as the model likes (`forall n in node where n != source`). A group
+variable that nothing around the aggregate binds is an error, and so is one
+that only a projection binds: a call with a key column left open, by `_` or
+by a variable it hides.
+
+With the data above, `tag(_, g) and t = sum { ... }` is an error:
+`tag(_, g)` gives `g` only the tags some row happens to have, so a tag
+without items would have no total rather than 0, and a filter added to the
+sum later would leave stale groups behind. Name the domain instead
+(`tags(g)`). A relation that marks its keys
+(`def tag(key item: i64, g: string)`) can be ranged by them with the other
+columns open: `tag(item, _)` is no projection.
 
 An aggregate is computed around the innermost comparison or call that reads it,
 and `x = sum { ... }` defines `x`. Where a call already binds `x` to a decision
@@ -1509,7 +1533,7 @@ value, so its group has no row.
 #### Statistics
 
 These aggregates summarize data; no decision may reach their arguments. Like
-`min`, a group without contributions has no value unless `else` gives one.
+`min`, each needs an `else` for a group without contributions.
 
 | Aggregate | Result |
 |---|---|
@@ -1534,19 +1558,19 @@ def quote {
     ("south", "fast", 6.0);
     ("south", "slow", 6.0)
 }
-def lane(l: string) { quote(l, _, _) }
+def lane { "north"; "south" }
 def summary(l: string, best: string, typical: f64, carriers: string) {
     lane(l) and
-    best = argmin { c, cost for c, cost where quote(l, c, cost) } and
-    typical = median { cost for c, cost where quote(l, c, cost) } and
-    carriers = stringAgg { c, ", " for c where quote(l, c, _) }
+    best = argmin { c, cost for c, cost where quote(l, c, cost) } else "" and
+    typical = median { cost for c, cost where quote(l, c, cost) } else 0.0 and
+    carriers = stringAgg { c, ", " for c where quote(l, c, _) } else ""
 }
 ```
 
 `best` is `cheap` for `north`, and `fast` for `south`, where `fast` and
 `slow` tie and `fast` is the lesser. A rank needs no aggregate of its own:
 `r = count { for o where lane(o) and o < l } + 1` numbers lanes in order, and
-`min { o for o where lane(o) and o > l }` is the next one.
+`min { o for o where lane(o) and o > l } else ""` is the next one.
 
 ### `std::string`
 
@@ -1686,7 +1710,8 @@ mica eval --run <run-id> --jsonl --file report.mica
 use std::sum;
 
 def made(p: string, units: f64) {
-    units = sum { u for m, u where model::plan::make(p, m, u) by p }
+    p in model::source::demand and
+    units = sum { u for m, u where model::plan::make(p, m, u) }
 }
 output large(p: string, units: f64) { made(p, units) and units > 10.0 }
 output binding(m: string) { solution::plan::capacity::status(m, "binding") }
@@ -1749,7 +1774,7 @@ output noRecipe(product: string, units: f64) {
     model::source::demand(product, units) and not model::source::recipe(product, _, _)
 }
 // Hours needed at each product's fastest rate versus hours available.
-def fastest(p: string, rate: f64) { rate = min { r for m, r where model::source::recipe(p, m, r) by p } }
+def fastest(p: string, rate: f64) { p in model::source::demand and rate = min { r for m, r where model::source::recipe(p, m, r) } else 0.0 }
 def needed(p: string, hours: f64) { exists units, rate { model::source::demand(p, units) and fastest(p, rate) and hours = units * rate } }
 output totals(needed: f64, available: f64) {
     needed = sum { h for p, h where needed(p, h) } and
@@ -1769,7 +1794,7 @@ queries use the complete model in the quick reference.
 | Question | Expression |
 |---|---|
 | Nonzero decisions | `output result(k: i64, value: f64) { model::amount(k, value) and value > 0.0 }` |
-| Instance counts of one requirement by status | `output result(status: string, n: u64) { n = std::count { for k where solution::plan::capacity::status(k, status) by status } }` |
+| Instance counts of one requirement by status | `output result(status: string, n: u64) { (status = "violated" or status = "binding" or status = "slack") and n = std::count { for k where solution::plan::capacity::status(k, status) } }` |
 | Violated instances of one requirement | `output result(k: string, slack: f64) { solution::plan::capacity::status(k, "violated") and solution::plan::capacity::slack(k, slack) }` |
 | Binding instances of one requirement | `output result(k: string) { solution::plan::capacity::status(k, "binding") }` |
 | Per-comparison activity and bounds | `output result(k: string, i: i64, activity: f64, bound: string, limit: f64) { solution::plan::capacity::comparison(k, i, activity, bound, limit) }` |

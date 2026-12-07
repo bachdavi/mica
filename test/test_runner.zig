@@ -26,6 +26,7 @@ const relational_bench = @import("benchmark/relational_bench.zig");
 const run_bench = @import("benchmark/run_bench.zig");
 const solver_bench = @import("benchmark/solver_bench.zig");
 const storage_bench = @import("benchmark/storage_bench.zig");
+const tpch_bench = @import("benchmark/tpch_bench.zig");
 
 comptime {
     switch (suite) {
@@ -63,6 +64,7 @@ comptime {
             _ = run_bench;
             _ = solver_bench;
             _ = storage_bench;
+            _ = tpch_bench;
         },
     }
 }

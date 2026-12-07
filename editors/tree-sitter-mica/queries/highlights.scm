@@ -31,7 +31,6 @@
   "in"
   "for"
   "where"
-  "by"
   "else"
   "and"
   "or"

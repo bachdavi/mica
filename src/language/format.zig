@@ -108,17 +108,12 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
     //         where
     //             predicate and
     //             predicate
-    //         by variables
     //     } else default
     const Reducer = struct { parens: usize, blocks: usize, indent: usize, broken: bool, start: State };
     var reducers: std.ArrayList(Reducer) = .empty;
     defer reducers.deinit(gpa);
     // The token of the `{` that must open a broken reducer, set by a rewind.
     var break_at: ?usize = null;
-    // Marks the `by` of every reducer.
-    const group_token = try gpa.alloc(bool, tree.tokens.items.len);
-    defer gpa.free(group_token);
-    @memset(group_token, false);
     // Marks the `{` and `}` of every reducer.
     const reducer_brace = try gpa.alloc(bool, tree.tokens.items.len);
     defer gpa.free(reducer_brace);
@@ -200,7 +195,6 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
             }
         }
         if (node_tag == .reducer) {
-            if (data.reducer.groups != 0) group_token[tree.firstToken(data.reducer.groups) - 1] = true;
             // `min { ... } else 0.0`: the default after the braces.
             if (data.reducer.default != 0 and tree.firstToken(data.reducer.default) > data.reducer.end) argument_else[data.reducer.end + 1] = true;
         }
@@ -454,10 +448,6 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
                 try p.space();
                 entity_header = tag == .keyword_entity;
             } else {
-                if (group_token[i] and reducers.items[reducers.items.len - 1].broken) {
-                    p.indent = reducers.items[reducers.items.len - 1].indent + 1;
-                    try p.newline();
-                }
                 if (p.output.items.len > 0) {
                     const last = p.output.items[p.output.items.len - 1];
                     if (std.ascii.isAlphanumeric(last) or std.mem.indexOfScalar(u8, "_\"})]", last) != null) try p.space();
@@ -859,8 +849,8 @@ test "reducers that do not fit on a line break at their clauses" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const formatted = try format(gpa, "use std::{sum, count, max}; def cost(p: i64, total: f64) { total = sum { fixed * a + opening * o for m, fixed, opening, a, o where modeCosts(m, p, fixed, opening) and modeActive(m, p, a) and (modeOpened(m, p, o) or modeClosed(m, p, o)) by p } else 0 and p > 1 }\n" ++
-        "def short(n: i64) { n = count { for x where q(x) and x > 1 } + sum { x for x where q(x) by x } else 0 }\n" ++
+    const formatted = try format(gpa, "use std::{sum, count, max}; def cost(p: i64, total: f64) { total = sum { fixed * a + opening * o for m, fixed, opening, a, o where modeCosts(m, p, fixed, opening) and modeActive(m, p, a) and (modeOpened(m, p, o) or modeClosed(m, p, o)) } else 0 and p > 1 }\n" ++
+        "def short(n: i64) { n = count { for x where q(x) and x > 1 } + max { x for x where q(x) } else 0 }\n" ++
         "def nested(n: i64) { n = 2 * sum { x * max { y for y where r(x, y) } for x where exists z { r(x, z) and z > 0 } } + 1 }\n" ++
         "def comment(n: i64) { n = sum { x for x where q(x) // every x\n } }\n", "test", &err.writer);
     defer gpa.free(formatted);
@@ -874,12 +864,11 @@ test "reducers that do not fit on a line break at their clauses" {
         \\            modeCosts(m, p, fixed, opening) and
         \\            modeActive(m, p, a) and
         \\            (modeOpened(m, p, o) or modeClosed(m, p, o))
-        \\        by p
         \\    } else 0 and
         \\    p > 1
         \\}
         \\def short(n: i64) {
-        \\    n = count { for x where q(x) and x > 1 } + sum { x for x where q(x) by x } else 0
+        \\    n = count { for x where q(x) and x > 1 } + max { x for x where q(x) } else 0
         \\}
         \\def nested(n: i64) {
         \\    n = 2 * sum {

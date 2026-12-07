@@ -255,10 +255,6 @@ pub const Graph = struct {
                         inputs[count] = domain;
                         count += 1;
                     }
-                    if (r.members) |members| {
-                        inputs[count] = members;
-                        count += 1;
-                    }
                 },
             }
             for (inputs[0..count], 0..) |input, i| {
@@ -629,12 +625,10 @@ pub const Graph = struct {
     }
 
     /// The domain anchoring empty groups, which binds every group variable
-    /// (the planner sets it only then). Else the members before their
-    /// contributions are computed (`Plan.Operator.Reduce.members`), which
-    /// bind every group too.
+    /// (the planner sets it only then).
     fn reduceDomain(graph: *Graph, definition: Plan.Operator.Reduce) Error!?Reduce.Domain {
         if (definition.groups.len == 0) return null;
-        const id = definition.domain orelse definition.members orelse return null;
+        const id = definition.domain orelse return null;
         const columns = (try graph.domainColumns(definition, id)).?;
         return .{ .input = try graph.open(id), .columns = columns };
     }

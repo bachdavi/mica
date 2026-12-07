@@ -631,7 +631,6 @@ pub fn mapData(a: Allocator, data: Inst.Data, ctx: anytype) Allocator.Error!Inst
                 .groups = try mapRefs(a, reduce.groups, ctx),
                 .locals = try mapRefs(a, reduce.locals, ctx),
                 .aggregates = aggregates,
-                .by = try mapRefs(a, reduce.by, ctx),
             } };
         },
         inline .add, .subtract, .multiply, .divide, .remainder, .equal, .not_equal, .less, .less_equal, .greater, .greater_equal, .logical_and, .logical_or, .range => |pair, tag| @unionInit(Inst.Data, @tagName(tag), Inst.Binary{ .lhs = try ctx.map(pair.lhs), .rhs = try ctx.map(pair.rhs) }),
@@ -654,7 +653,7 @@ fn mapRefs(a: Allocator, refs: []const Ref, ctx: anytype) Allocator.Error![]cons
 }
 
 fn mapAggregate(a: Allocator, aggregate: Air.Aggregate, ctx: anytype) Allocator.Error!Air.Aggregate {
-    return .{ .kind = aggregate.kind, .arguments = try mapRefs(a, aggregate.arguments, ctx), .result = try ctx.map(aggregate.result), .location = aggregate.location, .parameter = aggregate.parameter };
+    return .{ .kind = aggregate.kind, .arguments = try mapRefs(a, aggregate.arguments, ctx), .result = try ctx.map(aggregate.result), .location = aggregate.location, .parameter = aggregate.parameter, .default = aggregate.default };
 }
 
 /// Calls `ctx.visit(ref)` for every operand ref of `data`.
@@ -1767,7 +1766,7 @@ test "propagation and folding: chains through arithmetic and contradictions" {
         \\def chain(y: i64, z: i64) { exists x { x = 2 and y = x + 1 and p(y, z) } }
         \\def refuted(x: i64) { exists y { p(x, y) and y = 2 and y = 3 } }
         \\def zero(x: i64, v: i64) { exists y { p(x, _) and y = 0 and v = x / y } }
-        \\def total(k: i64, t: i64) { t = sum { y for y where p(k, y) and k = 1 by k } }
+        \\def total(k: i64, t: i64) { k = 1 and t = sum { y for y where p(k, y) } }
     , false);
     defer std.testing.allocator.free(rendered);
     try snaptest.snap(@src(),
@@ -1817,12 +1816,12 @@ test "propagation and folding: chains through arithmetic and contradictions" {
         \\# Begin Relation AIR: total:
         \\  %26: i64 = arg("k") // 6:11
         \\  %27: i64 = arg("t") // 6:19
-        \\  %28: i64 = variable("y") // 6:45
-        \\  %29: formula = call(@0, %26, %28) // 6:53
-        \\  %30: i64 = constant(1) // 6:69
-        \\  %31: formula = equal(%26, %30) // 6:67
-        \\  %32: formula = logical_and(%29, %31) // 6:61
-        \\  %33: formula = reduce(groups=%26; input=%32; @sum -> %27) // 6:33
+        \\  %28: i64 = constant(1) // 6:33
+        \\  %29: formula = equal(%26, %28) // 6:31
+        \\  %30: i64 = variable("y") // 6:55
+        \\  %31: formula = call(@0, %26, %30) // 6:63
+        \\  %32: formula = reduce(groups=%26; input=%31; @sum -> %27) // 6:43
+        \\  %33: formula = logical_and(%29, %32) // 6:35
         \\  yield %33
         \\# End Relation AIR: total
         \\
@@ -2035,7 +2034,8 @@ test "inlining: single-use bodies without partial operations replace their call"
         \\def b(x: i64) { twice(x) }
         \\def ratio(x: i64, r: i64) { edge(x, r) and r / x > 1 }
         \\def scaled(x: i64) { exists r { ratio(x, r) } }
-        \\def counted(x: i64, n: u64) { exists z { edge(x, z) } and n = count { for z where edge(x, z) } }
+        \\def node { 1; 2; 3 }
+        \\def counted(x: i64, n: u64) { node(x) and n = count { for z where edge(x, z) } }
         \\def total(n: u64) { exists x { counted(x, n) } }
         \\def reach(x: i64, y: i64) { edge(x, y) or exists z { reach(x, z) and edge(z, y) } }
         \\def fromOne(y: i64) { reach(1, y) }
@@ -2052,12 +2052,13 @@ test "inlining: single-use bodies without partial operations replace their call"
         \\relation @5 b(i64)
         \\relation @6 ratio(i64, i64)
         \\relation @7 scaled(i64)
-        \\relation @8 counted(i64, u64)
-        \\relation @9 total(u64)
-        \\relation @10 reach(i64, i64)
-        \\relation @11 fromOne(i64)
-        \\relation @12 step(i64, i64)
-        \\relation @13 constantStep(i64)
+        \\relation @8 node(i64)
+        \\relation @9 counted(i64, u64)
+        \\relation @10 total(u64)
+        \\relation @11 reach(i64, i64)
+        \\relation @12 fromOne(i64)
+        \\relation @13 step(i64, i64)
+        \\relation @14 constantStep(i64)
         \\# Begin Relation AIR: edge:
         \\  %0: i64 = arg("k0") // 2:1
         \\  %1: i64 = arg("k1") // 2:1
@@ -2120,56 +2121,65 @@ test "inlining: single-use bodies without partial operations replace their call"
         \\  %40: formula = exists(%38; %39) // 9:22
         \\  yield %40
         \\# End Relation AIR: scaled
+        \\# Begin Relation AIR: node:
+        \\  %41: i64 = arg("k0") // 10:1
+        \\  %42: i64 = constant(1) // 10:12
+        \\  %43: tuple = row(%42) // 10:12
+        \\  %44: i64 = constant(2) // 10:15
+        \\  %45: tuple = row(%44) // 10:15
+        \\  %46: i64 = constant(3) // 10:18
+        \\  %47: tuple = row(%46) // 10:18
+        \\  %48: relation = facts(%43, %45, %47) // 10:12
+        \\  yield %48
+        \\# End Relation AIR: node
         \\# Begin Relation AIR: counted:
-        \\  %41: i64 = arg("x") // 10:13
-        \\  %42: u64 = arg("n") // 10:21
-        \\  %43: i64 = variable("z") // 10:38
-        \\  %44: formula = call(@0, %41, %43) // 10:42
-        \\  %45: formula = exists(%43; %44) // 10:31
-        \\  %46: i64 = variable("z") // 10:75
-        \\  %47: formula = call(@0, %41, %46) // 10:83
-        \\  %48: formula = reduce(groups=%41; input=%47; @count -> %42) // 10:63
-        \\  %49: formula = logical_and(%45, %48) // 10:55
-        \\  yield %49
+        \\  %49: i64 = arg("x") // 11:13
+        \\  %50: u64 = arg("n") // 11:21
+        \\  %51: formula = call(@8, %49) // 11:31
+        \\  %52: i64 = variable("z") // 11:59
+        \\  %53: formula = call(@0, %49, %52) // 11:67
+        \\  %54: formula = reduce(groups=%49; input=%53; @count -> %50) // 11:47
+        \\  %55: formula = logical_and(%51, %54) // 11:39
+        \\  yield %55
         \\# End Relation AIR: counted
         \\# Begin Relation AIR: total:
-        \\  %50: u64 = arg("n") // 11:11
-        \\  %51: i64 = variable("x") // 11:28
-        \\  %52: formula = call(@8, %51, %50) // 11:32
-        \\  %53: formula = exists(%51; %52) // 11:21
-        \\  yield %53
+        \\  %56: u64 = arg("n") // 12:11
+        \\  %57: i64 = variable("x") // 12:28
+        \\  %58: formula = call(@9, %57, %56) // 12:32
+        \\  %59: formula = exists(%57; %58) // 12:21
+        \\  yield %59
         \\# End Relation AIR: total
         \\# Begin Relation AIR: reach:
-        \\  %54: i64 = arg("x") // 12:11
-        \\  %55: i64 = arg("y") // 12:19
-        \\  %56: formula = call(@0, %54, %55) // 12:29
-        \\  %57: i64 = variable("z") // 12:50
-        \\  %58: formula = call(@10, %54, %57) // 12:54
-        \\  %59: formula = call(@0, %57, %55) // 12:70
-        \\  %60: formula = logical_and(%58, %59) // 12:66
-        \\  %61: formula = exists(%57; %60) // 12:43
-        \\  %62: formula = logical_or(%56, %61) // 12:40
-        \\  yield %62
+        \\  %60: i64 = arg("x") // 13:11
+        \\  %61: i64 = arg("y") // 13:19
+        \\  %62: formula = call(@0, %60, %61) // 13:29
+        \\  %63: i64 = variable("z") // 13:50
+        \\  %64: formula = call(@11, %60, %63) // 13:54
+        \\  %65: formula = call(@0, %63, %61) // 13:70
+        \\  %66: formula = logical_and(%64, %65) // 13:66
+        \\  %67: formula = exists(%63; %66) // 13:43
+        \\  %68: formula = logical_or(%62, %67) // 13:40
+        \\  yield %68
         \\# End Relation AIR: reach
         \\# Begin Relation AIR: fromOne:
-        \\  %63: i64 = arg("y") // 13:13
-        \\  %64: i64 = constant(1) // 13:29
-        \\  %65: formula = call(@10, %64, %63) // 13:23
-        \\  yield %65
+        \\  %69: i64 = arg("y") // 14:13
+        \\  %70: i64 = constant(1) // 14:29
+        \\  %71: formula = call(@11, %70, %69) // 14:23
+        \\  yield %71
         \\# End Relation AIR: fromOne
         \\# Begin Relation AIR: constantStep:
-        \\  %66: i64 = arg("y") // 15:18
-        \\  %67: i64 = constant(1) // 15:33
-        \\  %68: formula = call(@0, %67, %66) // 14:28
-        \\  %69: formula = not_equal(%67, %66) // 14:45
-        \\  %70: formula = logical_and(%68, %69) // 14:45
-        \\  %71: i64 = constant(1) // 15:54
-        \\  %72: formula = call(@0, %66, %71) // 15:46
-        \\  %73: formula = logical_not(%72) // 15:42
-        \\  %74: formula = call(@0, %66, %66) // 15:61
-        \\  %75: formula = logical_and(%73, %74) // 15:61
-        \\  %76: formula = logical_or(%70, %75) // 15:39
-        \\  yield %76
+        \\  %72: i64 = arg("y") // 16:18
+        \\  %73: i64 = constant(1) // 16:33
+        \\  %74: formula = call(@0, %73, %72) // 15:28
+        \\  %75: formula = not_equal(%73, %72) // 15:45
+        \\  %76: formula = logical_and(%74, %75) // 15:45
+        \\  %77: i64 = constant(1) // 16:54
+        \\  %78: formula = call(@0, %72, %77) // 16:46
+        \\  %79: formula = logical_not(%78) // 16:42
+        \\  %80: formula = call(@0, %72, %72) // 16:61
+        \\  %81: formula = logical_and(%79, %80) // 16:61
+        \\  %82: formula = logical_or(%76, %81) // 16:39
+        \\  yield %82
         \\# End Relation AIR: constantStep
         \\
     ).diff(rendered);

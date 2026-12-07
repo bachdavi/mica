@@ -150,8 +150,10 @@ module plan {
         total = sum { assigned[w, t] for w }
     }
 
+    // Without `in`, the tasks `w` may be assigned to: `for t in Task` would
+    // read a decision for every task, and a run reports the missing ones.
     def load(key w: Worker, total: f64) {
-        total = sum { t.effort * assigned[w, t] for t in Task }
+        total = sum { t.effort * assigned[w, t] for t }
     }
 
     // A requirement states its instances with `forall`; the braces hold the
@@ -204,9 +206,10 @@ module plan {
         makespan
     }
 
-    // `where` filters what the value ranges.
+    // `where` states what the sum ranges: every preferred pair. One that is
+    // no candidate has no decision, and counts 0.
     maximize preferredAssignments {
-        sum { assigned[w, t] for w, t where preferredPair(w, t) }
+        sum { assigned[w, t] else 0.0 for w, t where preferredPair(w, t) }
     }
 
     output assignment(w, name, t) {

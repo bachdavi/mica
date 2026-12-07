@@ -413,7 +413,7 @@ const Body = struct {
         const kinds = [_][]const u8{ "sum", "count", "min", "max", "avg" };
         const kind = if (value == null) "count" else kinds[g.below(kinds.len)];
         const counting = std.mem.eql(u8, kind, "count");
-        const extremum = std.mem.eql(u8, kind, "min") or std.mem.eql(u8, kind, "max");
+        const zero = counting or std.mem.eql(u8, kind, "sum");
         const result_ty: Ty = if (counting) .u64 else if (std.mem.eql(u8, kind, "avg")) .f64 else value.?.ty;
         const t = try g.freshVar(result_ty);
         try b.bind(t, top);
@@ -424,13 +424,14 @@ const Body = struct {
             try reversed.writer.print("{s}{s}", .{ if (i == 0) "" else ", ", inner.items[inner.items.len - 1 - i].name });
         }
         const head = if (counting) try g.print("count {{ for", .{}) else try g.print("{s} {{ {s} for", .{ kind, value.?.name });
-        const default = if (extremum and g.rarely(3)) try g.print(" else {s}", .{if (result_ty.float()) "0.0" else "0"}) else "";
+        // `min`, `max` and `avg` give an empty group its value after the braces.
+        const default = if (zero) "" else try g.print(" else {s}", .{if (result_ty.float()) "0.0" else "0"});
         const body = try std.mem.join(g.a, " and ", atoms.items);
         std.mem.reverse([]const u8, atoms.items);
         const body_reversed = try std.mem.join(g.a, " and ", atoms.items);
         return .{
-            .o = try g.print("{s} = {s} {s} where {s}{s} }}", .{ t.name, head, names.written(), body, default }),
-            .v = try g.print("{s} {s} where {s}{s} }} = {s}", .{ head, reversed.written(), body_reversed, default, t.name }),
+            .o = try g.print("{s} = {s} {s} where {s} }}{s}", .{ t.name, head, names.written(), body, default }),
+            .v = try g.print("{s} {s} where {s} }}{s} = {s}", .{ head, reversed.written(), body_reversed, default, t.name }),
         };
     }
 
@@ -1091,7 +1092,7 @@ fn requirements(g: *Gen, key: Ty, decisions: usize, domain: []const u8) !void {
                     break :blk .{ .o = try g.print("(exists k {{ {s} }})", .{s.o}), .v = try g.print("(exists k {{ {s} }})", .{s.v}) };
                 } else null;
                 try require(g, name, .{ .selecting = antecedent }, &.{"t"}, &.{
-                    try g.same("t = avg {{ v for k, v where {s}(k, v) }}", .{x}),
+                    try g.same("t = avg {{ v for k, v where {s}(k, v) }} else -1.0", .{x}),
                     try comparison(g, "t", ops[g.below(2)], c),
                 });
             },

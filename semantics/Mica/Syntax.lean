@@ -25,13 +25,11 @@ planner:
   call occurrence in its scope, so `v = 1.0 and x(v)` and `x(v) and v = 1.0`
   elaborate identically (the call binds `v`, the equality tests it).
 * **Anchoring.** `reduce` always yields every group its context supplies,
-  with `sum`/`count` 0 when it has no contributions. Elaboration conjoins
-  `not not exists locals { body }` when a group variable is not bound by the
-  context (static range restriction), which gives unanchored groups. The
-  double negation does not change the meaning, but keeps the anchor out of
-  instance domains (`Formula.dom` ignores negated formulas): it restricts the
-  aggregate's groups and is not a filter the program wrote, so a requirement
-  whose aggregate has no groups keeps its instances, as false instances.
+  with `sum`/`count` 0 when it has no contributions. Elaboration rejects a
+  group variable the context does not bind, so every group comes from the
+  context. A constant `else` of another aggregate is elaborated as
+  `(exists locals { body and value } and reduce) or (not exists ... and
+  result = default)`.
 
 Well-formedness (checked by elaboration, assumed by the semantics): call
 arguments in symbolic columns (decision values, and derived columns that

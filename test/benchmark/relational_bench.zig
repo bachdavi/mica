@@ -212,8 +212,8 @@ test "benchmark: relational group-by aggregate over a join" {
         \\use std::{{sum}};
         \\def order(o: i64, c: i64, amount: i64) {{ o in 0..{d} and c = o / 10 and amount = {s} }}
         \\def customer(c: i64, g: i64) {{ c in 0..{d} and g = {s} }}
-        \\def result(g: i64, t: i64) {{ t = sum {{ amount for o, c, amount where order(o, c, amount) and customer(c, g) by g }} }}
-    , .{ orders, mod("o", "13"), orders / 10, mod("c", "50") });
+        \\def result(g: i64, t: i64) {{ g in 0..{d} and t = sum {{ amount for o, c, amount where order(o, c, amount) and customer(c, g) }} }}
+    , .{ orders, mod("o", "13"), orders / 10, mod("c", "50"), @min(50, orders / 10) });
     defer gpa.free(model);
     try measure(&bench, model, "g, t", @min(50, orders / 10));
 }
@@ -237,10 +237,10 @@ test "benchmark: relational group-by sum over a many-to-many join" {
         \\use std::{{sum}};
         \\def order(o: i64, c: i64, amount: f64) {{ o in 0..{d} and c = o / 10 and exists x {{ std::numeric::toF64({s}, x) and amount = x / 10.0 }} }}
         \\def segment(c: i64, g: i64) {{ c in 0..{d} and g in 0..{d} }}
-        \\def total(g: i64, t: f64) {{ t = sum {{ amount for o, c, amount where order(o, c, amount) and segment(c, g) by g }} }}
+        \\def total(g: i64, t: f64) {{ g in 0..{d} and t = sum {{ amount for o, c, amount where order(o, c, amount) and segment(c, g) }} }}
         \\def all(t: f64) {{ t = sum {{ amount for o, c, amount where order(o, c, amount) }} }}
         \\def result(g: i64) {{ exists t {{ total(g, t) and all(t) }} }}
-    , .{ orders, mod("o", "10"), orders / 10, segments });
+    , .{ orders, mod("o", "10"), orders / 10, segments, segments });
     defer gpa.free(model);
     try measure(&bench, model, "g", segments);
 }
@@ -263,7 +263,7 @@ test "benchmark: relational count over a many-to-many join" {
         \\use std::{{count}};
         \\def order(o: i64, c: i64) {{ o in 0..{d} and c = o / 10 }}
         \\def stock(c: i64, w: i64, r: i64) {{ c in 0..{d} and w in 0..{d} and r = {s} }}
-        \\def total(r: i64, n: u64) {{ n = count {{ for o, c, w where order(o, c) and stock(c, w, r) by r }} }}
+        \\def total(r: i64, n: u64) {{ r in 0..4 and n = count {{ for o, c, w where order(o, c) and stock(c, w, r) }} }}
         \\def result(r: i64) {{ total(r, {d}) }}
     , .{ orders, orders / 10, warehouses, mod("w", "4"), orders * warehouses / 4 });
     defer gpa.free(model);
@@ -290,8 +290,8 @@ test "benchmark: relational sum over a product" {
         \\use std::{{sum}};
         \\def item(i: i64, g: i64, a: i64) {{ i in 0..{d} and g = {s} and a = {s} }}
         \\def hour(h: i64) {{ h in 0..{d} }}
-        \\def total(g: i64, t: i64) {{ t = sum {{ a for i, a, h where item(i, g, a) and hour(h) by g }} }}
-        \\def perItem(g: i64, s: i64) {{ s = sum {{ a for i, a where item(i, g, a) by g }} }}
+        \\def total(g: i64, t: i64) {{ g in 0..16 and t = sum {{ a for i, a, h where item(i, g, a) and hour(h) }} }}
+        \\def perItem(g: i64, s: i64) {{ g in 0..16 and s = sum {{ a for i, a where item(i, g, a) }} }}
         \\def result(g: i64) {{ exists t, s {{ total(g, t) and perItem(g, s) and t = s * {d} }} }}
     , .{ items, mod("i", "16"), mod("i", "7"), hours, hours });
     defer gpa.free(model);
@@ -522,7 +522,7 @@ test "benchmark: relational dead definitions around one requirement" {
     // which the requirement reads.
     for (0..dead) |d| try text.writer.print(
         \\def dead{d}(i: i64, j: i64) {{ exists k {{ base(i, k) and base(j, k) and i + {d} > j }} }}
-        \\def deadTotal{d}(k: i64, t: i64) {{ t = sum {{ i / (k - {d}) for i where base(i, k) by k }} }}
+        \\def deadTotal{d}(k: i64, t: i64) {{ k in 0..97 and t = sum {{ i / (k - {d}) for i where base(i, k) }} }}
         \\
     , .{ d, d, d, d });
     try text.writer.writeAll("def result(i: i64) { exists k { base(i, k) and k = 3 } }\n");

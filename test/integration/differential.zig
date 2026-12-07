@@ -1974,14 +1974,16 @@ test "differential: aggregates with groups, set semantics, and empty inputs" {
         \\--+---
         \\a | 10
         \\b | 8
-        \\(2 rows)
+        \\c | 0
+        \\(3 rows)
         \\
         \\distinctTotal:
         \\k | t
         \\--+--
         \\a | 5
         \\b | 8
-        \\(2 rows)
+        \\c | 0
+        \\(3 rows)
         \\
         \\anchored:
         \\k | t
@@ -2001,10 +2003,11 @@ test "differential: aggregates with groups, set semantics, and empty inputs" {
         \\
         \\smallest:
         \\k | m
-        \\--+--
+        \\--+---
         \\a | 5
         \\b | 8
-        \\(2 rows)
+        \\c | -1
+        \\(3 rows)
         \\
         \\largest:
         \\m
@@ -2017,7 +2020,8 @@ test "differential: aggregates with groups, set semantics, and empty inputs" {
         \\--+--
         \\a | 5
         \\b | 8
-        \\(2 rows)
+        \\c | 0
+        \\(3 rows)
         \\
         \\nothing:
         \\t
@@ -2027,22 +2031,23 @@ test "differential: aggregates with groups, set semantics, and empty inputs" {
         \\
         \\noneMin:
         \\t
-        \\-
-        \\(0 rows)
+        \\--
+        \\-1
+        \\(1 row)
         \\
     , run(
         \\use std::{sum, count, min, max, avg};
         \\def cost { ("a", 1, 5.0); ("a", 2, 5.0); ("b", 1, 8.0) }
         \\def item { "a"; "b"; "c" }
-        \\def total(k: string, t: f64) { t = sum { c for i, c where cost(k, i, c) by k } }
-        \\def distinctTotal(k: string, t: f64) { t = sum { c for c where cost(k, _, c) by k } }
+        \\def total(k: string, t: f64) { item(k) and t = sum { c for i, c where cost(k, i, c) } }
+        \\def distinctTotal(k: string, t: f64) { item(k) and t = sum { c for c where cost(k, _, c) } }
         \\def anchored(k: string, t: f64) { item(k) and t = sum { c for i, c where cost(k, i, c) } }
         \\def counted(k: string, n: u64) { item(k) and n = count { for i, c where cost(k, i, c) } }
-        \\def smallest(k: string, m: f64) { item(k) and m = min { c for i, c where cost(k, i, c) } }
-        \\def largest(m: f64) { m = max { c for k, i, c where cost(k, i, c) } }
-        \\def mean(k: string, m: f64) { m = avg { c for i, c where cost(k, i, c) by k } }
+        \\def smallest(k: string, m: f64) { item(k) and m = min { c for i, c where cost(k, i, c) } else -1.0 }
+        \\def largest(m: f64) { m = max { c for k, i, c where cost(k, i, c) } else 0.0 }
+        \\def mean(k: string, m: f64) { item(k) and m = avg { c for i, c where cost(k, i, c) } else 0.0 }
         \\def nothing(t: f64) { t = sum { c for k, i, c where cost(k, i, c) and c > 100.0 } }
-        \\def noneMin(t: f64) { t = min { c for k, i, c where cost(k, i, c) and c > 100.0 } }
+        \\def noneMin(t: f64) { t = min { c for k, i, c where cost(k, i, c) and c > 100.0 } else -1.0 }
     , .{}));
 }
 
@@ -2155,6 +2160,31 @@ test "differential: binders range by reads, `in` and `where` alike" {
         \\2
         \\(2 rows)
         \\
+        \\rate$read0:
+        \\$key
+        \\----
+        \\1
+        \\2
+        \\(2 rows)
+        \\
+        \\rate$read0$missing:
+        \\$value
+        \\------
+        \\(0 rows)
+        \\
+        \\pair$read1:
+        \\$key | $key
+        \\-----+-----
+        \\1    | 1
+        \\2    | 1
+        \\2    | 2
+        \\(3 rows)
+        \\
+        \\pair$read1$missing:
+        \\$value | $value
+        \\-------+-------
+        \\(0 rows)
+        \\
         \\model
         \\
     , run(
@@ -2170,7 +2200,7 @@ test "differential: binders range by reads, `in` and `where` alike" {
         \\def filtered(t: f64) { t = sum { pair[a, b] for a, b where a != b } }
         \\// `in` gives a domain, also to a read with a default; `where` filters.
         \\def anchored(t: f64) { t = sum { rate[k] else 10.0 for k in item } }
-        \\def late(t: f64) { t = sum { rate[k] for k in item where k > 1 } }
+        \\def late(t: f64) { t = sum { rate[k] for k in item where k > 1 and k < 3 } }
         \\def keys(t: f64) { t = sum { pair[a, b] for (a, b) in pair where a > 1 } }
         \\def items(n: u64) { n = count { for k in item } }
         \\// Quantifiers take the same binder.
@@ -2456,15 +2486,15 @@ test "differential: arithmetic, conversions, math, and strings" {
 test "differential: decisions, requirements, and an objective" {
     try snap(@src(),
         \\source::warehouse:
-        \\k0 | k1
-        \\---+---
-        \\1  | 35
-        \\2  | 50
+        \\w | supply
+        \\--+-------
+        \\1 | 35
+        \\2 | 50
         \\(2 rows)
         \\
         \\source::store:
-        \\k0  | k1
-        \\----+---
+        \\s   | demand
+        \\----+-------
         \\101 | 45
         \\102 | 20
         \\(2 rows)
@@ -2506,8 +2536,8 @@ test "differential: decisions, requirements, and an objective" {
     , run(
         \\use std::{sum};
         \\module source {
-        \\    def warehouse { (1, 35.0); (2, 50.0) }
-        \\    def store { (101, 45.0); (102, 20.0) }
+        \\    def warehouse(key w: i64, supply: f64) { (1, 35.0); (2, 50.0) }
+        \\    def store(key s: i64, demand: f64) { (101, 45.0); (102, 20.0) }
         \\    def route { (1, 101, 2.0, 30.0); (1, 102, 4.0, 20.0); (2, 101, 3.0, 30.0); (2, 102, 1.0, 20.0) }
         \\}
         \\module plan {
@@ -2908,8 +2938,8 @@ test "differential: decision clauses run after data clauses, whatever their orde
         \\var q -> (v: real) { v >= 0.0 }
         \\require early { exists v, x { v <= 1.0 and q(v) and (r0(x) or r0(x)) } }
         \\require late { exists v, x { (r0(x) or r0(x)) and q(v) and v <= 1.0 } }
-        \\require keyed { forall k where k = (min { y for y where r0(y) }) { exists t { t = sum { v for v where q(v) } and t <= 1.5 } } }
-        \\require mixed { forall k where r0(k) { exists t, m { t = sum { v for v where q(v) } and t <= 2.5 and m = min { y for y where r0(y) } and m <= k } } }
+        \\require keyed { forall k where k = (min { y for y where r0(y) } else 0) { exists t { t = sum { v for v where q(v) } and t <= 1.5 } } }
+        \\require mixed { forall k where r0(k) { exists t, m { t = sum { v for v where q(v) } and t <= 2.5 and m = min { y for y where r0(y) } else 0 and m <= k } } }
     , .{}));
 }
 
@@ -2919,10 +2949,10 @@ test "differential: a requirement's data assertion does not guard a later aggreg
     // assertions wait for the other data clauses wherever they are written.
     try snap(@src(),
         \\r1:
-        \\k0 | k1
-        \\---+---
-        \\a  | 1
-        \\b  | 2
+        \\k | n
+        \\--+--
+        \\a | 1
+        \\b | 2
         \\(2 rows)
         \\
         \\early$domain:
@@ -2957,7 +2987,7 @@ test "differential: a requirement's data assertion does not guard a later aggreg
         \\
     , run(
         \\use std::{count};
-        \\def r1 { ("a", 1); ("b", 2) }
+        \\def r1(key k: string, n: i64) { ("a", 1); ("b", 2) }
         \\var q0 -> (v: real);
         \\require early { forall k where r1(k, _) { exists t, w, j { w >= 1.0 and q0(w) and k != j and t = count { for y where std::string::like(k, "") and r1(y, 2) } and r1(j, _) and r1(k, _) } } }
         \\require late { forall k where r1(k, _) { exists t, w, j { r1(k, _) and r1(j, _) and t = count { for y where r1(y, 2) and std::string::like(k, "") } and k != j and q0(w) and w >= 1.0 } } }
@@ -3012,10 +3042,10 @@ test "differential: a clause that binds its aggregate's groups itself is not pos
     // aggregate on a stream guarded by `1.0 <= t`.
     try snap(@src(),
         \\r1:
-        \\k0 | k1
-        \\---+---
-        \\1  | a
-        \\2  | b
+        \\i | k
+        \\--+--
+        \\1 | a
+        \\2 | b
         \\(2 rows)
         \\
         \\c$domain:
@@ -3033,7 +3063,7 @@ test "differential: a clause that binds its aggregate's groups itself is not pos
         \\
     , run(
         \\use std::{sum};
-        \\def r1 { (1, "a"); (2, "b") }
+        \\def r1(i: i64, key k: string) { (1, "a"); (2, "b") }
         \\var q(k: string) -> (v: real) { r1(_, k) and v >= 0.0 }
         \\require c { forall k where r1(_, k) { (exists t { 1.0 <= t and t = sum { v for v where q(k, v) } }) and (exists s, j { s = sum { 10 / i for i where r1(i, k) } and r1(j, k) }) } }
     , .{}));
@@ -3145,6 +3175,13 @@ test "differential: an empty conjunct guards a partial operation computed on its
         \\2  | 3
         \\(2 rows)
         \\
+        \\r6:
+        \\k0
+        \\--
+        \\1
+        \\2
+        \\(2 rows)
+        \\
         \\guarded:
         \\(0 rows)
         \\
@@ -3156,7 +3193,11 @@ test "differential: an empty conjunct guards a partial operation computed on its
         \\reached:
         \\y | g | t
         \\--+---+--
-        \\(0 rows)
+        \\3 | 1 | 0
+        \\3 | 2 | 0
+        \\5 | 1 | 0
+        \\5 | 2 | 0
+        \\(4 rows)
         \\
         \\extended:
         \\(0 rows)
@@ -3166,52 +3207,11 @@ test "differential: an empty conjunct guards a partial operation computed on its
         \\def r3 { 5; 3 }
         \\def r4(x: i64) { r3(x) and x = 0 }
         \\def r5 { (1, 5); (2, 3) }
-        \\def guarded() { exists t, y { t = max { b for a, b where r3(a) and std::math::sqrt((1 - a), b) } and r4(y) } }
-        \\def grouped(y: i64, g: i64, t: f64) { r4(y) and t = max { b for a, b where r5(g, a) and std::math::sqrt((1 - a), b) by g } }
-        \\def reached(y: i64, g: i64, t: f64) { r3(y) and t = max { b for a, b where r5(g, a) and std::math::sqrt((1 - a), b) by g } }
+        \\def r6 { 1; 2 }
+        \\def guarded() { exists t, y { t = max { b for a, b where r3(a) and std::math::sqrt((1 - a), b) } else 0.0 and r4(y) } }
+        \\def grouped(y: i64, g: i64, t: f64) { r4(y) and r6(g) and t = max { b for a, b where r5(g, a) and std::math::sqrt((1 - a), b) } else 0.0 }
+        \\def reached(y: i64, g: i64, t: f64) { r3(y) and r6(g) and t = max { b for a, b where r5(g, a) and std::math::sqrt((1 - a), b) } else 0.0 }
         \\def extended() { exists a, y { r3(a) and (exists b { std::math::sqrt((1 - a), b) }) and r4(y) } }
-    , .{}));
-}
-
-test "differential: an equality on a variable an aggregate's call binds tests it" {
-    // `t1(y, k)` binds `y`, so `y = x * x` is a test, not a definition, and
-    // the count's groups are `t1`'s first column: no group, and no zero
-    // count, for `y = 0`. Defining `y` by the equality (as the planner did
-    // when `x` was bound before the count) anchored `y = 0` with count 0.
-    // Found by the engine fuzzer: the two clause orders disagreed.
-    try snap(@src(),
-        \\t1:
-        \\k0 | k1
-        \\---+---
-        \\1  | 10
-        \\1  | 20
-        \\(2 rows)
-        \\
-        \\t:
-        \\k0
-        \\--
-        \\0
-        \\1
-        \\(2 rows)
-        \\
-        \\counted:
-        \\c
-        \\-
-        \\2
-        \\(1 row)
-        \\
-        \\countedAfter:
-        \\c
-        \\-
-        \\2
-        \\(1 row)
-        \\
-    , run(
-        \\use std::{count};
-        \\def t1 { (1, 10); (1, 20) }
-        \\def t { 0; 1 }
-        \\def counted(c: u64) { exists x, y { c = count { for k where t1(y, k) by y } and y = x * x and t(x) } }
-        \\def countedAfter(c: u64) { exists x, y { t(x) and y = x * x and c = count { for k where t1(y, k) by y } } }
     , .{}));
 }
 
@@ -3318,8 +3318,8 @@ test "differential: an aggregate of data without groups in a requirement's body 
         \\(2 rows)
         \\
         \\model
-        \\requirement c0(0): false
-        \\requirement c0(3): false
+        \\requirement c0(0): 3 <= 1*q0()#0 <= inf
+        \\requirement c0(3): 3 <= 1*q0()#0 <= inf
         \\var q0()#0 real [0, inf]
         \\
     , run(
@@ -3327,7 +3327,7 @@ test "differential: an aggregate of data without groups in a requirement's body 
         \\def r1 { 0; 3 }
         \\def r2 { (7, 9) }
         \\var q0 -> (v: real) { v >= 0.0 }
-        \\require c0 { forall k where r1(k) { exists a, b, t, v { r2(a, _) and t = avg { b for x where r2(b, a) and x = 1 by b } and q0(v) and v >= 3.0 } } }
+        \\require c0 { forall k where r1(k) { exists a, b, t, v { r2(b, a) and t = avg { b for x where x = 1 } else 0.0 and q0(v) and v >= 3.0 } } }
     , .{}));
 }
 
@@ -3337,10 +3337,10 @@ test "differential: a correlated aggregate of decisions after a data assertion" 
     // unguarded rows and joined back, so c(9) is a false instance.
     try snap(@src(),
         \\r2:
-        \\k0 | k1
-        \\---+---
-        \\7  | 7
-        \\9  | 3
+        \\i | j
+        \\--+--
+        \\7 | 7
+        \\9 | 3
         \\(2 rows)
         \\
         \\c$domain:
@@ -3358,7 +3358,7 @@ test "differential: a correlated aggregate of decisions after a data assertion" 
         \\
     , run(
         \\use std::{sum};
-        \\def r2 { (7, 7); (9, 3) }
+        \\def r2(key i: i64, j: i64) { (7, 7); (9, 3) }
         \\var q(i: i64) -> (v: real) { r2(i, _) and v >= 0.0 }
         \\require c { forall k where r2(k, _) { (exists j { r2(k, j) and k = j }) and (exists t { t = sum { v for v where q(k, v) } and t <= 8.0 }) } }
     , .{}));
@@ -3503,11 +3503,11 @@ test "differential: definitions in a selecting part select transitively, under e
         \\var q()#0 real [0, inf]
         \\
     , run(
-        \\use std::{min};
+        \\use std::{sum};
         \\def r1 { 2; 3 }
         \\var q -> (v: real) { v >= 0.0 }
-        \\require low { (exists n, m { n = 3 and m = min { x for x where r1(x) and x >= n } and m >= 4 }) implies exists v { q(v) and v >= 1.0 } }
-        \\require high { (exists n, m { n = 2 and m = min { x for x where r1(x) and x >= n } and m >= 2 }) implies exists v { q(v) and v >= 1.0 } }
+        \\require low { (exists n, m { n = 3 and m = sum { x for x where r1(x) and x >= n } and m >= 4 }) implies exists v { q(v) and v >= 1.0 } }
+        \\require high { (exists n, m { n = 2 and m = sum { x for x where r1(x) and x >= n } and m >= 5 }) implies exists v { q(v) and v >= 1.0 } }
         \\require chained { (exists j, i { j = 1 and i = j + 1 and i = 3 }) implies exists v { q(v) and v >= 2.0 } }
     , .{}));
 }
@@ -3732,31 +3732,6 @@ test "differential: a negated data call in a selecting part selects requirement 
         \\require c { forall k where r1(k) and not r2(k) { exists v { q(k, v) and v >= 1.0 } } }
         \\expect d { forall k where r1(k) { forall x in r2 { x != k } } }
         \\expect e { forall k where r1(k) { 1 > 2 and not r2(k) } }
-    , .{}));
-}
-
-test "differential: an equality on a group its aggregate binds is a test" {
-    // `x` is bound only inside the average (its anchor binds it), so `x = t`
-    // compares the group with its average instead of defining `x` from it.
-    try snap(@src(),
-        \\r0:
-        \\k0  | k1
-        \\----+----
-        \\1.5 | 2.5
-        \\2.5 | 2.5
-        \\3   | 3
-        \\(3 rows)
-        \\
-        \\r4:
-        \\x
-        \\-
-        \\3
-        \\(1 row)
-        \\
-    , run(
-        \\use std::{avg};
-        \\def r0 { (1.5, 2.5); (2.5, 2.5); (3.0, 3.0) }
-        \\def r4(x: f64) { exists t { t = avg { y for y where r0(y, x) by x } and x = t } }
     , .{}));
 }
 
@@ -4062,6 +4037,15 @@ test "differential: a selecting part with a negation and an aggregate of data" {
         \\c
         \\(1 row)
         \\
+        \\name:
+        \\k0
+        \\--
+        \\a
+        \\b
+        \\c
+        \\d
+        \\(4 rows)
+        \\
         \\heavy$domain:
         \\s
         \\-
@@ -4081,8 +4065,9 @@ test "differential: a selecting part with a negation and an aggregate of data" {
         \\use std::{sum};
         \\def item { ("a", 1.0); ("a", 2.0); ("b", 5.0); ("c", 4.0); ("d", 1.0) }
         \\def banned { "c" }
+        \\def name { "a"; "b"; "c"; "d" }
         \\var x(s: string) -> (v: real) { item(s, _) and v >= 0.0 }
-        \\require heavy { forall s where exists t { item(s, _) and not banned(s) and t = sum { w for w where item(s, w) } and t >= 3.0 } { exists v { x(s, v) and v >= 1.0 } } }
+        \\require heavy { forall s where exists t { name(s) and not banned(s) and t = sum { w for w where item(s, w) } and t >= 3.0 } { exists v { x(s, v) and v >= 1.0 } } }
     , .{}));
 }
 

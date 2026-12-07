@@ -69,7 +69,7 @@ shared capacity, rather than for individual variable bounds.
 - Naming: entities `UpperCamel`, relations (`def`, `var`, `require`, ...)
   and `std` functions `lowerCamel`, variables and fields `snake_case`.
 - Reserved, never names: `def var require expect minimize maximize output
-  module use entity insert remove update key as by and or not implies
+  module use entity insert remove update key as and or not implies
   exists forall in for where else true false`, the type names (`u8` ...
   `bool`, `binary`, `integer`, `real`), `std`, `super` and `_`. Every other
   word is a name.
@@ -163,7 +163,7 @@ shared capacity, rather than for individual variable bounds.
   test. `std::math` also has
   `round`, `ceil`, `abs`, `min`, `pow`, `sin`, `asin`; `std::string` `trim`,
   `lower`, `splitPart`, `parseF64`, `toString`; dates are `i64` day numbers.
-- Aggregates are terms, `name { value for binder [by groups] } [else d]`,
+- Aggregates are terms, `name { value for binder } [else d]`,
   from `std`: bring them into scope in each file that reads them,
   `use std::{sum, count};`, or qualify them,
   `std::sum { ... }`. `t = sum { value for x, y }`, also `min`,
@@ -171,13 +171,18 @@ shared capacity, rather than for individual variable bounds.
   `for` variables: `sum { recipe[p, m] * make[p, m] for p }` adds every `p`
   that has both rows. `for x in rel` gives a domain instead (needed where the
   value has a default: `sum { cost[k] else 0.0 for k in item }`), and `where`
-  filters: `sum { load[d] for d where d >= first and d <= last }`. For data only:
+  filters: `sum { load[d] for d where d >= first and d <= last }`. Over a
+  domain from `in` or `where`, every read of the value needs its row: a run
+  reports a missing one (`cost[k] else 0.0` says what it is worth). For data only:
   `argmin { item, cost for ... }`, `argmax`, `median`, `quantile { x, 0.9 for
   ... }`, `stddev`, `stringAgg { name, ", " for ... }`. Each assignment of the
-  `for` variables contributes once; the other variables are the groups.
-  Bind each group outside (`fac(f) and q = sum { ... }`, one result per `f`,
-  empty ones included; `else d` after the braces gives those a value) or list it after `by`
-  (`sum { ship[s, f] for s by f }`, only values that occur). In the `where`
+  `for` variables contributes once; the other variables are the groups, each
+  ranged outside by a domain (`fac(f) and q = sum { ... }`, an entity head
+  `f: Facility`, `forall f in fac`): one result per member, empty ones
+  included. An empty group sums and counts to 0; `min`, `max`, `avg` and the
+  statistics require `else d` after the braces for it, and `sum` and `count`
+  take none. A group bound only by a call with an open key column
+  (`ship(_, f)`) is an error: name the domain. In the `where`
   of a `forall` or `exists`, `{` opens the body, so an aggregate there is
   parenthesized: `forall d in Depot where (sum { demand[c] for c where
   serves(d, c) }) > 0.0 { ... }`.
@@ -198,8 +203,10 @@ shared capacity, rather than for individual variable bounds.
 2. **Aggregates add one contribution per assignment of the `for` variables.**
    `sum { cost for cost where price(_, cost) }` over costs 5, 5, 8 gives 13, not
    18: list what tells rows apart, `sum { price[item] for item }`. The other
-   variables are the groups: bind them outside, as in
-   the model above, or list them after `by` for the values the rows have.
+   variables are the groups: range each over a domain outside the aggregate,
+   as in the model above (an entity, a relation's keys, a call of every
+   column), never over the values a projection such as `ship(_, f)` happens
+   to have. `min`, `max` and `avg` need `else` for an empty group.
 3. **Aggregates need a conjunctive scope**: not inside `not`, `or`, or `forall`.
    They are brought into scope like any name, per file: `use std::sum;`
    in one file does not serve another.

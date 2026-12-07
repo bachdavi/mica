@@ -2,8 +2,10 @@
 //! Each aggregate owns an independent ordered cursor. Sort establishes missing
 //! ordering; the fold retains just one tuple and one accumulator per aggregate.
 //!
-//! Empty groups (`mica.md`): sum and count are zero, min/max/avg have
-//! no value, and a row without a value is not emitted. Without groups there is
+//! Empty groups (`mica.md`): sum and count are zero, an aggregate with a
+//! `default` (`else`) has it, the others have no value, and a row without a
+//! value is not emitted. A group whose contributions are all undefined is
+//! empty too: their rows never reach the reduction. Without groups there is
 //! exactly one candidate row. With a `domain`, every distinct group of the
 //! domain (projected onto the group variables) is a candidate too, merged in
 //! group order with the input's groups; the domain is materialized once.
@@ -42,7 +44,8 @@ input_done: bool = false,
 picks: []Pick = &.{},
 zeros: []Relation.Value = &.{},
 domain: ?Domain = null,
-/// Empty groups have a value for every aggregate (all are sum or count).
+/// Empty groups have a value for every aggregate (each is a sum, a count,
+/// or has a default).
 zeroable: bool,
 /// This operator, for counting groups whose total has no value
 /// (`operators.Options.undefined_rows`).
@@ -348,7 +351,7 @@ pub fn init(a: Allocator, inputs: []const *operators.Operator, definition: Plan.
         };
     }
     var zeroable = true;
-    for (definition.aggregates) |agg| zeroable = zeroable and (agg.kind == .sum or agg.kind == .count);
+    for (definition.aggregates) |agg| zeroable = zeroable and (agg.kind == .sum or agg.kind == .count or agg.default != null);
     const status = try a.alloc([]Status, definition.aggregates.len);
     for (status) |*column| column.* = try a.alloc(Status, batch_size);
     return .{
@@ -400,6 +403,12 @@ fn fill(reduce: *Reduce, graph: *operators.Graph, buffer: *kernels.Buffer, limit
         const keys: ?[]const Relation.ColumnSlice = if (i == 0) buffer.columns[0..groups] else null;
         const produced = try stream.fill(graph, groups, agg, buffer.columns[groups + i], status, keys, limit);
         if (count) |c| assert(c == produced) else count = produced;
+        // A group without a value takes the default (`else`): without
+        // groups, the one row of an empty input.
+        if (agg.default) |default| for (status[0..produced], 0..) |*s, row| if (s.* == .absent) {
+            setCell(buffer.columns[groups + i], row, try reduce.emptyValue(agg, stream, default));
+            s.* = .value;
+        };
     }
     return count orelse 0;
 }
@@ -522,8 +531,8 @@ fn gatherValue(dest: Relation.ColumnSlice, source: Relation.ColumnSlice, zero: R
             const T = @typeInfo(@TypeOf(items)).pointer.child;
             const reduced = @field(source, @tagName(tag));
             const output = @constCast(items[0..picks.len]);
-            // Domain rows are picked only when every aggregate is a sum or a
-            // count (`zeroable`), whose zero has the column's type.
+            // Domain rows are picked only when every aggregate has a value
+            // for them (`zeroable`), of the column's type.
             const domain_rows = for (picks) |pick| {
                 if (!pick.pending) break true;
             } else false;
@@ -531,7 +540,6 @@ fn gatherValue(dest: Relation.ColumnSlice, source: Relation.ColumnSlice, zero: R
                 for (output, picks) |*item, pick| item.* = reduced[pick.row];
                 return;
             }
-            if (T == Relation.String or T == bool) unreachable;
             const empty = kernels.constant(T, zero);
             for (output, picks) |*item, pick| item.* = if (pick.pending) reduced[pick.row] else empty;
         },
@@ -554,16 +562,29 @@ fn loadDomain(reduce: *Reduce, graph: *operators.Graph, domain: *Domain) operato
     domain.keys = keys;
     domain.views = try graph.arena.allocator().alloc(Relation.ColumnSlice, groups);
     for (domain.views, 0..) |*view, col| view.* = domain.keys.?.column(col);
-    // The value of each aggregate for a group without contributions; only
-    // sum and count have one (`zeroable`).
+    // The value of each aggregate for a group without contributions: sum
+    // and count have one, the others their default if any (`zeroable`).
     for (reduce.zeros, reduce.definition.aggregates, reduce.streams) |*zero, agg, *stream| zero.* = switch (agg.kind) {
         .count => .{ .u64 = 0 },
         .sum => if (stream.grounding) |grounding| .{ .u64 = try grounding.constant(0) } else switch (agg.type) {
             inline .u8, .u32, .u64, .u128, .i32, .i64, .f32, .f64 => |tag| @unionInit(Relation.Value, @tagName(tag), 0),
             else => unreachable,
         },
-        else => .{ .u64 = 0 },
+        else => if (agg.default) |default| try reduce.emptyValue(agg, stream, default) else .{ .u64 = 0 },
     };
+}
+
+/// The cell of a default for an empty group: the value, or for a
+/// decision-dependent aggregate (an average) the form of that constant.
+fn emptyValue(_: *const Reduce, agg: Plan.Operator.Reduce.Aggregate, stream: *const Stream, default: Relation.Value) operators.Error!Relation.Value {
+    const grounding = stream.grounding orelse return default;
+    const number: f64 = switch (default) {
+        inline .u8, .u32, .u64, .u128, .i32, .i64 => |v| @floatFromInt(v),
+        inline .f32, .f64 => |v| @floatCast(v),
+        else => unreachable,
+    };
+    assert(agg.kind == .avg);
+    return .{ .u64 = try grounding.constant(number) };
 }
 
 fn copyCell(dest: Relation.ColumnSlice, row: usize, source: Relation.ColumnSlice, from: usize) void {

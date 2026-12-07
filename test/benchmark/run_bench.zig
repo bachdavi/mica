@@ -31,8 +31,8 @@ const routes_per_store = 5;
 
 const model_source =
     \\use std::{sum};
-    \\def warehouse(w: i64, supply: f64) { @"duckdb://warehouse"(w, supply) }
-    \\def store(s: i64, demand: f64) { @"duckdb://store"(s, demand) }
+    \\def warehouse(key w: i64, supply: f64) { @"duckdb://warehouse"(w, supply) }
+    \\def store(key s: i64, demand: f64) { @"duckdb://store"(s, demand) }
     \\def route(w: i64, s: i64, cost: f64) { @"duckdb://route"(w, s, cost) }
     \\var shipment(w: i64, s: i64) -> (n: real) { exists cost { route(w, s, cost) and n >= 0.0 } }
     \\def sent(w: i64, total: f64) {

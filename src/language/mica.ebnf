@@ -119,12 +119,13 @@ read          = relation-name, "[", [ term, { ",", term }, [ "," ] ], "]"
                    (write `fee[] else 0.0`), nor a parenthesized term or a
                    cast. A read with a default takes no field after it. *)
 aggregate     = qualified-name, "{", [ term, [ ",", term ] ], "for", binder,
-                [ "by", variables ], "}", [ "else", scalar-primary ] ;
+                "}", [ "else", scalar-primary ] ;
                 (* the name is one of std, in scope by `use` or
                    qualified: sum, count, min, max, avg, argmin, argmax,
                    median, quantile, stddev, stringAgg.
                    The default follows the braces (scalar-primary), as
-                   a read's follows its brackets; `by` takes none. An
+                   a read's follows its brackets; sum and count take
+                   none, the others require one. An
                    `else` inside the braces belongs to the field or read
                    before it.
                    count takes no term; argmin { result, criterion for ... },
@@ -152,7 +153,7 @@ hex           = digit | "a" | "b" | "c" | "d" | "e" | "f"
                       | "A" | "B" | "C" | "D" | "E" | "F" ;
 keyword       = "def" | "var" | "require" | "expect" | "minimize" | "maximize"
               | "output" | "module" | "use" | "entity" | "insert"
-              | "remove" | "update" | "key" | "as" | "by" | "and" | "or"
+              | "remove" | "update" | "key" | "as" | "and" | "or"
               | "not" | "implies" | "exists" | "forall" | "in" | "for"
               | "where" | "else" | "true" | "false" ;
 

@@ -953,7 +953,7 @@ test "solved models reach their optimal objectives" {
             "require xb { forall i where x(i, _) { exists v { x(i, v) and v >= 1.0 } } } require yb { forall i where y(i, _) { exists v { y(i, v) and v >= 2.0 } } } " ++
             "minimize total { sum { v for i, v where x(i, v) } + sum { v for i, v where y(i, v) } }", .objective = 9 },
         // The CFLP capacity shape: open(i, y) beside the load sum.
-        .{ .model = "use std::{sum}; def facility { (1, 10.0, 5.0); (2, 10.0, 7.0) } def customer { (1, 6.0); (2, 6.0) } " ++
+        .{ .model = "use std::{sum}; def facility(key i: i64, capacity: f64, fixed: f64) { (1, 10.0, 5.0); (2, 10.0, 7.0) } def customer(key j: i64, demand: f64) { (1, 6.0); (2, 6.0) } " ++
             "var open(i: i64) -> (y: real) { facility(i, _, _) } var serve(i: i64, j: i64) -> (x: real) { facility(i, _, _) and customer(j, _) } " ++
             "require bounds { forall i where open(i, _) { exists y { open(i, y) and y >= 0.0 and y <= 1.0 } } } require share { forall i, j where serve(i, j, _) { exists x { serve(i, j, x) and x >= 0.0 } } } " ++
             "require assigned { forall j where customer(j, _) { exists t { t = sum { x for i, x where serve(i, j, x) } and t = 1.0 } } } " ++
@@ -970,11 +970,12 @@ test "solved models reach their optimal objectives" {
             "minimize total { sum { c for n, c where line(n, c) } }", .objective = 6 },
         // Many summands, each a sum over its own decision.
         .{ .model = many_terms, .objective = 45 },
-        // A sum with `else` (a union with a constant branch) added to another
-        // sum: "b" has no members, so its total is the `else` value 1.
+        // A sum plus a defaulted read (a union with a constant branch) added
+        // to another sum: "b" has no members, so its total is 0 plus 1.
         .{ .model = "use std::{sum}; def item { 1; 2; 3 } def grp { (1, \"a\"); (2, \"a\") } def g { \"a\"; \"b\" } " ++
+            "def extra(key k: string, e: f64) { (\"b\", 1.0) } " ++
             "var x(i: i64) -> (v: real) { item(i) and v >= 0.0 and v <= 5.0 } " ++
-            "def s(key k: string, t: f64) { g(k) and t = sum { v for i, v where grp(i, k) and x(i, v) } else 1.0 } " ++
+            "def s(key k: string, t: f64) { g(k) and t = sum { v for i, v where grp(i, k) and x(i, v) } + (extra[k] else 0.0) } " ++
             "def u(k: string, t: f64) { g(k) and t = sum { v for i, v where grp(i, k) and x(i, v) } } " ++
             "require cap { forall k where g(k) { exists a, b { s(k, a) and u(k, b) and a + b <= 4.0 } } } " ++
             "maximize total { s[\"b\"] + sum { v for i, v where x(i, v) } }", .objective = 8 },
@@ -1084,12 +1085,12 @@ test "std functions and statistics evaluate over a saved run" {
         \\def depots(d: string) { exists raw { model::item(_, raw, _, _) and trim(raw, d) } }
         \\output stats(depot: string, cheapest: i64, dearest: i64, median: f64, p90: f64, spread: f64, items: string) {
         \\    depots(depot) and
-        \\    cheapest = argmin { i, c for i, c, r where model::item(i, r, c, _) and trim(r, depot) } and
-        \\    dearest = argmax { i, c for i, c, r where model::item(i, r, c, _) and trim(r, depot) } and
-        \\    median = median { c for i, c, r where model::item(i, r, c, _) and trim(r, depot) } and
-        \\    p90 = quantile { c, 0.9 for i, c, r where model::item(i, r, c, _) and trim(r, depot) } and
-        \\    spread = stddev { c for i, c, r where model::item(i, r, c, _) and trim(r, depot) } and
-        \\    items = stringAgg { s, "+" for i, r, s where model::item(i, r, _, _) and trim(r, depot) and toString(i, s) }
+        \\    cheapest = argmin { i, c for i, c, r where model::item(i, r, c, _) and trim(r, depot) } else 0 and
+        \\    dearest = argmax { i, c for i, c, r where model::item(i, r, c, _) and trim(r, depot) } else 0 and
+        \\    median = median { c for i, c, r where model::item(i, r, c, _) and trim(r, depot) } else 0.0 and
+        \\    p90 = quantile { c, 0.9 for i, c, r where model::item(i, r, c, _) and trim(r, depot) } else 0.0 and
+        \\    spread = stddev { c for i, c, r where model::item(i, r, c, _) and trim(r, depot) } else 0.0 and
+        \\    items = stringAgg { s, "+" for i, r, s where model::item(i, r, _, _) and trim(r, depot) and toString(i, s) } else ""
         \\}
     }, &out.writer, &err.writer);
     try snaptest.snap(@src(),
@@ -2403,8 +2404,8 @@ test "the LP certificate sums capacity against demand" {
     const template =
         \\use std::{{sum}};
         \\def facility(r: i64, f: i64) {{ exists k {{ r in 0..3 and k in 0..2 and f = r * 2 + k }} }}
-        \\def customer(r: i64, c: i64) {{ exists k {{ r in 0..3 and k in 0..25 and c = r * 25 + k }} }}
-        \\def capacity(f: i64, cap: f64) {{ exists r {{ facility(r, f) and ((r = 0 and cap = 10.0) or (r = 1 and cap = {d}.0) or (r = 2 and cap = 20.0)) }} }}
+        \\def customer(r: i64, key c: i64) {{ exists k {{ r in 0..3 and k in 0..25 and c = r * 25 + k }} }}
+        \\def capacity(key f: i64, cap: f64) {{ exists r {{ facility(r, f) and ((r = 0 and cap = 10.0) or (r = 1 and cap = {d}.0) or (r = 2 and cap = 20.0)) }} }}
         \\var ship(f: i64, c: i64) -> (x: real) {{ exists r {{ facility(r, f) and customer(r, c) }} }}
         \\require nonnegative {{ forall f, c where ship(f, c, _) {{ exists x {{ ship(f, c, x) and x >= 0.0 }} }} }}
         \\require supply {{ forall f where capacity(f, _) {{ exists cap {{ capacity(f, cap) and sum {{ x for c, x where ship(f, c, x) }} <= cap }} }} }}
@@ -2536,7 +2537,7 @@ test "a field joins within its branch of `or`, takes a default, and a sum equals
         \\def wanted(s: Plant) { site(s) and (s = "west" or s.capacity > 100.0) }
         \\def unwanted(s: Plant) { site(s) and not (s.capacity > 100.0) }
         \\def room(s: Plant, c: f64) { site(s) and c = s.capacity else 0.0 }
-        \\def least(c: f64) { c = min { x for s, x where site(s) and s != "north" and x = s.capacity else -1.0 } }
+        \\def least(c: f64) { c = min { x for s, x where site(s) and s != "north" and x = s.capacity else -1.0 } else -2.0 }
         \\def none(c: f64) { c = min { x for s, x where site(s) and s = "west" and x = s.capacity } else -1.0 }
         \\var make(p: Plant) -> (units: real) { exists c { Plant(p, c) and units >= 0.0 and units <= c } }
         \\var total -> (t: real);
@@ -2792,9 +2793,9 @@ test "a requirement over an empty aggregate group keeps its instance" {
     const a = std.testing.allocator;
     var db = try Harness.init();
     defer db.deinit();
-    var model = try db.ground(a, "use std::{sum}; def demand(k: i64,n: f64) { k in 0..2 and n=1.0 } " ++
+    var model = try db.ground(a, "use std::{sum}; def demand(key k: i64,n: f64) { k in 0..2 and n=1.0 } " ++
         "var x(k: i64) -> (v: binary) { k=0 } " ++
-        "def coverage(k: i64,total: f64) { total = sum { v for v where x(k,v) by k } } " ++
+        "def coverage(k: i64,total: f64) { demand(k, _) and total = sum { v for v where x(k,v) } } " ++
         "require cover { forall k where demand(k, _) { exists n,total { demand(k,n) and coverage(k,total) and total=n } } }");
     defer model.deinit();
     try std.testing.expectEqual(@as(usize, 2), countRoots(&model, "cover"));
@@ -2952,7 +2953,7 @@ test "expectations of decisions and the solution are checked after solving, with
         \\expect light { weight[] <= 4.0 }
         \\expect taken { forall k in item { take[k] * take[k] > 0.5 } }
         \\expect chosenHeavy { forall k where take[k] > 0.5 { exists w { item(k, _, w) and w >= 3.0 } } }
-        \\expect typical { median { x for k, x where take(k, x) } > 0.5 }
+        \\expect typical { median { x for k, x where take(k, x) } else 0.0 > 0.5 }
         \\output chosen(k) { take(k, 1.0) }
         \\
     ;

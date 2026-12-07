@@ -24,10 +24,14 @@ var flow(i: i64, j: i64) -> (x: real) {
     }
 }
 
-// What enters a node with arcs in and out leaves it; only the source and
-// the sink have arcs one way.
+def node(n: i64) {
+    edges(n, ..) and
+    edges(_, n, _)
+}
+
+// What enters a node leaves it, except at the source and the sink.
 require balance {
-    forall n where edges(n, ..) and edges(_, n, _) {
+    forall n in node {
         sum { flow[n, j] for j } = sum { flow[i, n] for i }
     }
 }

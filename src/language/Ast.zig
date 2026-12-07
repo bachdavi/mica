@@ -121,7 +121,7 @@ pub const Node = struct {
         cast,
         exists,
         forall,
-        /// `name { value for variables where body by groups else default }`:
+        /// `name { value for variables where body } else default`:
         /// an aggregate, a term. main_token is the first token of the plain
         /// name before `{` (`sum`, `std::sum`; `aggregateName`);
         /// analysis resolves it to one of `std`.
@@ -179,9 +179,9 @@ pub const Node = struct {
         /// filter { body }`. `variables` is a `variables` node; `relation`
         /// and `filter` are 0 when absent (a `forall` has one at least).
         forall: struct { variables: Index, relation: Index, filter: Index, body: Index },
-        /// `value`, `groups` (`by` variables) and `default` are 0 when
+        /// `value` and `default` are 0 when
         /// absent (`count` has no value).
-        reducer: struct { value: Index, variables: Index, body: Index, groups: Index, default: Index, end: TokenIndex },
+        reducer: struct { value: Index, variables: Index, body: Index, default: Index, end: TokenIndex },
     };
 };
 
@@ -601,7 +601,6 @@ fn tokenSymbol(tag: Token.Tag) []const u8 {
         .keyword_update => "'update'",
         .keyword_key => "'key'",
         .keyword_as => "'as'",
-        .keyword_by => "'by'",
         .brace_open => "'{'",
         .brace_close => "'}'",
         .paren_open => "'('",

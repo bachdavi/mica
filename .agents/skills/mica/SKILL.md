@@ -140,10 +140,14 @@ The quick reference lists all traps; the ones that cause most mistakes:
   `x in rel where filter`, with names only; as a formula, `in` takes terms
   like a call (`k + 1 in rel`, `(a, 1) in rel`). Each assignment of the `for` variables contributes once, so
   list the variables that tell rows apart; the other variables are the
-  groups. Bind groups outside (a domain call) when every member needs a
-  result, as constraints do; use `by g` for values that occur, as
-  reports do. `min`/`max` of an empty group need `else` after the braces
-  (`min { ... } else 0.0`); an `else` inside them is a field's or read's. In the `where` of a `forall` or
+  groups. Range each group outside the aggregate over a domain (an entity,
+  a relation's keys, a call of every column): every member gets a result.
+  A group bound only by a projection (`ship(_, f)`) is an error. Empty
+  groups sum and count to 0; `min`, `max`, `avg` and the statistics require
+  `else` after the braces (`min { ... } else 0.0`), and `sum`/`count` take
+  none; an `else` inside them is a field's or read's. With `in` or a
+  ranging `where`, each read of the value needs its row, or a run reports
+  it: give it a default (`cost[k] else 0.0`) or drop the domain. In the `where` of a `forall` or
   `exists`, parenthesize an aggregate: `forall d in Depot where (sum { ... })
   > 0.0 { ... }`.
 - **Optional values**: `cost[l] else 0.0` reads 0 where `cost` has no row
