@@ -1863,7 +1863,6 @@ pub const Guard = struct {
     grounding: *Grounding,
 
     pub fn next(guard: *Guard, graph: *Graph) Error!?Batch {
-        std.debug.print("Constraint? {any}\n", .{guard.constraint});
         const batch = (try guard.input.next(graph)) orelse return null;
         const rows = batch.row_count;
         const sets = guard.sets[0..rows];
@@ -1883,11 +1882,9 @@ pub const Guard = struct {
             }
             for (sets, mask) |*set, holds| set.* = Grounding.fromBool(holds);
         }
-        std.debug.print("{any}\n", .{guard.mask[0..batch.row_count]});
         if (inputs) |previous| for (sets, previous[0..rows]) |*set, before| {
             set.* = try guard.grounding.conjoin(before, set.*);
         };
-        std.debug.print("{any}\n", .{guard.sets[0..batch.row_count]});
         @memcpy(guard.views[0..guard.width], batch.columns[0..guard.width]);
         guard.views[guard.width] = .{ .u64 = sets };
         std.debug.print("\n\n\n\n\n\n", .{});
