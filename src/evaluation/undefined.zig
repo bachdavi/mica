@@ -59,17 +59,15 @@ pub fn sites(a: Allocator, plan: *const Plan, counts: []const u64) Allocator.Err
     return result.items;
 }
 
-/// The diagnostic for `site`, owned by `a`: an error where `strict`, else a
-/// warning.
-pub fn message(a: Allocator, plan: *const Plan, site: Site, strict: bool) Allocator.Error![]const u8 {
+/// The error for `site`, owned by `a`.
+pub fn message(a: Allocator, plan: *const Plan, site: Site) Allocator.Error![]const u8 {
     const what = describe(plan.graph.get(site.op));
-    return std.fmt.allocPrint(a, "'{s}' has no result for {d} row{s} of '{s}' ({s}); {s}", .{
+    return std.fmt.allocPrint(a, "'{s}' has no result for {d} row{s} of '{s}' ({s})", .{
         what.name,
         site.rows,
         if (site.rows == 1) "" else "s",
         plan.relations[site.relation].name,
         what.reason,
-        if (strict) "strict mode makes this an error" else "those rows have no tuple",
     });
 }
 

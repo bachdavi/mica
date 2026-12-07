@@ -60,10 +60,6 @@ pub const Request = struct {
     /// Renders diagnostics located in the model; null renders them against
     /// `model` as one file named `model_path`.
     model_diagnostics: ?ModelDiagnostics = null,
-    /// Operations without a result for some rows (`evaluation/undefined.zig`)
-    /// are reported either way; where strict, as errors that fail `.query`
-    /// and `.outputs` after their tables are printed.
-    strict: bool = true,
     /// Model-relative start offsets of the operations grounding already
     /// reported for this run, which are not reported again.
     reported: []const usize = &.{},
@@ -175,8 +171,11 @@ pub fn evaluate(gpa: Allocator, io: std.Io, evaluated: Run, request: Request, ou
                 try sink.accept(sink.context, output, grounded.relation(output));
             } else _ = try print(a, out, request.format, output, grounded.relation(output), i, !in_query or outputs.len > 1, null);
         }
-        const complete = !request.strict or grounded.undefined_rows == 0;
-        if (!complete) try err.writeAll("Rows are missing above: operations without a result are errors with .strict = true; guard them (e.g. `c != 0.0 and r = l / c`).\n");
+        // Operations without a result for some rows
+        // (`evaluation/undefined.zig`) are errors that fail `.query` and
+        // `.outputs` after their tables are printed.
+        const complete = grounded.undefined_rows == 0;
+        if (!complete) try err.writeAll("Rows are missing above: operations without a result are errors; guard them (e.g. `c != 0.0 and r = l / c`).\n");
         const held = try session.reportExpectations(&analyzed, &grounded, expectations, err);
         if (request.output_dir) |path| if (outputs.len != 0) {
             var dir = try std.Io.Dir.cwd().createDirPathOpen(io, path, .{});
@@ -1182,7 +1181,7 @@ const Session = struct {
 
     /// Reports the failing instances of `expectations` in `grounded`, as a
     /// run reports those of the expectations it checks before solving:
-    /// errors where strict, warnings otherwise. A run without a saved
+    /// as errors. A run without a saved
     /// assignment has no decision values, so the expectations that read
     /// them are left out, with a note. False after an error.
     fn reportExpectations(self: Session, analyzed: *const Analyzed, grounded: *Grounded, expectations: []const Expectation, err: *std.Io.Writer) !bool {
@@ -1204,17 +1203,15 @@ const Session = struct {
             const location = for (grounded.plan.rules) |rule| {
                 if (rule.target == expectation.relation) break grounded.plan.graph.get(rule.root).location;
             } else unreachable;
-            if (self.request.strict) {
-                try analyzed.located.render(err, location.start, location.end, message.written(), &.{}, null);
-                held = false;
-            } else try analyzed.located.warn(err, location.start, location.end, message.written());
+            try analyzed.located.render(err, location.start, location.end, message.written(), &.{}, null);
+            held = false;
         }
         if (unchecked.items.len != 0) {
             try err.writeAll("note: the run has no saved assignment, so these expectations of decision values were not checked: ");
             for (unchecked.items, 0..) |name, i| try err.print("{s}{s}", .{ if (i == 0) "" else ", ", name });
             try err.writeByte('\n');
         }
-        if (!held) try err.writeAll("Expectations fail after solving (see above), which are errors with .strict = true.\n");
+        if (!held) try err.writeAll("Expectations fail after solving (see above).\n");
         return held;
     }
 
@@ -1231,10 +1228,8 @@ const Session = struct {
             } else if (location.start < located.query_start) continue;
             total += site.rows;
             // The model's relations as the model names them.
-            const message = try std.mem.replaceOwned(u8, self.a, try undefined_rows.message(self.a, plan, site, self.request.strict), "of 'model::", "of '");
-            if (self.request.strict) {
-                try located.render(err, location.start, location.end, message, &.{}, null);
-            } else try located.warn(err, location.start, location.end, message);
+            const message = try std.mem.replaceOwned(u8, self.a, try undefined_rows.message(self.a, plan, site), "of 'model::", "of '");
+            try located.render(err, location.start, location.end, message, &.{}, null);
         }
         return total;
     }

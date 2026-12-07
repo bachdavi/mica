@@ -61,7 +61,7 @@ module plan {
         i < k
     }
     // `as Machine` checks each name against `Machine`: a name that is no
-    // machine is reported (an error unless `.strict = false`).
+    // machine is reported as an error.
     def down(key m: Machine, from: f64, to: f64) {
         exists name {
             maintenance(name, from, to) and

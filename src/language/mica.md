@@ -76,7 +76,6 @@ effective settings, and `mica config --help` describes each one.
     .solver = .highs, // or .gurobi
     .solver_options = .{"time_limit=60"},
     .solver_files = .{ .model = .lp, .solution = true },
-    .strict = true,
     .keep_runs = 50,
     .profiles = .{
         .{ .name = "quick", .solver_options = .{"time_limit=5"} },
@@ -103,10 +102,6 @@ effective settings, and `mica config --help` describes each one.
 - `solver_files`: besides the log, also save the model as the solver received
   it (`.mps` or `.lp`, as `highs.lp` etc.) and the solver's solution file
   (`highs.sol`).
-- `strict` (default `true`): problems that change what the model means are
-  errors; `false` makes them warnings. They are operations without a result
-  for some rows (*Partial operations*), failing expectations, and values that are
-  not keys of their entity.
 - `keep_runs` (default `null`, keep all): after each run, delete the oldest
   runs beyond this many.
 - `progress` (default `false`): draw live progress on standard error while
@@ -118,7 +113,7 @@ effective settings, and `mica config --help` describes each one.
   Each may set `description`, `model`, `include` (replacing the list),
   `external` (each of `duckdb` and `csv`
   replacing its list), `objective`, `solver`, `solver_options` (appended to
-  the base options when the solver is unchanged), `solver_files`, `strict`,
+  the base options when the solver is unchanged), `solver_files`,
   `keep_runs`, and `progress`.
 
 ## Model files and modules
@@ -398,8 +393,8 @@ module source {
 - `s as Plant` gives a `string` the type `Plant`, checking that it is a
   plant key: a value that is not a key of `Plant` has no result, like a
   division by zero (*Partial operations*), and a run reports it, e.g.
-  `1 value cast to 'source::Plant' is not a key of it, e.g. "nrth"` (an error
-  unless `.strict = false`). Conditions in the same conjunction guard the
+  `1 value cast to 'source::Plant' is not a key of it, e.g. "nrth"`, as an
+  error. Conditions in the same conjunction guard the
   cast, so `kind = "plant" and p = id as Plant` reports only plant rows;
   one that reads the cast's result does not. Use `as` where a value must be
   a key, such as a column holding keys of different entities, told apart
@@ -413,7 +408,7 @@ module source {
   apart, and a run checks that the keys exist. Values in a `Plant` column of
   data (literal rows or external data) that are not keys of `Plant` fail the
   run, e.g. `2 values in column 1 of 'route' are not keys of 'source::Plant',
-  e.g. "nort"` (a warning with `.strict = false`). A literal compared for
+  e.g. "nort"`. A literal compared for
   equality with a plant key, or passed as one, that is no plant key gets a
   warning, such as `p = "nort"`: it matches nothing.
 - The type is checked and then erased: plant keys are strings at run time,
@@ -543,19 +538,19 @@ def ratio(i: i64, r: f64) { exists l, c { load(i, l) and cap(i, c) and r = l / c
 def safe(i: i64, r: f64) { exists l, c { load(i, l) and cap(i, c) and c != 0.0 and r = l / c } }
 ```
 
-`mica build run` warns at each operation that had no result for some rows, with the
-count and relation, so missing rows are never silent; they are errors unless
-`mica.zon` sets `.strict = false`. Outputs and `mica eval` report them the
-same way: the tables are still printed, without those rows, and in strict
-mode the command fails. A condition in the same conjunction guards an operation wherever
-it is written: `safe` causes no warning. A condition that reads the value (or
+`mica build run` reports an error at each operation that had no result for
+some rows, with the count and relation, so missing rows are never silent.
+Outputs and `mica eval` report them the same way: the tables are still
+printed, without those rows, and the command fails. A condition in the same
+conjunction guards an operation wherever it is written: `safe` causes no
+error. A condition that reads the value (or
 a value computed from it) does not guard it, even where it fails only because
-the value is missing: `r = l / c and (big(r) or small(r))` warns for `c = 0.0`.
+the value is missing: `r = l / c and (big(r) or small(r))` is an error for `c = 0.0`.
 Where only such a condition supplies what the operation reads, its calls
 still limit the rows: in `((a(x) and z > 1) or b(x)) and z = 6 / x` the
-division is computed for the `x` of `a` and `b`, and warns if one is 0.
+division is computed for the `x` of `a` and `b`, and is an error if one is 0.
 Both branches of `or` and every witness of `exists` are evaluated, so
-`c = 0.0 or l / c > 1.0` does warn.
+`c = 0.0 or l / c > 1.0` is an error.
 
 Universal quantification ranges over a unary finite relation, over the keys
 of an entity, or over the rows a `where` formula selects:
@@ -1049,8 +1044,7 @@ every quantified variable a finite range, as a `def` body does for its head:
 
 An expectation of data is checked before solving. A run reports the failing
 instances (with `("B", 0.0)` instead: `expectation positiveCapacity fails for
-m = "B"`) as errors and stops before solving (warnings with `.strict =
-false`); an expectation that quantifies nothing just fails. An operation
+m = "B"`) as errors and stops before solving; an expectation that quantifies nothing just fails. An operation
 without a result (`1 / x` at `x = 0`) fails the comparison that reads it, so
 the instance fails too, and is reported with the operation. Keys (duplicate
 keys) and entity-typed data columns (values that are not keys of their
@@ -1083,8 +1077,7 @@ expect takenAreLight { forall k where take[k] > 0.5 { exists w { item(k, _, w) a
 `mica build` analyzes them with the outputs, before anything is solved, and
 counts them (`5 expectations (4 after solving)`). A failing instance after
 solving is reported like one before (`expectation takenAreLight fails for
-k = 3`), as an error that makes the run fail (a warning with `.strict =
-false`); the run's results are saved either way. A run without a saved
+k = 3`), as an error that makes the run fail; the run's results are saved either way. A run without a saved
 assignment (infeasible, failed, a time limit without a solution) has no
 decision values: the expectations that read them are not checked, and a note
 names them, while those of `solution` relations alone are, so `solved` above
@@ -1353,9 +1346,8 @@ There is one conversion per numeric type: `toU8`, `toU32`, `toU64`,
 | `f64 → f32` | Exactly representable as an `f32` |
 | Same numeric type | Identity (floating input must be finite) |
 
-An invalid conversion has no output (*Partial operations*); `mica build run` warns with
-the builtin's source location and the number of rows, and strict mode (the
-default) rejects it. For example, `toI64(1.5,n)` holds for no `n`: choose rounding
+An invalid conversion has no output (*Partial operations*); `mica build run` reports an
+error with the builtin's source location and the number of rows. For example, `toI64(1.5,n)` holds for no `n`: choose rounding
 explicitly first. `toF64(9007199254740993,x)` holds for no `x` because it
 would lose precision; some larger even integers, such as 9007199254740994,
 remain exactly representable.
@@ -1406,7 +1398,7 @@ A domain the binder states is the domain: where `in`, or a `where` that
 ranges every `for` variable, gives one, each read of the value (`cost[k]`)
 must have its row for every assignment. A missing row would leave its
 contribution out of the total unnoticed, so a run reports it, with the count
-and an example key (an error unless `.strict = false`):
+and an example key, as an error:
 
 ```mica
 use std::sum;
@@ -1667,8 +1659,8 @@ mica fmt a.mica b.mica   # these files; --stdin formats stdin to stdout
 `mica build` and `mica build run` report parser, analyzer, and catalog
 errors and a missing or ambiguous objective before solving; `mica build`
 stops there. While
-grounding it warns about operations without a result for some rows
-(*Partial operations*; errors unless `.strict = false`) and about requirement instances
+grounding it reports operations without a result for some rows as errors
+(*Partial operations*) and warns about requirement instances
 that hold for no assignment, such as a bound on an empty sum or a body that
 reads a data row that does not exist: those make the model infeasible before
 solving. For investigating mica itself,

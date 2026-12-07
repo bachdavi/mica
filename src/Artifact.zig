@@ -34,7 +34,6 @@ const Metadata = struct {
     input_databases: []const ProjectConfig.Database,
     /// Input CSV files by name, with absolute paths.
     input_csv: []const ProjectConfig.CsvFile,
-    strict: bool,
     solver: []const u8 = "unknown",
     solver_version: []const u8,
     // Full effective settings are saved by the backend before ingestion/solving.
@@ -66,7 +65,6 @@ pub const Settings = struct {
     databases: []const ProjectConfig.Database = &.{},
     csv: []const ProjectConfig.CsvFile = &.{},
     objective: ?[]const u8 = null,
-    strict: bool = false,
     project: ?[]const u8 = null,
     profile: ?[]const u8 = null,
 };
@@ -115,7 +113,6 @@ pub fn create(a: std.mem.Allocator, io: std.Io, source_paths: []const []const u8
                 },
                 .input_databases = try absoluteSources(a, io, settings.databases),
                 .input_csv = try absoluteSources(a, io, settings.csv),
-                .strict = settings.strict,
                 .solver_version = "",
                 .objective = settings.objective,
             },
@@ -144,7 +141,6 @@ pub fn memory(a: std.mem.Allocator, io: std.Io, settings: Settings) Artifact {
             .source_paths = &.{},
             .input_databases = &.{},
             .input_csv = &.{},
-            .strict = settings.strict,
             .solver_version = "",
             .objective = settings.objective,
         },
@@ -248,7 +244,6 @@ const Summary = struct {
     source_paths: []const []const u8 = &.{},
     input_databases: []const ProjectConfig.Database = &.{},
     input_csv: []const ProjectConfig.CsvFile = &.{},
-    strict: ?bool = null,
     solver: ?[]const u8 = null,
     solver_version: ?[]const u8 = null,
     solver_options: ?[]const u8 = null,
@@ -397,7 +392,6 @@ pub fn show(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writ
         }
     }
     if (first and summary.solver != null) try out.print(label ++ "defaults\n", .{"options"});
-    if (summary.strict) |strict| try out.print(label ++ "{}\n", .{ "strict", strict });
     for (summary.source_paths, 0..) |path, i| try out.print(label ++ "{s}\n", .{ if (i == 0) "models" else "", projectRelative(root, path) });
     for (summary.input_databases, 0..) |database, i| try out.print(label ++ "{s}  {s}\n", .{ if (i == 0) "databases" else "", database.name, projectRelative(root, database.path) });
     for (summary.input_csv, 0..) |file, i| try out.print(label ++ "{s}  {s}\n", .{ if (i == 0) "csv" else "", file.name, projectRelative(root, file.path) });
@@ -546,7 +540,7 @@ test "runs list, filter, show, and clean" {
     defer tmp.cleanup();
     try writeRun(io, tmp.dir, "1000-0",
         \\{"run_id":"1000-0","created_unix_ms":1000,"status":"optimal","objective":"plan::cost","objective_value":12.5,"elapsed_ms":40,
-        \\ "solver":"HiGHS","solver_version":"1.15.1","solver_options":"log_file = x\ntime_limit = 60\n","strict":false,
+        \\ "solver":"HiGHS","solver_version":"1.15.1","solver_options":"log_file = x\ntime_limit = 60\n",
         \\ "source_paths":["/elsewhere/model.mica"],"input_databases":[{"name":"inputs","path":"/data/in.duckdb"}],
         \\ "input_csv":[{"name":"demand","path":"/data/demand.csv"}]}
     );
@@ -586,7 +580,6 @@ test "runs list, filter, show, and clean" {
         \\objective  plan::cost = 12.5
         \\solver     HiGHS 1.15.1
         \\options    time_limit = 60
-        \\strict     false
         \\models     /elsewhere/model.mica
         \\databases  inputs  /data/in.duckdb
         \\csv        demand  /data/demand.csv

@@ -7,7 +7,6 @@
     .solver_options = .{
          "time_limit=60", // HiGHS; use "TimeLimit=60" for Gurobi.
     },
-    .strict = true,
     .keep_runs = null, // Delete the oldest runs beyond this many.
     .progress = false,
 }

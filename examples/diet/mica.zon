@@ -26,9 +26,6 @@
         .model = null, // .mps or .lp
         .solution = false,
     },
-    // Failing checks, partial operations, and values that are no key of
-    // their entity stop the run; false reports them as warnings.
-    .strict = true,
     .keep_runs = null, // Delete the oldest runs beyond this many.
     // Draw live progress on stderr; runs always record spans.jsonl.
     .progress = false,

@@ -4127,7 +4127,7 @@ const Analyzer = struct {
     /// of `def next(key j: Op, n: Op) { ... }` is `j in Op and n in Op and
     /// ...`. Keys reach a body only from data whose keys a run checks, or
     /// from checked casts, so the conjunct removes only what a run reports
-    /// (a misspelled literal, a key `.strict = false` lets through). It is
+    /// (a misspelled literal). It is
     /// added where nothing else in the body binds the parameter (outside an
     /// aggregate), where it gives it a range; elsewhere it would be one more join for the planner
     /// to place, which can make it enumerate the entity. Only for `def`,
@@ -6984,7 +6984,7 @@ const Analyzer = struct {
 
     /// For each checked cast `r = x as E` (`CastSite`), its report: the
     /// values of `x` that reach the cast and are not keys of `E`, so a run
-    /// reports them (an error unless `.strict = false`). The report of a
+    /// reports them as errors. The report of a
     /// cast in definition `d` is `report(v) { exists vs { context and v =
     /// x and not check(v) } }`, where the context holds the conjuncts that
     /// guard the cast as they guard a partial operation (`undefined.zig`):

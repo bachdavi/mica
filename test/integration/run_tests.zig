@@ -1061,8 +1061,8 @@ test "std functions and statistics evaluate over a saved run" {
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    // Some dates do not parse: their rows are left out with a warning.
-    const ok = try db.query(a, .{ .results = path }, .{ .model = model, .strict = false, .query =
+    // Some dates do not parse: their rows are left out, and the query fails.
+    const ok = try db.query(a, .{ .results = path }, .{ .model = model, .query =
         \\use std::{argmin, argmax, median, quantile, stddev, stringAgg};
         \\use std::string::{trim, lower, upper, length, splitPart, concat, substring, replace, toString, parseI64, parseF64, endsWith};
         \\use std::math::{abs, min, max, pow, atan2, round, ceil, trunc, exp, ln, log10};
@@ -1094,13 +1094,14 @@ test "std functions and statistics evaluate over a saved run" {
         \\}
     }, &out.writer, &err.writer);
     try snaptest.snap(@src(),
-        \\query:12:44: warning: 'parseDate' has no result for 1 row of 'dates' (the text is not a valid YYYY-MM-DD date); those rows have no tuple
+        \\query:12:44: error: 'parseDate' has no result for 1 row of 'dates' (the text is not a valid YYYY-MM-DD date)
         \\   |
         \\12 |     exists s { model::item(i, _, _, s) and parseDate(s, d) and year(d, y) and month(d, m) and day(d, dd) and
         \\   |                                            ^~~~~~~~~
+        \\Rows are missing above: operations without a result are errors; guard them (e.g. `c != 0.0 and r = l / c`).
         \\
     ).diff(err.written());
-    try std.testing.expect(ok);
+    try std.testing.expect(!ok);
     try snaptest.snap(@src(),
         \\text:
         \\i | word        | n  | head  | tag     | cut | swapped     | dock
@@ -2521,7 +2522,7 @@ test "literal rows feed a solve and an eval expression" {
 
 test "a field joins within its branch of `or`, takes a default, and a sum equals a decision" {
     // "west" is a `Plant` value without a row (a run reports it, as data
-    // that is no key, unless `.strict = false`).
+    // that is no key, as an error).
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -2639,7 +2640,7 @@ test "a saved decision's keys keep their entity types in a query" {
     ).diff(out.written());
 }
 
-test "an output reports operations without a result, as an error where strict" {
+test "an output reports operations without a result, as an error" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -2658,38 +2659,26 @@ test "an output reports operations without a result, as an error where strict" {
     defer a.free(path);
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
-    for ([_]bool{ true, false }) |strict| {
-        var err: std.Io.Writer.Allocating = .init(a);
-        defer err.deinit();
-        // The model's `ratio` and the expression's own subtraction.
-        const ok = try db.query(a, .{ .results = path }, .{ .model = model, .strict = strict, .format = .csv, .query =
-            \\use std::{count};
-            \\output result(i: i64, r: f64, n: u64) { model::ratio(i, r) and n = count { for j where model::cap(j, _) } - 3 }
-        }, &out.writer, &err.writer);
-        try out.writer.print("strict {}: ok {}\n{s}", .{ strict, ok, err.written() });
-    }
+    var err: std.Io.Writer.Allocating = .init(a);
+    defer err.deinit();
+    // The model's `ratio` and the expression's own subtraction.
+    const ok = try db.query(a, .{ .results = path }, .{ .model = model, .format = .csv, .query =
+        \\use std::{count};
+        \\output result(i: i64, r: f64, n: u64) { model::ratio(i, r) and n = count { for j where model::cap(j, _) } - 3 }
+    }, &out.writer, &err.writer);
+    try out.writer.print("ok {}\n{s}", .{ ok, err.written() });
     try snaptest.snap(@src(),
         \\i,r,n
-        \\strict true: ok false
-        \\model.mica:3:62: error: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float); strict mode makes this an error
+        \\ok false
+        \\model.mica:3:62: error: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float)
         \\  |
         \\3 | def ratio(i: i64, r: f64) { exists c { cap(i, c) and r = 4.0 / c } }
         \\  |                                                              ^
-        \\query:2:107: error: '-' has no result for 1 row of 'result' (overflow or a non-finite float); strict mode makes this an error
+        \\query:2:107: error: '-' has no result for 1 row of 'result' (overflow or a non-finite float)
         \\  |
         \\2 | output result(i: i64, r: f64, n: u64) { model::ratio(i, r) and n = count { for j where model::cap(j, _) } - 3 }
         \\  |                                                                                                           ^
-        \\Rows are missing above: operations without a result are errors with .strict = true; guard them (e.g. `c != 0.0 and r = l / c`).
-        \\i,r,n
-        \\strict false: ok true
-        \\model.mica:3:62: warning: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float); those rows have no tuple
-        \\  |
-        \\3 | def ratio(i: i64, r: f64) { exists c { cap(i, c) and r = 4.0 / c } }
-        \\  |                                                              ^
-        \\query:2:107: warning: '-' has no result for 1 row of 'result' (overflow or a non-finite float); those rows have no tuple
-        \\  |
-        \\2 | output result(i: i64, r: f64, n: u64) { model::ratio(i, r) and n = count { for j where model::cap(j, _) } - 3 }
-        \\  |                                                                                                           ^
+        \\Rows are missing above: operations without a result are errors; guard them (e.g. `c != 0.0 and r = l / c`).
         \\
     ).diff(out.written());
 }
@@ -2993,7 +2982,7 @@ test "expectations of decisions and the solution are checked after solving, with
         \\   |
         \\11 | expect chosenHeavy { forall k where take[k] > 0.5 { exists w { item(k, _, w) and w >= 3.0 } } }
         \\   |                                                     ^~~~~~
-        \\Expectations fail after solving (see above), which are errors with .strict = true.
+        \\Expectations fail after solving (see above).
         \\limit -1.0: failed
         \\chosen:
         \\k
@@ -3004,7 +2993,7 @@ test "expectations of decisions and the solution are checked after solving, with
         \\8 | expect solved { solution::status("optimal") }
         \\  |                 ^~~~~~~~
         \\note: the run has no saved assignment, so these expectations of decision values were not checked: light, taken, chosenHeavy, typical
-        \\Expectations fail after solving (see above), which are errors with .strict = true.
+        \\Expectations fail after solving (see above).
         \\
     ).diff(report.written());
 }

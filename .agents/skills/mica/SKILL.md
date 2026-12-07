@@ -87,8 +87,7 @@ def demand(key p: string, units: f64) { @"csv://demand"(p, units) }
   or columns stated as `string`, so mixed-up arguments are type errors.
   `p.capacity` reads a field (a join on the key); `s as Plant` converts a
   string to a plant key and checks it: values in `Plant` columns of data, and
-  values cast with `as`, that are no plant key are errors (warnings with
-  `.strict = false`). Filter with `s in Plant` where a value may be no key.
+  values cast with `as`, that are no plant key are errors. Filter with `s in Plant` where a value may be no key.
   A head parameter `p: Plant` of a `def`, `var` or `output` ranges over plant
   keys: write `def big(p: Plant) { p.capacity > 100.0 }`, not `p in Plant
   and ...`. Expectations of each row go in the entity after its fields,
@@ -176,7 +175,7 @@ The quick reference lists all traps; the ones that cause most mistakes:
   `not r[k] > 5.0` holds for a `k` without a row, unlike `r[k] <= 5.0`.
 - **Data validation is an `expect`**, a formula that must be true: `expect
   positiveHours { forall m in machine { machine[m] > 0.0 } }`. The run fails
-  naming the failing rows (`m = "B"`; warnings with `.strict = false`).
+  naming the failing rows (`m = "B"`).
 - **Expectations of the solution** are an `expect` that reads decisions or
   `solution::` relations: checked after solving, at solved values, and
   reported like failing data (`expect solved { solution::status("optimal") }`,
@@ -190,7 +189,7 @@ The quick reference lists all traps; the ones that cause most mistakes:
   value are written directly: `require r { peak >= max { load[m] for m } }` (one constraint per `m`; only keys after `for`),
   `<= min { ... }`, and `dev[k] >= std::math::abs[a[k] - b[k]]`.
 - **Partial operations** (division by zero, overflow, inexact conversions) drop
-  the row and `build run` reports them, as errors in strict mode, in outputs
+  the row and `build run` reports them as errors, in outputs
   and `mica eval` too; guard them (`c != 0.0 and r = l / c`).
 - **Literal tables are what their rows say**: in a table without a head, `35`
   is an integer and `35.0` a real, whatever reads it. Write data that meets
@@ -231,8 +230,8 @@ Settings in `mica.zon` (`mica config` shows the effective ones,
 - `.solver = .highs` (default) or `.gurobi` (needs a licensed install via
   `GUROBI_HOME`). `.solver_options = .{"time_limit=60", "mip_rel_gap=0.01"}`
   for HiGHS, `"TimeLimit=60"`, `"MIPGap=0.01"` for Gurobi.
-- Strict mode is the default: partial operations, failing expectations and unknown
-  entity keys are errors; `.strict = false` makes them warnings.
+- Partial operations, failing expectations and unknown entity keys are
+  always errors.
 - Every result is checked against the full model.
 - `.progress = true` draws live progress. Every run also writes `spans.jsonl`
   in its run directory as it goes: `tail -f` it to see what a long run is doing.

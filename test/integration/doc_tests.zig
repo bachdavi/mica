@@ -474,12 +474,12 @@ test "a run names the failing instances of each conjunct of an expectation, besi
     var lines = std.mem.splitScalar(u8, failure, '\n');
     while (lines.next()) |line| if (std.mem.indexOf(u8, line, "error: ") != null or std.mem.indexOf(u8, line, "grounding failed") != null) try messages.writer.print("{s}\n", .{line});
     try snaptest.snap(@src(),
-        \\src/model.mica:4:40: error: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float); strict mode makes this an error
+        \\src/model.mica:4:40: error: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float)
         \\src/model.mica:3:33: error: expectation both fails for x = 1
         \\src/model.mica:3:59: error: expectation both fails for 2 instances, e.g. (y = 0), (y = 3)
         \\src/model.mica:3:70: error: expectation both fails
         \\src/model.mica:4:44: error: expectation ratio fails for 2 instances, e.g. (x = 0), (x = 3)
-        \\src/model.mica: grounding failed: operations without a result (see above) are errors with .strict = true
+        \\src/model.mica: grounding failed: operations without a result (see above) are errors; guard them (e.g. `c != 0.0 and r = l / c`)
         \\
     ).diff(messages.written());
 }

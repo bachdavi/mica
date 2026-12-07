@@ -24,10 +24,6 @@ objective: ?[]const u8 = null,
 solver: backend.Kind = .highs,
 solver_options: []const []const u8 = &.{},
 solver_files: SolverFiles = .{},
-/// Problems that silently change what the model means are errors instead of
-/// warnings: operations without a result for some rows, failing checks, and
-/// data values that are not keys of their entity. On by default.
-strict: bool = true,
 /// After each run, delete the oldest runs beyond this many; null keeps all.
 keep_runs: ?u32 = null,
 /// Draw live progress on standard error while `build run` and `eval` work. Runs
@@ -89,7 +85,6 @@ pub const Profile = struct {
     solver: ?backend.Kind = null,
     solver_options: []const []const u8 = &.{},
     solver_files: ?SolverFiles = null,
-    strict: ?bool = null,
     keep_runs: ?u32 = null,
     progress: ?bool = null,
 };
@@ -129,9 +124,6 @@ const template_tail =
     \\        .model = null, // .mps or .lp
     \\        .solution = false,
     \\    },
-    \\    // Failing checks, partial operations, and values that are not keys of
-    \\    // their entity stop the run; false reports them as warnings.
-    \\    .strict = true,
     \\    .keep_runs = null, // Delete the oldest runs beyond this many.
     \\    // Draw live progress on stderr; runs always record spans.jsonl.
     \\    .progress = false,
@@ -282,7 +274,6 @@ pub fn select(self: ProjectConfig, arena: std.mem.Allocator, name: []const u8, e
     if (profile.objective) |objective| result.objective = objective;
     if (profile.solver) |solver| result.solver = solver;
     if (profile.solver_files) |files| result.solver_files = files;
-    if (profile.strict) |strict| result.strict = strict;
     if (profile.keep_runs) |keep| result.keep_runs = keep;
     if (profile.progress) |progress| result.progress = progress;
     result.solver_options = try self.options(arena, result.solver, profile.solver_options);
@@ -364,7 +355,6 @@ pub fn render(self: ProjectConfig, io: std.Io, dir: std.Io.Dir, out: *std.Io.Wri
     if (self.solver_files.model) |format| try out.print(", model ({t})", .{format});
     if (self.solver_files.solution) try out.writeAll(", solution");
     try out.writeByte('\n');
-    try out.print(label ++ "{}\n", .{ "strict", self.strict });
     if (self.keep_runs) |keep| try out.print(label ++ "{d}\n", .{ "keep_runs", keep }) else try out.print(label ++ "all\n", .{"keep_runs"});
     try out.print(label ++ "{s}\n", .{ "progress", if (self.progress) "live on stderr" else "off (runs record spans.jsonl)" });
     if (self.profiles.len == 0) try out.print(label ++ "none\n", .{"profiles"});
@@ -487,13 +477,13 @@ test "project config parses defaults, databases, and backend overrides" {
     const same = try config.options(arena.allocator(), .highs, &.{"time_limit=2"});
     const other = try config.options(arena.allocator(), .gurobi, &.{"TimeLimit=2"});
     try snaptest.snap(@src(),
-        \\model=src/model.mica solver=highs strict=true
+        \\model=src/model.mica solver=highs
         \\databases=inputs:data/in.duckdb,prices_2026:p.duckdb
         \\files: model=lp solution=false
         \\same=time_limit=60,mip_rel_gap=0.01,time_limit=2
         \\other=TimeLimit=2
-    ).diff_fmt("model={s} solver={s} strict={}\ndatabases={s}:{s},{s}:{s}\nfiles: model={s} solution={}\nsame={s},{s},{s}\nother={s}", .{
-        config.model,                   @tagName(config.solver),               config.strict,
+    ).diff_fmt("model={s} solver={s}\ndatabases={s}:{s},{s}:{s}\nfiles: model={s} solution={}\nsame={s},{s},{s}\nother={s}", .{
+        config.model,                   @tagName(config.solver),
         config.external.duckdb[0].name, config.external.duckdb[0].path,        config.external.duckdb[1].name,
         config.external.duckdb[1].path, @tagName(config.solver_files.model.?), config.solver_files.solution,
         same[0],                        same[1],                               same[2],
@@ -547,7 +537,7 @@ test "project profiles layer over base settings" {
         \\    .external = .{ .duckdb = .{ .{ .name = "inputs", .path = "dev.duckdb" } }, .csv = .{ .{ .name = "demand", .path = "demand.csv" } } },
         \\    .solver_options = .{ "time_limit=60", "threads=4" },
         \\    .profiles = .{
-        \\        .{ .name = "quick", .solver_options = .{"time_limit=5"}, .strict = true },
+        \\        .{ .name = "quick", .solver_options = .{"time_limit=5"} },
         \\        .{
         \\            .name = "gurobi",
         \\            .model = "src/what_if.mica",
@@ -565,16 +555,16 @@ test "project profiles layer over base settings" {
     try std.testing.expectError(error.InvalidConfig, parse(std.testing.allocator, arena.allocator(), ".{ .profiles = .{ .{ .name = \"a\" }, .{ .name = \"a\" } } }", &err.writer));
     try std.testing.expectError(error.InvalidConfig, parse(std.testing.allocator, arena.allocator(), ".{ .profiles = .{ .{ .name = \"\" } } }", &err.writer));
     try snaptest.snap(@src(),
-        \\quick: options=time_limit=60,threads=4,time_limit=5 strict=true database=dev.duckdb
-        \\gurobi: model=src/what_if.mica solver=gurobi options=MIPGap=0.01 files=mps,true databases=prod.duckdb,costs.duckdb strict=true
+        \\quick: options=time_limit=60,threads=4,time_limit=5 database=dev.duckdb
+        \\gurobi: model=src/what_if.mica solver=gurobi options=MIPGap=0.01 files=mps,true databases=prod.duckdb,costs.duckdb
         \\Unknown profile 'missing'. Available: quick gurobi
         \\mica.zon: duplicate profile 'a'.
         \\mica.zon: profile names must be nonempty.
         \\
-    ).diff_fmt("quick: options={s},{s},{s} strict={} database={s}\ngurobi: model={s} solver={s} options={s} files={s},{} databases={s},{s} strict={}\n{s}", .{
-        quick.solver_options[0],        quick.solver_options[1],        quick.solver_options[2],  quick.strict,                          quick.external.duckdb[0].path,
+    ).diff_fmt("quick: options={s},{s},{s} database={s}\ngurobi: model={s} solver={s} options={s} files={s},{} databases={s},{s}\n{s}", .{
+        quick.solver_options[0],        quick.solver_options[1],        quick.solver_options[2],  quick.external.duckdb[0].path,
         gurobi.model,                   @tagName(gurobi.solver),        gurobi.solver_options[0], @tagName(gurobi.solver_files.model.?), gurobi.solver_files.solution,
-        gurobi.external.duckdb[0].path, gurobi.external.duckdb[1].path, gurobi.strict,            err.written(),
+        gurobi.external.duckdb[0].path, gurobi.external.duckdb[1].path, err.written(),
     });
     try std.testing.expectEqual(1, gurobi.solver_options.len);
     try std.testing.expectEqualStrings("demand.csv", gurobi.external.csv[0].path);
@@ -678,7 +668,6 @@ test "effective settings render for people" {
         \\solver_options  time_limit=60
         \\                threads=4
         \\solver_files    log, model (lp)
-        \\strict          true
         \\keep_runs       20
         \\progress        off (runs record spans.jsonl)
         \\profiles        quick       Short limit.
@@ -691,7 +680,6 @@ test "effective settings render for people" {
         \\solver          highs
         \\solver_options  defaults
         \\solver_files    log
-        \\strict          true
         \\keep_runs       all
         \\progress        off (runs record spans.jsonl)
         \\profiles        none

@@ -41,7 +41,6 @@ const CLIArgs = union(enum) {
     run: struct {
         pub const help = file_run_usage;
         objective: ?[]const u8 = null,
-        strict: bool = false,
         @"--": void = {},
         file: []const u8,
     },
@@ -129,15 +128,6 @@ const CLIArgs = union(enum) {
             \\        Each run saves the solver log. Also save the model as the solver
             \\        received it (.mps or .lp) and the solver's solution file.
             \\
-            \\    .strict = true
-            \\        On by default: problems that change what the model means are
-            \\        errors. They are partial operations, which have no result for
-            \\        some row (overflow, division by zero, a non-finite float, an
-            \\        inexact conversion, a reducer total out of range), failing
-            \\        expectations, and values that are not keys of their entity. False
-            \\        reports them as warnings; partial operations then have no
-            \\        tuple for such rows.
-            \\
             \\    .keep_runs = 20
             \\        After each run, delete the oldest runs beyond this many.
             \\
@@ -152,7 +142,7 @@ const CLIArgs = union(enum) {
             \\    .profiles = .{ .{ .name = "quick", ... }, ... }
             \\        Named overrides of model, external (each of duckdb and csv
             \\        replaces its list), objective, solver, solver_options
-            \\        (appended), solver_files, strict, keep_runs, and progress;
+            \\        (appended), solver_files, keep_runs, and progress;
             \\        each may have a description.
             \\
         ;
@@ -350,7 +340,7 @@ const file_run_usage =
     \\    mica run - solve one Mica file without a project
     \\
     \\SYNOPSIS
-    \\    mica run [--objective <name>] [--strict] <file>
+    \\    mica run [--objective <name>] <file>
     \\
     \\DESCRIPTION
     \\    Solve <file> and print its summary and outputs, with default
@@ -367,9 +357,6 @@ const file_run_usage =
     \\    --objective <name>
     \\        Fully qualified objective to solve; required when the model has
     \\        several.
-    \\
-    \\    --strict
-    \\        Make problems that silently change the model's meaning errors.
     \\
     \\EXAMPLES
     \\    mica run knapsack.mica
@@ -419,7 +406,7 @@ const run_usage =
     \\
     \\CONFIGURATION
     \\    Settings (name, description, external, objective, solver,
-    \\    solver_options, solver_files, strict, keep_runs, progress,
+    \\    solver_options, solver_files, keep_runs, progress,
     \\    profiles) are described in
     \\    mica config --help.
     \\
@@ -648,7 +635,7 @@ fn runCommand(init: std.process.Init, out: *std.Io.File.Writer, err: *std.Io.Fil
         },
         .run => |options| {
             // No project: the file alone, with default settings.
-            const config: ProjectConfig = .{ .model = options.file, .objective = options.objective, .strict = options.strict };
+            const config: ProjectConfig = .{ .model = options.file, .objective = options.objective };
             return sourceCommand(init, .run, .{ .config = config, .in_memory = true }, out, err);
         },
         .docs => |options| {
@@ -785,7 +772,6 @@ fn evalCommand(init: std.process.Init, options: CLIArgs.Eval, out: *std.Io.File.
         .format = if (options.jsonl) .jsonl else if (options.csv) .csv else .table,
         .color = color,
         .mode = mode,
-        .strict = project.strict,
     }, &out.interface, &err.interface);
     return if (ok) 0 else 1;
 }
@@ -923,7 +909,6 @@ fn sourceCommand(init: std.process.Init, command: SourceCommand, options: Source
         .databases = config.external.duckdb,
         .csv = config.external.csv,
         .objective = config.objective,
-        .strict = config.strict,
         .project = config.name,
         .profile = options.profile,
     };
@@ -1034,16 +1019,16 @@ fn reportPlanFailure(err: *std.Io.Writer, sources: *const compiler.SourceSet, e:
     try sources.render(err, diagnostic.location.start, diagnostic.location.end, diagnostic.message(), color);
 }
 
-/// One warning per operation without a result for some rows (an error in
-/// strict mode), at its source location.
-fn reportUndefined(gpa: std.mem.Allocator, err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, counts: []const u64, strict: bool, color: bool) !void {
+/// One error per operation without a result for some rows, at its source
+/// location.
+fn reportUndefined(gpa: std.mem.Allocator, err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, counts: []const u64, color: bool) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     for (try compiler.undefined_rows.sites(a, plan, counts)) |site| {
         const op = plan.graph.get(site.op);
-        const message = try compiler.undefined_rows.message(a, plan, site, strict);
-        if (strict) try sources.render(err, op.location.start, op.location.end, message, color) else try sources.warn(err, op.location.start, op.location.end, message, color);
+        const message = try compiler.undefined_rows.message(a, plan, site);
+        try sources.render(err, op.location.start, op.location.end, message, color);
     }
 }
 
@@ -1176,9 +1161,9 @@ fn reportLargeBigM(err: *std.Io.Writer, sources: *const compiler.SourceSet, plan
     try err.print("warning: {s}\n", .{message});
 }
 
-/// The failing instances of each `expect`: warnings, errors with `strict`.
-/// True when any expectation fails.
-fn reportExpectFailures(err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, model: *const compiler.SolverModel, strict: bool, color: bool) !bool {
+/// The failing instances of each `expect`, as errors. True when any
+/// expectation fails.
+fn reportExpectFailures(err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, model: *const compiler.SolverModel, color: bool) !bool {
     for (model.expect_failures) |failure| {
         var message: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
         defer message.deinit();
@@ -1190,8 +1175,8 @@ fn reportExpectFailures(err: *std.Io.Writer, sources: *const compiler.SourceSet,
         } else null;
         if (rule) |r| {
             const location = plan.graph.get(r.root).location;
-            if (strict) try sources.render(err, location.start, location.end, message.written(), color) else try sources.warn(err, location.start, location.end, message.written(), color);
-        } else try err.print("{s}: {s}\n", .{ if (strict) "error" else "warning", message.written() });
+            try sources.render(err, location.start, location.end, message.written(), color);
+        } else try err.print("error: {s}\n", .{message.written()});
     }
     return model.expect_failures.len != 0;
 }
@@ -1232,11 +1217,11 @@ fn reportDrops(err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *c
     }
 }
 
-/// Warns (errors with `strict`) about values in entity-typed columns of
+/// Reports errors about values in entity-typed columns of
 /// data relations that are not keys of their entity: such a row joins no row
 /// of the entity, which is usually a typo in the data. Entities the plan
 /// does not evaluate are not compared. True when there are any.
-fn reportMissingKeys(gpa: std.mem.Allocator, err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, state: *const compiler.Database, strict: bool, color: bool) !bool {
+fn reportMissingKeys(gpa: std.mem.Allocator, err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, state: *const compiler.Database, color: bool) !bool {
     const evaluated = try gpa.alloc(bool, plan.relations.len);
     defer gpa.free(evaluated);
     @memset(evaluated, false);
@@ -1286,17 +1271,17 @@ fn reportMissingKeys(gpa: std.mem.Allocator, err: *std.Io.Writer, sources: *cons
             } else null;
             if (rule) |r| {
                 const location = plan.graph.get(r.root).location;
-                if (strict) try sources.render(err, location.start, location.end, message, color) else try sources.warn(err, location.start, location.end, message, color);
-            } else try err.print("{s}: {s}\n", .{ if (strict) "error" else "warning", message });
+                try sources.render(err, location.start, location.end, message, color);
+            } else try err.print("error: {s}\n", .{message});
         }
     }
     return any;
 }
 
-/// Warns (errors with `strict`) about values cast to an entity with `as`
+/// Reports errors about values cast to an entity with `as`
 /// that are not keys of it (`Air.entity_casts`): the cast has no result for
 /// them. True when there are any.
-fn reportEntityCasts(gpa: std.mem.Allocator, err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, air: *const compiler.Air, state: *const compiler.Database, strict: bool, color: bool) !bool {
+fn reportEntityCasts(gpa: std.mem.Allocator, err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, air: *const compiler.Air, state: *const compiler.Database, color: bool) !bool {
     var any = false;
     for (air.entity_casts) |cast| {
         const evaluated = for (plan.stages) |stage| {
@@ -1319,16 +1304,16 @@ fn reportEntityCasts(gpa: std.mem.Allocator, err: *std.Io.Writer, sources: *cons
             missing.sample,
             if (missing.count == 1) "it" else "them",
         }) catch continue;
-        if (strict) try sources.render(err, cast.location.start, cast.location.end, message, color) else try sources.warn(err, cast.location.start, cast.location.end, message, color);
+        try sources.render(err, cast.location.start, cast.location.end, message, color);
     }
     return any;
 }
 
-/// Warns (errors with `strict`) about reads in the value of an aggregate
+/// Reports errors about reads in the value of an aggregate
 /// over a stated domain that have no row for some of its keys
 /// (`Air.read_checks`): their contributions would be left out of the total.
 /// True when there are any.
-fn reportReadChecks(gpa: std.mem.Allocator, err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, air: *const compiler.Air, state: *const compiler.Database, strict: bool, color: bool) !bool {
+fn reportReadChecks(gpa: std.mem.Allocator, err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, air: *const compiler.Air, state: *const compiler.Database, color: bool) !bool {
     var any = false;
     for (air.read_checks) |read| {
         const evaluated = for (plan.stages) |stage| {
@@ -1351,15 +1336,15 @@ fn reportReadChecks(gpa: std.mem.Allocator, err: *std.Io.Writer, sources: *const
             if (missing.count == 1) "its contribution" else "their contributions",
             name,
         }) catch continue;
-        if (strict) try sources.render(err, read.location.start, read.location.end, message, color) else try sources.warn(err, read.location.start, read.location.end, message, color);
+        try sources.render(err, read.location.start, read.location.end, message, color);
     }
     return any;
 }
 
 /// Literals in formulas used as keys of an entity that are not keys of it
 /// (`Air.entity_literals`), such as a misspelled id: the equality or call
-/// never holds for them. Warnings only, even when strict: a literal may be a
-/// sentinel on purpose. Skipped for an entity without rows.
+/// never holds for them. Warnings only: a literal may be a sentinel on
+/// purpose. Skipped for an entity without rows.
 fn reportEntityLiterals(err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, air: *const compiler.Air, state: *const compiler.Database, color: bool) !void {
     for (air.entity_literals) |literal| {
         const keys = plan.relations[literal.entity].key_columns;
@@ -1445,10 +1430,10 @@ fn reportGroundingFailure(err: *std.Io.Writer, sources: *const compiler.SourceSe
         error.InexactStrictComparison => "with this data, a strict comparison of this requirement (written, or from negating a comparison) has fractional coefficients or bounds the solver cannot tighten exactly; LP/MIP solvers state only <=, >= and =, so compare integer decisions with integral coefficients, or state the other side with a margin",
         error.TooManyAlternatives => "with this data, an instance of this requirement holds under more than 1024 alternatives (combinations of `or`, negations and witnesses of an `exists`), each a binary decision; split the requirement or key the witnesses",
         error.AmbiguousDecisionBounds => "with this data, a decision of this declaration gets its bounds from several rows with different limits (an implicit 'or' of bounds); make the limit unique per key, e.g. by marking the data's `key` columns, or state which applies, e.g. `c = min { l for l where limit(k, l) }`",
-        error.UndefinedOperation => "operations without a result (see above) are errors with .strict = true",
+        error.UndefinedOperation => "operations without a result (see above) are errors; guard them (e.g. `c != 0.0 and r = l / c`)",
         error.DuplicateKey => "two rows have the same key, but a relation with `key` columns has one row per key",
-        error.MissingKey => "values that are not keys of their entity (see above) are errors with .strict = true",
-        error.MissingRead => "reads without a row in an aggregate's domain (see above) are errors with .strict = true",
+        error.MissingKey => "values that are not keys of their entity (see above) are errors",
+        error.MissingRead => "reads without a row in an aggregate's domain (see above) are errors",
         else => @errorName(e),
     };
     if (e == error.DuplicateKey and duplicates.len != 0) {
@@ -1506,16 +1491,16 @@ fn reportGroundingFailure(err: *std.Io.Writer, sources: *const compiler.SourceSe
 fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, plan: *const compiler.Plan, config: *const ProjectConfig, artifact: *Artifact, output_sources: []const compiler.Air.ExternalSource, source: compiler.source_map.Source, color: bool, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     errdefer artifact.failure("Run failed; see command diagnostics.") catch {};
     const requested = config.objective;
-    var model = (try ground(gpa, io, inputs, plan, output_sources, config, artifact, source, color, err)) orelse return 1;
+    var model = (try ground(gpa, io, inputs, plan, output_sources, artifact, source, color, err)) orelse return 1;
     defer model.deinit();
     try reportFalseInstances(err, source.files.?, plan, &model, color);
     try reportFalseBounds(err, source.files.?, plan, &model, color);
     try reportDrops(err, source.files.?, plan, &model, color);
     try reportEmptyRequirements(err, source.files.?, plan, &model, color);
     try reportLargeBigM(err, source.files.?, plan, &model, color);
-    if (try reportExpectFailures(err, source.files.?, plan, &model, config.strict, color) and config.strict) {
+    if (try reportExpectFailures(err, source.files.?, plan, &model, color)) {
         try artifact.failure("An expectation failed.");
-        try err.print("{s}: expectations fail (see above), which are errors with .strict = true\n", .{source.files.?.paths[0]});
+        try err.print("{s}: expectations fail (see above)\n", .{source.files.?.paths[0]});
         return 1;
     }
     artifact.metadata.stage = "objective_selection";
@@ -1668,7 +1653,7 @@ fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pla
     if (source.air.output_count != 0 or source.air.after_solve.len != 0) {
         try out.writeByte('\n');
         try out.flush();
-        if (!try evaluateOutputs(gpa, io, artifact, solved, plan, source, config.strict, color, out, err) and status == 0) status = 1;
+        if (!try evaluateOutputs(gpa, io, artifact, solved, plan, source, color, out, err) and status == 0) status = 1;
     }
     return status;
 }
@@ -1676,8 +1661,8 @@ fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pla
 /// Prints the model's outputs over the run just solved, and reports its
 /// expectations that fail after solving: from its saved files, also written
 /// as CSV to `outputs/`, or from `solved` for a run kept in memory. False
-/// after an output or, where strict, an expectation failed.
-fn evaluateOutputs(gpa: std.mem.Allocator, io: std.Io, artifact: *const Artifact, solved: compiler.run_results.Run, plan: *const compiler.Plan, source: compiler.source_map.Source, strict: bool, color: bool, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
+/// after an output or an expectation failed.
+fn evaluateOutputs(gpa: std.mem.Allocator, io: std.Io, artifact: *const Artifact, solved: compiler.run_results.Run, plan: *const compiler.Plan, source: compiler.source_map.Source, color: bool, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
     const sources = source.files.?;
     // Grounding reported these operations without a result already.
     const reported = try gpa.alloc(usize, artifact.metadata.undefined_rows.len);
@@ -1690,7 +1675,6 @@ fn evaluateOutputs(gpa: std.mem.Allocator, io: std.Io, artifact: *const Artifact
         .mode = .outputs,
         .output_dir = if (artifact.directory != null) try artifact.filePath("outputs") else null,
         .color = color,
-        .strict = strict,
         .reported = reported,
     };
     if (artifact.results) |results_path| return compiler.query.run(gpa, io, .{ .results = results_path }, request, out, err);
@@ -1720,8 +1704,7 @@ fn renderModelDiagnostic(context: *const anyopaque, err: *std.Io.Writer, start: 
 /// Snapshot the external sources the plan reads (and those only outputs
 /// read) into `inputs.db` (connectors are used only for that), then ground.
 /// Null after reporting a failure, which is recorded in the artifact.
-fn ground(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, plan: *const compiler.Plan, output_sources: []const compiler.Air.ExternalSource, config: *const ProjectConfig, artifact: *Artifact, source: compiler.source_map.Source, color: bool, err: *std.Io.Writer) !?compiler.SolverModel {
-    const strict = config.strict;
+fn ground(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, plan: *const compiler.Plan, output_sources: []const compiler.Air.ExternalSource, artifact: *Artifact, source: compiler.source_map.Source, color: bool, err: *std.Io.Writer) !?compiler.SolverModel {
     if (plan.affine.ineligible) |ineligible| {
         try artifact.failure(ineligible.reason);
         try reportGroundingFailure(err, source.files.?, plan, error.UnsupportedAffineModel, null, &.{}, color);
@@ -1772,24 +1755,24 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pl
         const progress = compiler.progress.start("Grounding", 0);
         defer progress.end();
         compiler.evaluator.execute(gpa, plan, &state, .{ .grounding = &grounding, .undefined_rows = undefined_rows, .failed = &failed, .duplicates = &duplicates }) catch |e| break :blk e;
-        try reportUndefined(gpa, err, source.files.?, plan, undefined_rows, strict, color);
+        try reportUndefined(gpa, err, source.files.?, plan, undefined_rows, color);
         try recordUndefined(artifact, undefined_rows);
-        if (strict and compiler.undefined_rows.total(undefined_rows) != 0) {
+        if (compiler.undefined_rows.total(undefined_rows) != 0) {
             // An operation without a result fails the comparison that reads
             // it, so an expectation can fail at the same row: report those too.
             if (compiler.model_builder.build(gpa, plan, &state, &grounding, .{ .failed = &failed })) |built| {
                 var partial = built;
                 defer partial.deinit();
-                _ = try reportExpectFailures(err, source.files.?, plan, &partial, strict, color);
+                _ = try reportExpectFailures(err, source.files.?, plan, &partial, color);
             } else |e| if (e == error.OutOfMemory) return e;
             failed = null;
             break :blk error.UndefinedOperation;
         }
-        const missing_keys = try reportMissingKeys(gpa, err, source.files.?, plan, &state, strict, color);
-        const missing_casts = try reportEntityCasts(gpa, err, source.files.?, plan, source.air, &state, strict, color);
-        const missing_reads = try reportReadChecks(gpa, err, source.files.?, plan, source.air, &state, strict, color);
-        if ((missing_keys or missing_casts) and strict) break :blk error.MissingKey;
-        if (missing_reads and strict) break :blk error.MissingRead;
+        const missing_keys = try reportMissingKeys(gpa, err, source.files.?, plan, &state, color);
+        const missing_casts = try reportEntityCasts(gpa, err, source.files.?, plan, source.air, &state, color);
+        const missing_reads = try reportReadChecks(gpa, err, source.files.?, plan, source.air, &state, color);
+        if (missing_keys or missing_casts) break :blk error.MissingKey;
+        if (missing_reads) break :blk error.MissingRead;
         try reportEntityLiterals(err, source.files.?, plan, source.air, &state, color);
         artifact.metadata.idle_changes = try idleChanges(artifact.allocator, plan, source.air, &state);
         try reportIdleChanges(err, source.files.?, plan, source.air, artifact.metadata.idle_changes, color);

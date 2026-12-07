@@ -257,9 +257,8 @@ shared capacity, rather than for individual variable bounds.
    **No shadowing**: a name declared in an enclosing scope (head parameter,
    outer `exists`) cannot be declared again by `exists` or an aggregate's `for`.
 9. **Partial operations** (overflow, division by zero, non-finite floats,
-   inexact conversions) have no tuple: the row is left out and `build run` warns at
-   the operation, an error by default (`.strict = false` makes it a warning), in outputs
-   and `mica eval` too. Guard with a conjunct, e.g. `c != 0.0 and r = l / c`.
+   inexact conversions) have no tuple: `build run` reports an error at the
+   operation, in outputs and `mica eval` too. Guard with a conjunct, e.g. `c != 0.0 and r = l / c`.
 10. **CSV files** need a header line and no repeated lines (both are errors),
    and a variable named after another column of its source is an error: list
    the terms in the source's column order.
@@ -281,7 +280,6 @@ describes them:
     .solver = .highs,             // or .gurobi
     .solver_options = .{"time_limit=60"},
     .solver_files = .{ .model = .lp, .solution = true },  // runs always keep the log
-    .strict = true,               // false: partial operations etc. only warn
     .keep_runs = 50,              // delete older runs after each run
     .profiles = .{ .{ .name = "quick", .solver_options = .{"time_limit=5"} } },
 }
