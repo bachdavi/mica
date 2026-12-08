@@ -46,6 +46,7 @@ const constant_fold = @import("constant_fold.zig");
 const conversion = @import("../evaluation/conversion.zig");
 const math = @import("../evaluation/math.zig");
 const strings = @import("../evaluation/strings.zig");
+const builtins = @import("../evaluation/builtins.zig");
 const snaptest = @import("../testing/snaptest.zig");
 
 const Ref = Air.Ref;
@@ -947,10 +948,16 @@ const Rewriter = struct {
                 };
                 return r.emitLike(inst, .{ .string_match = .{ .function = s.function, .lhs = lhs, .rhs = rhs } });
             },
-            // Not folded: a string result would need storage owned by AIR.
+            // Folded only to an integer or a bool (`builtins.constant`): a
+            // string result would need storage owned by AIR.
             .builtin => |b| {
                 const inputs = try r.local.alloc(Ref, b.inputs.len);
                 for (inputs, b.inputs) |*dest, input| dest.* = try r.value(input, substitute);
+                const values = try r.local.alloc(Value, inputs.len);
+                const folded = for (inputs, values) |input, *dest| {
+                    dest.* = r.constantOf(input) orelse break false;
+                } else true;
+                if (folded) if (try builtins.constant(r.local, b.function, values, inst.result_kind.scalar)) |result| return r.constant(inst, result);
                 return r.emitLike(inst, .{ .builtin = .{ .function = b.function, .inputs = inputs } });
             },
             else => unreachable,
@@ -1589,6 +1596,8 @@ test "constant folding: comparisons, conversions and truth constants, defined va
         \\def twice(x: i64) { p(x) and x = 1 and x = 2 }
         \\def undefinedKept(x: i64) { p(x) and ("ab" = "ab" or 1 / 0 = 1) }
         \\def text(x: i64) { p(x) and std::string::startsWith("abc", "ab") }
+        \\def dated(x: i64) { p(x) and x < std::date::parseDate["1970-01-03"] }
+        \\def invalidDate(x: i64) { p(x) and x < std::date::parseDate["1970-02-30"] }
     , false);
     defer std.testing.allocator.free(rendered);
     try snaptest.snap(@src(),
@@ -1601,6 +1610,8 @@ test "constant folding: comparisons, conversions and truth constants, defined va
         \\relation @6 twice(i64)
         \\relation @7 undefinedKept(i64)
         \\relation @8 text(i64)
+        \\relation @9 dated(i64)
+        \\relation @10 invalidDate(i64)
         \\# Begin Relation AIR: p:
         \\  %0: i64 = arg("k0") // 1:1
         \\  %1: i64 = constant(1) // 1:9
@@ -1672,6 +1683,23 @@ test "constant folding: comparisons, conversions and truth constants, defined va
         \\  %43: formula = call(@0, %42) // 9:20
         \\  yield %43
         \\# End Relation AIR: text
+        \\# Begin Relation AIR: dated:
+        \\  %44: i64 = arg("x") // 10:11
+        \\  %45: formula = call(@0, %44) // 10:21
+        \\  %46: i64 = constant(2) // 10:34
+        \\  %47: formula = less(%44, %46) // 10:32
+        \\  %48: formula = logical_and(%45, %47) // 10:32
+        \\  yield %48
+        \\# End Relation AIR: dated
+        \\# Begin Relation AIR: invalidDate:
+        \\  %49: i64 = arg("x") // 11:17
+        \\  %50: formula = call(@0, %49) // 11:27
+        \\  %51: string = constant("1970-02-30") // 11:61
+        \\  %52: i64 = builtin(std::date::parseDate, %51) // 11:40
+        \\  %53: formula = less(%49, %52) // 11:38
+        \\  %54: formula = logical_and(%50, %53) // 11:32
+        \\  yield %54
+        \\# End Relation AIR: invalidDate
         \\
     ).diff(rendered);
 }

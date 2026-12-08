@@ -804,6 +804,53 @@ fn compare(comptime T: type, a: T, b: T) std.math.Order {
     return std.math.order(a, b);
 }
 
+/// Sorts rows that are distinct and already sorted by their first `prefix`
+/// columns: only rows within a run of equal leading columns move, each run
+/// sorted on its own. Cheap where runs are short, as a key's rows are.
+pub fn sortWithinRuns(relation: *Relation, gpa: Allocator, prefix: usize) Error!void {
+    assert(prefix >= 1 and prefix <= relation.columns.len);
+    const block = profile.beginBlock("relation.sort_within_runs");
+    defer profile.endBlock(block);
+    const order = try gpa.alloc(usize, relation.row_count);
+    defer gpa.free(order);
+    for (order, 0..) |*row, i| row.* = i;
+    const Context = struct {
+        relation: *const Relation,
+        fn less(c: @This(), a: usize, b: usize) bool {
+            return c.relation.compareRows(a, b) == .lt;
+        }
+    };
+    var moved = false;
+    var start: usize = 0;
+    while (start < relation.row_count) {
+        var end = start + 1;
+        while (end < relation.row_count and relation.compareColumns(start, end, prefix) == .eq) end += 1;
+        const run = order[start..end];
+        for (run[1..], 1..) |row, i| {
+            if (relation.compareRows(run[i - 1], row) == .gt) {
+                std.sort.pdq(usize, run, Context{ .relation = relation }, Context.less);
+                moved = true;
+                break;
+            }
+        }
+        start = end;
+    }
+    if (moved) try relation.gatherRows(gpa, order);
+    relation.sorted_unique = true;
+}
+
+/// The order of rows `a` and `b` by their first `count` columns.
+fn compareColumns(relation: *const Relation, a: usize, b: usize, count: usize) std.math.Order {
+    for (relation.columns[0..count]) |col| {
+        const order = switch (col) {
+            .string => |values| std.mem.order(u8, relation.strings.get(values.items[a]), relation.strings.get(values.items[b])),
+            inline else => |values| compare(@TypeOf(values.items[a]), values.items[a], values.items[b]),
+        };
+        if (order != .eq) return order;
+    }
+    return .eq;
+}
+
 fn compareRows(relation: *const Relation, a: usize, b: usize) std.math.Order {
     for (relation.columns) |col| {
         const order = switch (col) {
@@ -1074,9 +1121,17 @@ fn gatherRows(relation: *Relation, gpa: Allocator, order: []const usize) Error!v
     };
     sorted.row_count = count;
     // Gathered handles still point into this dictionary. Transfer ownership
-    // without copying text or invalidating any handles.
-    sorted.strings = relation.strings;
-    relation.strings = .{};
+    // without copying text or invalidating any handles. A frozen relation's
+    // dictionary is part of its packed bytes, freed with them: its bytes are
+    // copied, the same offsets (unindexed, as read from a packed relation).
+    if (relation.frozen_buffer != null) {
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(gpa, relation.strings.buffer.items);
+        sorted.strings = .{ .buffer = text };
+    } else {
+        sorted.strings = relation.strings;
+        relation.strings = .{};
+    }
     relation.deinit(gpa);
     relation.* = sorted;
 }
@@ -1496,4 +1551,23 @@ test "sorting by encoded words orders like compareRows: signs, floats, strings a
     try relation.sortAndDeduplicate(gpa);
     for (1..relation.row_count) |row| try std.testing.expectEqual(std.math.Order.lt, relation.compareRows(row - 1, row));
     try std.testing.expect(relation.row_count < rows);
+}
+
+test "rows sorted by their leading columns are sorted within each run" {
+    const gpa = std.testing.allocator;
+    var relation = try Relation.init(gpa, &.{ .i64, .string });
+    defer relation.deinit(gpa);
+    const keys = [_]i64{ 1, 1, 1, 2, 3, 3 };
+    const names = [_]String{ .{ .text = "c" }, .{ .text = "a" }, .{ .text = "b" }, .{ .text = "z" }, .{ .text = "y" }, .{ .text = "x" } };
+    try relation.appendBatch(gpa, .{ .columns = &.{ .{ .i64 = &keys }, .{ .string = &names } }, .row_count = keys.len });
+    // Frozen, as read from a snapshot: its dictionary is part of its bytes.
+    relation.sorted_unique = true;
+    try relation.freeze(gpa);
+    relation.sorted_unique = false;
+    try relation.sortWithinRuns(gpa, 1);
+    try std.testing.expect(relation.sorted_unique);
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    for (0..relation.row_count) |row| try text.writer.print("{d}{s} ", .{ relation.value(row, 0).i64, relation.value(row, 1).string });
+    try std.testing.expectEqualStrings("1a 1b 1c 2z 3x 3y ", text.written());
 }

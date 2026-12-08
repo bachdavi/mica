@@ -115,6 +115,7 @@ fn disjointKey(p: *Properties, op: *const Plan.Operator, u: Plan.Operator.Union)
 fn inferBounds(p: *Properties, op: *const Plan.Operator) Allocator.Error![]const ?Bounds {
     switch (op.data) {
         .filter, .guard => |f| return p.operators[f.input].bounds,
+        .select => |s| return p.operators[s.input].bounds,
         .extend => |e| if (p.operators[e.input].bounds.len == 0 and (e.operation != .identity or e.value != .constant)) return &.{},
         .project => |q| if (p.operators[q.input].bounds.len == 0) return &.{},
         .union_set => |u| if (p.operators[u.left].bounds.len == 0 or p.operators[u.right].bounds.len == 0) return &.{},
@@ -197,6 +198,7 @@ pub fn uniqueOn(p: *Properties, id: Plan.OpId, selected: []const bool, budget: *
         },
         .extend => |e| return p.uniqueOn(e.input, selected[0..p.plan.graph.get(e.input).columns.len], budget),
         .filter, .guard => |f| return p.uniqueOn(f.input, selected, budget),
+        .select => |s| return p.uniqueOn(s.input, selected, budget),
         .join => |j| {
             const left_op = p.plan.graph.get(j.left);
             const right_op = p.plan.graph.get(j.right);
@@ -267,6 +269,7 @@ pub fn infer(p: *Properties, id: Plan.OpId) Allocator.Error!Facts {
         },
         .extend => |e| p.operators[e.input],
         .filter => |f| p.operators[f.input],
+        .select => |s| p.operators[s.input],
         .guard => |f| .{ .key = p.operators[f.input].key, .distinct = p.operators[f.input].distinct },
         .project => |q| blk: {
             const input = p.operators[q.input];

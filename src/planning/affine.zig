@@ -183,6 +183,7 @@ fn cover(a: A, plan: *const Plan, analysis: *Analysis) !void {
             },
             .project => |p| d.mark(p.input, p.indices[item.col]),
             .filter, .guard => |f| d.mark(f.input, item.col),
+            .select => |s| d.mark(s.input, item.col),
             .join => |j| {
                 const width = plan.graph.get(j.left).columns.len;
                 if (item.col < width) d.mark(j.left, item.col) else d.mark(j.right, j.right_columns[item.col - width]);
@@ -323,6 +324,7 @@ pub fn addsGuard(graph: Plan.Graph, id: Plan.OpId, left: Plan.OpId, depth: usize
     return switch (graph.get(id).data) {
         .guard => true,
         .filter => |f| addsGuard(graph, f.input, left, depth - 1),
+        .select => |s| addsGuard(graph, s.input, left, depth - 1),
         .project => |p| addsGuard(graph, p.input, left, depth - 1),
         .extend => |e| addsGuard(graph, e.input, left, depth - 1),
         .union_set => |u| addsGuard(graph, u.left, left, depth - 1) or addsGuard(graph, u.right, left, depth - 1),
@@ -341,6 +343,7 @@ pub fn passesThrough(graph: Plan.Graph, id: Plan.OpId, col: u32, target: Plan.Op
     if (depth == 0) return false;
     return switch (graph.get(id).data) {
         .filter, .guard => |f| passesThrough(graph, f.input, col, target, target_col, depth - 1),
+        .select => |s| passesThrough(graph, s.input, col, target, target_col, depth - 1),
         .extend => |e| col < graph.get(e.input).columns.len and passesThrough(graph, e.input, col, target, target_col, depth - 1),
         .project => |p| passesThrough(graph, p.input, p.indices[col], target, target_col, depth - 1),
         .union_set => |u| passesThrough(graph, u.left, col, target, target_col, depth - 1) and passesThrough(graph, u.right, col, target, target_col, depth - 1),
@@ -364,6 +367,7 @@ fn guardSource(plan: *const Plan, id: Plan.OpId, depth: usize) ?Plan.OpId {
     return switch (op.data) {
         .guard => |g| guardSource(plan, g.input, depth - 1) orelse here,
         .filter => |f| guardSource(plan, f.input, depth - 1),
+        .select => |s| guardSource(plan, s.input, depth - 1),
         .project => |p| guardSource(plan, p.input, depth - 1),
         .extend => |e| guardSource(plan, e.input, depth - 1),
         .reduce => |r| guardSource(plan, r.input, depth - 1) orelse here,
@@ -409,6 +413,7 @@ fn variableOrigin(plan: *const Plan, id: Plan.OpId, col: u32, depth: usize) ?Ori
         },
         .project => |p| return variableOrigin(plan, p.input, p.indices[col], depth - 1),
         .filter, .guard => |g| return variableOrigin(plan, g.input, col, depth - 1),
+        .select => |s| return variableOrigin(plan, s.input, col, depth - 1),
         .extend => |e| return if (col < plan.graph.get(e.input).columns.len) variableOrigin(plan, e.input, col, depth - 1) else null,
         .join => |j| {
             const width = plan.graph.get(j.left).columns.len;
@@ -502,6 +507,7 @@ const Builder = struct {
                 return null;
             },
             .filter, .guard => |f| return b.build(f.input, .{ .column = col }),
+            .select => |s| return b.build(s.input, .{ .column = col }),
             // An anti-join keeps the left rows as they are, like a filter.
             .anti_join => |j| return b.build(j.left, .{ .column = col }),
             // Projection/join can hide the operands of a computed value. Keep

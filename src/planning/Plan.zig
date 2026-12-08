@@ -129,6 +129,18 @@ pub const Operator = struct {
     };
     pub const AntiJoin = struct { left: OpId, right: OpId, keys: []const Key };
     pub const Filter = struct { input: OpId, op: Comparison, lhs: Scalar, rhs: Scalar };
+    /// Keep the rows that pass `formula`: comparisons of data columns and
+    /// constants combined by `and` and `or`, in postfix (`Test`). The
+    /// lowering of an `or` that binds nothing (`Builder.testable`): one
+    /// pass over the input, where a union of its branches would read the
+    /// input once per branch.
+    pub const Select = struct { input: OpId, formula: []const Test };
+    /// `all` and `any` combine the last `n` results.
+    pub const Test = union(enum) {
+        compare: struct { op: Comparison, lhs: Scalar, rhs: Scalar },
+        all: u32,
+        any: u32,
+    };
     /// Enumerate distinct concrete keys, emit one variable row and variable-leaf
     /// expression per decision column, then append their expression handles.
     /// Integer/real bounds are free; binary bounds are [0,1]. Requirements can
@@ -189,6 +201,7 @@ pub const Operator = struct {
         /// not in keys are existentially quantified. Empty keys test emptiness.
         anti_join: AntiJoin,
         filter: Filter,
+        select: Select,
         /// Retain the candidate row, conjoining this comparison with its hidden
         /// Boolean expression guard. This is not concrete row filtering.
         guard: Filter,
@@ -203,7 +216,7 @@ pub const Operator = struct {
     };
 
     /// Display/benchmark classification includes each kind of virtual scan.
-    pub const Kind = enum { unit, empty, literals, range, external, scan, join, anti_join, filter, guard, decisions, extend, project, union_set, reduce };
+    pub const Kind = enum { unit, empty, literals, range, external, scan, join, anti_join, filter, select, guard, decisions, extend, project, union_set, reduce };
     pub fn kind(op: Operator) Kind {
         if (op.data == .scan) return switch (op.data.scan.source) {
             .relation => .scan,
@@ -673,6 +686,7 @@ const Builder = struct {
             },
             .guard => guarded = true,
             .filter => |f| guarded = b.ops.items[f.input].guarded,
+            .select => |s| guarded = b.ops.items[s.input].guarded,
             .extend => |e| {
                 guarded = b.ops.items[e.input].guarded;
                 var symbolic = b.symbolicScalar(e.input, e.value);
@@ -1239,6 +1253,7 @@ const Builder = struct {
             },
             .anti_join => |j| b.computedPartially(j.left, column, depth - 1),
             .filter, .guard => |f| b.computedPartially(f.input, column, depth - 1),
+            .select => |s| b.computedPartially(s.input, column, depth - 1),
             .union_set => |u| b.computedPartially(u.left, column, depth - 1) or b.computedPartially(u.right, column, depth - 1),
             // A total may be out of range.
             .reduce => |r| column >= r.groups.len or b.computedPartially(r.input, r.groups[column], depth - 1),
@@ -1601,6 +1616,11 @@ const Builder = struct {
             },
             .disj => |pair| {
                 if (!try b.ready(f, input_cols)) return b.fail(error.UnplannablePredicate, ref, "both sides of 'or' need their variables bound beforehand; bind them in the surrounding conjunction", .{});
+                if (!b.requirement and !b.ops.items[input].guarded and b.testable(f, input_cols)) {
+                    var formula: std.ArrayList(Operator.Test) = .empty;
+                    try b.lowerTest(f, input, &formula);
+                    return b.add(ref, input_cols, .{ .select = .{ .input = input, .formula = formula.items } });
+                }
                 const left = try b.lower(pair.lhs, input);
                 const right = try b.lower(pair.rhs, input);
                 var common: std.ArrayList(Column) = .empty;
@@ -1861,6 +1881,65 @@ const Builder = struct {
         for (fused.items[1..]) |j| done[j] = true;
         remaining.* -= fused.items.len - 1;
         return result;
+    }
+
+    /// Whether formula `f` only tests rows of `columns`: `and` and `or` of
+    /// comparisons whose sides are data columns of `columns` or constants.
+    /// It binds nothing and computes nothing that may lack a result, so
+    /// testing each row once (`Operator.Select`) has the rows of lowering it
+    /// clause by clause, union for `or`.
+    fn testable(b: *const Builder, f: *const Core.Formula, columns: []const Column) bool {
+        return switch (f.*) {
+            .disj => |pair| b.testable(pair.lhs, columns) and b.testable(pair.rhs, columns),
+            .conj => |c| c.items.len != 0 and for (c.items) |item| {
+                if (!b.testable(item, columns)) break false;
+            } else true,
+            .cmp, .bind => switch (b.air.instructions[f.ref()].data) {
+                .equal, .not_equal, .less, .less_equal, .greater, .greater_equal => |pair| b.testOperand(pair.lhs, columns) and b.testOperand(pair.rhs, columns),
+                else => false,
+            },
+            else => false,
+        };
+    }
+
+    fn testOperand(b: *const Builder, ref: Air.Ref, columns: []const Column) bool {
+        return switch (b.air.instructions[ref].data) {
+            .constant => true,
+            .arg, .variable => if (position(columns, ref)) |index| !columns[index].symbolic else false,
+            else => false,
+        };
+    }
+
+    /// Appends formula `f` (`testable` over `input`) in postfix to `out`.
+    fn lowerTest(b: *Builder, f: *const Core.Formula, input: OpId, out: *std.ArrayList(Operator.Test)) Error!void {
+        switch (f.*) {
+            .disj => |pair| {
+                try b.lowerTest(pair.lhs, input, out);
+                try b.lowerTest(pair.rhs, input, out);
+                try out.append(b.gpa, .{ .any = 2 });
+            },
+            .conj => |c| {
+                for (c.items) |item| try b.lowerTest(item, input, out);
+                if (c.items.len > 1) try out.append(b.gpa, .{ .all = @intCast(c.items.len) });
+            },
+            .cmp, .bind => switch (b.air.instructions[f.ref()].data) {
+                .equal, .not_equal, .less, .less_equal, .greater, .greater_equal => |pair, tag| try out.append(b.gpa, .{ .compare = .{
+                    .op = switch (tag) {
+                        .equal => .equal,
+                        .not_equal => .not_equal,
+                        .less => .less,
+                        .less_equal => .less_equal,
+                        .greater => .greater,
+                        .greater_equal => .greater_equal,
+                        else => unreachable,
+                    },
+                    .lhs = try b.scalar(pair.lhs, input),
+                    .rhs = try b.scalar(pair.rhs, input),
+                } }),
+                else => unreachable,
+            },
+            else => unreachable,
+        }
     }
 
     /// Lower the AIR comparison `ref` (a test, a definition, or a decision
@@ -2527,6 +2606,20 @@ pub fn render(plan: *const Plan, w: *std.Io.Writer) std.Io.Writer.Error!void {
                         try w.writeAll(", ");
                         try renderScalar(w, data.rhs);
                     },
+                    .select => |data| {
+                        try w.print("%{d};", .{data.input});
+                        for (data.formula) |item| switch (item) {
+                            .compare => |c| {
+                                try w.print(" {s} ", .{@tagName(c.op)});
+                                try renderScalar(w, c.lhs);
+                                try w.writeAll(", ");
+                                try renderScalar(w, c.rhs);
+                                try w.writeAll(";");
+                            },
+                            .all => |n| try w.print(" all {d};", .{n}),
+                            .any => |n| try w.print(" any {d};", .{n}),
+                        };
+                    },
                     .extend => |data| {
                         try w.print("%{d}; ", .{data.input});
                         switch (data.operation) {
@@ -2965,10 +3058,8 @@ test "delays disjunction until branch-specific free bindings are available" {
         \\    %7 = scan(@1:domain; [c0]) -> [$0:i64]
         \\    %8 = scan(@1:domain; [c0]) -> [$1:i64]
         \\    %9 = join(%7, %8; keys=[]; right=[c0]) -> [$0:i64, $1:i64]
-        \\    %10 = filter(%9; equal c0, 1) -> [$0:i64, $1:i64]
-        \\    %11 = filter(%9; equal c1, 2) -> [$0:i64, $1:i64]
-        \\    %12 = union_set(%10, %11) -> [$0:i64, $1:i64]
-        \\    write @0 <- %12
+        \\    %10 = select(%9; equal c0, 1; equal c1, 2; any 2;) -> [$0:i64, $1:i64]
+        \\    write @0 <- %10
         \\
     , renderSource(
         \\def p(x: i64,y: i64) { (x = 1 or y = 2) and domain(x) and domain(y) }

@@ -235,6 +235,10 @@ pub const Graph = struct {
                     inputs[0] = f.input;
                     count = 1;
                 },
+                .select => |f| {
+                    inputs[0] = f.input;
+                    count = 1;
+                },
                 .decisions => |d| {
                     inputs[0] = d.input;
                     count = 1;
@@ -408,6 +412,17 @@ pub const Graph = struct {
                     .predicates = try a.dupe(Plan.Operator.Filter, &.{data}),
                     .output = try graph.buffer(physical),
                     .mask = try a.alloc(bool, graph.options.batch_size),
+                    .selected = try a.alloc(usize, graph.options.batch_size),
+                } };
+            },
+            .select => |data| {
+                const masks = try a.alloc([]bool, data.formula.len);
+                for (masks) |*mask| mask.* = try a.alloc(bool, graph.options.batch_size);
+                node.data = .{ .select = .{
+                    .input = try graph.open(data.input),
+                    .formula = data.formula,
+                    .masks = masks,
+                    .output = try graph.buffer(physical),
                     .selected = try a.alloc(usize, graph.options.batch_size),
                 } };
             },
@@ -682,6 +697,7 @@ pub const Graph = struct {
                 .literals => {},
             },
             .filter => |f| return f.input.ordering,
+            .select => |f| return f.input.ordering,
             .guard => |g| return g.input.ordering,
             .decisions => |d| for (0..d.definition.key_count) |i| {
                 try keys.append(a, @intCast(i));
@@ -1402,7 +1418,7 @@ pub const Operator = struct {
     /// Ascending lexicographic prefix across the ENTIRE stream, including batch
     /// boundaries. This says nothing about uniqueness. Empty means unknown.
     ordering: []const u32 = &.{},
-    data: union(enum) { scan: Scan, filter: Filter, guard: *Guard, decisions: *Decisions, extend: Extend, project: Project, union_set: Union, join: *Join, leapfrog: *Leapfrog, anti_join: AntiJoin, negation: *Negation, reduce: *Reduce },
+    data: union(enum) { scan: Scan, filter: Filter, select: Select, guard: *Guard, decisions: *Decisions, extend: Extend, project: Project, union_set: Union, join: *Join, leapfrog: *Leapfrog, anti_join: AntiJoin, negation: *Negation, reduce: *Reduce },
 
     pub fn sortedUnique(op: *const Operator) bool {
         return switch (op.data) {
@@ -1414,6 +1430,7 @@ pub const Operator = struct {
                 .literals => |rows| rows.row_count <= 1,
             },
             .filter => |filter| filter.input.sortedUnique(),
+            .select => |select| select.input.sortedUnique(),
             .extend => |extend| extend.input.sortedUnique(),
             else => false,
         };
@@ -1438,6 +1455,7 @@ pub const Operator = struct {
         return switch (op.data) {
             .scan => |s| s.end - s.position,
             .filter => |f| f.input.rowBound(),
+            .select => |f| f.input.rowBound(),
             .project => |p| p.input.rowBound(),
             .extend => |e| e.input.rowBound(),
             .guard => |g| g.input.rowBound(),
@@ -1459,6 +1477,7 @@ pub const Operator = struct {
         switch (op.data) {
             .scan => |*scan| scan.skipBelow(columns, target, row),
             .filter => |filter| filter.input.skipBelow(columns, target, row),
+            .select => |select| select.input.skipBelow(columns, target, row),
             .project => |project| {
                 var mapped: [max_skip_keys]u32 = undefined;
                 if (project.lifts.len != 0 or columns.len > mapped.len) return;
@@ -1645,6 +1664,49 @@ fn applyPredicates(predicates: []const Plan.Operator.Filter, batch: Batch, mask:
         inline else => |cmp| kernels.applyComparison(cmp, kernels.operand(batch, predicate.lhs), kernels.operand(batch, predicate.rhs), mask),
     };
 }
+
+/// Keeps the rows passing a formula of comparisons (`Plan.Operator.Select`),
+/// evaluated a batch at a time: each comparison into a mask of its own,
+/// `all` and `any` combining the last masks, as a stack.
+pub const Select = struct {
+    input: *Operator,
+    formula: []const Plan.Operator.Test,
+    /// One per formula item: at most that many are live at once.
+    masks: [][]bool,
+    output: Buffer,
+    selected: []usize,
+
+    pub fn next(select: *Select, graph: *Graph) Error!?Batch {
+        while (try select.input.next(graph)) |batch| {
+            const rows = batch.row_count;
+            var depth: usize = 0;
+            for (select.formula) |item| switch (item) {
+                .compare => |c| {
+                    const mask = select.masks[depth][0..rows];
+                    @memset(mask, true);
+                    switch (c.op) {
+                        inline else => |cmp| kernels.applyComparison(cmp, kernels.operand(batch, c.lhs), kernels.operand(batch, c.rhs), mask),
+                    }
+                    depth += 1;
+                },
+                inline .all, .any => |n, tag| {
+                    assert(n >= 1 and n <= depth);
+                    const into = select.masks[depth - n][0..rows];
+                    for (select.masks[depth - n + 1 .. depth]) |other| for (into, other[0..rows]) |*keep, value| {
+                        keep.* = if (tag == .all) keep.* and value else keep.* or value;
+                    };
+                    depth -= n - 1;
+                },
+            };
+            assert(depth == 1);
+            const count = kernels.selection(select.masks[0][0..rows], select.selected);
+            if (count == 0) continue;
+            for (batch.columns, 0..) |column, i| select.output.gather(i, column, select.selected[0..count]);
+            return select.output.batch(count);
+        }
+        return null;
+    }
+};
 
 pub const Extend = struct {
     /// Buffers of an operation that may have no result for a row.
@@ -2632,6 +2694,35 @@ fn renderJoinOperators(w: *std.Io.Writer, op: *const Operator) !void {
         .extend => |extend| try renderJoinOperators(w, extend.input),
         else => {},
     }
+}
+
+test "a distinct projection of rows stored in its order removes their repeats" {
+    // `offer` is stored ordered by `g`, so projecting it on `g` passes its
+    // rows through in order: the repeats of "a" must still go, or the
+    // count of each offer would multiply by its group's size.
+    const gpa = std.testing.allocator;
+    var tree = try Ast.parse(gpa,
+        \\use std::count;
+        \\def offer(g: string, s: i64) { ("a", 1); ("a", 2); ("a", 3); ("b", 1) }
+        \\def grp(g: string) { exists s { offer(g, s) } }
+        \\def n(key g: string, k: u64) { grp(g) and k = count { for s where offer(g, s) } }
+    );
+    defer tree.deinit(gpa);
+    var air = try Air.analyzeWithOptions(gpa, &tree, .{ .optimize = true });
+    defer air.deinit();
+    try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
+    var plan = try Plan.init(gpa, &air);
+    defer plan.deinit();
+    var state = try Database.init(gpa, &plan);
+    defer state.deinit(gpa);
+    try Evaluator.execute(gpa, &plan, &state, .{});
+    const n = for (plan.relations, 0..) |relation, id| {
+        if (std.mem.eql(u8, relation.name, "n")) break &state.relations[id];
+    } else return error.MissingRelation;
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    for (0..n.row_count) |row| try text.writer.print("{s} {d}\n", .{ n.value(row, 0).string, n.value(row, 1).u64 });
+    try std.testing.expectEqualStrings("a 3\nb 1\n", text.written());
 }
 
 test "joins of relations stored in key order leapfrog; others hash" {

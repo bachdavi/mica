@@ -531,6 +531,20 @@ fn datePart(comptime function: Builtin, days: i128) ?i64 {
     };
 }
 
+/// `function` of constant `inputs`, for a result of type `result` that is
+/// an integer or a bool, computed as evaluation computes it; null without a
+/// result. (A string result would need storage the caller owns; a float one
+/// is left to evaluation, whose vector kernels may round differently.)
+pub fn constant(gpa: Allocator, function: Builtin, inputs: []const types.Value, result: types.Type) Allocator.Error!?types.Value {
+    switch (result) {
+        .u8, .u32, .u64, .u128, .i32, .i64, .bool => {},
+        else => return null,
+    }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    return evaluateRow(function, inputs, result, arena.allocator());
+}
+
 /// `function` of one row of constant inputs, through `apply`; null without
 /// a result.
 fn evaluateRow(function: Builtin, inputs: []const types.Value, result: types.Type, arena: Allocator) !?types.Value {

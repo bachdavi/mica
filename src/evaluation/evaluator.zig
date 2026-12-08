@@ -65,9 +65,21 @@ pub fn execute(gpa: Allocator, plan: *const Plan, state: *Database, options: Opt
     for (plan.relations, state.relations) |expected, actual| {
         if (actual.schema.len != expected.columns.len + @intFromBool(expected.guarded)) return error.IncompatibleState;
     }
-    for (state.relations) |*relation| relation.clearRetainingCapacity();
+    for (state.relations) |*relation| try clear(gpa, relation);
     for (plan.stages) |stage| {
         if (stage.initial_rules.len == 0) continue;
+        if (!stage.recursive and stage.initial_rules.len == 1) if (snapshotEntry(plan, state, stage.initial_rules[0])) |entry| {
+            const block_load = profile.beginBlock("eval.load_entry");
+            defer profile.endBlock(block_load);
+            const target = &state.relations[plan.rules[stage.initial_rules[0]].target];
+            var loaded = try Relation.readTrusted(gpa, entry.source.file, entry.source.io, entry.source.offset, entry.source.length);
+            errdefer loaded.deinit(gpa);
+            try permute(gpa, &loaded, entry.order);
+            target.deinit(gpa);
+            target.* = loaded;
+            try checkKeys(gpa, plan, state, stage, options.duplicates, options.failed);
+            continue;
+        };
         const stage_status = progress.start(plan.relations[stage.relations[0]].name, 0);
         defer stage_status.end();
         const stage_block = profile.beginBlock("eval.stage");
@@ -107,6 +119,84 @@ pub fn execute(gpa: Allocator, plan: *const Plan, state: *Database, options: Opt
         if (options.failed) |failed| failed.* = duplicates.items[0].relation;
         return error.DuplicateKey;
     };
+}
+
+/// Empties `relation` for a new evaluation. A relation loaded from a
+/// snapshot entry (`snapshotEntry`) is frozen, so it is replaced by an
+/// empty one of its schema.
+fn clear(gpa: Allocator, relation: *Relation) Relation.Error!void {
+    if (relation.frozen_buffer == null) return relation.clearRetainingCapacity();
+    var empty = try Relation.init(gpa, relation.schema);
+    errdefer empty.deinit(gpa);
+    relation.deinit(gpa);
+    relation.* = empty;
+}
+
+/// The snapshot entry rule `rule_id` copies, when its relation is exactly
+/// that entry, its columns maybe in another order: the rule only scans an
+/// external source, binding a distinct variable to each column it reads
+/// (`def r(key a: i64, b: f64) { @"duckdb://t"(a, _, b) }`), maybe projected
+/// on all of them in another order (`order`, the entry column of each
+/// relation column; null for the entry's own order), and nothing about the
+/// relation is decision-dependent or changed (`Air.changes`). The snapshot
+/// holds the entry without repeats (`Inputs.snapshot`), so it is read as it
+/// is instead of evaluated, appended and sorted again (`permute`). Null for
+/// any other rule, or a scan not attached to a file.
+fn snapshotEntry(plan: *const Plan, state: *const Database, rule_id: Plan.RuleId) ?struct { source: Relation.DiskSource, order: ?[]const u32 } {
+    const rule = plan.rules[rule_id];
+    const relation = plan.relations[rule.target];
+    if (rule.sink != null or rule.domain != .rows or rule.changes.len != 0 or relation.guarded) return null;
+    for (relation.symbolic) |symbolic| if (symbolic) return null;
+    for (plan.rules) |other| for (other.changes) |change| {
+        if (change.target == rule.target or change.base == rule.target) return null;
+    };
+    var id = rule.root;
+    var order: ?[]const u32 = null;
+    if (plan.graph.get(id).data == .project) {
+        const project = plan.graph.get(id).data.project;
+        if (project.unguard or project.distinct) return null;
+        id = project.input;
+        order = project.indices;
+    }
+    const op = plan.graph.get(id);
+    if (op.guarded or op.data != .scan or op.data.scan.source != .external) return null;
+    if (op.columns.len != relation.columns.len) return null;
+    for (op.data.scan.arguments, 0..) |argument, i| {
+        if (argument != .column or argument.column != i) return null;
+    }
+    if (order) |indices| for (indices, 0..) |index, i| {
+        // A permutation: each entry column once.
+        if (index >= op.columns.len or std.mem.indexOfScalar(u32, indices[0..i], index) != null) return null;
+    };
+    for (relation.columns, 0..) |ty, i| if (op.columns[if (order) |indices| indices[i] else i].type != ty) return null;
+    return .{ .source = state.externalSource(id) orelse return null, .order = order };
+}
+
+/// Reorders the columns of `relation` so that column `i` is its column
+/// `order[i]`, and sorts its rows again. They stay distinct, and stay sorted
+/// by the leading columns the two orders share, so only rows within a run
+/// of those move (`Relation.sortWithinRuns`); without any, they are sorted
+/// whole. Scans of a relation in its own order are ordered, which joins and
+/// estimates rely on.
+fn permute(gpa: Allocator, relation: *Relation, order: ?[]const u32) Relation.Error!void {
+    const indices = order orelse return;
+    assert(indices.len == relation.columns.len);
+    const columns = try gpa.dupe(@TypeOf(relation.columns[0]), relation.columns);
+    defer gpa.free(columns);
+    const schema = try gpa.dupe(Relation.Type, relation.schema);
+    defer gpa.free(schema);
+    var identity = true;
+    for (indices, 0..) |index, i| {
+        relation.columns[i] = columns[index];
+        @constCast(relation.schema)[i] = schema[index];
+        identity = identity and index == i;
+    }
+    if (identity) return;
+    relation.sorted_unique = false;
+    var shared: usize = 0;
+    while (shared < indices.len and indices[shared] == shared) shared += 1;
+    if (shared == 0) return relation.sortAndDeduplicate(gpa);
+    try relation.sortWithinRuns(gpa, shared);
 }
 
 /// Records each keyed relation of `stage` with two rows of the same key in
@@ -220,11 +310,13 @@ fn renderKey(gpa: Allocator, relation: *const Relation, row: usize, keys: []cons
 
 /// The keys of `relation` (its `keys` columns) with more than one row: how
 /// many, and a row of the first. Null when every key has one row.
+/// The first row of a key two rows share, and how many keys rows share.
+/// Sorted rows (`sorted_unique`) whose leading columns are keys have rows of
+/// equal leading keys together: with all keys leading, equal keys are
+/// adjacent; with some, the rest are compared within each run of equal
+/// leading keys. Otherwise the rows are sorted by key first.
 fn duplicateKeys(gpa: Allocator, relation: *const Relation, keys: []const u32) Allocator.Error!?struct { row: usize, count: usize } {
     if (relation.row_count < 2) return null;
-    const rows = try gpa.alloc(usize, relation.row_count);
-    defer gpa.free(rows);
-    for (rows, 0..) |*row, i| row.* = i;
     const Context = struct {
         relation: *const Relation,
         keys: []const u32,
@@ -240,21 +332,57 @@ fn duplicateKeys(gpa: Allocator, relation: *const Relation, keys: []const u32) A
             return c.order(a, b) == .lt;
         }
     };
-    const context: Context = .{ .relation = relation, .keys = keys };
-    // Sorted rows with leading key columns have equal keys adjacent.
-    const leading = for (keys, 0..) |column, i| {
-        if (column != i) break false;
-    } else true;
-    if (!(relation.sorted_unique and leading)) std.sort.pdq(usize, rows, context, Context.lessThan);
+    // The leading key columns of the rows' order.
+    var leading: std.ArrayList(u32) = .empty;
+    defer leading.deinit(gpa);
+    var rest: std.ArrayList(u32) = .empty;
+    defer rest.deinit(gpa);
+    const width: u32 = @intCast(relation.schema.len);
+    var position: u32 = 0;
+    while (relation.sorted_unique and position < width and std.mem.indexOfScalar(u32, keys, position) != null) : (position += 1) {
+        try leading.append(gpa, position);
+    }
+    for (keys) |column| if (std.mem.indexOfScalar(u32, leading.items, column) == null) try rest.append(gpa, column);
+    const all: Context = .{ .relation = relation, .keys = keys };
     var first: ?usize = null;
     var count: usize = 0;
+    if (leading.items.len != 0) {
+        const runs: Context = .{ .relation = relation, .keys = leading.items };
+        const within: Context = .{ .relation = relation, .keys = rest.items };
+        var members: std.ArrayList(usize) = .empty;
+        defer members.deinit(gpa);
+        var start: usize = 0;
+        while (start < relation.row_count) {
+            var end = start + 1;
+            while (end < relation.row_count and runs.order(start, end) == .eq) end += 1;
+            if (end - start > 1) {
+                // A run of equal leading keys: sort its rows by the rest.
+                members.clearRetainingCapacity();
+                for (start..end) |row| try members.append(gpa, row);
+                if (rest.items.len != 0) std.sort.pdq(usize, members.items, within, Context.lessThan);
+                var i: usize = 0;
+                while (i + 1 < members.items.len) : (i += 1) {
+                    if (within.order(members.items[i], members.items[i + 1]) != .eq) continue;
+                    if (first == null) first = members.items[i];
+                    count += 1;
+                    while (i + 1 < members.items.len and within.order(members.items[i], members.items[i + 1]) == .eq) i += 1;
+                }
+            }
+            start = end;
+        }
+        return if (first) |row| .{ .row = row, .count = count } else null;
+    }
+    const rows = try gpa.alloc(usize, relation.row_count);
+    defer gpa.free(rows);
+    for (rows, 0..) |*row, i| row.* = i;
+    std.sort.pdq(usize, rows, all, Context.lessThan);
     var i: usize = 0;
     while (i + 1 < rows.len) : (i += 1) {
-        if (context.order(rows[i], rows[i + 1]) != .eq) continue;
+        if (all.order(rows[i], rows[i + 1]) != .eq) continue;
         if (first == null) first = rows[i];
         count += 1;
         // Skip the rest of this key's rows.
-        while (i + 1 < rows.len and context.order(rows[i], rows[i + 1]) == .eq) i += 1;
+        while (i + 1 < rows.len and all.order(rows[i], rows[i + 1]) == .eq) i += 1;
     }
     return if (first) |row| .{ .row = row, .count = count } else null;
 }
@@ -635,4 +763,29 @@ fn contains(superset: []const Grounding.RowId, subset: []const Grounding.RowId) 
 fn sameTuple(relation: *const Relation, a: usize, b: usize, width: usize) bool {
     for (0..width) |col| if (kernels.compareCells(relation.column(col), a, relation.column(col), b) != .eq) return false;
     return true;
+}
+
+test "duplicate keys are found by run, by sort, or between adjacent rows" {
+    const gpa = std.testing.allocator;
+    // Rows sorted by (a, b, c): keys (a, c) repeat (1, 5) in rows 0 and 2,
+    // which are not adjacent.
+    var relation = try Relation.init(gpa, &.{ .i64, .i64, .i64 });
+    defer relation.deinit(gpa);
+    const a = [_]i64{ 1, 1, 1, 2 };
+    const b = [_]i64{ 1, 2, 3, 1 };
+    const c = [_]i64{ 5, 6, 5, 7 };
+    try relation.appendBatch(gpa, .{ .columns = &.{ .{ .i64 = &a }, .{ .i64 = &b }, .{ .i64 = &c } }, .row_count = 4 });
+    try relation.sortAndDeduplicate(gpa);
+    // `a` leads: compared within its runs.
+    const by_run = (try duplicateKeys(gpa, &relation, &.{ 0, 2 })).?;
+    try std.testing.expectEqual(@as(usize, 0), by_run.row);
+    try std.testing.expectEqual(@as(usize, 1), by_run.count);
+    // Keys (c) alone do not lead: sorted by key.
+    const by_sort = (try duplicateKeys(gpa, &relation, &.{2})).?;
+    try std.testing.expectEqual(@as(usize, 1), by_sort.count);
+    // Keys (a, b), all leading: adjacent rows, none equal.
+    try std.testing.expectEqual(null, try duplicateKeys(gpa, &relation, &.{ 0, 1 }));
+    // Key (a) alone: one key with three rows, one with one.
+    const leading = (try duplicateKeys(gpa, &relation, &.{0})).?;
+    try std.testing.expectEqual(@as(usize, 1), leading.count);
 }
