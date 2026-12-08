@@ -1963,6 +1963,77 @@ test "eval exposes LP sensitivity, requirement status, and solver metrics" {
     ).diff(out.written());
 }
 
+test "eval exposes the grounded terms and limits of requirements and the bounds of decisions" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const directory = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(directory);
+    var db = try Harness.init();
+    defer db.deinit();
+    const model: [:0]const u8 =
+        \\use std::{sum};
+        \\def site { "a"; "b" }
+        \\var open(s: string) -> (v: binary) { s in site }
+        \\var ship(s: string) -> (q: real) { s in site and q >= 0.0 and q <= 50.0 }
+        \\require cap { 2.0 * ship["a"] + ship["b"] <= 60.0 }
+        \\require needOpen { forall s in site { open[s] >= 1 or ship[s] <= 0.0 } }
+        \\maximize total { sum { ship[s] for s } - 5.0 * sum { open[s] for s } }
+    ;
+    const path = try db.solveAndSave(a, directory, model);
+    defer a.free(path);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(a);
+    defer err.deinit();
+    try std.testing.expect(try db.query(a, .{ .results = path }, .{ .model = model, .query =
+        \\output capTerm(i: i64, kind: string, d: string, keys: string, column: i64, c: f64) { solution::cap::term(i, kind, d, keys, column, c) }
+        \\output capLimit(i: i64, bound: string, limit: f64) { solution::cap::limit(i, bound, limit) }
+        \\output needOpenTerm(s: string, i: i64, kind: string, d: string, keys: string, column: i64, c: f64) { solution::needOpen::term(s, i, kind, d, keys, column, c) and s = "a" }
+        \\output needOpenLimit(s: string, i: i64, bound: string, limit: f64) { solution::needOpen::limit(s, i, bound, limit) and s = "a" }
+        \\output shipBound(s: string, column: i64, bound: string, limit: f64) { solution::ship::bound(s, column, bound, limit) and s = "a" }
+    }, &out.writer, &err.writer));
+    try std.testing.expectEqualStrings("", err.written());
+    try snaptest.snap(@src(),
+        \\capTerm:
+        \\i | kind     | d    | keys | column | c
+        \\--+----------+------+------+--------+--
+        \\0 | decision | ship | "a"  | 0      | 2
+        \\0 | decision | ship | "b"  | 0      | 1
+        \\(2 rows)
+        \\
+        \\capLimit:
+        \\i | bound | limit
+        \\--+-------+------
+        \\0 | upper | 60
+        \\(1 row)
+        \\
+        \\needOpenTerm:
+        \\s | i | kind      | d        | keys | column | c
+        \\--+---+-----------+----------+------+--------+---------
+        \\a | 0 | decision  | ship     | "a"  | 0      | 1
+        \\a | 0 | indicator | needOpen | "a"  | 1      | 30.00003
+        \\a | 1 | decision  | open     | "a"  | 0      | 1
+        \\a | 1 | indicator | needOpen | "a"  | 1      | 1
+        \\(4 rows)
+        \\
+        \\needOpenLimit:
+        \\s | i | bound | limit
+        \\--+---+-------+---------
+        \\a | 0 | upper | 30.00003
+        \\a | 1 | lower | 1
+        \\(2 rows)
+        \\
+        \\shipBound:
+        \\s | column | bound | limit
+        \\--+--------+-------+------
+        \\a | 0      | lower | 0
+        \\a | 0      | upper | 50
+        \\(2 rows)
+        \\
+    ).diff(out.written());
+}
+
 test "eval lists model and solution relations with typed columns" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
@@ -2005,9 +2076,12 @@ test "eval lists model and solution relations with typed columns" {
         \\      0  solution::domainChange(change: string, kind: string, name: string, keys: string, column: i64)  instances added or removed relative to the --baseline run (empty: no --baseline run given)
         \\      0  solution::take::reducedCost(k: i64, v: f64)  LP reduced cost of each decision column (empty: no LP duals saved (MIP or not optimal))
         \\      3  solution::take::contribution(objective: string, k: i64, v: f64)  coefficient times saved value of each decision column, per objective
+        \\      6  solution::take::bound(k: i64, column: i64, bound: string, limit: f64)  finite bounds of each decision column in the solver model
         \\      1  solution::budget::slack(slack: f64)  tightest normalized slack; negative when violated
         \\      1  solution::budget::status(status: string)  "binding", "slack", or "violated"
         \\      1  solution::budget::comparison(index: i64, activity: f64, bound: string, limit: f64)  each grounded comparison's activity and finite bounds (normalized units)
+        \\      3  solution::budget::term(index: i64, kind: string, decision: string, decisionKeys: string, column: i64, coefficient: f64)  each grounded comparison's terms: coefficient times a decision column (kind "decision") or the indicator of an alternative (kind "indicator")
+        \\      1  solution::budget::limit(index: i64, bound: string, limit: f64)  each grounded comparison's finite bounds, as the solver model has them
         \\      0  solution::budget::shadowPrice(price: f64)  LP dual of single-comparison instances (empty: no LP duals saved (MIP or not optimal))
         \\      0  solution::budget::inConflict()  instance takes part in the diagnosed conflict (empty: feasible run)
         \\

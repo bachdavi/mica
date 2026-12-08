@@ -308,7 +308,7 @@ const Fill = union(enum) {
 /// One view of a decision or requirement declaration (`Builder.declarations`).
 const Declared = struct {
     relation: Air.RelationId,
-    part: enum { value, reduced_cost, contribution, status, comparison, shadow_price, in_conflict },
+    part: enum { value, reduced_cost, contribution, bound, status, comparison, term, limit, shadow_price, in_conflict },
 };
 
 const Views = struct {
@@ -682,6 +682,14 @@ const Builder = struct {
         const relation = b.model.relations[declared.relation];
         var keyed: std.ArrayList(KeyedRow) = .empty;
         switch (declared.part) {
+            .bound => {
+                assert(relation.kind == .variable);
+                for (try b.groups(declared.relation)) |g| for (g.ids, 0..) |id, column| {
+                    const v = model.variables[id orelse continue];
+                    if (std.math.isFinite(v.lower)) try keyed.append(a, .{ .keys = g.keys, .values = try a.dupe(?Value, &.{ .{ .i64 = @intCast(column) }, .{ .string = "lower" }, .{ .f64 = v.lower } }) });
+                    if (std.math.isFinite(v.upper)) try keyed.append(a, .{ .keys = g.keys, .values = try a.dupe(?Value, &.{ .{ .i64 = @intCast(column) }, .{ .string = "upper" }, .{ .f64 = v.upper } }) });
+                };
+            },
             .value, .reduced_cost, .contribution => {
                 assert(relation.kind == .variable);
                 const columns = relation.decisions.len;
@@ -711,7 +719,7 @@ const Builder = struct {
                     else => unreachable,
                 }
             },
-            .status, .comparison, .shadow_price, .in_conflict => {
+            .status, .comparison, .term, .limit, .shadow_price, .in_conflict => {
                 assert(relation.kind == .requirement);
                 const status = try b.statuses();
                 const found = try b.lookup();
@@ -725,6 +733,16 @@ const Builder = struct {
                             const activity = b.activity[row];
                             if (std.math.isFinite(m.lower[row])) try keyed.append(a, .{ .keys = keys, .values = try a.dupe(?Value, &.{ .{ .i64 = @intCast(index) }, .{ .f64 = activity }, .{ .string = "lower" }, .{ .f64 = m.lower[row] } }) });
                             if (std.math.isFinite(m.upper[row])) try keyed.append(a, .{ .keys = keys, .values = try a.dupe(?Value, &.{ .{ .i64 = @intCast(index) }, .{ .f64 = activity }, .{ .string = "upper" }, .{ .f64 = m.upper[row] } }) });
+                        },
+                        .term => for (rows_of_root, 0..) |row, index| {
+                            for (m.columns[m.starts[row]..m.starts[row + 1]], m.values[m.starts[row]..m.starts[row + 1]]) |col, coefficient| {
+                                const v = model.variables[@intCast(col)];
+                                try keyed.append(a, .{ .keys = keys, .values = try a.dupe(?Value, &.{ .{ .i64 = @intCast(index) }, .{ .string = @tagName(v.origin) }, .{ .string = v.name }, .{ .string = try keyText(a, v.keys) }, .{ .i64 = v.column }, .{ .f64 = coefficient } }) });
+                            }
+                        },
+                        .limit => for (rows_of_root, 0..) |row, index| {
+                            if (std.math.isFinite(m.lower[row])) try keyed.append(a, .{ .keys = keys, .values = try a.dupe(?Value, &.{ .{ .i64 = @intCast(index) }, .{ .string = "lower" }, .{ .f64 = m.lower[row] } }) });
+                            if (std.math.isFinite(m.upper[row])) try keyed.append(a, .{ .keys = keys, .values = try a.dupe(?Value, &.{ .{ .i64 = @intCast(index) }, .{ .string = "upper" }, .{ .f64 = m.upper[row] } }) });
                         },
                         .shadow_price => if (loaded.shadow_prices) |prices| if (rows_of_root.len == 1)
                             try keyed.append(a, .{ .keys = keys, .values = try a.dupe(?Value, &.{.{ .f64 = prices[rows_of_root[0]] }}) }),
@@ -812,6 +830,10 @@ const Builder = struct {
                     .description = "coefficient times saved value of each decision column, per objective",
                     .needs = .assignment,
                 }}, &.{});
+                try keyed.view(try std.fmt.allocPrint(a, "bound_{d}", .{id}), null, &.{ "col", "bound", "bound_limit" }, &.{ "column", "bound", "limit" }, &.{ .i64, .string, .f64 }, .{ .relation = id, .part = .bound }, &.{.{
+                    .name = try std.fmt.allocPrint(a, "solution::{s}::bound", .{relation.name}),
+                    .description = "finite bounds of each decision column in the solver model",
+                }}, &.{});
                 continue;
             }
             const keyed: Keyed = .{ .b = b, .keys = relation.columns, .key_names = names };
@@ -820,6 +842,8 @@ const Builder = struct {
                 .{ .name = try std.fmt.allocPrint(a, "solution::{s}::status", .{relation.name}), .description = "\"binding\", \"slack\", or \"violated\"", .needs = .assignment },
             }, &.{});
             try keyed.view(try std.fmt.allocPrint(a, "comparison_{d}", .{id}), null, &.{ "idx", "activity", "bound", "bound_limit" }, &.{ "index", "activity", "bound", "limit" }, &.{ .i64, .f64, .string, .f64 }, .{ .relation = id, .part = .comparison }, &.{.{ .name = try std.fmt.allocPrint(a, "solution::{s}::comparison", .{relation.name}), .description = "each grounded comparison's activity and finite bounds (normalized units)", .needs = .assignment }}, &.{});
+            try keyed.view(try std.fmt.allocPrint(a, "term_{d}", .{id}), null, &.{ "idx", "kind", "decision", "decision_keys", "col", "coefficient" }, &.{ "index", "kind", "decision", "decisionKeys", "column", "coefficient" }, &.{ .i64, .string, .string, .string, .i64, .f64 }, .{ .relation = id, .part = .term }, &.{.{ .name = try std.fmt.allocPrint(a, "solution::{s}::term", .{relation.name}), .description = "each grounded comparison's terms: coefficient times a decision column (kind \"decision\") or the indicator of an alternative (kind \"indicator\")" }}, &.{});
+            try keyed.view(try std.fmt.allocPrint(a, "limit_{d}", .{id}), null, &.{ "idx", "bound", "bound_limit" }, &.{ "index", "bound", "limit" }, &.{ .i64, .string, .f64 }, .{ .relation = id, .part = .limit }, &.{.{ .name = try std.fmt.allocPrint(a, "solution::{s}::limit", .{relation.name}), .description = "each grounded comparison's finite bounds, as the solver model has them" }}, &.{});
             try keyed.view(try std.fmt.allocPrint(a, "shadow_price_{d}", .{id}), null, &.{"price"}, &.{"price"}, &.{.f64}, .{ .relation = id, .part = .shadow_price }, &.{.{ .name = try std.fmt.allocPrint(a, "solution::{s}::shadowPrice", .{relation.name}), .description = "LP dual of single-comparison instances", .needs = .duals }}, &.{});
             try keyed.view(try std.fmt.allocPrint(a, "in_conflict_{d}", .{id}), null, &.{"present"}, &.{"present"}, &.{.bool}, .{ .relation = id, .part = .in_conflict }, &.{.{ .name = try std.fmt.allocPrint(a, "solution::{s}::inConflict", .{relation.name}), .description = "instance takes part in the diagnosed conflict", .needs = .diagnosis }}, &.{0});
         }

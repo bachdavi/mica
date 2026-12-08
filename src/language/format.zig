@@ -81,9 +81,8 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
     }
     var p: Printer = .{ .gpa = gpa };
     errdefer p.output.deinit(gpa);
-    // `fields`: an entity's fields, one per line with trailing commas.
     // `spaced`: on one line, with a space inside each brace.
-    const Block = struct { list: bool, empty: bool, fields: bool = false, spaced: bool = false };
+    const Block = struct { list: bool, empty: bool, spaced: bool = false };
     var entity_header = false;
     var blocks: std.ArrayList(Block) = .empty;
     defer blocks.deinit(gpa);
@@ -228,8 +227,9 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
     }
     if (uses.items.len > 1) for (uses.items[1..], uses.items[0 .. uses.items.len - 1]) |entry, before| assert(before.token < entry.token);
     var next_use: usize = 0;
-    const multiline = try multilineLists(gpa, &tree);
-    defer gpa.free(multiline);
+    const lists = try multilineLists(gpa, &tree);
+    defer lists.deinit(gpa);
+    const multiline = lists.multiline;
     const short_checks = try shortEntityChecks(gpa, &tree);
     defer gpa.free(short_checks);
     var i: usize = 0;
@@ -295,15 +295,15 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
                 const empty = i + 1 < tree.tokens.items.len and tree.tokens.items[i + 1].tag == .brace_close and std.mem.indexOf(u8, source[token.loc.end..tree.tokens.items[i + 1].loc.start], "//") == null;
                 if (!list) try p.space();
                 try p.write("{");
-                // Entity fields: on one line, or one per line after a
-                // trailing comma, as in Zig.
+                // Entity fields: on one line, or one per line
+                // (`multilineLists`), as in Zig.
                 const fields = entity_header;
                 entity_header = false;
                 // An expectation of one condition in an entity: on one line, if
                 // it fits.
                 const short = short_checks[i] != 0 and lineWidth(p.output.items) + 2 + short_checks[i] + 2 <= max_reducer_width;
                 const spaced = (fields and !multiline[i]) or short;
-                try blocks.append(gpa, .{ .list = list or spaced, .empty = empty, .fields = fields, .spaced = spaced });
+                try blocks.append(gpa, .{ .list = list or spaced, .empty = empty, .spaced = spaced });
                 if (spaced) {
                     try p.space();
                 } else if (!list and !empty) {
@@ -438,11 +438,6 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
                 }
             },
             else => if (check_keyword) {
-                // The fields before an entity's expectations end in a comma.
-                if (tag == .keyword_expect and blocks.items.len > 0 and blocks.items[blocks.items.len - 1].fields and previous == .identifier) {
-                    p.trim();
-                    try p.write(",");
-                }
                 try p.newline();
                 try p.write(text);
                 try p.space();
@@ -457,6 +452,15 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
         }
         external_name = tag == .string and previous == .at;
         previous = tag;
+        // The last item of a list laid out one item per line ends in a
+        // comma, as if the source had it: a comment after the item stays on
+        // its line, after the comma.
+        if (lists.comma_after[i]) {
+            p.trim();
+            try p.write(",");
+            try p.newline();
+            previous = .comma;
+        }
         // Reducers still on one line are the innermost ones and share the
         // current line, so they overflow together: break the outermost.
         var flat = reducers.items.len;
@@ -711,7 +715,7 @@ fn shortEntityChecks(gpa: Allocator, tree: *const Ast) Allocator.Error![]usize {
         .paren_close, .brace_close, .bracket_close => _ = open.pop(),
         .keyword_expect => {
             const start = open.getLastOrNull() orelse continue;
-            if (start < 2 or tokens[start - 2].tag != .keyword_entity) continue;
+            if (!entityBrace(tokens, start)) continue;
             var brace = i + 1;
             while (brace < tokens.len and tokens[brace].tag != .brace_open) brace += 1;
             var width: usize = 0;
@@ -733,32 +737,69 @@ fn shortEntityChecks(gpa: Allocator, tree: *const Ast) Allocator.Error![]usize {
     return widths;
 }
 
-/// Per token: whether a `(` or an entity's `{` (and its closing token and
-/// the commas directly inside) lays out one item per line, as in Zig: when a
-/// comma precedes the closing token, or for an entity with expectations. Owned by
-/// the caller.
-fn multilineLists(gpa: Allocator, tree: *const Ast) Allocator.Error![]bool {
+/// How the lists that `mica fmt` lays out one item per line are written, as
+/// in Zig. Both slices have one entry per token and are owned by the caller
+/// (`deinit`).
+const Lists = struct {
+    /// Whether the token is the `(` or the entity's `{` of such a list, its
+    /// closing token or a comma directly inside: a line break follows the
+    /// opening token and each of these commas.
+    multiline: []bool,
+    /// Whether the token ends the last item of such a list and the source
+    /// has no comma after it: the formatter writes one, so that every item
+    /// of the list ends in a comma.
+    comma_after: []bool,
+
+    fn deinit(lists: Lists, gpa: Allocator) void {
+        gpa.free(lists.multiline);
+        gpa.free(lists.comma_after);
+    }
+};
+
+/// A list in parentheses or an entity's braces lays out one item per line
+/// when a comma precedes its closing token, and an entity with expectations
+/// always does. So does a list of declared names that holds a comment, as a
+/// comment ends its line: an entity's fields or the head of a declaration
+/// (`headParen`).
+fn multilineLists(gpa: Allocator, tree: *const Ast) Allocator.Error!Lists {
     const tokens = tree.tokens.items;
     const multiline = try gpa.alloc(bool, tokens.len);
     errdefer gpa.free(multiline);
     @memset(multiline, false);
+    const comma_after = try gpa.alloc(bool, tokens.len);
+    errdefer gpa.free(comma_after);
+    @memset(comma_after, false);
     var open: std.ArrayList(usize) = .empty;
     defer open.deinit(gpa);
-    for (tokens, 0..) |token, i| switch (token.tag) {
-        .paren_open, .brace_open => try open.append(gpa, i),
-        .paren_close, .brace_close => {
-            const start = open.pop() orelse continue;
-            const entity = token.tag == .brace_close and start >= 2 and tokens[start - 2].tag == .keyword_entity;
-            const list = token.tag == .paren_close or entity;
-            if (list and i > 0 and tokens[i - 1].tag == .comma) multiline[start] = true;
-            multiline[i] = multiline[start];
-        },
-        // A check directly in an entity's braces.
-        .keyword_expect => if (open.getLastOrNull()) |start| {
-            if (start >= 2 and tokens[start - 2].tag == .keyword_entity) multiline[start] = true;
-        },
-        else => {},
-    };
+    for (tokens, 0..) |token, i| {
+        // A comment before this token is directly inside the innermost open
+        // bracket, also when this token closes it.
+        if (i > 0 and std.mem.indexOf(u8, tree.source[tokens[i - 1].loc.end..token.loc.start], "//") != null) {
+            if (open.getLastOrNull()) |start| {
+                if (entityBrace(tokens, start) or (tokens[start].tag == .paren_open and headParen(tokens, start))) multiline[start] = true;
+            }
+        }
+        switch (token.tag) {
+            .paren_open, .brace_open => try open.append(gpa, i),
+            .paren_close, .brace_close => {
+                const start = open.pop() orelse continue;
+                const list = token.tag == .paren_close or entityBrace(tokens, start);
+                if (list and tokens[i - 1].tag == .comma) multiline[start] = true;
+                multiline[i] = multiline[start];
+                // An empty list has no item to end in a comma.
+                if (multiline[start] and i - 1 != start) comma_after[i - 1] = lacksComma(tokens[i - 1].tag);
+            },
+            // A check directly in an entity's braces.
+            .keyword_expect => if (open.getLastOrNull()) |start| {
+                if (entityBrace(tokens, start)) {
+                    multiline[start] = true;
+                    // The fields before an entity's expectations end in a comma.
+                    comma_after[i - 1] = lacksComma(tokens[i - 1].tag);
+                }
+            },
+            else => {},
+        }
+    }
     // Commas directly inside a multiline list break their line.
     open.clearRetainingCapacity();
     for (tokens, 0..) |token, i| switch (token.tag) {
@@ -769,7 +810,40 @@ fn multilineLists(gpa: Allocator, tree: *const Ast) Allocator.Error![]bool {
         },
         else => {},
     };
-    return multiline;
+    return .{ .multiline = multiline, .comma_after = comma_after };
+}
+
+/// Whether the token before an entity's `expect` or before the closing token
+/// of a multiline list ends an item without its comma: it is neither a comma
+/// nor the `}` of the entity's previous expectation.
+fn lacksComma(tag: Tokenizer.Token.Tag) bool {
+    return tag != .comma and tag != .brace_close;
+}
+
+/// The keyword of the declaration whose name, `route` or `plan::route`, ends
+/// before token `open`; null when no name ends there.
+fn nameKeyword(tokens: []const Tokenizer.Token, open: usize) ?Tokenizer.Token.Tag {
+    if (open < 2 or tokens[open - 1].tag != .identifier) return null;
+    var name = open - 1;
+    while (name >= 2 and tokens[name - 1].tag == .double_colon and tokens[name - 2].tag == .identifier) name -= 2;
+    return if (name == 0) null else tokens[name - 1].tag;
+}
+
+/// Whether the `{` or `(` at token `open` is the `{` of an entity.
+fn entityBrace(tokens: []const Tokenizer.Token, open: usize) bool {
+    return tokens[open].tag == .brace_open and nameKeyword(tokens, open) == .keyword_entity;
+}
+
+/// Whether the `(` at token `open` starts the head of a declaration: the
+/// parameters after its name (`def route(`, `output plan::cost(`) or the
+/// decisions of a `var` after `->`.
+fn headParen(tokens: []const Tokenizer.Token, open: usize) bool {
+    assert(tokens[open].tag == .paren_open);
+    if (open > 0 and tokens[open - 1].tag == .arrow) return true;
+    return switch (nameKeyword(tokens, open) orelse return false) {
+        .keyword_def, .keyword_var, .keyword_output, .keyword_insert, .keyword_remove, .keyword_update => true,
+        else => false,
+    };
 }
 
 fn formatFile(gpa: Allocator, io: std.Io, options: Options, path: []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !void {
@@ -1369,4 +1443,219 @@ test "an entity with expectations lists its fields one per line, and an expectat
         \\entity Op { key machine: Machine, key step: i64 }
         \\
     ).diff(formatted);
+}
+
+/// The comments of `source` in order, one per line. They are read from
+/// between its tokens, so a `//` in a string is not one. Fails when `source`
+/// does not parse. Owned by the caller.
+fn commentsOf(gpa: Allocator, source: [:0]const u8) ![]u8 {
+    var tree = try Ast.parse(gpa, source);
+    defer tree.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), tree.errors.items.len);
+    var comments: std.ArrayList(u8) = .empty;
+    errdefer comments.deinit(gpa);
+    var end: usize = 0;
+    for (tree.tokens.items) |token| {
+        var lines = std.mem.tokenizeAny(u8, source[end..token.loc.start], "\r\n");
+        while (lines.next()) |line| {
+            const start = std.mem.indexOf(u8, line, "//") orelse continue;
+            try comments.appendSlice(gpa, std.mem.trimEnd(u8, line[start..], " \t"));
+            try comments.append(gpa, '\n');
+        }
+        end = token.loc.end;
+    }
+    return comments.toOwnedSlice(gpa);
+}
+
+/// `formatted`, the result of formatting `source`, parses, holds the
+/// comments of `source` (each once, in order) and formats to itself.
+fn expectStable(gpa: Allocator, source: [:0]const u8, formatted: []const u8) !void {
+    const formatted_z = try gpa.dupeSentinel(u8, formatted, 0);
+    defer gpa.free(formatted_z);
+    const before = try commentsOf(gpa, source);
+    defer gpa.free(before);
+    const after = try commentsOf(gpa, formatted_z);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const again = try format(gpa, formatted_z, "test", &err.writer);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(formatted, again);
+}
+
+test "a comment in an entity's fields lays them out one per line" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const source =
+        \\entity Nurse {
+        \\    key name: string,
+        \\    // the grade
+        \\    grade: string,
+        \\    // the contract
+        \\    contract: string
+        \\}
+        \\entity Shift { key day: i64, // of the horizon
+        \\  key slot: string, hours: f64 // paid
+        \\}
+        \\entity Ward { // one per floor
+        \\  // its number
+        \\  key id: i64, beds: i64
+        \\  // none after this
+        \\}
+        \\module plan { entity Room { key id: i64 // unique
+        \\} }
+        \\entity plan::Desk { key room: Room, // where it stands
+        \\  key number: i64 }
+        \\entity Bed { key ward: Ward, key number: i64 } // no comment inside
+        \\
+    ;
+    const formatted = try format(gpa, source, "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\entity Nurse {
+        \\    key name: string,
+        \\    // the grade
+        \\    grade: string,
+        \\    // the contract
+        \\    contract: string,
+        \\}
+        \\entity Shift {
+        \\    key day: i64, // of the horizon
+        \\    key slot: string,
+        \\    hours: f64, // paid
+        \\}
+        \\entity Ward { // one per floor
+        \\    // its number
+        \\    key id: i64,
+        \\    beds: i64,
+        \\    // none after this
+        \\}
+        \\module plan {
+        \\    entity Room {
+        \\        key id: i64, // unique
+        \\    }
+        \\}
+        \\entity plan::Desk {
+        \\    key room: Room, // where it stands
+        \\    key number: i64,
+        \\}
+        \\entity Bed { key ward: Ward, key number: i64 } // no comment inside
+        \\
+    ).diff(formatted);
+    try expectStable(gpa, source, formatted);
+}
+
+test "comments between an entity's fields and its expectations keep their lines" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const source =
+        \\entity Machine { key id: string, // its name
+        \\  cpu: f64
+        \\  // every machine has a processor
+        \\  expect positiveCpu { cpu > 0.0 } // strictly
+        \\  // and a bound
+        \\  expect sane { cpu < 1000.0 and // cores
+        \\    id != "" }
+        \\  // nothing else
+        \\}
+        \\entity Disk { key id: string, size: f64 // in GB
+        \\  expect positiveSize { size > 0.0 } }
+        \\
+    ;
+    const formatted = try format(gpa, source, "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\entity Machine {
+        \\    key id: string, // its name
+        \\    cpu: f64,
+        \\    // every machine has a processor
+        \\    expect positiveCpu { cpu > 0.0 } // strictly
+        \\    // and a bound
+        \\    expect sane {
+        \\        cpu < 1000.0 and // cores
+        \\        id != ""
+        \\    }
+        \\    // nothing else
+        \\}
+        \\entity Disk {
+        \\    key id: string,
+        \\    size: f64, // in GB
+        \\    expect positiveSize { size > 0.0 }
+        \\}
+        \\
+    ).diff(formatted);
+    try expectStable(gpa, source, formatted);
+}
+
+test "a comment in a head lays its parameters out one per line" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const source =
+        \\def route(
+        \\    key from: string, // a plant
+        \\    // a store
+        \\    key to: string,
+        \\    cost: f64
+        \\) { ("a", "b", 1.0) }
+        \\var ship(
+        \\    // one per route
+        \\    from: string, to: string
+        \\) -> (amount: real, // tons
+        \\  used: binary) { route(from, to, _) }
+        \\output plan::shipped(from, to, // the route
+        \\  amount // tons
+        \\) { ship(from, to, amount, _) }
+        \\def open( // no parameters
+        \\) { route(_, _, _) }
+        \\update route(from, to, // the key
+        \\  ..) { from = "a" and to = "b" }
+        \\
+    ;
+    const formatted = try format(gpa, source, "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\def route(
+        \\    key from: string, // a plant
+        \\    // a store
+        \\    key to: string,
+        \\    cost: f64,
+        \\) {
+        \\    ("a", "b", 1.0)
+        \\}
+        \\var ship(
+        \\    // one per route
+        \\    from: string,
+        \\    to: string,
+        \\) -> (
+        \\    amount: real, // tons
+        \\    used: binary,
+        \\) {
+        \\    route(from, to, _)
+        \\}
+        \\output plan::shipped(
+        \\    from,
+        \\    to, // the route
+        \\    amount, // tons
+        \\) {
+        \\    ship(from, to, amount, _)
+        \\}
+        \\def open( // no parameters
+        \\) {
+        \\    route(_, _, _)
+        \\}
+        \\update route(
+        \\    from,
+        \\    to, // the key
+        \\    ..,
+        \\) {
+        \\    from = "a" and
+        \\    to = "b"
+        \\}
+        \\
+    ).diff(formatted);
+    try expectStable(gpa, source, formatted);
 }

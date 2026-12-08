@@ -1727,6 +1727,9 @@ parameters.
 | `solution::<requirement>::slack(keys..., slack)` | Tightest normalized slack over the instance's comparisons; negative when violated, about 0 for satisfied equalities. |
 | `solution::<requirement>::comparison(keys..., index, activity, bound, limit)` | Each grounded comparison of the instance (`index` from 0): its activity and one row per finite bound (`bound` is `"lower"` or `"upper"`), in normalized units. |
 | `solution::<requirement>::shadowPrice(keys..., price)` | LP dual of the instance's comparison, for instances with exactly one comparison. |
+| `solution::<requirement>::term(keys..., index, kind, decision, decisionKeys, column, coefficient)` | The terms of each grounded comparison (`index` as in `comparison`): `coefficient` times the decision column `column` of the instance of `decision` whose keys are written in `decisionKeys` (e.g. `"A", 3`). `kind` is `"decision"`, or `"indicator"` for the binary that switches an alternative of an `or`, `implies` or `not` on; an indicator carries the requirement's own name and keys. Needs no solution. |
+| `solution::<requirement>::limit(keys..., index, bound, limit)` | The finite bounds of each grounded comparison as the solver has them, one row per bound (`"lower"` or `"upper"`). Needs no solution. |
+| `solution::<decision>::bound(keys..., column, bound, limit)` | The finite bounds of each decision column in the solver model, one row per bound. |
 | `solution::<decision>::reducedCost(keys..., columns...)` | LP reduced cost of each decision column. |
 | `solution::<decision>::contribution(objective, keys..., columns...)` | Objective coefficient times saved value of each decision column, per objective name. |
 | `solution::<requirement>::inConflict(keys...)` | Instance takes part in the diagnosed conflict. |
