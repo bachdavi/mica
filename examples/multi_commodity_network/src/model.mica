@@ -3,7 +3,7 @@
 // The source relations reproduce all rows of its commodity_nz.db inline;
 // no SQLite download, DuckDB input database, or other setup is needed.
 // Solve: cd examples/multi_commodity_network && mica build run
-// Inspect: mica eval plan::flow
+// Inspect: mica query plan::flow
 // Expected optimum: 143.228 (shipping 102.428 plus supply 40.8).
 // There are 16 continuous flow decisions and 4 continuous supply decisions.
 use std::sum;

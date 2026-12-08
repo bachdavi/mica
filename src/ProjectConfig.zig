@@ -26,7 +26,7 @@ solver_options: []const []const u8 = &.{},
 solver_files: SolverFiles = .{},
 /// After each run, delete the oldest runs beyond this many; null keeps all.
 keep_runs: ?u32 = null,
-/// Draw live progress on standard error while `build run` and `eval` work. Runs
+/// Draw live progress on standard error while `build run` and `query` work. Runs
 /// always record their progress in `spans.jsonl` in the run directory.
 progress: bool = false,
 /// Named overrides selected with `mica build run --profile <name>`.
@@ -146,7 +146,7 @@ const template_tail =
 
 pub const starter =
     \\// Run with: mica build run
-    \\// Inspect the solution with: mica eval plan::make
+    \\// Inspect the solution with: mica query plan::make
     \\use std::sum;
     \\
     \\module source {

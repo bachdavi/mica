@@ -1,6 +1,6 @@
 //! The mica library used by `main.zig`: the Mica frontend (AST, AIR),
 //! planning, evaluation into a solver model, solver backends, run storage, and
-//! the `mica eval` engine over saved runs.
+//! the `mica query` engine over saved runs.
 pub const Ast = @import("language/Ast.zig");
 pub const Air = @import("language/Air.zig");
 pub const Flags = @import("Flags.zig");

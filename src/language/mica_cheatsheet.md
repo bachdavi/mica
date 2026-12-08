@@ -258,7 +258,7 @@ shared capacity, rather than for individual variable bounds.
    outer `exists`) cannot be declared again by `exists` or an aggregate's `for`.
 9. **Partial operations** (overflow, division by zero, non-finite floats,
    inexact conversions) have no tuple: `build run` reports an error at the
-   operation, in outputs and `mica eval` too. Guard with a conjunct, e.g. `c != 0.0 and r = l / c`.
+   operation, in outputs and `mica query` too. Guard with a conjunct, e.g. `c != 0.0 and r = l / c`.
 10. **CSV files** need a header line and no repeated lines (both are errors),
    and a variable named after another column of its source is an error: list
    the terms in the source's column order.
@@ -298,19 +298,19 @@ mica runs [--status failed]     # saved runs: ID, time, profile, status, objecti
 mica runs latest                # one run: settings, solver options, files
 mica runs --jsonl               # one JSON object (saved metadata) per run
 mica clean [--failed] [--keep 10]   # delete saved runs
-mica eval                       # overview of the latest run with next steps
-mica eval --list [plan::]       # every relation: typed columns, row count, meaning
-mica eval --describe plan::make           # meaning, rows, definition, first rows
-mica eval plan::make solution::diagnosis  # print whole relations by name
-mica eval solution::diagnosis   # why an infeasible run is infeasible, next steps
-mica eval solution::iis         # minimal conflicting set (on request; stops after 10 s)
-mica eval --baseline <run> solution::domainChange   # instances added/removed since <run>
-mica eval --expr 'output result(p: string, m: string, u: f64) { model::plan::make(p, m, u) and u > 0.0 }'
+mica query                      # overview of the latest run with next steps
+mica query --list [plan::]      # every relation: typed columns, row count, meaning
+mica query --describe plan::make          # meaning, rows, definition, first rows
+mica query plan::make solution::diagnosis # print whole relations by name
+mica query solution::diagnosis  # why an infeasible run is infeasible, next steps
+mica query solution::iis        # minimal conflicting set (on request; stops after 10 s)
+mica query --baseline <run> solution::domainChange  # instances added/removed since <run>
+mica query --expr 'output result(p: string, m: string, u: f64) { model::plan::make(p, m, u) and u > 0.0 }'
 mica fmt [--check]              # the project's model and its file modules
 mica fmt a.mica b.mica          # these files; --stdin formats stdin to stdout
 ```
 
-`eval` answers questions the outputs do not, without solving again: the
+`query` answers questions the outputs do not, without solving again: the
 saved model is under `model::` with decisions at their saved values (its
 outputs too, e.g. `model::plan::production`), and results under `solution::`, e.g.
 `solution::plan::capacity::status(m, s)` ("binding", "slack", "violated"),
@@ -327,8 +327,8 @@ machine-readable rows, `--csv` for a single table.
    source underlined.
 2. **Infeasible**: `build run` diagnoses it once (bound propagation, then an LP
    certificate that sums conflicting bounds per declaration);
-   `mica eval solution::diagnosis` explains it. Check the data behind it
-   with `eval` over `model::` data relations (not the source files), e.g.
+   `mica query solution::diagnosis` explains it. Check the data behind it
+   with `query` over `model::` data relations (not the source files), e.g.
    `output result(p: string, m: string, r: f64, h: f64) { model::source::recipe(p, m, r) and h = model::source::machine[m] and r > h }`.
    To see what would have to give, soften requirements in a copy of the model:
    add a nonnegative slack decision to the comparison (`made + unmet[p] >= demand[p]`)
@@ -355,6 +355,6 @@ machine-readable rows, `--csv` for a single table.
    has keys of several columns: `j: Op` or `forall j in Op` declares one, it
    passes whole (`start[j]`), and `(o, s) as Op` builds one.
 4. **Missing constraints**: `solution::disconnected` (decisions the objective
-   cannot depend on), the instance counts of `mica eval` (one instance per
+   cannot depend on), the instance counts of `mica query` (one instance per
    binding a requirement's selecting part selects), and `--baseline` for
    domain changes between runs.

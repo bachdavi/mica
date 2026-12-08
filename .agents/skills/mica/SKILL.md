@@ -1,6 +1,6 @@
 ---
 name: mica
-description: Use mica to model LP/MIP optimization problems in Mica over inline, DuckDB, or CSV data, solve them with HiGHS or Gurobi, and report and explain results, surprising solutions, or infeasibility with outputs and `mica eval`. Use for any task that writes, runs, debugs, compares, or explains a Mica model.
+description: Use mica to model LP/MIP optimization problems in Mica over inline, DuckDB, or CSV data, solve them with HiGHS or Gurobi, and report and explain results, surprising solutions, or infeasibility with outputs and `mica query`. Use for any task that writes, runs, debugs, compares, or explains a Mica model.
 ---
 
 # Mica
@@ -38,7 +38,7 @@ Examples below use the complete model of the quick reference (`source::machine`,
 5. **`mica build`** until it reports `Ready`: it parses, analyzes, reads the
    external sources' schemas, plans exactly as `build run` would, and checks
    the outputs, without solving.
-6. **`mica build run`** solves and prints the outputs; **`mica eval`**
+6. **`mica build run`** solves and prints the outputs; **`mica query`**
    answers further questions without solving again. Iterate with what-if
    runs rather than editing the base model.
 
@@ -190,7 +190,7 @@ The quick reference lists all traps; the ones that cause most mistakes:
   `<= min { ... }`, and `dev[k] >= std::math::abs[a[k] - b[k]]`.
 - **Partial operations** (division by zero, overflow, inexact conversions) drop
   the row and `build run` reports them as errors, in outputs
-  and `mica eval` too; guard them (`c != 0.0 and r = l / c`).
+  and `mica query` too; guard them (`c != 0.0 and r = l / c`).
 - **Literal tables are what their rows say**: in a table without a head, `35`
   is an integer and `35.0` a real, whatever reads it. Write data that meets
   decision values with a decimal point.
@@ -243,7 +243,7 @@ Runs live in `.mica/runs/<run-id>/`. `mica runs` lists them (ID, UTC
 start, profile, status, objective, time, model files; `--status`, `--profile`
 filter, `--jsonl` prints the saved metadata as JSON lines), `mica runs <id|latest>` shows one (settings, files),
 `mica clean [--failed] [--keep <n>]` deletes them. Do not edit run
-directories; everything in them is read with `mica eval`.
+directories; everything in them is read with `mica query`.
 
 ## Outputs
 
@@ -265,9 +265,9 @@ types are optional except for columns read directly from external data.
 Outputs run whatever the outcome; without a solution, decisions have no rows
 but `solution::status` and `solution::diagnosis` do.
 
-## Evaluating a run
+## Querying a run
 
-`mica eval` evaluates Mica over a saved run (the latest, or `--run <id>`):
+`mica query` evaluates Mica over a saved run (the latest, or `--run <id>`):
 
 - `model::` is the run's model with every decision at its saved value and each
   objective as a one-value relation; data relations and the model's outputs
@@ -277,12 +277,12 @@ but `solution::status` and `solution::diagnosis` do.
 Start broad, then narrow:
 
 ```sh
-mica eval                                  # status, objective, counts, next steps
-mica eval --list [plan:: solution::]       # every relation: typed columns, rows, meaning, why empty
-mica eval --describe solution::plan::capacity::status
-mica eval plan::make solution::plan::capacity::status   # whole relations (model:: optional)
-mica eval --expr 'output result(p: string, m: string, u: f64) { model::plan::make(p, m, u) and u > 0.0 }'
-mica eval --file report.mica --jsonl      # one or more outputs from a file
+mica query                                 # status, objective, counts, next steps
+mica query --list [plan:: solution::]      # every relation: typed columns, rows, meaning, why empty
+mica query --describe solution::plan::capacity::status
+mica query plan::make solution::plan::capacity::status  # whole relations (model:: optional)
+mica query --expr 'output result(p: string, m: string, u: f64) { model::plan::make(p, m, u) and u > 0.0 }'
+mica query --file report.mica --jsonl     # one or more outputs from a file
 ```
 
 Expressions declare one or more outputs and may use any Mica except
@@ -305,7 +305,7 @@ The relations you need most (`--list` has all, with columns):
 | `solution::disconnected`, `constant`, `emptyRequirement` | structural smells: decisions the objective cannot depend on, rows without decisions |
 | `solution::domainChange` | with `--baseline <run>`, instances added or removed |
 
-**Check input data with `eval` over `model::`**, not by reading the source
+**Check input data with `query` over `model::`**, not by reading the source
 files: it uses the model's own names, types, and filters, reads the run's
 snapshot, and works on infeasible runs.
 
@@ -319,9 +319,9 @@ output result(p: string, m: string, rate: f64, hours: f64) {
 ## Infeasible models
 
 `build run` diagnoses an infeasible model once (bound propagation, then an LP
-certificate summed per declaration) and `mica eval` points to it:
+certificate summed per declaration) and `mica query` points to it:
 
-1. `mica eval solution::diagnosis` says which requirements and bounds
+1. `mica query solution::diagnosis` says which requirements and bounds
    conflict, with source excerpts. `solution::iis` narrows a large certificate.
 2. Check the data behind those requirements under `model::` (above); data
    errors are the most common cause.
@@ -346,7 +346,7 @@ certificate summed per declaration) and `mica eval` points to it:
   relaxing one is worth.
 - `solution::checks` confirms feasibility and the objective value; it does not
   prove optimality.
-- Missing constraints show up in `solution::disconnected`; `mica eval` counts
+- Missing constraints show up in `solution::disconnected`; `mica query` counts
   each requirement's instances, one per binding its selecting part selects.
 
 **What-ifs are runs.** Put a change in its own root file that declares a
@@ -363,8 +363,8 @@ module what_if {
 ```sh
 # mica.zon: .profiles = .{ .{ .name = "what_if", .include = .{"src/what_if.mica"} } },
 mica build run --profile what_if
-mica eval --baseline <base-run-id> solution::domainChange   # instances added/removed
-mica eval --run <base-run-id> model::plan::totalHours       # compare objectives
+mica query --baseline <base-run-id> solution::domainChange  # instances added/removed
+mica query --run <base-run-id> model::plan::totalHours      # compare objectives
 ```
 
 Every file names every declaration of the model. To change a relation, a
@@ -391,6 +391,6 @@ reads it sees the change, but its own (recursive) rules do not, so to have a
 change flow through a computation, change its input. Decisions, requirements
 and objectives cannot change; a change's body may read any relation, but not
 what is computed from the relation it changes, nor
-decisions. Changes in a `mica eval` expression reuse the run's saved decisions, so run a
+decisions. Changes in a `mica query` expression reuse the run's saved decisions, so run a
 what-if to see their effect on the solution. To swap whole input files, point
 a profile's `.external.duckdb` or `.external.csv` at other files.

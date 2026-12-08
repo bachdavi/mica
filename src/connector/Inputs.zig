@@ -71,7 +71,7 @@ fn lookup(context: *anyopaque, scratch: Allocator, table: []const u8) Allocator.
         },
         .run => return .{ .failure = .{
             .kind = .invalid_name,
-            .message = try std.fmt.allocPrint(scratch, "'{s}' names a view of a saved run, which only `mica eval` expressions read", .{table}),
+            .message = try std.fmt.allocPrint(scratch, "'{s}' names a view of a saved run, which only `mica query` expressions read", .{table}),
         } },
     }
 }
@@ -252,7 +252,7 @@ test "inputs route references by scheme and check arity and types" {
         \\unknown_table: no CSV source 'absent'; list it under .csv in mica.zon
         \\catalog_error: /missing.csv): FileNotFound
         \\invalid_literal: external source 'items' needs a scheme: duckdb://<database>.<table> or csv://<name>
-        \\invalid_literal: 'run://summary' names a view of a saved run, which only `mica eval` expressions read
+        \\invalid_literal: 'run://summary' names a view of a saved run, which only `mica query` expressions read
         \\unknown_table: 'duckdb://items' reads a DuckDB table, but mica.zon lists no databases
         \\
     ).diff(out.written());

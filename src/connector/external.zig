@@ -31,7 +31,7 @@ pub const Scheme = enum {
     duckdb,
     /// A configured CSV file: `csv://<name>`.
     csv,
-    /// A typed view of a saved run (`mica eval` only): `run://<view>`.
+    /// A typed view of a saved run (`mica query` only): `run://<view>`.
     run,
 };
 

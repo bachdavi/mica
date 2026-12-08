@@ -1,4 +1,4 @@
-//! End-to-end tests of runs as `mica build run` and `mica eval` perform
+//! End-to-end tests of runs as `mica build run` and `mica query` perform
 //! them: models analyzed against DuckDB input tables, the tables they read
 //! snapshotted into `inputs.db`, grounding, HiGHS, the saved
 //! `results.db`, and queries over the saved run.
@@ -183,7 +183,7 @@ const Harness = struct {
         return out.toOwnedSlice();
     }
 
-    /// Prints relations of a saved run as `mica eval <names>` does
+    /// Prints relations of a saved run as `mica query <names>` does
     /// (caller frees); fails on any diagnostic.
     fn show(self: *Harness, a: std.mem.Allocator, path: []const u8, source: [:0]const u8, names: []const []const u8) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(a);
@@ -1400,7 +1400,7 @@ test "assignment checks detect modified assignments" {
     ).diff(report.written());
 }
 
-test "eval distinguishes indirect objective connections and unused decisions without a primal" {
+test "query distinguishes indirect objective connections and unused decisions without a primal" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -1745,7 +1745,7 @@ const query_model: [:0]const u8 =
     \\maximize chosen { sum { v for k, v where take(k, v) } }
 ;
 
-test "an eval expression reads model definitions at the saved solution" {
+test "an query expression reads model definitions at the saved solution" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -1822,7 +1822,7 @@ test "an eval expression reads model definitions at the saved solution" {
     ).diff(out.written());
 }
 
-test "eval rejects redefinitions, decisions, and missing output" {
+test "query rejects redefinitions, decisions, and missing output" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -1887,7 +1887,7 @@ test "eval rejects redefinitions, decisions, and missing output" {
     ).diff(err.written());
 }
 
-test "eval exposes LP sensitivity, requirement status, and solver metrics" {
+test "query exposes LP sensitivity, requirement status, and solver metrics" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -1963,7 +1963,7 @@ test "eval exposes LP sensitivity, requirement status, and solver metrics" {
     ).diff(out.written());
 }
 
-test "eval exposes the grounded terms and limits of requirements and the bounds of decisions" {
+test "query exposes the grounded terms and limits of requirements and the bounds of decisions" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -2034,7 +2034,7 @@ test "eval exposes the grounded terms and limits of requirements and the bounds 
     ).diff(out.written());
 }
 
-test "eval lists model and solution relations with typed columns" {
+test "query lists model and solution relations with typed columns" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -2088,7 +2088,7 @@ test "eval lists model and solution relations with typed columns" {
     ).diff(out.written());
 }
 
-test "eval explores a run by overview, relation names, and description" {
+test "query explores a run by overview, relation names, and description" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -2121,11 +2121,11 @@ test "eval explores a run by overview, relation names, and description" {
         \\Requirements: 1 instance of 1 declaration (budget 1): 0 violated, 1 binding, 0 slack
         \\
         \\Next:
-        \\  mica eval --list                               every relation with its row count
-        \\  mica eval model::take                          saved decision values
-        \\  mica eval solution::budget::status             binding, slack, or violated per instance
-        \\  mica eval --describe <relation>                columns, meaning, definition, first rows
-        \\  mica eval --expr 'output result(...) { ... }'  any other question, in Mica
+        \\  mica query --list                               every relation with its row count
+        \\  mica query model::take                          saved decision values
+        \\  mica query solution::budget::status             binding, slack, or violated per instance
+        \\  mica query --describe <relation>                columns, meaning, definition, first rows
+        \\  mica query --expr 'output result(...) { ... }'  any other question, in Mica
         \\====
         \\model::take:
         \\k | v
@@ -2158,7 +2158,7 @@ test "eval explores a run by overview, relation names, and description" {
     ).diff(stable.written());
 }
 
-test "eval rejects unknown relation names with suggestions" {
+test "query rejects unknown relation names with suggestions" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -2179,12 +2179,12 @@ test "eval rejects unknown relation names with suggestions" {
         \\Did you mean:
         \\  solution::status
         \\  solution::budget::status
-        \\`mica eval --list` lists every relation.
+        \\`mica query --list` lists every relation.
         \\
     ).diff(err.written());
 }
 
-test "eval exposes structure, assignment checks, and sources as relations" {
+test "query exposes structure, assignment checks, and sources as relations" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -2262,7 +2262,7 @@ test "eval exposes structure, assignment checks, and sources as relations" {
     ).diff(out.written());
 }
 
-test "eval compares instances against a baseline run" {
+test "query compares instances against a baseline run" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -2306,7 +2306,7 @@ test "eval compares instances against a baseline run" {
     ).diff(out.written());
 }
 
-test "eval prints the infeasibility diagnosis as text" {
+test "query prints the infeasibility diagnosis as text" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -2356,7 +2356,7 @@ test "eval prints the infeasibility diagnosis as text" {
     ).diff(out.written());
 }
 
-test "eval exposes the conflict and certificate of an infeasible run" {
+test "query exposes the conflict and certificate of an infeasible run" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -2418,7 +2418,7 @@ test "eval exposes the conflict and certificate of an infeasible run" {
     ).diff(out.written());
 }
 
-test "eval reads the run's input snapshot and diagnoses maximizing models" {
+test "query reads the run's input snapshot and diagnoses maximizing models" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -2508,7 +2508,7 @@ test "the LP certificate sums capacity against demand" {
     }
 }
 
-test "eval computes a minimal conflicting set only when asked" {
+test "query computes a minimal conflicting set only when asked" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -2542,7 +2542,7 @@ test "eval computes a minimal conflicting set only when asked" {
     ).diff(text);
 }
 
-test "literal rows feed a solve and an eval expression" {
+test "literal rows feed a solve and an query expression" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();

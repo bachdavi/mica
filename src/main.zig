@@ -132,10 +132,10 @@ const CLIArgs = union(enum) {
             \\        After each run, delete the oldest runs beyond this many.
             \\
             \\    .progress = true
-            \\        Draw live progress on standard error while build run and eval
+            \\        Draw live progress on standard error while build run and query
             \\        work. Off by default. Independently, each run records its
             \\        progress as JSON lines in spans.jsonl in its run directory
-            \\        (and each eval in eval_spans.jsonl there): one begin and
+            \\        (and each query in query_spans.jsonl there): one begin and
             \\        one end event per step, written as they happen, so
             \\        tail -f shows what a long run is doing.
             \\
@@ -148,7 +148,7 @@ const CLIArgs = union(enum) {
         ;
         profile: ?[]const u8 = null,
     },
-    eval: Eval,
+    query: Query,
     runs: struct {
         pub const help =
             \\NAME
@@ -161,7 +161,7 @@ const CLIArgs = union(enum) {
             \\DESCRIPTION
             \\    List runs in .mica/runs, oldest first: run ID, UTC start
             \\    time, profile, status, objective, elapsed time, and model files.
-            \\    The latest run, used by eval by default, is last.
+            \\    The latest run, used by query by default, is last.
             \\
             \\    With a run ID, show that run: settings, solver options that
             \\    differ from the defaults, outcome, model files, databases, CSV
@@ -179,8 +179,8 @@ const CLIArgs = union(enum) {
             \\        Print one JSON object per run (the saved metadata for one).
             \\
             \\SEE ALSO
-            \\    mica eval --run <id>
-            \\    mica eval --baseline <id> solution::domainChange
+            \\    mica query --run <id>
+            \\    mica query --baseline <id> solution::domainChange
             \\
         ;
         status: ?[]const u8 = null,
@@ -229,8 +229,8 @@ const CLIArgs = union(enum) {
         pub const help = run_usage;
         profile: ?[]const u8 = null,
     };
-    const Eval = struct {
-        pub const help = eval_usage;
+    const Query = struct {
+        pub const help = query_usage;
         run: ?[]const u8 = null,
         baseline: ?[]const u8 = null,
         expr: ?[]const u8 = null,
@@ -260,7 +260,7 @@ const usage =
     \\    build               Check the model without solving it.
     \\    build run           Solve the model and save its results.
     \\    run <file>          Solve one file without a project; save nothing.
-    \\    eval                Evaluate Mica over a saved run (latest by default).
+    \\    query               Query a saved run in Mica (latest by default).
     \\    runs [<id>]         List saved runs, or show one.
     \\    clean               Delete saved runs.
     \\    config              Show the effective project settings.
@@ -277,7 +277,7 @@ const usage =
     \\    mica init
     \\    mica build
     \\    mica build run --profile quick
-    \\    mica eval --list
+    \\    mica query --list
     \\
     \\FILES
     \\    mica.zon
@@ -291,7 +291,7 @@ const usage =
     \\SEE ALSO
     \\    mica build run --help
     \\    mica config --help
-    \\    mica eval --help
+    \\    mica query --help
     \\    mica docs
     \\
 ;
@@ -349,7 +349,7 @@ const file_run_usage =
     \\    loaded as in a project.
     \\
     \\    Nothing is written: the run stays in memory, without solver logs,
-    \\    so it does not appear in mica runs and mica eval cannot read it. An
+    \\    so it does not appear in mica runs and mica query cannot read it. An
     \\    infeasible model's diagnosis is printed right away instead. Use a
     \\    project (mica init, mica build run) to keep runs.
     \\
@@ -423,7 +423,7 @@ const run_usage =
     \\        that differ from the solver's defaults), the solver log, and
     \\        spans.jsonl (progress events, written as the run goes).
     \\        Models with parse or analysis errors are not saved as runs.
-    \\        Use mica eval to inspect saved results.
+    \\        Use mica query to inspect saved results.
     \\
     \\EXIT STATUS
     \\    0   Optimal solution, or a feasible solution at a solver limit.
@@ -433,21 +433,21 @@ const run_usage =
     \\SEE ALSO
     \\    mica build --help
     \\    mica config --help
-    \\    mica eval --help
+    \\    mica query --help
     \\    mica docs
     \\
 ;
 
-const eval_usage =
+const query_usage =
     \\NAME
-    \\    mica eval - evaluate Mica over a saved run
+    \\    mica query - query a saved run in Mica
     \\
     \\SYNOPSIS
-    \\    mica eval [options] [<relation>...]
-    \\    mica eval [options] --list [<prefix>...]
-    \\    mica eval [options] --describe <relation>
-    \\    mica eval [options] --expr <mica>
-    \\    mica eval [options] --file <path>
+    \\    mica query [options] [<relation>...]
+    \\    mica query [options] --list [<prefix>...]
+    \\    mica query [options] --describe <relation>
+    \\    mica query [options] --expr <mica>
+    \\    mica query [options] --file <path>
     \\
     \\DESCRIPTION
     \\    Explore a run without solving again. With nothing to evaluate,
@@ -455,7 +455,7 @@ const eval_usage =
     \\    print whole tables and may omit the model:: prefix.
     \\
     \\    The model's own output declarations are evaluated by
-    \\    mica build run; use eval for questions they do not answer.
+    \\    mica build run; use query for questions they do not answer.
     \\
     \\    The model is in scope under model::, with decisions at their saved
     \\    values and objectives as one-value relations. Solve results are
@@ -501,12 +501,12 @@ const eval_usage =
     \\        Show this help.
     \\
     \\EXAMPLES
-    \\    mica eval
-    \\    mica eval plan::make solution::diagnosis
-    \\    mica eval --list plan::
-    \\    mica eval --describe plan::make
-    \\    mica eval --run <id> --csv plan::make
-    \\    mica eval --expr 'output taken(k) { model::take(k, _) }'
+    \\    mica query
+    \\    mica query plan::make solution::diagnosis
+    \\    mica query --list plan::
+    \\    mica query --describe plan::make
+    \\    mica query --run <id> --csv plan::make
+    \\    mica query --expr 'output taken(k) { model::take(k, _) }'
     \\
     \\NOTES
     \\    Expressions may not declare into model or solution, nor
@@ -520,7 +520,7 @@ const eval_usage =
     \\
     \\SEE ALSO
     \\    mica runs --help
-    \\    mica docs --full    (Evaluating a saved run)
+    \\    mica docs --full    (Querying a saved run)
     \\
 ;
 
@@ -609,7 +609,7 @@ fn runCommand(init: std.process.Init, out: *std.Io.File.Writer, err: *std.Io.Fil
             try Artifact.list(a, init.io, .cwd(), &out.interface, options.jsonl, .{ .status = options.status, .profile = options.profile });
             return 0;
         },
-        .eval => |options| {
+        .query => |options| {
             const location = try enterProject(init);
             var rebased = options;
             if (options.file) |file| rebased.file = try location.rebase(a, file);
@@ -619,7 +619,7 @@ fn runCommand(init: std.process.Init, out: *std.Io.File.Writer, err: *std.Io.Fil
                     @field(rebased, field) = try location.rebase(a, value);
                 };
             }
-            return evalCommand(init, rebased, out, err);
+            return queryCommand(init, rebased, out, err);
         },
         .build => |step| switch (step) {
             .check => |options| {
@@ -700,7 +700,7 @@ fn loadConfig(init: std.process.Init, profile: ?[]const u8, err: *std.Io.File.Wr
     };
 }
 
-fn evalCommand(init: std.process.Init, options: CLIArgs.Eval, out: *std.Io.File.Writer, err: *std.Io.File.Writer) !u8 {
+fn queryCommand(init: std.process.Init, options: CLIArgs.Query, out: *std.Io.File.Writer, err: *std.Io.File.Writer) !u8 {
     const a = init.arena.allocator();
     const modes = @as(u8, @intFromBool(options.expr != null)) + @intFromBool(options.file != null) + @intFromBool(options.list) + @intFromBool(options.describe);
     const named = options.names.len != 0;
@@ -710,7 +710,7 @@ fn evalCommand(init: std.process.Init, options: CLIArgs.Eval, out: *std.Io.File.
         !((options.list or options.describe or (modes == 0 and !named)) and options.csv) and
         !(modes == 0 and !named and options.jsonl);
     if (!valid) {
-        try err.interface.writeAll("Give relation names, --list [prefixes], --describe <relation>, --expr, or --file (at most one); at most one of --jsonl and --csv. --csv needs a single table, and the overview is text only.\n" ++ eval_usage);
+        try err.interface.writeAll("Give relation names, --list [prefixes], --describe <relation>, --expr, or --file (at most one); at most one of --jsonl and --csv. --csv needs a single table, and the overview is text only.\n" ++ query_usage);
         return 2;
     }
     const mode: compiler.query.Mode = if (options.list)
@@ -737,7 +737,7 @@ fn evalCommand(init: std.process.Init, options: CLIArgs.Eval, out: *std.Io.File.
     const directory = std.fs.path.dirname(results) orelse ".";
     const model_path = try std.fs.path.join(a, &.{ directory, "model.mica" });
     const model = std.Io.Dir.cwd().readFileAllocOptions(init.io, model_path, a, .unlimited, .of(u8), 0) catch |e| {
-        try err.interface.print("{s}: {s}; eval needs the run directory's saved model.\n", .{ model_path, @errorName(e) });
+        try err.interface.print("{s}: {s}; query needs the run directory's saved model.\n", .{ model_path, @errorName(e) });
         return 1;
     };
     const query_path = options.file orelse "--expr";
@@ -762,7 +762,7 @@ fn evalCommand(init: std.process.Init, options: CLIArgs.Eval, out: *std.Io.File.
     var spans: compiler.progress.Spans = .init(init.gpa, init.io);
     defer spans.deinit();
     compiler.progress.spans = &spans;
-    const spans_path = try std.fs.path.join(a, &.{ directory, "eval_spans.jsonl" });
+    const spans_path = try std.fs.path.join(a, &.{ directory, "query_spans.jsonl" });
     spans.attach(.cwd(), spans_path) catch |e| try err.interface.print("{s}: {s}; continuing without progress spans.\n", .{ spans_path, @errorName(e) });
     const ok = try compiler.query.run(init.gpa, init.io, .{ .results = results, .baseline = baseline }, .{
         .model = model,
@@ -1634,7 +1634,7 @@ fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pla
             .none => try out.print("Conflict: none found; {s}.\n", .{found.note orelse "no step proved infeasibility"}),
         }
         // A run kept in memory cannot be evaluated later: it explains itself.
-        if (artifact.results != null) try out.writeAll("Explain it with: mica eval solution::diagnosis\n");
+        if (artifact.results != null) try out.writeAll("Explain it with: mica query solution::diagnosis\n");
     }
     if (result.best_bound) |bound| try out.print("Best bound: {d}\n", .{bound});
     if (result.mip_gap) |gap| try out.print("MIP gap: {d}%\n", .{gap * 100});

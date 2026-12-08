@@ -3,7 +3,7 @@
 // closed, and tolls raise the cost from warehouse 2 to store 101 to 5.
 //
 //   mica build run --profile peak
-//   mica eval --baseline <default-run> solution::domainChange
+//   mica query --baseline <default-run> solution::domainChange
 
 module peak {
     use source::{Store, Warehouse, route};

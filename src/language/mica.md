@@ -47,7 +47,7 @@ last; `--status` and `--profile` filter it, and `mica runs <id|latest>`
 shows one run's settings, outcome, and files; `--jsonl` prints one JSON
 object (the saved metadata) per run. `mica clean` deletes all
 runs, `--failed` the failed ones, and `--keep <n>` all but the newest n.
-`mica eval` explores the latest run without solving again (see "Evaluating
+`mica query` explores the latest run without solving again (see "Querying
 a saved run"); `--run <id|path>` selects another run or results database. Its assignment checks validate a saved
 assignment and its diagnosis explains infeasibility; neither proves optimality.
 
@@ -105,9 +105,9 @@ effective settings, and `mica config --help` describes each one.
 - `keep_runs` (default `null`, keep all): after each run, delete the oldest
   runs beyond this many.
 - `progress` (default `false`): draw live progress on standard error while
-  `mica build run` and `mica eval` work. Every run records its progress
+  `mica build run` and `mica query` work. Every run records its progress
   regardless, as JSON lines in `spans.jsonl` in its run directory
-  (`eval_spans.jsonl` for evaluations), one begin and one end event per step, so `tail -f` shows what a
+  (`query_spans.jsonl` for evaluations), one begin and one end event per step, so `tail -f` shows what a
   long run is doing.
 - `profiles`: named overrides, selected with `mica build run --profile quick`.
   Each may set `description`, `model`, `include` (replacing the list),
@@ -285,7 +285,7 @@ def week { 0..7 }
 Rows contain literals only, all rows must have the same arity, and each column
 needs one type. With a head, the head names and types the columns; without
 one, arity and types come from the rows, and columns are positional (shown as
-`k0`, `k1`, ... in `mica eval --list`). Such a table's numeric columns are what
+`k0`, `k1`, ... in `mica query --list`). Such a table's numeric columns are what
 its rows say, whatever reads them: a column with a decimal literal (`35.0`)
 holds reals, one of integer literals (`35`) integers, never reals. So data
 that meets decision values is written with a decimal point, and using an
@@ -540,7 +540,7 @@ def safe(i: i64, r: f64) { exists l, c { load(i, l) and cap(i, c) and c != 0.0 a
 
 `mica build run` reports an error at each operation that had no result for
 some rows, with the count and relation, so missing rows are never silent.
-Outputs and `mica eval` report them the same way: the tables are still
+Outputs and `mica query` report them the same way: the tables are still
 printed, without those rows, and the command fails. A condition in the same
 conjunction guards an operation wherever it is written: `safe` causes no
 error. A condition that reads the value (or
@@ -671,7 +671,7 @@ into an `exists` variable gets its type from how the variable is used, e.g.
 nothing determines is an error, while a DuckDB column reads as its own type.
 Analysis checks every reference against its source, so a model that reads
 external data needs it configured to check or run. Each run snapshots the
-columns it reads into `inputs.db`; `mica eval` reads only those.
+columns it reads into `inputs.db`; `mica query` reads only those.
 
 With exactly one database, `duckdb://table` and `duckdb://schema.table` read
 from it too; with several, every reference names its database. A DuckDB
@@ -1053,7 +1053,7 @@ entity) are checked the same way.
 #### Expectations after solving
 
 An expectation that reads a decision, directly or through a `def`, or a
-`solution` relation (*Evaluating a saved run*) states what the solution must
+`solution` relation (*Querying a saved run*) states what the solution must
 satisfy. It is checked after the last solve, with the outputs: as in an
 output, every decision reads as its solved value, so the formula is about
 numbers. It may select its instances by solved values, multiply decisions or
@@ -1194,7 +1194,7 @@ what the other requirements imply), so:
   bounds already imply makes its instance hold.
 
 Gurobi also gets alternatives with a large `M` as indicator constraints,
-which hold exactly when the indicator is on. `mica eval` checks a saved
+which hold exactly when the indicator is on. `mica query` checks a saved
 solution against the alternatives as stated, not only their relaxed rows.
 Objectives and aggregate contributions still cannot depend on comparisons of
 decision values, and a `def` cannot compare them: put the logic in the
@@ -1223,7 +1223,7 @@ table titled with its full name, and saves it as
 Inside an output, every decision reads as its solved value, an ordinary `f64`,
 so the model's definitions apply directly: a column computed from decisions
 is a number, and an objective a one-value relation. The `solution`
-relations (see *Evaluating a saved run*) are in scope too.
+relations (see *Querying a saved run*) are in scope too.
 
 ```mica
 use std::sum;
@@ -1243,7 +1243,7 @@ module report {
 ```
 
 - Outputs are results: nothing in the model calls them. Move a shared part
-  into a `def`. `mica eval` may read them, e.g. `mica eval report::taken`.
+  into a `def`. `mica query` may read them, e.g. `mica query report::taken`.
 - Head types are optional; an output reading external data directly states
   the types of those columns, e.g. `output named(k: i64, name: string) { ... }`.
 - Outputs are evaluated whatever the outcome. Without a saved assignment
@@ -1253,7 +1253,7 @@ module report {
 - `mica build` checks outputs with the rest of the model, before any data is
   solved, so a mistake in an output never costs a solve.
 - A run snapshots the input tables its outputs read along with those its
-  model reads, so `mica eval` over the run sees the same data.
+  model reads, so `mica query` over the run sees the same data.
 
 ## Standard library
 
@@ -1673,11 +1673,11 @@ Stdout carries command data; diagnostics go to stderr.
 
 Saved artifacts contain typed variable keys, affine rows and coefficients, named
 roots, solver outcome, primal assignments when available, and source provenance.
-Everything about a saved run is read with `mica eval`.
+Everything about a saved run is read with `mica query`.
 
-### Evaluating a saved run
+### Querying a saved run
 
-The model's outputs answer the questions known in advance; `mica eval`
+The model's outputs answer the questions known in advance; `mica query`
 answers the rest without solving again. It evaluates Mica over a saved run
 with the same rules as outputs, but the run's model is in scope under the
 `model` module: `model::plan::make`, `model::source::machine`, and the
@@ -1688,12 +1688,12 @@ not declare anything into `model` or `solution`, and may not declare decisions
 or requirements.
 
 ```sh
-mica eval                              # overview: status, objective, counts, next steps
-mica eval --list [prefix...]           # every relation: typed columns, row count, meaning
-mica eval --describe amount            # one relation: meaning, rows, definition, first rows
-mica eval amount solution::diagnosis   # print whole relations by name
-mica eval --expr 'output result(k: i64, v: f64) { model::amount(k, v) and v > 2.0 }'
-mica eval --run <run-id> --jsonl --file report.mica
+mica query                             # overview: status, objective, counts, next steps
+mica query --list [prefix...]          # every relation: typed columns, row count, meaning
+mica query --describe amount           # one relation: meaning, rows, definition, first rows
+mica query amount solution::diagnosis  # print whole relations by name
+mica query --expr 'output result(k: i64, v: f64) { model::amount(k, v) and v > 2.0 }'
+mica query --run <run-id> --jsonl --file report.mica
 ```
 
 ```mica
@@ -1779,9 +1779,9 @@ output totals(needed: f64, available: f64) {
 
 #### Common questions
 
-Whole relations need no Mica: `mica eval amount`,
-`mica eval solution::plan::capacity::status`, `mica eval solution::diagnosis`. For filters, joins, and aggregates pass outputs to
-`mica eval --expr '...'`, or declare them in the model:
+Whole relations need no Mica: `mica query amount`,
+`mica query solution::plan::capacity::status`, `mica query solution::diagnosis`. For filters, joins, and aggregates pass outputs to
+`mica query --expr '...'`, or declare them in the model:
 
 The `amount` queries use the first model in this reference; `plan::capacity`
 queries use the complete model in the quick reference.
@@ -1798,12 +1798,12 @@ queries use the complete model in the quick reference.
 
 `_` is handy for unused columns: `solution::plan::capacity::comparison(k, _, activity, _, _)`.
 Counts across all requirements (violated, binding, slack) are in the overview
-`mica eval` prints and in `solution::checks`.
+`mica query` prints and in `solution::checks`.
 Status and slack relations have no rows without a saved assignment; LP
 relations have no rows for MIPs or runs without saved duals. Conflict
 relations have rows only for infeasible runs. Requirements themselves are not
 relations after solving; use their `solution` relations. Outputs and `mica
-eval` read the run's snapshot of its input tables (`inputs.db`), not the input
+query` read the run's snapshot of its input tables (`inputs.db`), not the input
 database as it is now. `--jsonl` prints one object per row; `--csv` a single table.
 
 ### What-ifs
@@ -1831,8 +1831,8 @@ it names the model's (`plan::make`). Its requirement is
 
 ```sh
 mica build run --profile what_if
-mica eval --baseline <original-run-id> solution::domainChange
-mica eval --run <original-run-id> model::plan::totalHours
+mica query --baseline <original-run-id> solution::domainChange
+mica query --run <original-run-id> model::plan::totalHours
 ```
 
 #### Changing relations
@@ -1885,7 +1885,7 @@ module what_if {
 - Decisions, requirements, objectives and outputs cannot change.
 - Several declarations, in one file or several, may change the same relation;
   all of them apply.
-- An expression for `mica eval` may declare them too: it then evaluates the
+- An expression for `mica query` may declare them too: it then evaluates the
   saved model over the changed relations, with the decisions at the values the
   run saved.
 
@@ -1907,7 +1907,7 @@ decisions; `emptyRequirement` lists requirement instances without comparisons.
 These are structural facts, not modelling errors, and are available on
 infeasible runs.
 
-The overview `mica eval` prints is the place to confirm that a requirement
+The overview `mica query` prints is the place to confirm that a requirement
 has the instances you expect: its count per declaration is the number of
 distinct key bindings the requirement's selecting part selects. A false entry of `constant` is a false
 instance, for example one whose body reads a data row that does not exist.
@@ -1957,7 +1957,7 @@ the diagnosis says so and stops. `solution::<requirement>::inConflict` holds the
 instances found by whichever step succeeded, and `solution::diagnosis` renders
 the derivation, source excerpts, and next steps.
 
-A certificate can be large. `mica eval solution::iis` reduces the LP
+A certificate can be large. `mica query solution::iis` reduces the LP
 relaxation's conflict to an irreducible subset on request; it re-solves the LP
 per candidate and stops after 10 s with the subset found so far, which is then
 not necessarily irreducible.
@@ -1991,6 +1991,6 @@ The softened model replaces the objective `totalHours`, because an objective
 cannot be called; `hours` computes the same sum as a relation. The weight (here
 1000 per unit) says how much worse a unit of unmet demand is than an hour of
 machine time; soften several requirements with different weights to
-rank what may give. `mica eval model::plan::unmet` then shows how far
+rank what may give. `mica query model::plan::unmet` then shows how far
 each instance falls short, and `--baseline` compares the softened run's
 instances with the original.

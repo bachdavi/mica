@@ -85,7 +85,7 @@ fn hints(out: *std.Io.Writer, model: *const Model, conflict: *const Conflict) !v
         shown += 1;
     }
     try out.writeAll("; see \"Soft requirements\" in `mica docs --full`.\n");
-    if (conflict.method == .lp_certificate) try out.writeAll("  A minimal conflicting subset, if the certificate is large: `mica eval solution::iis` (can take seconds).\n");
+    if (conflict.method == .lp_certificate) try out.writeAll("  A minimal conflicting subset, if the certificate is large: `mica query solution::iis` (can take seconds).\n");
 }
 
 /// The certificate grouped by declaration and bound side, then the decision
@@ -143,7 +143,7 @@ fn certificate(a: Allocator, out: *std.Io.Writer, model: *const Model, multiplie
     }
     if (used > 0) try out.print("  Decision bounds: {d} decision{s} can add at most {d}.\n", .{ used, if (used == 1) "" else "s", reach });
     try out.print("  Together: needed at least {d}, but at most {d} is possible (short by {d}).\n", .{ need, allow + reach, need - allow - reach });
-    try out.writeAll("  Every comparison and its weight: `mica eval solution::certificate`.\n");
+    try out.writeAll("  Every comparison and its weight: `mica query solution::certificate`.\n");
 }
 
 const StepKey = struct { declaration: u32, side: Propagation.Bound, decision: u32, column: u32, bound: Propagation.Bound, value: u64, rounded: bool };

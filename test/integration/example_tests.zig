@@ -6,7 +6,7 @@
 //! each profile of its `mica.zon`; `solves` lists the runs that must also
 //! solve, with the objective value they must report when it is exact. The
 //! saved evaluations of an example (`queries/*.mica`) must evaluate over its
-//! last solve listed here, with `mica eval --file`.
+//! last solve listed here, with `mica query --file`.
 const std = @import("std");
 const mica = @import("mica");
 const assert = std.debug.assert;
@@ -115,7 +115,7 @@ test "every example builds with every profile and solves to its known optimum" {
             try report.writer.print("{s}: has {s}/ but no solve to evaluate them over\n\n", .{ name, queries_path });
         }
         if (solved) for (files.items) |file| {
-            if (try run(a, binary, project, &.{ "eval", "--file", file }, null)) |failure| {
+            if (try run(a, binary, project, &.{ "query", "--file", file }, null)) |failure| {
                 failures += 1;
                 try report.writer.print("{s}:\n{s}\n", .{ name, failure });
             }

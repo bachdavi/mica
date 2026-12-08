@@ -6,7 +6,7 @@
 //! and inline code that is a whole query (`output ...`) or a whole what-if
 //! (`module what_if { ... }`); inline code counts only when it is a whole
 //! output reading `model::`. A snippet reading `model::` is a query, run with
-//! `mica eval`; any other is a complete model that
+//! `mica query`; any other is a complete model that
 //! `mica build run` must solve, unless a rule in `rules` gives it a context
 //! (files it imports, external data, a reference model to query or extend).
 //! Where the docs state a model's results, `expectations` evaluates them
@@ -69,7 +69,7 @@ const Context = union(enum) {
     /// A model reading these DuckDB databases (`data/<name>.duckdb`, created
     /// by `sql`) and CSV files (`data/<path>.csv` named by `path`).
     external: struct { duckdb: []const Database = &.{}, csv: []const File = &.{} },
-    /// `mica eval --expr` over a run of the reference model.
+    /// `mica query --expr` over a run of the reference model.
     query: Reference,
     /// A file importing the reference model as `model.mica`, run with a profile.
     what_if: Reference,
@@ -110,7 +110,7 @@ const rules = [_]Rule{
 };
 
 /// A result the docs state for the model snippet containing `anchor`:
-/// `mica eval --csv` with `arguments` (relation names or `--expr`) over the
+/// `mica query --csv` with `arguments` (relation names or `--expr`) over the
 /// snippet's run prints `csv`. Every expectation must apply to a snippet
 /// that runs as a complete model.
 const Expectation = struct { anchor: []const u8, arguments: []const []const u8, csv: []const u8 };
@@ -187,7 +187,7 @@ fn append(a: Allocator, snippets: *std.ArrayList(Snippet), doc: Doc, line: u32, 
     try snippets.append(a, .{ .doc = doc.name, .line = line, .text = text, .kind = kind });
 }
 
-/// A query, run with `mica eval`, reads the saved model under `model::`;
+/// A query, run with `mica query`, reads the saved model under `model::`;
 /// a model declares its own outputs without it.
 fn isQuery(text: []const u8) bool {
     return std.mem.indexOf(u8, text, "model::") != null;
@@ -267,7 +267,7 @@ fn checkResults(a: Allocator, project: *Project, snippet: Snippet) !?[]const u8 
     var report: std.Io.Writer.Allocating = .init(a);
     for (expectations) |expectation| {
         if (std.mem.indexOf(u8, snippet.text, expectation.anchor) == null) continue;
-        const args = try std.mem.concat(a, []const u8, &.{ &.{ "eval", "--csv" }, expectation.arguments });
+        const args = try std.mem.concat(a, []const u8, &.{ &.{ "query", "--csv" }, expectation.arguments });
         switch (try project.output(a, args)) {
             .failed => |failure| try report.writer.print("{s}\n", .{failure}),
             .stdout => |stdout| if (!std.mem.eql(u8, stdout, expectation.csv)) try report.writer.print(
@@ -353,7 +353,7 @@ fn runSnippet(a: Allocator, snippets: []const Snippet, references: *References, 
                 .project => |project| project,
                 .failed => |output| return try std.fmt.allocPrint(a, "the reference model ({t}) failed:\n{s}", .{ which, output }),
             };
-            return project.run(a, &.{ "eval", "--expr", snippet.text });
+            return project.run(a, &.{ "query", "--expr", snippet.text });
         },
         else => {},
     }
@@ -484,7 +484,7 @@ test "a run names the failing instances of each conjunct of an expectation, besi
     ).diff(messages.written());
 }
 
-test "snippets are fenced Mica, sh --expr arguments, and inline eval expressions and what-ifs" {
+test "snippets are fenced Mica, sh --expr arguments, and inline query expressions and what-ifs" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -496,7 +496,7 @@ test "snippets are fenced Mica, sh --expr arguments, and inline eval expressions
         \\```
         \\```sh
         \\mica build run
-        \\mica eval --expr 'output result(k: i64) { model::x(k) }'
+        \\mica query --expr 'output result(k: i64) { model::x(k) }'
         \\```
         \\```zig
         \\.{ .model = "`output o(k) { k = 1 }`" }

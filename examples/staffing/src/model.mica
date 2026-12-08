@@ -78,7 +78,7 @@ module domain {
     }
 
     // The definitions from here to the end of the module are not read by the
-    // plan; they are facts to query, e.g. `mica eval domain::upstream`.
+    // plan; they are facts to query, e.g. `mica query domain::upstream`.
 
     // Disjunction and string constants are ordinary domain modelling too.
     def specialist(w: Worker) {
