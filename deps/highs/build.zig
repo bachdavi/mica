@@ -41,12 +41,12 @@ pub fn build(b: *std.Build) void {
         .link_libcpp = true,
     });
     module.addConfigHeader(config);
-    for ([_][]const u8{ "highs", "extern", "highs/io/filereaderlp", "highs/ipm/ipx", "highs/ipm/basiclu/include", "highs/pdlp/cupdlp" }) |dir|
+    for ([_][]const u8{ "highs", "extern", "highs/ipm/ipx", "highs/ipm/basiclu/include", "highs/pdlp/cupdlp" }) |dir|
         module.addIncludePath(source(upstream, b, dir));
     for ([_][]const u8{
-        "highs/interfaces", "highs/io",   "highs/lp_data",         "highs/mip",      "highs/model",
-        "highs/parallel",   "highs/pdlp", "highs/presolve",        "highs/qpsolver", "highs/simplex",
-        "highs/util",       "highs/ipm",  "highs/io/filereaderlp", "highs/test_kkt",
+        "highs/interfaces", "highs/io",   "highs/lp_data",  "highs/mip",      "highs/model",
+        "highs/parallel",   "highs/pdlp", "highs/presolve", "highs/qpsolver", "highs/simplex",
+        "highs/util",       "highs/ipm",
     }) |dir| addSources(b, module, upstream, dir, ".cpp");
     for ([_][]const u8{ "highs", "extern", "highs/ipm/hipo/ipm", "highs/ipm/hipo/factorhighs", "highs/ipm/hipo/auxiliary" }) |dir|
         addSources(b, module, upstream, dir, ".cpp");
@@ -58,8 +58,14 @@ pub fn build(b: *std.Build) void {
     lib.installHeader(source(upstream, b, "highs/interfaces/highs_c_api.h"), "highs_c_api.h");
     lib.installHeader(source(upstream, b, "highs/lp_data/HighsCallbackStruct.h"), "lp_data/HighsCallbackStruct.h");
     lib.installHeader(source(upstream, b, "highs/util/HighsInt.h"), "util/HighsInt.h");
+    lib.installHeader(source(upstream, b, "highs/util/HighsType.h"), "util/HighsType.h");
     lib.installConfigHeader(config);
     b.installArtifact(lib);
+    // THIRD_PARTY_NOTICES in the repository root reproduces the licenses of
+    // all code compiled above: HiGHS, cuPDLP-C and pdqsort, all MIT or zlib.
+    // HIPO and zlib are off, so METIS and QDLDL (Apache-2.0), AMD (BSD-3),
+    // RCM and zstr are not compiled. Turning either on, or
+    // upgrading HiGHS, means updating that file.
 }
 
 fn addSources(b: *std.Build, module: *std.Build.Module, upstream: *std.Build.Dependency, dir: []const u8, ext: []const u8) void {
@@ -82,7 +88,7 @@ fn addSources(b: *std.Build, module: *std.Build.Module, upstream: *std.Build.Dep
         .root = source(upstream, b, dir),
         .files = files.items,
         .flags = if (std.mem.eql(u8, ext, ".c")) &.{"-DNDEBUG"} else if (std.mem.eql(u8, dir, "extern"))
-            &.{ "-std=c++17", "-DNDEBUG", "-DHIGHS_EXTRAS_VERSION=\"1.15.1\"" }
+            &.{ "-std=c++17", "-DNDEBUG", "-DHIGHS_EXTRAS_VERSION=\"" ++ manifest.version ++ "\"" }
         else
             &.{ "-std=c++17", "-DNDEBUG" },
     });

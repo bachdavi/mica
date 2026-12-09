@@ -315,6 +315,13 @@ fn solve(self: *Highs, solution: []f64, status: progress.Scope) Error!Result {
     defer profile.endBlock(block);
     const started = c.Highs_getRunTime(self.handle);
     progress.flush();
+    // HiGHS shares one scheduler between all instances on a thread and fails
+    // a run whose nonzero `threads` option differs from its size. No run is
+    // in progress on this thread, so a scheduler of another size can go.
+    var threads: c.HighsInt = 0;
+    try check(c.Highs_getIntOptionValue(self.handle, "threads", &threads));
+    const scheduler_threads = c.Highs_getThreadSchedulerNumThreads();
+    if (threads != 0 and scheduler_threads != 0 and threads != scheduler_threads) c.Highs_resetThreadScheduler(0);
     try check(c.Highs_run(self.handle));
     const elapsed = @max(0, c.Highs_getRunTime(self.handle) - started);
     var primal: c.HighsInt = 0;

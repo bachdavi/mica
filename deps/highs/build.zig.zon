@@ -1,12 +1,12 @@
 .{
     .name = .highs,
-    .version = "1.15.1",
+    .version = "1.16.1",
     .fingerprint = 0xfe6f94d59f93ef,
     .paths = .{ "build.zig", "build.zig.zon" },
     .dependencies = .{
         .highs = .{
-            .url = "https://github.com/ERGO-Code/HiGHS/archive/refs/tags/v1.15.1.tar.gz",
-            .hash = "N-V-__8AAFKxAgEDN6zdMj9NsmIknwkE-q74xryD9mqrCUv5",
+            .url = "https://github.com/ERGO-Code/HiGHS/archive/refs/tags/v1.16.1.tar.gz",
+            .hash = "N-V-__8AABA1QAFfjkHxX62siH365SZ3yGG0n5TCrRcO-dqm",
         },
     },
 }

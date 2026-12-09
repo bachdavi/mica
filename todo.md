@@ -2,6 +2,8 @@
 
 - [ ] memory limit and disk spilling
 - [ ] multi-threaded evaluation
-- [ ] Check all the AI generated code
-- [ ] ebnf and parser impl disagree
+- [ ] support minizinc
+- [ ] design and implement solver plugin (bring your own solver)
+- [ ] think about user-defined functions
+- [ ] 
 

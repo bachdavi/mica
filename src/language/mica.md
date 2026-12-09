@@ -86,6 +86,8 @@ effective settings, and `mica config --help` describes each one.
 
 - `name`, `description` (optional): identify the problem in run summaries and
   saved run metadata.
+- `mica_version` (optional): the mica version that created the project;
+  `mica init` writes it.
 - `model` (default `src/model.mica`): the root file of the model; the files
   it names with `module data;` are part of it (see "Model files and
   modules"). `include`: more root files, such as a what-if.

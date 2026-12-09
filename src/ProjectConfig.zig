@@ -6,10 +6,13 @@ const std = @import("std");
 const assert = std.debug.assert;
 const ProjectConfig = @This();
 const backend = @import("solver/backend_kind.zig");
+const build_options = @import("config");
 const snaptest = @import("testing/snaptest.zig");
 
 /// Identifies the problem in run summaries and saved run metadata.
 name: ?[]const u8 = null,
+/// The mica version that created the project; `mica init` writes it.
+mica_version: ?[]const u8 = null,
 description: ?[]const u8 = null,
 /// Root file of the model. A `module data;` in it adds `data.mica` from
 /// the same directory as the module `data`, and so on down the tree.
@@ -102,6 +105,9 @@ const template_head =
     \\    .name = "
 ;
 const template_tail =
+    \\",
+    \\    .mica_version = "
+++ build_options.version ++
     \\",
     \\    // .description = "What the model decides.",
     \\    .model = "src/model.mica",
@@ -333,6 +339,7 @@ pub fn locate(arena: std.mem.Allocator, io: std.Io, start: []const u8) !Location
 pub fn render(self: ProjectConfig, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writer) !void {
     const label = "{s: <16}";
     try out.print(label ++ "{s}\n", .{ "name", self.name orelse "-" });
+    if (self.mica_version) |version| try out.print(label ++ "{s}\n", .{ "mica_version", version });
     if (self.description) |description| try out.print(label ++ "{s}\n", .{ "description", description });
     try out.print(label ++ "{s}\n", .{ "model", self.model });
     for (self.include, 0..) |path, i| try out.print(label ++ "{s}\n", .{ if (i == 0) "include" else "", path });

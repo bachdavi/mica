@@ -1,9 +1,21 @@
 const std = @import("std");
+const manifest: Manifest = @import("build.zig.zon");
+
+const Manifest = struct {
+    name: @EnumLiteral(),
+    version: []const u8,
+    fingerprint: u64,
+    minimum_zig_version: []const u8,
+    dependencies: struct { highs: struct { path: []const u8 } },
+    paths: []const []const u8,
+};
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const options = b.addOptions();
+    // The mica version, which `mica init` writes into a new mica.zon.
+    options.addOption([]const u8, "version", manifest.version);
     options.addOption(bool, "profiling_enabled", b.option(bool, "profiling_enabled", "Enable profiling") orelse false);
     options.addOption(bool, "profiling_page_faults", b.option(bool, "profiling_page_faults", "Collect per-span minor page faults") orelse false);
     const filters = b.option([]const []const u8, "test-filter", "Run tests matching a filter") orelse &.{};
