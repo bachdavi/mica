@@ -24,18 +24,19 @@ var flow(i: i64, j: i64) -> (x: continuous) {
     }
 }
 
-def node(n: i64) {
-    edges(n, ..) and
+// interior nodes.
+def interiorNodes(n: i64) {
+    edges(n, _, _) and
     edges(_, n, _)
 }
 
 // What enters a node leaves it, except at the source and the sink.
 require balance {
-    forall n in node {
+    forall n in interiorNodes {
         sum { flow[n, j] for j } = sum { flow[i, n] for i }
     }
 }
 
 maximize totalFlow {
-    sum { x for (i, j, x) in flow where i = 1 }
+    sum { x for j, x where flow(1, j, x) }
 }
