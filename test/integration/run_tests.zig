@@ -121,7 +121,7 @@ const Harness = struct {
         var solver = try Highs.init(a, model.variables.len);
         defer solver.deinit();
         const selected: ?SolverModel.RootIndex = for (model.roots, 0..) |root, i| {
-            if (root.kind != .requirement) break @fromBackingInt(@as(u64, @intCast(i)));
+            if (root.kind != .requirement) break @fromBackingInt(@as(u32, @intCast(i)));
         } else null;
         try solver.load(&model, selected);
         const values = try a.alloc(f64, model.variables.len);
@@ -310,7 +310,7 @@ fn solve(a: std.mem.Allocator, model: *const SolverModel, values: []f64) !Solver
     var solver = try Highs.init(a, model.variables.len);
     defer solver.deinit();
     const selected: ?SolverModel.RootIndex = for (model.roots, 0..) |root, i| {
-        if (root.kind != .requirement) break @fromBackingInt(@as(u64, @intCast(i)));
+        if (root.kind != .requirement) break @fromBackingInt(@as(u32, @intCast(i)));
     } else null;
     try solver.load(model, selected);
     return solver.run(values);

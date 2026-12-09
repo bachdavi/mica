@@ -48,12 +48,12 @@ pub const Event = struct {
             return @backingInt(self);
         }
     };
-    column: u64,
+    column: u32,
     bound: Bound,
     value: f64,
     /// Bound before this event (declared bound if no earlier event).
     previous_value: f64,
-    row: u64,
+    row: u32,
     /// Which of the row's bounds implied the reduction.
     side: Bound,
     /// Integer rounding changed the implied bound, i.e. the LP relaxation would not derive it.
@@ -64,20 +64,20 @@ pub const Event = struct {
 
 pub const Conflict = union(enum) {
     /// Derived lower bound of a decision exceeds its derived upper bound.
-    column: u64,
+    column: u32,
     /// A row's bound cannot be met by any value within the current decision bounds.
-    row: struct { index: u64, side: Bound, activity: f64 },
+    row: struct { index: u32, side: Bound, activity: f64 },
 };
 
 pub const Status = enum { conflict, fixpoint, work_limit };
 
-pub const Declared = struct { column: u64, bound: Bound };
+pub const Declared = struct { column: u32, bound: Bound };
 
 pub const Explanation = struct {
     /// Reductions needed by the contradiction, in derivation order.
     events: []Event.Index,
     /// Distinct rows used by `events` and the conflicting row, ascending.
-    rows: []u64,
+    rows: []u32,
     /// Declared decision bounds that the derivation relies on.
     declared: []Declared,
     /// Some needed reduction relied on integer rounding.
@@ -94,10 +94,10 @@ lower: []f64,
 upper: []f64,
 heads: [2][]Event.Index,
 /// Column-major incidence (CSC) of the row matrix, built once in `init`.
-column_starts: []u64,
-column_rows: []u64,
+column_starts: []u32,
+column_rows: []u32,
 active: []bool,
-queue: []u64,
+queue: []u32,
 queued: []bool,
 events: std.ArrayList(Event) = .empty,
 conflict: ?Conflict = null,
@@ -130,10 +130,10 @@ pub fn init(gpa: Allocator, model: *const Model) !Propagation {
     self.upper = try gpa.alloc(f64, n);
     self.heads[0] = try gpa.alloc(Event.Index, n);
     self.heads[1] = try gpa.alloc(Event.Index, n);
-    self.column_starts = try gpa.alloc(u64, n + 1);
-    self.column_rows = try gpa.alloc(u64, m.columns.len);
+    self.column_starts = try gpa.alloc(u32, n + 1);
+    self.column_rows = try gpa.alloc(u32, m.columns.len);
     self.active = try gpa.alloc(bool, rows);
-    self.queue = try gpa.alloc(u64, rows);
+    self.queue = try gpa.alloc(u32, rows);
     self.queued = try gpa.alloc(bool, rows);
     try self.events.ensureTotalCapacity(gpa, @min(n + rows, 1 << 16));
     for (model.variables, 0..) |v, i| {
@@ -148,10 +148,10 @@ pub fn init(gpa: Allocator, model: *const Model) !Propagation {
     for (m.columns) |col| self.column_starts[col + 1] += 1;
     for (1..n + 1) |i| self.column_starts[i] += self.column_starts[i - 1];
     // Rows are visited in order, so each column's rows end up ascending.
-    const cursor = try gpa.dupe(u64, self.column_starts[0..n]);
+    const cursor = try gpa.dupe(u32, self.column_starts[0..n]);
     defer gpa.free(cursor);
     for (0..rows) |row| for (m.columns[m.starts[row]..m.starts[row + 1]]) |col| {
-        self.column_rows[cursor[col]] = row;
+        self.column_rows[cursor[col]] = @intCast(row);
         cursor[col] += 1;
     };
     @memset(self.active, true);
@@ -192,7 +192,7 @@ pub fn run(self: *Propagation, gpa: Allocator) !Status {
     @memset(self.heads[0], .none);
     @memset(self.heads[1], .none);
     for (self.lower, self.upper, 0..) |lo, hi, col| if (lo > hi + tolerance(hi)) {
-        self.conflict = .{ .column = col };
+        self.conflict = .{ .column = @intCast(col) };
         return .conflict;
     };
     var head: usize = 0;
@@ -200,7 +200,7 @@ pub fn run(self: *Propagation, gpa: Allocator) !Status {
     for (self.active, self.queued, 0..) |active, *queued, row| {
         queued.* = active;
         if (active) {
-            self.queue[count] = row;
+            self.queue[count] = @intCast(row);
             count += 1;
         }
     }
@@ -234,11 +234,11 @@ const Activity = struct { finite: f64 = 0, infinite: u32 = 0 };
 
 /// Contribution of column `col` with coefficient `a` to the row's minimum
 /// (`side == .upper`, compared against the upper bound) or maximum activity.
-fn contribution(self: *const Propagation, col: u64, a: f64, side: Bound) f64 {
+fn contribution(self: *const Propagation, col: u32, a: f64, side: Bound) f64 {
     return a * self.bound(col, needed(a, side));
 }
 
-fn bound(self: *const Propagation, col: u64, which: Bound) f64 {
+fn bound(self: *const Propagation, col: u32, which: Bound) f64 {
     return if (which == .lower) self.lower[col] else self.upper[col];
 }
 
@@ -248,7 +248,7 @@ fn needed(a: f64, side: Bound) Bound {
     return if ((a > 0) == (side == .upper)) .lower else .upper;
 }
 
-fn propagateRow(self: *Propagation, gpa: Allocator, row: u64, event_limit: usize) !bool {
+fn propagateRow(self: *Propagation, gpa: Allocator, row: u32, event_limit: usize) !bool {
     const m = self.matrix;
     const columns = m.columns[m.starts[row]..m.starts[row + 1]];
     const values = m.values[m.starts[row]..m.starts[row + 1]];
@@ -279,7 +279,7 @@ fn propagateRow(self: *Propagation, gpa: Allocator, row: u64, event_limit: usize
     return false;
 }
 
-fn tighten(self: *Propagation, gpa: Allocator, col: u64, which: Bound, raw: f64, row: u64, side: Bound) !bool {
+fn tighten(self: *Propagation, gpa: Allocator, col: u32, which: Bound, raw: f64, row: u32, side: Bound) !bool {
     if (std.math.isNan(raw) or std.math.isInf(raw)) return false;
     var value = raw;
     if (self.integer[col]) value = if (which == .upper) @floor(raw + integer_tolerance) else @ceil(raw - integer_tolerance);
@@ -315,7 +315,7 @@ fn tighten(self: *Propagation, gpa: Allocator, col: u64, which: Bound, raw: f64,
 
 /// Latest event for (`col`, `which`) strictly before `before`, or `none` if the
 /// declared bound was in effect.
-fn latest(self: *const Propagation, col: u64, which: Bound, before: usize) Event.Index {
+fn latest(self: *const Propagation, col: u32, which: Bound, before: usize) Event.Index {
     var index = self.heads[@backingInt(which)][col];
     while (index != .none and index.get() >= before) index = self.events.items[index.get()].previous;
     return index;
@@ -341,7 +341,7 @@ pub fn explain(self: *const Propagation, a: Allocator, scratch: Allocator) !Expl
     defer work.deinit(scratch);
     try work.ensureTotalCapacity(scratch, events.len + 2);
     const Seed = struct {
-        fn add(p: *const Propagation, list: *std.ArrayList(Event.Index), marks: []bool, declared: []bool, col: u64, which: Bound, before: usize) void {
+        fn add(p: *const Propagation, list: *std.ArrayList(Event.Index), marks: []bool, declared: []bool, col: u32, which: Bound, before: usize) void {
             const index = p.latest(col, which, before);
             if (index == .none) {
                 declared[2 * col + @backingInt(which)] = true;
@@ -350,7 +350,7 @@ pub fn explain(self: *const Propagation, a: Allocator, scratch: Allocator) !Expl
                 list.appendAssumeCapacity(index);
             }
         }
-        fn row(p: *const Propagation, list: *std.ArrayList(Event.Index), marks: []bool, declared: []bool, r: u64, side: Bound, skip: ?u64, before: usize) void {
+        fn row(p: *const Propagation, list: *std.ArrayList(Event.Index), marks: []bool, declared: []bool, r: u32, side: Bound, skip: ?u32, before: usize) void {
             const mm = p.matrix;
             for (mm.columns[mm.starts[r]..mm.starts[r + 1]], mm.values[mm.starts[r]..mm.starts[r + 1]]) |col, coefficient| {
                 if (skip != null and skip.? == col) continue;
@@ -386,17 +386,17 @@ pub fn explain(self: *const Propagation, a: Allocator, scratch: Allocator) !Expl
         result_events[i] = .of(e);
         i += 1;
     };
-    const result_rows = try a.alloc(u64, std.mem.count(bool, used_rows, &.{true}));
+    const result_rows = try a.alloc(u32, std.mem.count(bool, used_rows, &.{true}));
     errdefer a.free(result_rows);
     i = 0;
     for (used_rows, 0..) |yes, r| if (yes) {
-        result_rows[i] = r;
+        result_rows[i] = @intCast(r);
         i += 1;
     };
     const result_declared = try a.alloc(Declared, std.mem.count(bool, used_declared, &.{true}));
     i = 0;
     for (used_declared, 0..) |yes, k| if (yes) {
-        result_declared[i] = .{ .column = k / 2, .bound = @fromBackingInt(@intCast(k % 2)) };
+        result_declared[i] = .{ .column = @intCast(k / 2), .bound = @fromBackingInt(@intCast(k % 2)) };
         i += 1;
     };
     // Declared bounds of an integer decision may contain no integer at all.
@@ -416,7 +416,7 @@ pub fn freeExplanation(a: Allocator, explanation: Explanation) void {
 /// `explain` describes the minimized derivation. Returns false (and restores
 /// all rows active, rerunning the full model) if `rows` alone does not
 /// reproduce the contradiction or exceeds `minimize_limit`.
-pub fn minimize(self: *Propagation, gpa: Allocator, rows: []const u64) !bool {
+pub fn minimize(self: *Propagation, gpa: Allocator, rows: []const u32) !bool {
     if (rows.len > minimize_limit) return false;
     @memset(self.active, false);
     for (rows) |r| self.active[r] = true;
@@ -435,7 +435,7 @@ pub fn minimize(self: *Propagation, gpa: Allocator, rows: []const u64) !bool {
     return true;
 }
 
-const TestRow = struct { lower: f64, upper: f64, terms: []const struct { u64, f64 } };
+const TestRow = struct { lower: f64, upper: f64, terms: []const struct { u32, f64 } };
 
 fn testModel(gpa: Allocator, kinds: []const Model.Variable, rows: []const TestRow) !Model {
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -446,17 +446,17 @@ fn testModel(gpa: Allocator, kinds: []const Model.Variable, rows: []const TestRo
     const roots = try a.alloc(Model.Root, rows.len);
     const lower = try a.alloc(f64, rows.len);
     const upper = try a.alloc(f64, rows.len);
-    const owners = try a.alloc(u64, rows.len);
-    const starts = try a.alloc(u64, rows.len + 1);
-    const columns = try a.alloc(u64, nonzeros);
+    const owners = try a.alloc(u32, rows.len);
+    const starts = try a.alloc(u32, rows.len + 1);
+    const columns = try a.alloc(u32, nonzeros);
     const values = try a.alloc(f64, nonzeros);
     starts[0] = 0;
     for (rows, 0..) |r, i| {
-        roots[i] = .{ .declaration = 1, .keys = &.{}, .name = "row", .root = i, .kind = .requirement };
+        roots[i] = .{ .declaration = 1, .keys = &.{}, .name = "row", .root = @intCast(i), .kind = .requirement };
         lower[i] = r.lower;
         upper[i] = r.upper;
-        owners[i] = i;
-        starts[i + 1] = starts[i] + r.terms.len;
+        owners[i] = @intCast(i);
+        starts[i + 1] = starts[i] + @as(u32, @intCast(r.terms.len));
         for (r.terms, starts[i]..) |term, k| {
             columns[k] = term[0];
             values[k] = term[1];
@@ -554,7 +554,7 @@ test "propagation detects integer parity, continuous chains, and fixpoints" {
         const explanation = try p.explain(gpa, gpa);
         defer freeExplanation(gpa, explanation);
         try std.testing.expect(!explanation.integral);
-        try std.testing.expectEqualSlices(u64, &.{ 0, 1, 2 }, explanation.rows);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, explanation.rows);
     }
     {
         // x + y = 1 and x - y = 0 over binaries: infeasible only by branching.

@@ -310,6 +310,7 @@ mica build [--profile quick]    # model and output errors, without solving
 mica build run                  # solve mica.zon's model, print its outputs
 mica build run --profile quick  # apply a named profile from mica.zon
 mica run model.mica             # solve one file without mica.zon; saves no run
+mica run --jsonl model.mica     # its outputs as JSON lines, one object per row
 mica config [--profile quick]   # effective settings
 mica runs [--status failed]     # saved runs: ID, time, profile, status, objective, model
 mica runs latest                # one run: settings, solver options, files

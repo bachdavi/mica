@@ -40,6 +40,7 @@ pub const Command = union(enum) {
     run: struct {
         pub const help = file_run_usage;
         objective: ?[]const u8 = null,
+        jsonl: bool = false,
         @"--": void = {},
         file: []const u8,
     },
@@ -345,7 +346,7 @@ const file_run_usage =
     \\    mica run - solve one Mica file without a project
     \\
     \\SYNOPSIS
-    \\    mica run [--objective <name>] <file>
+    \\    mica run [--objective <name>] [--jsonl] <file>
     \\
     \\DESCRIPTION
     \\    Solve <file> and print its outputs on standard output and its
@@ -363,6 +364,10 @@ const file_run_usage =
     \\    --objective <name>
     \\        Fully qualified objective to solve; required when the model has
     \\        several.
+    \\
+    \\    --jsonl
+    \\        Print the outputs as JSON lines: one object per row, its
+    \\        output's name under "relation", as mica query --jsonl does.
     \\
     \\EXAMPLES
     \\    mica run knapsack.mica
@@ -546,7 +551,7 @@ fn parseForTest(args: []const []const u8, log: *std.Io.Writer) !void {
             .check => |options| try log.print("build check: profile {?s}, dump {?t}\n", .{ options.profile, options.dump }),
             .run => |options| try log.print("build run: profile {?s}\n", .{options.profile}),
         },
-        .run => |options| try log.print("run {s}: objective {?s}\n", .{ options.file, options.objective }),
+        .run => |options| try log.print("run {s}: objective {?s}, jsonl {}\n", .{ options.file, options.objective, options.jsonl }),
         .query => |options| {
             try log.print("query: run {?s}, expr {?s}, csv {}, names", .{ options.run, options.expr, options.csv });
             for (options.names) |name| try log.print(" {s}", .{name});
@@ -588,7 +593,7 @@ test "commands parse their options and arguments, with build check by default" {
         \\build check: profile null, dump null
         \\build check: profile null, dump plan
         \\build run: profile quick
-        \\run model.mica: objective cost
+        \\run model.mica: objective cost, jsonl false
         \\query: run 1-0, expr null, csv false, names plan ship
         \\query: run null, expr null, csv true, names --odd
         \\clean: failed true, keep 3

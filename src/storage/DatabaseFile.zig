@@ -15,15 +15,17 @@ const assert = std.debug.assert;
 const Relation = @import("Relation.zig");
 const Self = @This();
 
-const Header = struct {
-    count: usize,
-    catalog_len: usize,
+/// The catalog, fixed-width so a database moves between targets (wasm32
+/// included).
+const Header = extern struct {
+    count: u64,
+    catalog_len: u64,
 };
-const Record = struct {
-    name_offset: usize,
-    name_len: usize,
-    offset: usize,
-    length: usize,
+const Record = extern struct {
+    name_offset: u64,
+    name_len: u64,
+    offset: u64,
+    length: u64,
 };
 pub const Entry = struct {
     name: []const u8,
@@ -38,6 +40,10 @@ io: std.Io,
 arena: std.heap.ArenaAllocator,
 entries: []Entry,
 
+/// A stored size or offset as `usize`; it may not fit on a 32-bit target.
+fn native(value: u64) !usize {
+    return std.math.cast(usize, value) orelse error.InvalidDatabase;
+}
 fn add(a: usize, b: usize) !usize {
     return std.math.add(usize, a, b) catch error.InvalidDatabase;
 }
@@ -57,9 +63,10 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Self {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
-    var h: Header = undefined;
-    try read(file, io, std.mem.asBytes(&h), 0);
-    const size = (try file.stat(io)).size;
+    var stored: Header = undefined;
+    try read(file, io, std.mem.asBytes(&stored), 0);
+    const h = .{ .count = try native(stored.count), .catalog_len = try native(stored.catalog_len) };
+    const size = try native((try file.stat(io)).size);
     const names_start = try add(@sizeOf(Header), try mul(h.count, @sizeOf(Record)));
     if (names_start > h.catalog_len or h.catalog_len > size) return error.InvalidDatabase;
     const entries = try a.alloc(Entry, h.count);
@@ -68,8 +75,14 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Self {
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var data_end = try aligned(h.catalog_len);
     for (entries, 0..) |*entry, i| {
-        var record: Record = undefined;
-        try read(file, io, std.mem.asBytes(&record), @sizeOf(Header) + i * @sizeOf(Record));
+        var stored_record: Record = undefined;
+        try read(file, io, std.mem.asBytes(&stored_record), @sizeOf(Header) + i * @sizeOf(Record));
+        const record = .{
+            .name_offset = try native(stored_record.name_offset),
+            .name_len = try native(stored_record.name_len),
+            .offset = try native(stored_record.offset),
+            .length = try native(stored_record.length),
+        };
         if (record.name_offset < names_start or try add(record.name_offset, record.name_len) > h.catalog_len or
             record.offset != data_end or try add(record.offset, record.length) > size) return error.InvalidDatabase;
         const name = names[record.name_offset - names_start ..][0..record.name_len];
@@ -81,7 +94,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Self {
         entry.* = .{ .name = name, .schema = schema, .offset = record.offset, .length = record.length, .rows = meta.rows };
         data_end = try aligned(try add(record.offset, record.length));
     }
-    if (data_end != try aligned(@intCast(size))) return error.InvalidDatabase;
+    if (data_end != try aligned(size)) return error.InvalidDatabase;
     return .{ .file = file, .io = io, .arena = arena, .entries = entries };
 }
 
@@ -189,7 +202,7 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, path: []const u8, entries: []co
     var end = try aligned(catalog_len);
     for (records) |*record| {
         record.offset = end;
-        end = try aligned(try add(end, record.length));
+        end = try aligned(try add(end, @intCast(record.length)));
     }
     var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
     defer atomic.deinit(io);
@@ -219,7 +232,7 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, path: []const u8, entries: []co
         }
     }
     // Include final alignment padding (also handles an empty catalog).
-    const written = if (records.len == 0) catalog_len else records[records.len - 1].offset + records[records.len - 1].length;
+    const written: usize = if (records.len == 0) catalog_len else @intCast(records[records.len - 1].offset + records[records.len - 1].length);
     const zeros: [Relation.packed_alignment]u8 = @splat(0);
     if (end > written) try atomic.file.writePositionalAll(io, zeros[0 .. end - written], written);
     try atomic.replace(io);

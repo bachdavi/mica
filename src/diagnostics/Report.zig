@@ -494,7 +494,7 @@ fn duplicateMessage(buffer: []u8, plan: *const Plan, duplicate: evaluator.Duplic
     return std.fmt.bufPrint(buffer, "grounding failed: '{s}' has {d} keys with several rows, e.g. {s}, but a relation with `key` columns has one row per key; {s}", .{ name, duplicate.count, duplicate.key, advice });
 }
 
-fn plural(count: usize) []const u8 {
+fn plural(count: u64) []const u8 {
     return if (count == 1) "" else "s";
 }
 

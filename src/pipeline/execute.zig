@@ -42,7 +42,8 @@ const snaptest = @import("../testing/snaptest.zig");
 /// output and expectation held, 1 when the run failed, 2 for a setting the
 /// model or the solver cannot use. The artifact records the outcome either
 /// way.
-pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, config: *const ProjectConfig, artifact: *Artifact, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+/// `output_format` is how the outputs are printed.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, config: *const ProjectConfig, artifact: *Artifact, output_format: query.Format, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     errdefer artifact.failure("Run failed; see command diagnostics.") catch {};
     const plan = &compilation.plan.?;
     const report = compilation.reporter(err);
@@ -95,6 +96,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
     // selects their instances, and the model is solved again with the
     // constraint rows they add, until a round adds none.
     var solves: u32 = 0;
+    // Solver-reported time, summed over the solves of all rounds.
+    var solve_seconds: ?f64 = null;
     const outcome = while (true) {
         solves += 1;
         artifact.metadata.stage = "solving";
@@ -108,6 +111,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
             return 1;
         };
         solving.end();
+        if (solved.result.solve_seconds) |seconds| solve_seconds = (solve_seconds orelse 0) + seconds;
         // Without a solution nothing is selected: the run ends as solved.
         if (!rounds.active() or !solved.result.has_primal) break solved;
         artifact.metadata.stage = "grounding";
@@ -217,6 +221,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
     }
     if (result.best_bound) |bound| try err.print("Best bound: {d}\n", .{bound});
     if (result.mip_gap) |gap| try err.print("MIP gap: {d}%\n", .{gap * 100});
+    if (solve_seconds) |seconds| try err.print("Solve time: {f}\n", .{Seconds{ .value = seconds }});
     if (artifact.results == null) if (conflict) |found| {
         try err.writeByte('\n');
         try diagnosis.write(run_arena.allocator(), solved.sources, err, &model, .{
@@ -233,7 +238,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
         // Separates the summary from the outputs on a terminal, not in
         // standard output.
         try err.writeByte('\n');
-        if (!try evaluateOutputs(gpa, io, compilation, artifact, solved, out, err) and status == 0) status = 1;
+        if (!try evaluateOutputs(gpa, io, compilation, artifact, solved, output_format, out, err) and status == 0) status = 1;
     }
     return status;
 }
@@ -278,7 +283,7 @@ fn selectObjective(model: *const SolverModel, requested: ?[]const u8, artifact: 
 /// expectations that fail after solving: from its saved files, also written
 /// as CSV to `outputs/`, or from `solved` for a run kept in memory. False
 /// after an output or an expectation failed.
-fn evaluateOutputs(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, artifact: *const Artifact, solved: run_results.Run, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
+fn evaluateOutputs(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, artifact: *const Artifact, solved: run_results.Run, format: query.Format, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
     const plan = &compilation.plan.?;
     // Grounding reported these operations without a result already.
     const reported = try gpa.alloc(usize, artifact.metadata.undefined_rows.len);
@@ -289,6 +294,7 @@ fn evaluateOutputs(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compi
         .model_path = compilation.paths[0],
         .model_diagnostics = compilation.modelDiagnostics(),
         .mode = .outputs,
+        .format = format,
         .output_dir = if (artifact.directory != null) try artifact.filePath("outputs") else null,
         .color = compilation.color,
         .reported = reported,
@@ -481,6 +487,20 @@ fn dupeDrops(a: std.mem.Allocator, drops: []const SolverModel.Drop) ![]const Sol
     return copy;
 }
 
+/// Formats a duration in seconds as milliseconds below one second, as
+/// seconds below a minute, and as minutes and seconds above.
+const Seconds = struct {
+    value: f64,
+
+    pub fn format(seconds: Seconds, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const s = @max(seconds.value, 0);
+        if (s < 1) return writer.print("{d:.1} ms", .{s * 1000});
+        if (s < 60) return writer.print("{d:.2} s", .{s});
+        const whole: u64 = @intFromFloat(s);
+        try writer.print("{d}m {d:0>2}s", .{ whole / 60, whole % 60 });
+    }
+};
+
 fn plural(count: usize) []const u8 {
     return if (count == 1) "" else "s";
 }
@@ -504,7 +524,7 @@ fn runForTest(model: []const u8, config: ProjectConfig) ![]u8 {
     defer compilation.deinit();
     const status: u8 = if (try compilation.init(gpa, arena.allocator(), io, .{ .dir = tmp.dir, .roots = &.{"model.mica"} }, &err.writer)) blk: {
         var artifact = Artifact.memory(arena.allocator(), io, .{ .objective = config.objective });
-        break :blk try run(gpa, io, &compilation, &config, &artifact, &out.writer, &err.writer);
+        break :blk try run(gpa, io, &compilation, &config, &artifact, .table, &out.writer, &err.writer);
     } else 1;
     return std.fmt.allocPrint(gpa, "{s}--- stderr\n{s}--- status {d}\n", .{ out.written(), err.written(), status });
 }
@@ -540,6 +560,7 @@ test "a run solves, prints its summary and outputs, and reports failed expectati
         \\Objective: cost (minimize)
         \\Objective value: 7
         \\Best bound: 7
+        \\Solve time: <snap:ignore>
         \\
         \\model.mica:7:37: error: expectation small fails for 1 instance
         \\  |
@@ -575,6 +596,7 @@ test "a run reports infeasible requirements and data errors at the source" {
         \\Solution: no feasible solution found.
         \\Objective: feasibility
         \\Conflict: 1 requirement instance (bound propagation).
+        \\Solve time: <snap:ignore>
         \\
         \\Conflicting requirements and decision bounds:
         \\  Contradiction: over(k=1) [lower]: 5 <= (1 * x(k=1).v)
@@ -655,6 +677,7 @@ test "a lazy requirement is solved again until a solve adds no row" {
         \\Objective: total (minimize)
         \\Objective value: 4
         \\Best bound: 4
+        \\Solve time: <snap:ignore>
         \\
         \\--- status 0
         \\
@@ -667,4 +690,18 @@ test "a lazy requirement is solved again until a solve adds no row" {
         \\--- status 1
         \\
     ));
+}
+
+test "solve times print in milliseconds, seconds, or minutes" {
+    var buffer: [64]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    for ([_]f64{ 0, 0.01234, 1.5, 59.999, 125.4 }) |seconds| try writer.print("{f}\n", .{Seconds{ .value = seconds }});
+    try snaptest.snap(@src(),
+        \\0.0 ms
+        \\12.3 ms
+        \\1.50 s
+        \\60.00 s
+        \\2m 05s
+        \\
+    ).diff(writer.buffered());
 }

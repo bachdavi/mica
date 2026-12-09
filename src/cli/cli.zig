@@ -125,7 +125,7 @@ pub fn run(env: *const Env, args: []const []const u8) !u8 {
         .run => |options| {
             // No project: the file alone, with default settings.
             const config: ProjectConfig = .{ .model = options.file, .objective = options.objective };
-            return build.run(env, env.cwd, .run, .{ .config = config, .in_memory = true });
+            return build.run(env, env.cwd, .run, .{ .config = config, .in_memory = true, .format = if (options.jsonl) .jsonl else .table });
         },
         .fmt => |options| {
             if (options.stdin or options.paths.len != 0) return format.run(env.gpa, env.io, env.cwd, options, out, err);
@@ -401,6 +401,7 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\Objective value: 60
         \\Best bound: 60
         \\MIP gap: 0%
+        \\Solve time: <snap:ignore>
         \\
         \\--- status 0
         \\$ mica build run
@@ -420,6 +421,7 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\Objective value: 60
         \\Best bound: 60
         \\MIP gap: 0%
+        \\Solve time: <snap:ignore>
         \\
         \\--- status 0
         \\$ mica query plan::make
@@ -478,9 +480,42 @@ test "a file runs on its own, in memory" {
         \\Objective: high (maximize)
         \\Objective value: 4
         \\Best bound: 4
+        \\Solve time: <snap:ignore>
         \\--- status 0
         \\$ mica runs
         \\No saved runs in .mica/runs.
+        \\--- status 0
+        \\
+    ).diff(log.written());
+}
+
+test "a file's outputs print as JSON lines" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data =
+        \\def label { (1, "a | b"); (2, "c, \"d\"") }
+        \\var x -> (v: continuous) { v >= 1.0 and v <= 4.0 }
+        \\maximize high { x }
+        \\output named(k, text, value) { label(k, text) and value = x }
+        \\output none(k) { label(k, _) and k > 2 }
+        \\
+    });
+    var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer log.deinit();
+    try runForTest(tmp.dir, &.{ "run", "--jsonl", "model.mica" }, &log.writer);
+    try snaptest.snap(@src(),
+        \\$ mica run --jsonl model.mica
+        \\{"relation":"named","k":1,"text":"a | b","value":4}
+        \\{"relation":"named","k":2,"text":"c, \"d\"","value":4}
+        \\--- stderr
+        \\Status: optimal (HiGHS 7)
+        \\Solution: optimal
+        \\Objective: high (maximize)
+        \\Objective value: 4
+        \\Best bound: 4
+        \\Solve time: <snap:ignore>
+        \\
         \\--- status 0
         \\
     ).diff(log.written());

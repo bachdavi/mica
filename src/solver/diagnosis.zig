@@ -207,7 +207,7 @@ fn propagation(a: Allocator, out: *std.Io.Writer, model: *const Model, state: *c
         try out.print(" {s} {d}", .{ if (key.bound == .lower) ">=" else "<=", first.value });
         if (group.count > 1) try out.print(" for {d} decisions", .{group.count});
         try out.writeAll(if (key.rounded) "; rounded to an integer\n" else "\n");
-        var previous_row: ?u64 = null;
+        var previous_row: ?u32 = null;
         var it = group.members(step_next);
         while (it.get()) |position| {
             const event = events[@backingInt(explanation.events[position])];

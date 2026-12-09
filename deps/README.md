@@ -6,6 +6,10 @@ upstream releases in `build.zig.zon`.
 
 - **HiGHS 1.16.1:** Builds the MIT solver components, including simplex, MIP, IPX, and CPU PDLP. Optional
   HiPO/BLAS and GPU backends are disabled.
+  For wasm32-wasi (the browser playground, `zig build site`), `highs/wasi/`
+  stands in for what Zig's libc++ lacks there: file streams that never open,
+  the thread symbols HiGHS references (it runs with one thread), and a C++
+  runtime that traps on a throw.
 
 Upstream licenses and third-party notices are included in the downloaded source
 package. HiGHS is MIT-licensed; its vendored components retain their own licenses.

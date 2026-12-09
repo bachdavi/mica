@@ -32,13 +32,29 @@ owns_packed: bool = false,
 
 /// Local snapshot layout. All addresses inside the bytes are offsets. Saved
 /// runs persist it, so a layout change must bump `run_results.format_version`.
-const Header = struct {
-    rows: usize,
-    columns: usize,
-    strings_offset: usize,
-    strings_len: usize,
+/// Fixed-width and aligned the same on every target (wasm32 included): the
+/// header and column offsets are u64, and cells align to their size.
+const Header = extern struct {
+    rows: u64,
+    columns: u64,
+    strings_offset: u64,
+    strings_len: u64,
+
+    /// The fields as `usize`, or `InvalidPackedRelation` where one does not
+    /// fit (on a 32-bit target).
+    fn native(h: Header) Error!struct { rows: usize, columns: usize, strings_offset: usize, strings_len: usize } {
+        return .{
+            .rows = std.math.cast(usize, h.rows) orelse return error.InvalidPackedRelation,
+            .columns = std.math.cast(usize, h.columns) orelse return error.InvalidPackedRelation,
+            .strings_offset = std.math.cast(usize, h.strings_offset) orelse return error.InvalidPackedRelation,
+            .strings_len = std.math.cast(usize, h.strings_len) orelse return error.InvalidPackedRelation,
+        };
+    }
 };
-pub const packed_alignment = @max(@alignOf(Header), @alignOf(u128), @alignOf(f64));
+pub const packed_alignment = 16;
+comptime {
+    assert(packed_alignment >= @alignOf(Header) and packed_alignment >= @alignOf(u128) and packed_alignment >= @alignOf(f64));
+}
 pub const PackedBuffer = std.array_list.Aligned(u8, .fromByteUnits(packed_alignment));
 pub const DiskSource = struct { file: std.Io.File, io: std.Io, offset: usize, length: usize, rows: usize };
 
@@ -210,28 +226,34 @@ fn cellSize(ty: Type) usize {
     };
 }
 
+/// A cell's size, which is a power of two at least its alignment on every
+/// target, unlike `@alignOf` (u128 aligns to 8 on wasm32).
 fn cellAlignment(ty: Type) usize {
     return switch (ty) {
         .unknown => unreachable,
-        inline else => |t| @alignOf(Column.Cell(t)),
+        inline else => |t| comptime blk: {
+            const T = Column.Cell(t);
+            assert(std.math.isPowerOfTwo(@sizeOf(T)) and @sizeOf(T) >= @alignOf(T) and @sizeOf(T) <= packed_alignment);
+            break :blk @sizeOf(T);
+        },
     };
 }
 
 fn offsetStart(count: usize) Error!usize {
-    return alignSize(try addSize(@sizeOf(Header), count), @alignOf(usize));
+    return alignSize(try addSize(@sizeOf(Header), count), @alignOf(u64));
 }
 
 fn dataStart(count: usize) Error!usize {
-    return addSize(try offsetStart(count), std.math.mul(usize, count, @sizeOf(usize)) catch return error.InvalidPackedRelation);
+    return addSize(try offsetStart(count), std.math.mul(usize, count, @sizeOf(u64)) catch return error.InvalidPackedRelation);
 }
 
 fn header(bytes: []align(packed_alignment) const u8) *const Header {
     return @ptrCast(bytes.ptr);
 }
 
-fn offsets(bytes: []align(packed_alignment) const u8, count: usize) []const usize {
+fn offsets(bytes: []align(packed_alignment) const u8, count: usize) []const u64 {
     const start = offsetStart(count) catch unreachable;
-    const ptr: [*]const usize = @ptrCast(@alignCast(bytes.ptr + start));
+    const ptr: [*]const u64 = @ptrCast(@alignCast(bytes.ptr + start));
     return ptr[0..count];
 }
 
@@ -393,8 +415,9 @@ pub const DiskIterator = struct {
 
     pub fn readMetadata(gpa: Allocator, file: std.Io.File, io: std.Io, base: usize, length: usize) ReadError!Metadata {
         if (length < @sizeOf(Header)) return error.InvalidPackedRelation;
-        var h: Header = undefined;
-        try read(file, io, std.mem.asBytes(&h), base);
+        var stored: Header = undefined;
+        try read(file, io, std.mem.asBytes(&stored), base);
+        const h = try stored.native();
         const file_size = length;
         const metadata_size = try dataStart(h.columns);
         if (metadata_size > file_size or h.strings_len > std.math.maxInt(u32)) return error.InvalidPackedRelation;
@@ -404,8 +427,9 @@ pub const DiskIterator = struct {
         try read(file, io, metadata.items, base);
         const schema = try gpa.alloc(Type, h.columns);
         errdefer gpa.free(schema);
-        const column_offsets = try gpa.dupe(usize, offsets(metadata.items, h.columns));
+        const column_offsets = try gpa.alloc(usize, h.columns);
         errdefer gpa.free(column_offsets);
+        for (column_offsets, offsets(metadata.items, h.columns)) |*off, stored_offset| off.* = std.math.cast(usize, stored_offset) orelse return error.InvalidPackedRelation;
         var position = metadata_size;
         for (schema, column_offsets, 0..) |*ty, off, i| {
             const tag = metadata.items[@sizeOf(Header) + i];
@@ -523,7 +547,7 @@ fn validFloats(comptime T: type, values: []const T) bool {
 
 fn wrapPacked(gpa: Allocator, bytes: []align(packed_alignment) const u8, validate: bool) Error!Relation {
     if (bytes.len < @sizeOf(Header)) return error.InvalidPackedRelation;
-    const h = header(bytes);
+    const h = try header(bytes).native();
     var position = try dataStart(h.columns);
     if (position > bytes.len) return error.InvalidPackedRelation;
     const schema = try gpa.alloc(Type, h.columns);
@@ -537,17 +561,18 @@ fn wrapPacked(gpa: Allocator, bytes: []align(packed_alignment) const u8, validat
         ty.* = @fromBackingInt(@intCast(tag));
         position = try alignSize(position, cellAlignment(ty.*));
         if (off != position) return error.InvalidPackedRelation;
+        const start = position;
         const length = std.math.mul(usize, h.rows, cellSize(ty.*)) catch return error.InvalidPackedRelation;
         position = try addSize(position, length);
         if (position > bytes.len) return error.InvalidPackedRelation;
-        if (validate and ty.* == .bool) for (bytes[off..position]) |value_byte| {
+        if (validate and ty.* == .bool) for (bytes[start..position]) |value_byte| {
             if (value_byte > 1) return error.InvalidPackedRelation;
         };
         col.* = switch (ty.*) {
             .unknown => unreachable,
             inline else => |t| blk: {
                 const T = Column.Cell(t);
-                const ptr: [*]T = @ptrCast(@alignCast(@constCast(bytes.ptr + off)));
+                const ptr: [*]T = @ptrCast(@alignCast(@constCast(bytes.ptr + start)));
                 break :blk @unionInit(Column, @tagName(t), std.ArrayList(T).fromOwnedSlice(ptr[0..h.rows]));
             },
         };
@@ -1500,7 +1525,7 @@ test "frozen reader rejects truncated and invalid metadata and string offsets" {
     @constCast(offsets(corrupt.items, 1))[0] += 1;
     try std.testing.expectError(error.InvalidPackedRelation, Relation.borrowPacked(gpa, corrupt.items));
     @memcpy(corrupt.items, bytes);
-    const ptr: *StringIndex = @ptrCast(@alignCast(corrupt.items.ptr + offsets(corrupt.items, 1)[0]));
+    const ptr: *StringIndex = @ptrCast(@alignCast(corrupt.items.ptr + @as(usize, @intCast(offsets(corrupt.items, 1)[0]))));
     ptr.* = @fromBackingInt(@intCast(1));
     try std.testing.expectError(error.InvalidPackedRelation, Relation.borrowPacked(gpa, corrupt.items));
 }

@@ -37,7 +37,7 @@ pub const Diagnostics = struct {
 
     pub const Verdict = enum { certificate, feasible, time_limit, no_certificate, unknown };
     pub const Bound = enum { lower, upper, both };
-    pub const Member = struct { index: u64, bound: Bound };
+    pub const Member = struct { index: u32, bound: Bound };
     pub const Subset = struct { rows: usize, columns: usize, irreducible: bool, relaxation_feasible: bool };
 };
 

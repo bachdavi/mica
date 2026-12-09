@@ -97,10 +97,10 @@ const Folded = struct {
     model: Model,
     original: *const Model.Matrix,
     /// Folded row -> original row.
-    rows: []const u64,
+    rows: []const u32,
     /// Per bound side (lower, upper) and column: the original single-variable
     /// row that set the folded bound, or null for the declared bound.
-    sources: [2][]const ?u64,
+    sources: [2][]const ?u32,
 
     fn init(gpa: Allocator, model: *const Model) !Folded {
         const m = &model.matrix;
@@ -108,8 +108,8 @@ const Folded = struct {
         errdefer arena.deinit();
         const a = arena.allocator();
         const variables = try a.alloc(Model.Variable, model.variables.len);
-        const lower_sources = try a.alloc(?u64, model.variables.len);
-        const upper_sources = try a.alloc(?u64, model.variables.len);
+        const lower_sources = try a.alloc(?u32, model.variables.len);
+        const upper_sources = try a.alloc(?u32, model.variables.len);
         @memset(lower_sources, null);
         @memset(upper_sources, null);
         for (variables, model.variables) |*v, original| {
@@ -150,19 +150,19 @@ const Folded = struct {
             const hi = if (coefficient > 0) from_upper else from_lower;
             if (lo > variables[col].lower) {
                 variables[col].lower = lo;
-                lower_sources[col] = row;
+                lower_sources[col] = @intCast(row);
             }
             if (hi < variables[col].upper) {
                 variables[col].upper = hi;
-                upper_sources[col] = row;
+                upper_sources[col] = @intCast(row);
             }
         }
-        const rows = try a.alloc(u64, kept);
+        const rows = try a.alloc(u32, kept);
         const lower = try a.alloc(f64, kept);
         const upper = try a.alloc(f64, kept);
-        const owners = try a.alloc(u64, kept);
-        const starts = try a.alloc(u64, kept + 1);
-        const columns = try a.alloc(u64, nonzeros);
+        const owners = try a.alloc(u32, kept);
+        const starts = try a.alloc(u32, kept + 1);
+        const columns = try a.alloc(u32, nonzeros);
         const values = try a.alloc(f64, nonzeros);
         var r: usize = 0;
         var k: usize = 0;
@@ -170,17 +170,17 @@ const Folded = struct {
             const start = m.starts[row];
             const end = m.starts[row + 1];
             if (folded[row]) continue;
-            rows[r] = row;
+            rows[r] = @intCast(row);
             lower[r] = m.lower[row];
             upper[r] = m.upper[row];
             owners[r] = m.roots[row];
-            starts[r] = k;
+            starts[r] = @intCast(k);
             @memcpy(columns[k..][0 .. end - start], m.columns[start..end]);
             @memcpy(values[k..][0 .. end - start], m.values[start..end]);
             k += end - start;
             r += 1;
         }
-        starts[kept] = k;
+        starts[kept] = @intCast(k);
         assert(r == kept and k == nonzeros);
         return .{
             .model = .{ .arena = arena, .variables = variables, .roots = model.roots, .matrix = .{ .lower = lower, .upper = upper, .starts = starts, .columns = columns, .values = values, .roots = owners, .objectives = m.objectives, .objective_columns = m.objective_columns, .objective_values = m.objective_values } },
@@ -197,7 +197,7 @@ const Folded = struct {
 
     /// The bound of a folded single-variable row that its column bound came
     /// from: a positive coefficient maps lower to lower, a negative one swaps.
-    fn rowBound(self: *const Folded, row: u64, column_side: Propagation.Bound) Bound {
+    fn rowBound(self: *const Folded, row: u32, column_side: Propagation.Bound) Bound {
         const positive = self.original.values[self.original.starts[row]] > 0;
         return if (positive == (column_side == .lower)) .lower else .upper;
     }

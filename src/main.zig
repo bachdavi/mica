@@ -2,6 +2,7 @@
 //! output and error, the working directory, colors) and exits with the
 //! status of `cli.run`, which does the rest.
 const std = @import("std");
+const builtin = @import("builtin");
 const mica = @import("mica");
 const cli = mica.cli;
 
@@ -23,7 +24,8 @@ fn run(init: std.process.Init) !u8 {
     defer err.interface.flush() catch {};
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
-    const cwd_path = std.Io.Dir.cwd().realPathFileAlloc(io, ".", a) catch |e| {
+    // WASI has no real paths; its host preopens the working directory as `/`.
+    const cwd_path = if (builtin.os.tag == .wasi) "/" else std.Io.Dir.cwd().realPathFileAlloc(io, ".", a) catch |e| {
         try err.interface.print("Could not resolve the current directory: {s}\n", .{@errorName(e)});
         return 1;
     };

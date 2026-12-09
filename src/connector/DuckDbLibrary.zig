@@ -12,7 +12,10 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const DuckDbLibrary = @This();
 
-handle: std.DynLib,
+/// WASI (the browser) loads no shared libraries: DuckDB is unavailable there.
+const supported = builtin.os.tag != .wasi;
+
+handle: if (supported) std.DynLib else void,
 api: Api,
 
 pub const Error = error{DuckDbUnavailable};
@@ -75,8 +78,10 @@ pub const String = extern struct {
 };
 
 comptime {
-    assert(@sizeOf(String) == 16);
-    assert(@sizeOf(Result) == 48);
+    if (supported) {
+        assert(@sizeOf(String) == 16);
+        assert(@sizeOf(Result) == 48);
+    }
 }
 
 /// One bit per row, least significant first; a null mask means all valid.
@@ -138,6 +143,7 @@ else
     &.{ "/usr/local/lib", "/usr/lib", "/usr/lib64" };
 
 fn open() Error!DuckDbLibrary {
+    if (!supported) return error.DuckDbUnavailable;
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (std.c.getenv("DUCKDB_HOME")) |home| {
         if (std.mem.printSentinel(&buffer, "{s}/lib/" ++ filename, .{home}, 0)) |path| {

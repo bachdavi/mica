@@ -211,7 +211,7 @@ test "verification certifies an optimal LP and rejects wrong values and duals" {
     var model = try fixture.create(std.testing.allocator, 2, 2);
     defer model.deinit();
     var objectives = [_]Model.Matrix.Objective{.{ .root = 0, .maximize = true, .offset = 1, .start = 0, .end = 2 }};
-    var columns = [_]u64{ 0, 1 };
+    var columns = [_]u32{ 0, 1 };
     var costs = [_]f64{ 1, 1 };
     model.matrix.objectives = &objectives;
     model.matrix.objective_columns = &columns;

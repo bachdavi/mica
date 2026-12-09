@@ -51,7 +51,7 @@ pub const Options = struct {
 
     pub const Record = struct { arena: Allocator, list: *std.ArrayList(Disjunction) };
     /// A root and its alternatives, sorted sets of closed grounding rows.
-    pub const Disjunction = struct { root: u64, alternatives: []const []const Grounding.RowId };
+    pub const Disjunction = struct { root: u32, alternatives: []const []const Grounding.RowId };
 };
 
 pub const Error = operators.Error || error{ ObjectiveNotUnique, InexactObjectiveValue, InvalidInput, UnboundedDisjunct, InexactStrictComparison, LazyAlternatives };
@@ -163,7 +163,7 @@ pub fn build(gpa: Allocator, plan: *const Plan, state: *const Database, groundin
             copied = try copyValues(a, source.keys);
         }
         builder.indicators.appendAssumeCapacity(.{
-            .id = id,
+            .id = @intCast(id),
             .declaration = source.declaration,
             .keys = copied,
             .column = source.column,
@@ -175,7 +175,7 @@ pub fn build(gpa: Allocator, plan: *const Plan, state: *const Database, groundin
     }
     try builder.lowerDisjunctions();
     const variables = try a.dupe(SolverModel.Variable, builder.indicators.items);
-    try builder.starts.append(gpa, builder.columns.items.len);
+    try builder.starts.append(gpa, try Builder.solverIndex(builder.columns.items.len));
     var model: SolverModel = .{
         .arena = undefined,
         .variables = variables,
@@ -183,12 +183,12 @@ pub fn build(gpa: Allocator, plan: *const Plan, state: *const Database, groundin
         .matrix = .{
             .lower = try a.dupe(f64, builder.lower.items),
             .upper = try a.dupe(f64, builder.upper.items),
-            .starts = try a.dupe(u64, builder.starts.items),
-            .columns = try a.dupe(u64, builder.columns.items),
+            .starts = try a.dupe(u32, builder.starts.items),
+            .columns = try a.dupe(u32, builder.columns.items),
             .values = try a.dupe(f64, builder.values.items),
-            .roots = try a.dupe(u64, builder.row_roots.items),
+            .roots = try a.dupe(u32, builder.row_roots.items),
             .objectives = try a.dupe(SolverModel.Matrix.Objective, builder.objectives.items),
-            .objective_columns = try a.dupe(u64, builder.objective_columns.items),
+            .objective_columns = try a.dupe(u32, builder.objective_columns.items),
             .objective_values = try a.dupe(f64, builder.objective_values.items),
         },
         .drops = try a.dupe(SolverModel.Drop, builder.drops.items),
@@ -228,12 +228,13 @@ const Builder = struct {
     names: []?[]const u8 = &.{},
     lower: std.ArrayList(f64) = .empty,
     upper: std.ArrayList(f64) = .empty,
-    starts: std.ArrayList(u64) = .empty,
-    columns: std.ArrayList(u64) = .empty,
+    /// Solver-model indices (`solverIndex`), like `SolverModel.Matrix`.
+    starts: std.ArrayList(u32) = .empty,
+    columns: std.ArrayList(u32) = .empty,
     values: std.ArrayList(f64) = .empty,
-    row_roots: std.ArrayList(u64) = .empty,
+    row_roots: std.ArrayList(u32) = .empty,
     objectives: std.ArrayList(SolverModel.Matrix.Objective) = .empty,
-    objective_columns: std.ArrayList(u64) = .empty,
+    objective_columns: std.ArrayList(u32) = .empty,
     objective_values: std.ArrayList(f64) = .empty,
     /// Contents in the model arena `a`.
     drops: std.ArrayList(SolverModel.Drop) = .empty,
@@ -248,11 +249,11 @@ const Builder = struct {
     /// Keys and names in the model arena `a`.
     indicators: std.ArrayList(SolverModel.Variable) = .empty,
     alternatives: std.ArrayList(SolverModel.Alternative) = .empty,
-    largest_big_m: struct { value: f64 = 0, root: u64 = 0 } = .{},
+    largest_big_m: struct { value: f64 = 0, root: u32 = 0 } = .{},
 
     /// A requirement instance with two or more alternatives, each a sorted
     /// set of closed rows, no row common to all of them.
-    const Pending = struct { declaration: Plan.RelationId, root: u64, alternatives: []const []const Grounding.RowId };
+    const Pending = struct { declaration: Plan.RelationId, root: u32, alternatives: []const []const Grounding.RowId };
 
     fn deinit(b: *Builder) void {
         inline for (.{ "roots", "lower", "upper", "starts", "columns", "values", "row_roots", "objectives", "objective_columns", "objective_values", "drops", "expect_failures", "pending", "indicators", "alternatives" }) |name| @field(b, name).deinit(b.gpa);
@@ -272,8 +273,8 @@ const Builder = struct {
         return text;
     }
 
-    fn addRoot(b: *Builder, rule: Plan.Rule, kind: @FieldType(SolverModel.Root, "kind"), keys: []const types.Value) Error!u64 {
-        const id: u64 = b.roots.items.len;
+    fn addRoot(b: *Builder, rule: Plan.Rule, kind: @FieldType(SolverModel.Root, "kind"), keys: []const types.Value) Error!u32 {
+        const id = try solverIndex(b.roots.items.len);
         try b.roots.append(b.gpa, .{
             .declaration = rule.target,
             .keys = try copyValues(b.a, keys),
@@ -407,7 +408,7 @@ const Builder = struct {
     /// The rows of an instance that holds under any of the guard sets
     /// `sets`. One set of closed rows is the common case: its rows as they
     /// are (a constant contradiction stays one, for the run to report).
-    fn instance(b: *Builder, declaration: Plan.RelationId, root: u64, sets: []const u64) Error!void {
+    fn instance(b: *Builder, declaration: Plan.RelationId, root: u32, sets: []const u64) Error!void {
         if (sets.len == 1) {
             const members = b.grounding.members(sets[0]);
             const closed = for (members) |member| {
@@ -571,7 +572,7 @@ const Builder = struct {
             lo.* = variable.lower;
             hi.* = variable.upper;
         }
-        try b.starts.append(b.gpa, b.columns.items.len);
+        try b.starts.append(b.gpa, try solverIndex(b.columns.items.len));
         defer b.starts.items.len -= 1;
         const view: SolverModel = .{
             .arena = undefined,
@@ -607,7 +608,7 @@ const Builder = struct {
         defer _ = b.scratch.reset(.retain_capacity);
         const a = b.scratch.allocator();
         // Per alternative: a literal, or the sides its bounds do not imply.
-        const Lowered = union(enum) { literal: struct { column: u64, active: bool }, sides: struct { rows: []const Grounding.RowId, sides: []const Side } };
+        const Lowered = union(enum) { literal: struct { column: u32, active: bool }, sides: struct { rows: []const Grounding.RowId, sides: []const Side } };
         var lowered: std.ArrayList(Lowered) = try .initCapacity(a, pending.alternatives.len);
         for (pending.alternatives) |alternative| {
             if (b.literalOf(alternative)) |literal| switch (literal) {
@@ -652,7 +653,7 @@ const Builder = struct {
         }
         const root = b.roots.items[pending.root];
         // Indicator terms of the row that some alternative holds, by column.
-        var coupling: std.AutoArrayHashMapUnmanaged(u64, f64) = .empty;
+        var coupling: std.AutoArrayHashMapUnmanaged(u32, f64) = .empty;
         var coupling_lower: f64 = 1;
         for (lowered.items, 0..) |item, index| switch (item) {
             .literal => |literal| {
@@ -662,7 +663,7 @@ const Builder = struct {
                 try b.alternatives.append(b.gpa, .{ .root = pending.root, .indicator = literal.column, .active = literal.active, .literal = true, .start = 0, .end = 0 });
             },
             .sides => |alternative| {
-                const indicator: u64 = b.indicators.items.len;
+                const indicator = try solverIndex(b.indicators.items.len);
                 try b.indicators.append(b.gpa, .{
                     .id = indicator,
                     .declaration = root.declaration,
@@ -675,12 +676,12 @@ const Builder = struct {
                     .origin = .indicator,
                 });
                 try coupling.put(a, indicator, 1);
-                const start: u64 = b.lower.items.len;
+                const start = try solverIndex(b.lower.items.len);
                 for (alternative.sides) |side| try b.addBigM(pending.root, side, indicator);
-                try b.alternatives.append(b.gpa, .{ .root = pending.root, .indicator = indicator, .active = true, .literal = false, .start = start, .end = b.lower.items.len });
+                try b.alternatives.append(b.gpa, .{ .root = pending.root, .indicator = indicator, .active = true, .literal = false, .start = start, .end = try solverIndex(b.lower.items.len) });
             },
         };
-        const Entry = struct { column: u64, value: f64 };
+        const Entry = struct { column: u32, value: f64 };
         var terms: std.ArrayList(Entry) = try .initCapacity(a, coupling.count());
         var it = coupling.iterator();
         while (it.next()) |entry| if (entry.value_ptr.* != 0) terms.appendAssumeCapacity(.{ .column = entry.key_ptr.*, .value = entry.value_ptr.* });
@@ -689,7 +690,7 @@ const Builder = struct {
                 return x.column < y.column;
             }
         }.less);
-        const columns = try a.alloc(u64, terms.items.len);
+        const columns = try a.alloc(u32, terms.items.len);
         const values = try a.alloc(f64, terms.items.len);
         for (terms.items, columns, values) |entry, *col, *value| {
             col.* = entry.column;
@@ -700,7 +701,7 @@ const Builder = struct {
         try b.addRawRow(pending.root, columns, values, coupling_lower, std.math.inf(f64));
     }
 
-    const Literal = union(enum) { always, never, at: struct { column: u64, active: bool } };
+    const Literal = union(enum) { always, never, at: struct { column: u32, active: bool } };
 
     /// An alternative that is one row on one binary decision: which value
     /// of it the row allows (`at`), both (`always`), or neither (`never`).
@@ -741,10 +742,10 @@ const Builder = struct {
     }
 
     /// `terms + M·z <= bound + M`, or `terms - M·z >= bound - M`.
-    fn addBigM(b: *Builder, root: u64, side: Side, indicator: u64) Error!void {
+    fn addBigM(b: *Builder, root: u32, side: Side, indicator: u32) Error!void {
         const terms = b.grounding.rowTerms(side.row);
         assert(terms.variables.len == 0 or terms.variables[terms.variables.len - 1] < indicator);
-        try b.starts.append(b.gpa, b.columns.items.len);
+        try b.starts.append(b.gpa, try solverIndex(b.columns.items.len));
         const inf = std.math.inf(f64);
         try b.lower.append(b.gpa, if (side.upper) -inf else side.bound - side.big_m);
         try b.upper.append(b.gpa, if (side.upper) side.bound + side.big_m else inf);
@@ -758,8 +759,8 @@ const Builder = struct {
     }
 
     /// A row of rounded terms (columns ascending).
-    fn addRawRow(b: *Builder, root: u64, columns: []const u64, values: []const f64, lower: f64, upper: f64) Error!void {
-        try b.starts.append(b.gpa, b.columns.items.len);
+    fn addRawRow(b: *Builder, root: u32, columns: []const u32, values: []const f64, lower: f64, upper: f64) Error!void {
+        try b.starts.append(b.gpa, try solverIndex(b.columns.items.len));
         try b.lower.append(b.gpa, lower);
         try b.upper.append(b.gpa, upper);
         try b.row_roots.append(b.gpa, root);
@@ -773,27 +774,27 @@ const Builder = struct {
     fn sortRowsByRoot(b: *Builder, unordered: usize) Error!void {
         const count = b.lower.items.len;
         if (unordered == count) return;
-        const order = try b.gpa.alloc(u64, count);
+        const order = try b.gpa.alloc(u32, count);
         defer b.gpa.free(order);
-        for (order, 0..) |*o, i| o.* = i;
+        for (order, 0..) |*o, i| o.* = @intCast(i);
         const roots = b.row_roots.items;
-        std.sort.pdq(u64, order, roots, struct {
-            fn less(r: []const u64, x: u64, y: u64) bool {
+        std.sort.pdq(u32, order, roots, struct {
+            fn less(r: []const u32, x: u32, y: u32) bool {
                 return r[x] < r[y] or (r[x] == r[y] and x < y);
             }
         }.less);
-        const position = try b.gpa.alloc(u64, count);
+        const position = try b.gpa.alloc(u32, count);
         defer b.gpa.free(position);
-        for (order, 0..) |old, new| position[old] = new;
+        for (order, 0..) |old, new| position[old] = @intCast(new);
         const lower = try b.gpa.alloc(f64, count);
         defer b.gpa.free(lower);
         const upper = try b.gpa.alloc(f64, count);
         defer b.gpa.free(upper);
-        const row_roots = try b.gpa.alloc(u64, count);
+        const row_roots = try b.gpa.alloc(u32, count);
         defer b.gpa.free(row_roots);
-        const starts = try b.gpa.alloc(u64, count);
+        const starts = try b.gpa.alloc(u32, count);
         defer b.gpa.free(starts);
-        const columns = try b.gpa.alloc(u64, b.columns.items.len);
+        const columns = try b.gpa.alloc(u32, b.columns.items.len);
         defer b.gpa.free(columns);
         const values = try b.gpa.alloc(f64, b.values.items.len);
         defer b.gpa.free(values);
@@ -802,7 +803,7 @@ const Builder = struct {
             lower[new] = b.lower.items[old];
             upper[new] = b.upper.items[old];
             row_roots[new] = roots[old];
-            starts[new] = next;
+            starts[new] = @intCast(next);
             const begin = b.starts.items[old];
             const end = if (old + 1 < count) b.starts.items[old + 1] else b.columns.items.len;
             @memcpy(columns[next..][0 .. end - begin], b.columns.items[begin..end]);
@@ -907,15 +908,21 @@ const Builder = struct {
         return result;
     }
 
-    fn addRow(b: *Builder, root: u64, row: Grounding.RowId) Error!void {
+    fn addRow(b: *Builder, root: u32, row: Grounding.RowId) Error!void {
         const terms = b.grounding.rowTerms(row);
-        try b.starts.append(b.gpa, b.columns.items.len);
+        try b.starts.append(b.gpa, try solverIndex(b.columns.items.len));
         try b.lower.append(b.gpa, b.grounding.rounded(b.grounding.row_lower.items[row]));
         try b.upper.append(b.gpa, b.grounding.rounded(b.grounding.row_upper.items[row]));
         try b.row_roots.append(b.gpa, root);
         try b.columns.ensureUnusedCapacity(b.gpa, terms.variables.len);
         for (terms.variables) |variable| b.columns.appendAssumeCapacity(variable);
         try b.grounding.appendRounded(b.gpa, &b.values, terms.coefficients);
+    }
+
+    /// The length `len` of one of the model's lists as the index of its next
+    /// entry: rows, columns, roots and nonzeros are u32 (`SolverModel.Matrix`).
+    fn solverIndex(len: usize) Error!u32 {
+        return std.math.cast(u32, len) orelse error.TooManyAffineValues;
     }
 
     /// `err`, about relation `id` (`Options.failed`).
@@ -932,7 +939,7 @@ const Builder = struct {
         // decision values.
         assert(!definition.guarded);
         const root = try b.addRoot(rule, if (maximize) .maximize else .minimize, &.{});
-        const start = b.objective_columns.items.len;
+        const start = try solverIndex(b.objective_columns.items.len);
         var offset: f64 = undefined;
         if (definition.symbolic[0]) {
             const form = relation.column(0).u64[0];
@@ -945,7 +952,7 @@ const Builder = struct {
             inline .u8, .u32, .u64, .u128, .i32, .i64 => |value| if (@abs(value) <= 1 << 53) @floatFromInt(value) else return b.fail(rule.target, error.InexactObjectiveValue),
             else => unreachable,
         };
-        try b.objectives.append(b.gpa, .{ .root = root, .maximize = maximize, .offset = offset, .start = start, .end = b.objective_columns.items.len });
+        try b.objectives.append(b.gpa, .{ .root = root, .maximize = maximize, .offset = offset, .start = start, .end = try solverIndex(b.objective_columns.items.len) });
     }
 
     /// A requirement's instances (its `width` root columns), sorted and

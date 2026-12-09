@@ -393,7 +393,7 @@ test "time limit preserves an incumbent and distinguishes no solution" {
     var roots = [_]Model.Root{ model.roots[0], .{ .root = 1, .declaration = 2, .name = "profit", .keys = &.{}, .kind = .maximize } };
     model.roots = &roots;
     var objectives = [_]Model.Matrix.Objective{.{ .root = 1, .maximize = true, .offset = 7, .start = 0, .end = 2 }};
-    var columns = [_]u64{ 0, 1 };
+    var columns = [_]u32{ 0, 1 };
     var costs = [_]f64{ 1, 1 };
     model.matrix.objectives = &objectives;
     model.matrix.objective_columns = &columns;
@@ -428,7 +428,7 @@ test "LP dual signs match objective sense and bound perturbations; MIP has no du
     var roots = [_]Model.Root{ model.roots[0], .{ .root = 1, .declaration = 2, .name = "cost", .keys = &.{}, .kind = .minimize } };
     model.roots = &roots;
     var objectives = [_]Model.Matrix.Objective{.{ .root = 1, .maximize = false, .offset = 7, .start = 0, .end = 2 }};
-    var columns = [_]u64{ 0, 1 };
+    var columns = [_]u32{ 0, 1 };
     var costs = [_]f64{ -3, 2 };
     model.matrix.objectives = &objectives;
     model.matrix.objective_columns = &columns;
@@ -477,7 +477,7 @@ test "affine HiGHS preserves MIP offsets and reuses workspace" {
     model.variables = &variables;
     var roots = [_]Model.Root{ model.roots[0], .{ .root = 1, .declaration = 2, .name = "profit", .keys = &.{}, .kind = .maximize } };
     model.roots = &roots;
-    var columns = [_]u64{ 0, 1 };
+    var columns = [_]u32{ 0, 1 };
     var coefficients = [_]f64{ 1, 1 };
     model.matrix.columns = &columns;
     model.matrix.values = &coefficients;
@@ -521,7 +521,7 @@ test "affine HiGHS selects objectives explicitly and preserves unbounded outcome
         .{ .root = 0, .maximize = false, .offset = 3, .start = 0, .end = 1 },
         .{ .root = 1, .maximize = true, .offset = 0, .start = 1, .end = 2 },
     };
-    var columns = [_]u64{ 0, 0 };
+    var columns = [_]u32{ 0, 0 };
     var coefficients = [_]f64{ 1, 1 };
     model.matrix.objectives = &objectives;
     model.matrix.objective_columns = &columns;

@@ -11,6 +11,7 @@ const Air = @import("../language/Air.zig");
 const Plan = @import("../planning/Plan.zig");
 const Compilation = @import("../pipeline/Compilation.zig");
 const execute = @import("../pipeline/execute.zig");
+const query = @import("../query.zig");
 const progress = @import("../diagnostics/progress.zig");
 
 pub const Command = enum { check, run };
@@ -25,6 +26,8 @@ pub const Options = struct {
     /// Keep the run in memory: nothing is written, not even to `.mica/runs`
     /// (`mica run <file>`).
     in_memory: bool = false,
+    /// How the outputs are printed.
+    format: query.Format = .table,
 };
 
 /// How a project selects among several objectives.
@@ -111,7 +114,7 @@ pub fn run(env: *const Env, dir: std.Io.Dir, command: Command, options: Options)
         try err.writeByte('\n');
     } else if (options.profile) |profile| try err.print("Profile: {s}\n", .{profile});
     if (!options.in_memory) try err.print("Run: {s}\n", .{artifact.id});
-    const status = try execute.run(gpa, io, &compilation, &config, &artifact, out, err);
+    const status = try execute.run(gpa, io, &compilation, &config, &artifact, options.format, out, err);
     if (config.keep_runs) |keep| {
         const deleted = try Artifact.clean(a, io, dir, .{ .keep = keep });
         if (deleted != 0) try err.print("Deleted {d} old run{s} (keep_runs = {d}).\n", .{ deleted, if (deleted == 1) "" else "s", keep });

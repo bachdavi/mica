@@ -173,6 +173,13 @@ const Model = struct {
         return @exp(model.estimate(set)) + @max(model.leaves[j].rows, 1);
     }
 
+    /// `bit(i)` as an index of `dynamic`'s tables, which hold every subset
+    /// of at most `exhaustive` leaves.
+    fn subsetBit(i: usize) usize {
+        assert(i < exhaustive);
+        return @as(usize, 1) << @intCast(i);
+    }
+
     fn dynamic(model: *const Model, scratch: Allocator, result: []u32) Allocator.Error!void {
         const n = model.leaves.len;
         assert(n <= exhaustive);
@@ -181,16 +188,16 @@ const Model = struct {
         const last = try scratch.alloc(u8, subsets);
         @memset(cost, std.math.inf(f64));
         for (0..n) |i| {
-            cost[bit(i)] = 0;
-            last[bit(i)] = @intCast(i);
+            cost[subsetBit(i)] = 0;
+            last[subsetBit(i)] = @intCast(i);
         }
         for (1..subsets) |set| {
             if (@popCount(set) < 2) continue;
             var added: f64 = 0;
             var first = true;
             for (0..n) |j| {
-                if (set & bit(j) == 0) continue;
-                const rest = set & ~bit(j);
+                if (set & subsetBit(j) == 0) continue;
+                const rest = set & ~subsetBit(j);
                 if (first) {
                     added = @exp(model.estimate(set));
                     first = false;
@@ -202,13 +209,13 @@ const Model = struct {
                 }
             }
         }
-        var set: u64 = subsets - 1;
+        var set: usize = subsets - 1;
         var position = n;
         while (position > 0) {
             position -= 1;
             const j = last[set];
             result[position] = j;
-            set &= ~bit(j);
+            set &= ~subsetBit(j);
         }
     }
 

@@ -23,34 +23,34 @@ fn transportation(gpa: std.mem.Allocator, facilities: usize, customers: usize) !
     const n = facilities * customers;
     const rows = facilities + customers;
     const variables = try a.alloc(Model.Variable, n);
-    for (variables, 0..) |*v, i| v.* = .{ .id = i, .declaration = 0, .keys = &.{}, .column = 0, .name = "ship", .kind = .continuous, .lower = 0, .upper = std.math.inf(f64) };
+    for (variables, 0..) |*v, i| v.* = .{ .id = @intCast(i), .declaration = 0, .keys = &.{}, .column = 0, .name = "ship", .kind = .continuous, .lower = 0, .upper = std.math.inf(f64) };
     const roots = try a.alloc(Model.Root, rows);
     const lower = try a.alloc(f64, rows);
     const upper = try a.alloc(f64, rows);
-    const owners = try a.alloc(u64, rows);
-    const starts = try a.alloc(u64, rows + 1);
-    const columns = try a.alloc(u64, 2 * n);
+    const owners = try a.alloc(u32, rows);
+    const starts = try a.alloc(u32, rows + 1);
+    const columns = try a.alloc(u32, 2 * n);
     const values = try a.alloc(f64, 2 * n);
     @memset(values, 1);
     var k: usize = 0;
     for (0..rows) |row| {
         const supply = row < facilities;
-        roots[row] = .{ .declaration = if (supply) 1 else 2, .keys = &.{}, .name = if (supply) "supply" else "demand", .root = row, .kind = .requirement };
+        roots[row] = .{ .declaration = if (supply) 1 else 2, .keys = &.{}, .name = if (supply) "supply" else "demand", .root = @intCast(row), .kind = .requirement };
         lower[row] = if (supply) -std.math.inf(f64) else 1;
         upper[row] = if (supply) 10 else std.math.inf(f64);
-        owners[row] = row;
-        starts[row] = k;
+        owners[row] = @intCast(row);
+        starts[row] = @intCast(k);
         // Variable f * customers + c ships from facility f to customer c.
         if (supply) {
-            for (0..customers) |c| columns[k + c] = row * customers + c;
+            for (0..customers) |c| columns[k + c] = @intCast(row * customers + c);
             k += customers;
         } else {
             const customer = row - facilities;
-            for (0..facilities) |f| columns[k + f] = f * customers + customer;
+            for (0..facilities) |f| columns[k + f] = @intCast(f * customers + customer);
             k += facilities;
         }
     }
-    starts[rows] = k;
+    starts[rows] = @intCast(k);
     const model: Model = .{ .arena = arena, .variables = variables, .roots = roots, .matrix = .{ .lower = lower, .upper = upper, .starts = starts, .columns = columns, .values = values, .roots = owners, .objectives = &.{}, .objective_columns = &.{}, .objective_values = &.{} } };
     try model.matrix.validate(n, rows);
     return model;
@@ -95,31 +95,31 @@ fn chain(gpa: std.mem.Allocator, length: usize) !Model {
     errdefer arena.deinit();
     const a = arena.allocator();
     const variables = try a.alloc(Model.Variable, length);
-    for (variables, 0..) |*v, i| v.* = .{ .id = i, .declaration = 0, .keys = &.{}, .column = 0, .name = "start", .kind = .continuous, .lower = 0, .upper = @floatFromInt(length / 2) };
+    for (variables, 0..) |*v, i| v.* = .{ .id = @intCast(i), .declaration = 0, .keys = &.{}, .column = 0, .name = "start", .kind = .continuous, .lower = 0, .upper = @floatFromInt(length / 2) };
     const roots = try a.alloc(Model.Root, length);
     const lower = try a.alloc(f64, length);
     const upper = try a.alloc(f64, length);
-    const owners = try a.alloc(u64, length);
-    const starts = try a.alloc(u64, length + 1);
-    const columns = try a.alloc(u64, 2 * length - 1);
+    const owners = try a.alloc(u32, length);
+    const starts = try a.alloc(u32, length + 1);
+    const columns = try a.alloc(u32, 2 * length - 1);
     const values = try a.alloc(f64, 2 * length - 1);
     var k: usize = 0;
     for (0..length) |row| {
-        roots[row] = .{ .declaration = 1, .keys = &.{}, .name = "precedes", .root = row, .kind = .requirement };
+        roots[row] = .{ .declaration = 1, .keys = &.{}, .name = "precedes", .root = @intCast(row), .kind = .requirement };
         lower[row] = 1;
         upper[row] = std.math.inf(f64);
-        owners[row] = row;
-        starts[row] = k;
+        owners[row] = @intCast(row);
+        starts[row] = @intCast(k);
         if (row > 0) {
-            columns[k] = row - 1;
+            columns[k] = @intCast(row - 1);
             values[k] = -1;
             k += 1;
         }
-        columns[k] = row;
+        columns[k] = @intCast(row);
         values[k] = 1;
         k += 1;
     }
-    starts[length] = k;
+    starts[length] = @intCast(k);
     const model: Model = .{ .arena = arena, .variables = variables, .roots = roots, .matrix = .{ .lower = lower, .upper = upper, .starts = starts, .columns = columns, .values = values, .roots = owners, .objectives = &.{}, .objective_columns = &.{}, .objective_values = &.{} } };
     try model.matrix.validate(length, length);
     return model;

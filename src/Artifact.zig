@@ -3,6 +3,7 @@
 //! the caller's run-lifetime allocator. A run made by `memory` keeps its
 //! metadata without a directory and writes nothing.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Artifact = @This();
 const Solver = @import("solver/Solver.zig");
@@ -75,6 +76,15 @@ pub const Settings = struct {
     profile: ?[]const u8 = null,
 };
 
+/// The absolute path of `path` in `dir`, allocated in `a`. WASI has no real
+/// paths; there the working directory is `/` (`main.zig`), which has no parent
+/// to find a project in, so `dir` is always it.
+fn absolutePath(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) ![]const u8 {
+    if (builtin.os.tag != .wasi) return dir.realPathFileAlloc(io, path, a);
+    assert(dir.handle == std.Io.Dir.cwd().handle);
+    return std.fs.path.resolveAlloc(a, &.{ "/", path });
+}
+
 /// External sources (`ProjectConfig.Database` or `CsvFile`, relative to
 /// `dir`) with absolute paths, in `a`; names are borrowed.
 fn absoluteSources(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sources: anytype) ![]@TypeOf(sources[0]) {
@@ -83,7 +93,7 @@ fn absoluteSources(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sources: a
     for (result, sources) |*absolute, source| absolute.* = .{
         .name = source.name,
         // A missing file is reported when it is read.
-        .path = dir.realPathFileAlloc(io, source.path, a) catch source.path,
+        .path = absolutePath(a, io, dir, source.path) catch source.path,
     };
     return result;
 }
@@ -93,7 +103,7 @@ fn absoluteSources(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sources: a
 /// `model.mica`.
 pub fn create(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, source_paths: []const []const u8, source: []const u8, settings: Settings) !Artifact {
     try dir.createDirPath(io, runs_directory);
-    const root = try dir.realPathFileAlloc(io, ".", a);
+    const root = try absolutePath(a, io, dir, ".");
     const timestamp = now(io);
     var sequence: usize = 0;
     while (true) : (sequence += 1) {
@@ -117,7 +127,7 @@ pub fn create(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, source_paths: [
                 .created_unix_ms = timestamp,
                 .source_paths = blk: {
                     const paths = try a.alloc([]const u8, source_paths.len);
-                    for (paths, source_paths) |*absolute, path| absolute.* = try dir.realPathFileAlloc(io, path, a);
+                    for (paths, source_paths) |*absolute, path| absolute.* = try absolutePath(a, io, dir, path);
                     break :blk paths;
                 },
                 .input_databases = try absoluteSources(a, io, dir, settings.databases),
@@ -247,7 +257,7 @@ pub fn resolve(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, value: []const
     var buffer: [256]u8 = undefined;
     const relative = std.fmt.bufPrint(&buffer, runs_directory ++ "/{s}/" ++ results_file, .{value}) catch return error.InvalidRunId;
     try dir.access(io, relative, .{});
-    return dir.realPathFileAlloc(io, relative, a);
+    return absolutePath(a, io, dir, relative);
 }
 
 const runs_directory = ".mica/runs";
@@ -333,7 +343,7 @@ pub fn list(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writ
         return;
     }
     if (matching.items.len == 0) return out.writeAll(if (filter.status != null or filter.profile != null) "No matching runs in .mica/runs.\n" else "No saved runs in .mica/runs.\n");
-    const root = dir.realPathFileAlloc(io, ".", a) catch "";
+    const root = absolutePath(a, io, dir, ".") catch "";
     const header = [_][]const u8{ "run", "started (UTC)", "profile", "status", "objective", "time", "model" };
     const rows = try a.alloc([header.len][]const u8, matching.items.len);
     var widths: [header.len]usize = undefined;
@@ -380,7 +390,7 @@ pub fn show(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writ
         return out.writeByte('\n');
     }
     const summary = run.summary;
-    const root = dir.realPathFileAlloc(io, ".", a) catch "";
+    const root = absolutePath(a, io, dir, ".") catch "";
     const label = "{s: <11}";
     try out.print(label ++ "{s}\n", .{ "run", summary.run_id });
     if (summary.project != null or summary.profile != null) {
@@ -537,7 +547,9 @@ pub fn latest(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]const u8 {
     }
     const found = best orelse return error.NoSavedRuns;
     defer a.free(found);
-    return runs.realPathFileAlloc(io, found, a);
+    const relative = try std.fs.path.join(a, &.{ runs_directory, found });
+    defer a.free(relative);
+    return absolutePath(a, io, dir, relative);
 }
 
 /// Writes a run directory with `metadata` (JSON) and an empty results file.

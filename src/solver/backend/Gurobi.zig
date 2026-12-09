@@ -108,7 +108,7 @@ const Api = struct {
 /// loader's search path or in a default install directory
 /// (`/Library/gurobiNNNP/macos_universal2/lib`, `/opt/gurobiNNNP/linux64/lib`).
 pub const Library = struct {
-    handle: std.DynLib,
+    handle: if (supported) std.DynLib else void,
     api: Api,
     /// Gurobi 12 turned `GRBemptyenv` into a macro over this versioned
     /// entry point; older releases export only `GRBemptyenv`.
@@ -119,8 +119,11 @@ pub const Library = struct {
     const extension = if (builtin.os.tag.isDarwin()) "dylib" else "so";
     const platform = if (builtin.os.tag.isDarwin()) "macos_universal2" else if (builtin.cpu.arch == .aarch64) "armlinux64" else "linux64";
     const install_root = if (builtin.os.tag.isDarwin()) "/Library" else "/opt";
+    /// WASI (the browser) loads no shared libraries: Gurobi is unavailable there.
+    const supported = builtin.os.tag != .wasi;
 
     pub fn open() error{GurobiUnavailable}!Library {
+        if (!supported) return error.GurobiUnavailable;
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         if (std.c.getenv("GUROBI_HOME")) |home| for (versions) |version| {
             const path = std.mem.printSentinel(&buffer, "{s}/lib/libgurobi{d}." ++ extension, .{ home, version }, 0) catch continue;
@@ -170,14 +173,14 @@ pub const Library = struct {
     }
 
     pub fn close(self: *Library) void {
-        self.handle.close();
+        if (supported) self.handle.close();
         self.* = undefined;
     }
 };
 
 /// Native row provenance. `free` rows (no finite side) never bind.
 const Side = enum(u8) { lower, upper, both, free };
-const Row = struct { row: u64, side: Side };
+const Row = struct { row: u32, side: Side };
 
 /// Owns `library` and `env` (with its license token). Persistent column
 /// workspace lives in `arena`; per-load row maps live in `load_arena`, reset
@@ -380,7 +383,7 @@ pub fn load(self: *Gurobi, model: *const Model, requested: ?Model.RootIndex) Err
                 .both => .{ '=', lo },
                 .free => .{ '<', infinity },
             };
-            self.rows[next] = .{ .row = row, .side = side };
+            self.rows[next] = .{ .row = @intCast(row), .side = side };
             next += 1;
         }
     }
@@ -420,7 +423,7 @@ fn addIndicators(self: *Gurobi, s: std.mem.Allocator, model: *const Model) Error
         for (alternative.start..alternative.end) |row| {
             const columns = m.columns[m.starts[row]..m.starts[row + 1]];
             const values = m.values[m.starts[row]..m.starts[row + 1]];
-            const at = std.mem.indexOfScalar(u64, columns, alternative.indicator) orelse continue;
+            const at = std.mem.indexOfScalar(u32, columns, alternative.indicator) orelse continue;
             const big_m = values[at];
             if (!(@abs(big_m) >= indicator_big_m)) continue;
             const indices = try s.alloc(c_int, columns.len - 1);
@@ -622,14 +625,14 @@ fn iis(gpa: std.mem.Allocator, model: *const Model, seconds: f64, rows: []Solver
     const bounds = [_]Solver.Diagnostics.Bound{ .lower, .lower, .upper, .both };
     var row_count: usize = 0;
     for (sides, 0..) |mask, row| if (mask != 0) {
-        rows[row_count] = .{ .index = row, .bound = bounds[mask] };
+        rows[row_count] = .{ .index = @intCast(row), .bound = bounds[mask] };
         row_count += 1;
     };
     var column_count: usize = 0;
     for (in_lower, in_upper, 0..) |lower, upper, col| {
         const mask: u2 = @as(u2, @intFromBool(lower != 0)) | (@as(u2, @intFromBool(upper != 0)) << 1);
         if (mask == 0) continue;
-        cols[column_count] = .{ .index = col, .bound = bounds[mask] };
+        cols[column_count] = .{ .index = @intCast(col), .bound = bounds[mask] };
         column_count += 1;
     }
     return .{ .rows = row_count, .columns = column_count, .irreducible = (self.intAttr("IISMinimal") orelse 0) != 0, .relaxation_feasible = false };
@@ -734,12 +737,12 @@ fn sumModel(bounds: []const [2]f64) !Model {
     var model = try fixture.create(std.testing.allocator, 2, bounds.len);
     errdefer model.deinit();
     const a = model.arena.allocator();
-    const columns = try a.alloc(u64, 2 * bounds.len);
+    const columns = try a.alloc(u32, 2 * bounds.len);
     const values = try a.alloc(f64, 2 * bounds.len);
     for (bounds, 0..) |bound, row| {
         model.matrix.lower[row] = bound[0];
         model.matrix.upper[row] = bound[1];
-        model.matrix.starts[row + 1] = 2 * (row + 1);
+        model.matrix.starts[row + 1] = @intCast(2 * (row + 1));
         columns[2 * row ..][0..2].* = .{ 0, 1 };
         values[2 * row ..][0..2].* = .{ 1, 1 };
     }
@@ -767,7 +770,7 @@ test "Gurobi preserves MIP offsets, splits ranged rows and reuses workspace" {
     var roots = [_]Model.Root{ model.roots[0], model.roots[1], .{ .root = 2, .declaration = 2, .name = "profit", .keys = &.{}, .kind = .maximize } };
     model.roots = &roots;
     var objectives = [_]Model.Matrix.Objective{.{ .root = 2, .maximize = true, .offset = 1, .start = 0, .end = 2 }};
-    var columns = [_]u64{ 0, 1 };
+    var columns = [_]u32{ 0, 1 };
     var costs = [_]f64{ 2, 2 };
     model.matrix.objectives = &objectives;
     model.matrix.objective_columns = &columns;
@@ -801,7 +804,7 @@ test "Gurobi LP duals match objective sense and bound perturbations on ranged ro
     var roots = [_]Model.Root{ model.roots[0], .{ .root = 1, .declaration = 2, .name = "cost", .keys = &.{}, .kind = .minimize } };
     model.roots = &roots;
     var objectives = [_]Model.Matrix.Objective{.{ .root = 1, .maximize = false, .offset = 7, .start = 0, .end = 2 }};
-    var columns = [_]u64{ 0, 1 };
+    var columns = [_]u32{ 0, 1 };
     var costs = [_]f64{ 0, 0 };
     model.matrix.objectives = &objectives;
     model.matrix.objective_columns = &columns;
@@ -838,7 +841,7 @@ test "Gurobi resolves unbounded outcomes and retains constant contradictions" {
     var roots = [_]Model.Root{.{ .root = 0, .declaration = 1, .name = "maximum", .keys = &.{}, .kind = .maximize }};
     model.roots = &roots;
     var objectives = [_]Model.Matrix.Objective{.{ .root = 0, .maximize = true, .offset = 0, .start = 0, .end = 1 }};
-    var columns = [_]u64{0};
+    var columns = [_]u32{0};
     var coefficients = [_]f64{1};
     model.matrix.objectives = &objectives;
     model.matrix.objective_columns = &columns;

@@ -1,19 +1,21 @@
 //! The numeric LP/MIP matrix of a solver model, owned by the model arena.
 //! Variable IDs are dense solver column indices. Rows and objectives use CSR.
+//! Indices are u32, like HiGHS's 32-bit `HighsInt`, which bounds rows,
+//! columns and nonzeros anyway; it also keeps them `usize` on wasm32.
 const std = @import("std");
 const Matrix = @This();
 
 lower: []f64,
 upper: []f64,
-starts: []u64,
-columns: []u64,
+starts: []u32,
+columns: []u32,
 values: []f64,
 /// Row-to-root metadata, separate from numerical coefficient scans.
-roots: []u64,
+roots: []u32,
 objectives: []Objective,
-objective_columns: []u64,
+objective_columns: []u32,
 objective_values: []f64,
-pub const Objective = struct { root: u64, maximize: bool, offset: f64, start: u64, end: u64 };
+pub const Objective = struct { root: u32, maximize: bool, offset: f64, start: u32, end: u32 };
 
 pub fn validate(m: *const Matrix, variables: usize, root_count: usize) error{InvalidInput}!void {
     if (m.lower.len != m.upper.len or m.roots.len != m.lower.len or m.starts.len != m.lower.len + 1 or m.columns.len != m.values.len) return error.InvalidInput;
@@ -29,7 +31,7 @@ pub fn validate(m: *const Matrix, variables: usize, root_count: usize) error{Inv
         }
     }
     if (m.objective_columns.len != m.objective_values.len) return error.InvalidInput;
-    var previous: u64 = 0;
+    var previous: u32 = 0;
     for (m.objectives) |objective| {
         if (objective.root >= root_count or !std.math.isFinite(objective.offset) or objective.start != previous or objective.end < objective.start or objective.end > m.objective_values.len) return error.InvalidInput;
         for (m.objective_columns[objective.start..objective.end], m.objective_values[objective.start..objective.end], 0..) |col, value, i| {
@@ -58,11 +60,11 @@ pub fn activity(m: *const Matrix, row: usize, assignment: []const f64) f64 {
 test "affine CSR rejects malformed coordinates and retains constant contradictions" {
     var lower = [_]f64{1};
     var upper = [_]f64{0};
-    var roots = [_]u64{0};
-    var starts = [_]u64{ 0, 0 };
+    var roots = [_]u32{0};
+    var starts = [_]u32{ 0, 0 };
     var model: Matrix = .{ .lower = &lower, .upper = &upper, .roots = &roots, .starts = &starts, .columns = &.{}, .values = &.{}, .objectives = &.{}, .objective_columns = &.{}, .objective_values = &.{} };
     try model.validate(2, 1);
-    var columns = [_]u64{ 0, 0 };
+    var columns = [_]u32{ 0, 0 };
     var values = [_]f64{ 1, 2 };
     model.columns = &columns;
     model.values = &values;

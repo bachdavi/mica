@@ -47,26 +47,26 @@ fn testModel(items: []const []const u8, groups: usize, demand: f64) !Model {
     const roots = try a.alloc(Model.Root, row_count + 1);
     for (items, variables, roots[0..n], 0..) |item, *variable, *root, i| {
         const keys = try a.dupe(types.Value, &.{.{ .string = item }});
-        variable.* = .{ .id = i, .declaration = 0, .keys = keys, .column = 0, .name = "make", .kind = .continuous, .lower = 0, .upper = std.math.inf(f64) };
-        root.* = .{ .declaration = 1, .keys = keys, .name = "cap", .root = i, .kind = .requirement };
+        variable.* = .{ .id = @intCast(i), .declaration = 0, .keys = keys, .column = 0, .name = "make", .kind = .continuous, .lower = 0, .upper = std.math.inf(f64) };
+        root.* = .{ .declaration = 1, .keys = keys, .name = "cap", .root = @intCast(i), .kind = .requirement };
     }
     for (roots[n..row_count], 0..) |*root, g| {
-        root.* = .{ .declaration = 2, .keys = try a.dupe(types.Value, &.{.{ .i64 = @intCast(g) }}), .name = "demand", .root = n + g, .kind = .requirement };
+        root.* = .{ .declaration = 2, .keys = try a.dupe(types.Value, &.{.{ .i64 = @intCast(g) }}), .name = "demand", .root = @intCast(n + g), .kind = .requirement };
     }
-    roots[row_count] = .{ .declaration = 3, .keys = &.{}, .name = "cost", .root = row_count, .kind = .minimize };
+    roots[row_count] = .{ .declaration = 3, .keys = &.{}, .name = "cost", .root = @intCast(row_count), .kind = .minimize };
     const lower = try a.alloc(f64, row_count);
     const upper = try a.alloc(f64, row_count);
-    const owners = try a.alloc(u64, row_count);
-    const starts = try a.alloc(u64, row_count + 1);
-    const columns = try a.alloc(u64, 2 * n);
+    const owners = try a.alloc(u32, row_count);
+    const starts = try a.alloc(u32, row_count + 1);
+    const columns = try a.alloc(u32, 2 * n);
     const coefficients = try a.alloc(f64, 2 * n);
     const costs = try a.alloc(f64, n);
     for (items, 0..) |item, i| {
         lower[i] = -std.math.inf(f64);
         upper[i] = @floatFromInt(2 + item.len);
-        owners[i] = i;
-        starts[i] = i;
-        columns[i] = i;
+        owners[i] = @intCast(i);
+        starts[i] = @intCast(i);
+        columns[i] = @intCast(i);
         coefficients[i] = 1;
         costs[i] = @floatFromInt(item[0]);
     }
@@ -74,19 +74,19 @@ fn testModel(items: []const []const u8, groups: usize, demand: f64) !Model {
     for (0..groups) |g| {
         lower[n + g] = demand;
         upper[n + g] = std.math.inf(f64);
-        owners[n + g] = n + g;
-        starts[n + g] = next;
+        owners[n + g] = @intCast(n + g);
+        starts[n + g] = @intCast(next);
         var i = g;
         while (i < n) : (i += groups) {
-            columns[next] = i;
+            columns[next] = @intCast(i);
             coefficients[next] = 1;
             next += 1;
         }
     }
-    starts[row_count] = next;
-    const objective_columns = try a.alloc(u64, n);
-    for (objective_columns, 0..) |*col, i| col.* = i;
-    const objectives = try a.dupe(Model.Matrix.Objective, &.{.{ .root = row_count, .maximize = false, .offset = 5, .start = 0, .end = n }});
+    starts[row_count] = @intCast(next);
+    const objective_columns = try a.alloc(u32, n);
+    for (objective_columns, 0..) |*col, i| col.* = @intCast(i);
+    const objectives = try a.dupe(Model.Matrix.Objective, &.{.{ .root = @intCast(row_count), .maximize = false, .offset = 5, .start = 0, .end = @intCast(n) }});
     var model: Model = .{ .arena = arena, .variables = variables, .roots = roots, .matrix = .{ .lower = lower, .upper = upper, .starts = starts, .columns = columns, .values = coefficients, .roots = owners, .objectives = objectives, .objective_columns = objective_columns, .objective_values = costs } };
     try model.matrix.validate(n, row_count + 1);
     return model;

@@ -323,7 +323,7 @@ fn nearestDyadic(numerator: big.int.Const, k: usize) ?f64 {
     if (dropped <= 0) {
         // Exact: at most 53 significant bits, shifted up.
         assert(bits <= 53);
-        m = magnitude.limbs[0] << @intCast(-dropped);
+        m = View.bitsAt(magnitude.limbs, 0) << @intCast(-dropped);
     } else {
         const low: usize = @intCast(dropped);
         // Below half the smallest subnormal every bit is dropped.
@@ -578,12 +578,20 @@ pub const View = struct {
         return if (v.num.positive) value else -value;
     }
 
-    /// Bits `start..start+64` of a magnitude.
+    /// Bits `start..start+64` of a magnitude, for limbs of any width (32
+    /// bits on wasm32); bits past the last limb are zero.
     fn bitsAt(limbs: []const big.Limb, start: usize) u64 {
-        const word = start / 64;
-        const offset: u6 = @intCast(start % 64);
+        const width = @bitSizeOf(big.Limb);
+        var word = start / width;
+        if (word >= limbs.len) return 0;
+        const offset: std.math.Log2Int(big.Limb) = @intCast(start % width);
         var result: u64 = limbs[word] >> offset;
-        if (offset != 0 and word + 1 < limbs.len) result |= limbs[word + 1] << @intCast(64 - @as(u7, offset));
+        var filled: usize = width - @as(usize, offset);
+        word += 1;
+        while (filled < 64 and word < limbs.len) : (word += 1) {
+            result |= @as(u64, limbs[word]) << @intCast(filled);
+            filled += width;
+        }
         return result;
     }
 

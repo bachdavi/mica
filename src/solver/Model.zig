@@ -7,12 +7,12 @@ const text_table = @import("../text_table.zig");
 const assert = std.debug.assert;
 pub const Matrix = @import("Matrix.zig");
 const Model = @This();
-pub const RootIndex = enum(u64) { _ };
+pub const RootIndex = enum(u32) { _ };
 
 /// One solver column. Identity is (declaration, key tuple, decision column),
 /// never the display name.
 pub const Variable = struct {
-    id: u64,
+    id: u32,
     declaration: Air.RelationId,
     keys: []const types.Value,
     column: u32,
@@ -39,12 +39,12 @@ pub const Variable = struct {
 /// has no rows (`start = end = 0`). Each instance has one more row, outside its alternatives,
 /// that at least one indicator is on.
 pub const Alternative = struct {
-    root: u64,
-    indicator: u64,
+    root: u32,
+    indicator: u32,
     active: bool,
     literal: bool,
-    start: u64,
-    end: u64,
+    start: u32,
+    end: u32,
 
     /// The activity of matrix row `row` (one of this alternative's) as
     /// stated: with the indicator at its active value.
@@ -65,7 +65,7 @@ pub const Root = struct {
     declaration: Air.RelationId,
     keys: []const types.Value,
     name: []const u8,
-    root: u64,
+    root: u32,
     kind: enum { requirement, minimize, maximize },
 };
 
@@ -78,7 +78,7 @@ matrix: Matrix,
 alternatives: []const Alternative = &.{},
 /// The largest big-M coefficient of `alternatives`' rows and its root, for
 /// warning about weak, numerically fragile relaxations; 0 without one.
-largest_big_m: struct { value: f64 = 0, root: u64 = 0 } = .{},
+largest_big_m: struct { value: f64 = 0, root: u32 = 0 } = .{},
 /// What-if audit, not solver input and not saved: requirement instances that
 /// `insert`/`remove` changes took away (`Plan.Rule.unchanged`).
 drops: []const Drop = &.{},

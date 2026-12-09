@@ -35,25 +35,40 @@ pub fn build(b: *std.Build) void {
         .CUPDLP_CPU = {},
         .HIGHS_HAVE_BUILTIN_CLZ = {},
     });
+    const target = b.standardTargetOptions(.{});
+    const wasi = target.result.os.tag == .wasi;
     const module = b.createModule(.{
-        .target = b.standardTargetOptions(.{}),
+        .target = target,
         .optimize = b.standardOptimizeOption(.{}),
         .link_libcpp = true,
+        // On WASI, libc++ declares threads only to multi-threaded code. HiGHS
+        // runs with one thread there; `wasi/threads_stub.cpp` defines what it
+        // references, as the program links the libc++ without threads.
+        .single_threaded = if (wasi) false else null,
     });
     module.addConfigHeader(config);
+    // WASI: see the comments of the files in `wasi/`.
+    const shim = b.root.joinString(b.allocator, "wasi/fstream_shim.h") catch @panic("OOM");
+    const cxx_extra: []const []const u8 = if (wasi) &.{ "-include", shim } else &.{};
+    if (wasi) {
+        module.addCMacro("_WASI_EMULATED_SIGNAL", "");
+        module.linkSystemLibrary("wasi-emulated-signal", .{});
+        module.addCSourceFile(.{ .file = b.path("wasi/cxa_stubs.c") });
+        module.addCSourceFile(.{ .file = b.path("wasi/threads_stub.cpp"), .flags = &.{"-std=c++17"} });
+    }
     for ([_][]const u8{ "highs", "extern", "highs/ipm/ipx", "highs/ipm/basiclu/include", "highs/pdlp/cupdlp" }) |dir|
         module.addIncludePath(source(upstream, b, dir));
     for ([_][]const u8{
         "highs/interfaces", "highs/io",   "highs/lp_data",  "highs/mip",      "highs/model",
         "highs/parallel",   "highs/pdlp", "highs/presolve", "highs/qpsolver", "highs/simplex",
         "highs/util",       "highs/ipm",
-    }) |dir| addSources(b, module, upstream, dir, ".cpp");
+    }) |dir| addSources(b, module, upstream, dir, ".cpp", cxx_extra);
     for ([_][]const u8{ "highs", "extern", "highs/ipm/hipo/ipm", "highs/ipm/hipo/factorhighs", "highs/ipm/hipo/auxiliary" }) |dir|
-        addSources(b, module, upstream, dir, ".cpp");
-    addSources(b, module, upstream, "highs/ipm/ipx", ".cc");
-    addSources(b, module, upstream, "highs/pdlp/hipdlp", ".cc");
-    addSources(b, module, upstream, "highs/ipm/basiclu", ".c");
-    addSources(b, module, upstream, "highs/pdlp/cupdlp", ".c");
+        addSources(b, module, upstream, dir, ".cpp", cxx_extra);
+    addSources(b, module, upstream, "highs/ipm/ipx", ".cc", cxx_extra);
+    addSources(b, module, upstream, "highs/pdlp/hipdlp", ".cc", cxx_extra);
+    addSources(b, module, upstream, "highs/ipm/basiclu", ".c", &.{});
+    addSources(b, module, upstream, "highs/pdlp/cupdlp", ".c", &.{});
     const lib = b.addLibrary(.{ .name = "highs", .linkage = .static, .root_module = module });
     lib.installHeader(source(upstream, b, "highs/interfaces/highs_c_api.h"), "highs_c_api.h");
     lib.installHeader(source(upstream, b, "highs/lp_data/HighsCallbackStruct.h"), "lp_data/HighsCallbackStruct.h");
@@ -68,7 +83,8 @@ pub fn build(b: *std.Build) void {
     // upgrading HiGHS, means updating that file.
 }
 
-fn addSources(b: *std.Build, module: *std.Build.Module, upstream: *std.Build.Dependency, dir: []const u8, ext: []const u8) void {
+/// `extra` follows the flags of every file.
+fn addSources(b: *std.Build, module: *std.Build.Module, upstream: *std.Build.Dependency, dir: []const u8, ext: []const u8, extra: []const []const u8) void {
     const io = b.graph.io;
     b.dependOnDirectoryContents(source(upstream, b, dir));
     var d = upstream.builder.root.openDir(io, dir, .{ .iterate = true }) catch @panic("missing HiGHS source directory");
@@ -84,13 +100,14 @@ fn addSources(b: *std.Build, module: *std.Build.Module, upstream: *std.Build.Dep
             return std.mem.lessThan(u8, a, c);
         }
     }.less);
+    const flags: []const []const u8 = if (std.mem.eql(u8, ext, ".c")) &.{"-DNDEBUG"} else if (std.mem.eql(u8, dir, "extern"))
+        &.{ "-std=c++17", "-DNDEBUG", "-DHIGHS_EXTRAS_VERSION=\"" ++ manifest.version ++ "\"" }
+    else
+        &.{ "-std=c++17", "-DNDEBUG" };
     module.addCSourceFiles(.{
         .root = source(upstream, b, dir),
         .files = files.items,
-        .flags = if (std.mem.eql(u8, ext, ".c")) &.{"-DNDEBUG"} else if (std.mem.eql(u8, dir, "extern"))
-            &.{ "-std=c++17", "-DNDEBUG", "-DHIGHS_EXTRAS_VERSION=\"" ++ manifest.version ++ "\"" }
-        else
-            &.{ "-std=c++17", "-DNDEBUG" },
+        .flags = std.mem.concat(b.allocator, []const u8, &.{ flags, extra }) catch @panic("OOM"),
     });
 }
 

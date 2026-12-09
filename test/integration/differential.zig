@@ -534,8 +534,7 @@ pub fn nativeModelLines(a: std.mem.Allocator, model: *const SolverModel, recorde
                 const rendered = try a.alloc([]const u8, alternative.len);
                 for (rendered, alternative) |*text, row| {
                     const terms_of = g.rowTerms(row);
-                    const columns = try a.alloc(u64, terms_of.variables.len);
-                    for (columns, terms_of.variables) |*col, variable| col.* = variable;
+                    const columns = terms_of.variables;
                     const values = try a.alloc(f64, terms_of.coefficients.len);
                     for (values, terms_of.coefficients) |*value, coefficient| value.* = g.rounded(coefficient);
                     text.* = try comparisonRow(a, labels, columns, values, g.rounded(g.row_lower.items[row]), g.rounded(g.row_upper.items[row]));
@@ -584,7 +583,7 @@ fn oracleTerms(a: std.mem.Allocator, plan: *const Plan, lin: std.json.Value) !st
 /// null when a strict row has no exact closed form (native rejects it).
 fn oracleModelLines(a: std.mem.Allocator, plan: *const Plan, model: OracleModel, visible: ?[]const bool) !?[]const []const u8 {
     var lines: std.ArrayList([]const u8) = .empty;
-    var columns: std.ArrayList(u64) = .empty;
+    var columns: std.ArrayList(u32) = .empty;
     var kinds: std.StringHashMapUnmanaged(Air.DecisionType) = .empty;
     for (model.decisions) |decision| {
         try kinds.put(a, decision.label, decision.kind);
@@ -604,7 +603,7 @@ fn oracleModelLines(a: std.mem.Allocator, plan: *const Plan, model: OracleModel,
     for (model.objectives) |objective| {
         if (!observed(visible, objective.declaration)) continue;
         columns.clearRetainingCapacity();
-        for (0..objective.value.labels.len) |i| try columns.append(a, i);
+        for (0..objective.value.labels.len) |i| try columns.append(a, @intCast(i));
         const head = try std.fmt.allocPrint(a, "{s} {s}()", .{ objective.sense, plan.relations[objective.declaration].name });
         const row = try std.fmt.allocPrint(a, "{s} + {s}", .{ try number(a, objective.value.constant), try terms(a, objective.value.labels, columns.items, objective.value.values) });
         try lines.append(a, try rootLine(a, head, &.{row}));
@@ -640,8 +639,8 @@ fn closedAlternatives(a: std.mem.Allocator, alternatives: []const []const Oracle
                 partial.clearRetainingCapacity();
                 break;
             }
-            const columns = try a.alloc(u64, row.labels.len);
-            for (columns, 0..) |*col, i| col.* = i;
+            const columns = try a.alloc(u32, row.labels.len);
+            for (columns, 0..) |*col, i| col.* = @intCast(i);
             const Bounds = struct { f64, f64 };
             const closed: []const Bounds = switch (row.op) {
                 .le => &.{.{ -inf, bound }},
@@ -881,16 +880,16 @@ fn checkOptimum(gpa: std.mem.Allocator, plan: *const Plan, native: Solver.Result
         slot.value_ptr.* = variables.items.len;
         const kind = std.meta.stringToEnum(Air.DecisionType, object.get("kind").?.string).?;
         const bounds = kind.defaultBounds();
-        try variables.append(a, .{ .id = variables.items.len, .declaration = try oracle_check.relationId(object.get("rel").?.string), .keys = &.{}, .column = @intCast(object.get("col").?.integer), .name = label, .kind = kind, .lower = bounds.lower, .upper = bounds.upper });
+        try variables.append(a, .{ .id = @intCast(variables.items.len), .declaration = try oracle_check.relationId(object.get("rel").?.string), .keys = &.{}, .column = @intCast(object.get("col").?.integer), .name = label, .kind = kind, .lower = bounds.lower, .upper = bounds.upper });
     }
     for (milp.object.get("indicators").?.array.items) |indicator| {
         const label = try indicatorLabel(a, indicator);
         const slot = try index.getOrPut(a, label);
         if (slot.found_existing) continue;
         slot.value_ptr.* = variables.items.len;
-        try variables.append(a, .{ .id = variables.items.len, .declaration = 0, .keys = &.{}, .column = 0, .name = label, .kind = .binary, .lower = 0, .upper = 1, .origin = .indicator });
+        try variables.append(a, .{ .id = @intCast(variables.items.len), .declaration = 0, .keys = &.{}, .column = 0, .name = label, .kind = .binary, .lower = 0, .upper = 1, .origin = .indicator });
     }
-    const Entry = struct { column: u64, value: f64 };
+    const Entry = struct { column: u32, value: f64 };
     const Terms = struct {
         /// Sorted by column, repeated columns summed, zeros dropped.
         fn canonical(entries: []Entry) []Entry {
@@ -919,18 +918,18 @@ fn checkOptimum(gpa: std.mem.Allocator, plan: *const Plan, native: Solver.Result
     const rows = milp.object.get("rows").?.array.items;
     var lower: std.ArrayList(f64) = try .initCapacity(a, rows.len);
     var upper: std.ArrayList(f64) = try .initCapacity(a, rows.len);
-    var starts: std.ArrayList(u64) = try .initCapacity(a, rows.len + 1);
-    var row_roots: std.ArrayList(u64) = try .initCapacity(a, rows.len);
-    var columns: std.ArrayList(u64) = .empty;
+    var starts: std.ArrayList(u32) = try .initCapacity(a, rows.len + 1);
+    var row_roots: std.ArrayList(u32) = try .initCapacity(a, rows.len);
+    var columns: std.ArrayList(u32) = .empty;
     var values: std.ArrayList(f64) = .empty;
     for (rows) |row| {
         const items = row.object.get("terms").?.array.items;
         const entries = try a.alloc(Entry, items.len);
         for (entries, items) |*entry, term| {
             const label = if (term.object.get("ind")) |ind| try indicatorLabel(a, ind) else try oracleLabel(a, plan, term);
-            entry.* = .{ .column = index.get(label) orelse return report(source, error.ModelDiffers), .value = try oracle_check.oracleNumber(term.object.get("coef").?) };
+            entry.* = .{ .column = @intCast(index.get(label) orelse return report(source, error.ModelDiffers)), .value = try oracle_check.oracleNumber(term.object.get("coef").?) };
         }
-        starts.appendAssumeCapacity(columns.items.len);
+        starts.appendAssumeCapacity(@intCast(columns.items.len));
         for (Terms.canonical(entries)) |entry| {
             try columns.append(a, entry.column);
             try values.append(a, entry.value);
@@ -941,11 +940,11 @@ fn checkOptimum(gpa: std.mem.Allocator, plan: *const Plan, native: Solver.Result
         upper.appendAssumeCapacity(if (hi == .null) std.math.inf(f64) else try oracle_check.oracleNumber(hi));
         row_roots.appendAssumeCapacity(0);
     }
-    starts.appendAssumeCapacity(columns.items.len);
+    starts.appendAssumeCapacity(@intCast(columns.items.len));
     var roots: std.ArrayList(SolverModel.Root) = .empty;
     try roots.append(a, .{ .declaration = 0, .keys = &.{}, .name = "requirements", .root = 0, .kind = .requirement });
     var objectives: std.ArrayList(SolverModel.Matrix.Objective) = .empty;
-    var objective_columns: std.ArrayList(u64) = .empty;
+    var objective_columns: std.ArrayList(u32) = .empty;
     var objective_values: std.ArrayList(f64) = .empty;
     if (declaration) |id| for (oracle.objectives) |goal| {
         if (goal.declaration != id) continue;
@@ -953,13 +952,13 @@ fn checkOptimum(gpa: std.mem.Allocator, plan: *const Plan, native: Solver.Result
         try roots.append(a, .{ .declaration = id, .keys = &.{}, .name = "objective", .root = 1, .kind = if (maximize) .maximize else .minimize });
         const entries = try a.alloc(Entry, goal.value.labels.len);
         for (entries, goal.value.labels, goal.value.values) |*entry, label, value| {
-            entry.* = .{ .column = index.get(label) orelse return report(source, error.ModelDiffers), .value = value };
+            entry.* = .{ .column = @intCast(index.get(label) orelse return report(source, error.ModelDiffers)), .value = value };
         }
         for (Terms.canonical(entries)) |entry| {
             try objective_columns.append(a, entry.column);
             try objective_values.append(a, entry.value);
         }
-        try objectives.append(a, .{ .root = 1, .maximize = maximize, .offset = goal.value.constant, .start = 0, .end = objective_columns.items.len });
+        try objectives.append(a, .{ .root = 1, .maximize = maximize, .offset = goal.value.constant, .start = 0, .end = @intCast(objective_columns.items.len) });
         break;
     };
     // The objective the native solve optimized is not in the oracle's model.
@@ -1126,7 +1125,7 @@ fn renderModel(gpa: std.mem.Allocator, model: *const SolverModel, writer: *std.I
 /// A row in a form shared by all equivalent rows: `true`/`false` without
 /// terms, otherwise scaled by -1 if needed so that the term of the smallest
 /// variable label has a positive coefficient (`t <= 4` and `-t >= -4` agree).
-fn comparisonRow(a: std.mem.Allocator, labels: []const []const u8, columns: []const u64, values: []const f64, lower: f64, upper: f64) ![]const u8 {
+fn comparisonRow(a: std.mem.Allocator, labels: []const []const u8, columns: []const u32, values: []const f64, lower: f64, upper: f64) ![]const u8 {
     if (columns.len == 0) return if (lower <= 0 and 0 <= upper) "true" else "false";
     var first: usize = 0;
     for (columns, 0..) |column, i| if (std.mem.order(u8, labels[column], labels[columns[first]]) == .lt) {
@@ -1138,7 +1137,7 @@ fn comparisonRow(a: std.mem.Allocator, labels: []const []const u8, columns: []co
     return std.fmt.allocPrint(a, "{s} <= {s} <= {s}", .{ try number(a, -upper), try terms(a, labels, columns, negated), try number(a, -lower) });
 }
 
-fn terms(a: std.mem.Allocator, labels: []const []const u8, columns: []const u64, values: []const f64) ![]const u8 {
+fn terms(a: std.mem.Allocator, labels: []const []const u8, columns: []const u32, values: []const f64) ![]const u8 {
     const parts = try a.alloc([]const u8, columns.len);
     for (parts, columns, values) |*part, column, value| part.* = try std.fmt.allocPrint(a, "{s}*{s}", .{ try number(a, value), labels[column] });
     std.mem.sort([]const u8, parts, {}, lessThan);

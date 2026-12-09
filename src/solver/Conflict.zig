@@ -58,7 +58,7 @@ rows: []bool,
 /// Conflicting comparisons and decision bounds.
 count: usize = 0,
 /// Comparisons that are false without any decisions.
-constant_rows: []u64 = &.{},
+constant_rows: []u32 = &.{},
 /// Bound propagation trace and its (minimized) explanation.
 propagation: ?Propagation = null,
 explanation: ?Propagation.Explanation = null,
@@ -78,13 +78,13 @@ pub fn find(gpa: Allocator, model: *const Model) !Conflict {
     @memset(self.affected, false);
     self.rows = try gpa.alloc(bool, m.lower.len);
     @memset(self.rows, false);
-    var constants: std.ArrayList(u64) = .empty;
+    var constants: std.ArrayList(u32) = .empty;
     errdefer constants.deinit(gpa);
     for (m.roots, 0..) |root, row| {
         if (m.contradicts(row)) {
             self.affected[root] = true;
             self.rows[row] = true;
-            try constants.append(gpa, row);
+            try constants.append(gpa, @intCast(row));
         }
     }
     self.constant_rows = try constants.toOwnedSlice(gpa);

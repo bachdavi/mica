@@ -30,7 +30,7 @@ const model_builder = @import("../evaluation/model.zig");
 const snaptest = @import("../testing/snaptest.zig");
 const Allocator = std.mem.Allocator;
 
-pub const format_version: u64 = 4;
+pub const format_version: u64 = 5;
 
 /// What an infeasible run saves besides its status (see `Conflict`).
 pub const Diagnosis = struct {
@@ -163,9 +163,10 @@ fn saveModel(w: *Writer, model: *const SolverModel) !void {
     try w.table("root", &.{ .u64, .u64, .string }, rows.items);
 
     const m = model.matrix;
-    const row_ids = try a.alloc(u64, m.lower.len);
-    for (row_ids, 0..) |*id, i| id.* = i;
-    try w.columns("row", &.{ .{ .u64 = row_ids }, .{ .u64 = m.roots } });
+    // The matrix's indices are u32 (`SolverModel.Matrix`).
+    const row_ids = try a.alloc(u32, m.lower.len);
+    for (row_ids, 0..) |*id, i| id.* = @intCast(i);
+    try w.columns("row", &.{ .{ .u32 = row_ids }, .{ .u32 = m.roots } });
     lower = .empty;
     upper = .empty;
     for (m.lower, m.upper, 0..) |lo, hi, id| {
@@ -174,12 +175,12 @@ fn saveModel(w: *Writer, model: *const SolverModel) !void {
     }
     try w.table("row_lower", &.{ .u64, .f64 }, lower.items);
     try w.table("row_upper", &.{ .u64, .f64 }, upper.items);
-    const owners = try a.alloc(u64, m.columns.len);
-    for (0..m.lower.len) |row| @memset(owners[m.starts[row]..m.starts[row + 1]], row);
-    try w.columns("coefficient", &.{ .{ .u64 = owners }, .{ .u64 = m.columns }, .{ .f64 = m.values } });
+    const owners = try a.alloc(u32, m.columns.len);
+    for (0..m.lower.len) |row| @memset(owners[m.starts[row]..m.starts[row + 1]], @intCast(row));
+    try w.columns("coefficient", &.{ .{ .u32 = owners }, .{ .u32 = m.columns }, .{ .f64 = m.values } });
 
     rows = .empty;
-    const objective_owners = try a.alloc(u64, m.objective_columns.len);
+    const objective_owners = try a.alloc(u32, m.objective_columns.len);
     for (m.objectives) |o| {
         try rows.append(a, try w.row(&.{ .{ .u64 = o.root }, .{ .bool = o.maximize }, .{ .f64 = o.offset } }));
         @memset(objective_owners[o.start..o.end], o.root);
@@ -192,7 +193,7 @@ fn saveModel(w: *Writer, model: *const SolverModel) !void {
     rows = .empty;
     if (model.largest_big_m.value > 0) try rows.append(a, try w.row(&.{ .{ .f64 = model.largest_big_m.value }, .{ .u64 = model.largest_big_m.root } }));
     try w.table("largest_big_m", &.{ .f64, .u64 }, rows.items);
-    try w.columns("objective_coefficient", &.{ .{ .u64 = objective_owners }, .{ .u64 = m.objective_columns }, .{ .f64 = m.objective_values } });
+    try w.columns("objective_coefficient", &.{ .{ .u32 = objective_owners }, .{ .u32 = m.objective_columns }, .{ .f64 = m.objective_values } });
 }
 
 const Writer = struct {
@@ -420,7 +421,7 @@ pub fn load(gpa: Allocator, io: std.Io, path: []const u8) !Loaded {
         result.has_primal = run.value(0, 4).bool;
     }
     result.objective = if (try r.single(a, "objective_value")) |v| v.f64 else null;
-    result.selected = if (try r.single(a, "selected")) |v| @fromBackingInt(v.u64) else null;
+    result.selected = if (try r.single(a, "selected")) |v| @fromBackingInt(std.math.cast(u32, v.u64) orelse return error.InvalidResults) else null;
     result.conflict_method = if (try r.single(a, "conflict_method")) |v| v.string else null;
     result.diagnosis_note = if (try r.single(a, "diagnosis_note")) |v| v.string else null;
 
@@ -435,23 +436,23 @@ pub fn load(gpa: Allocator, io: std.Io, path: []const u8) !Loaded {
         const count = rows.row_count;
         matrix.lower = try ma.alloc(f64, count);
         matrix.upper = try ma.alloc(f64, count);
-        matrix.roots = try ma.alloc(u64, count);
+        matrix.roots = try ma.alloc(u32, count);
         @memset(matrix.lower, -std.math.inf(f64));
         @memset(matrix.upper, std.math.inf(f64));
         for (matrix.roots, 0..) |*root, i| {
-            if (rows.value(i, 0).u64 != i) return error.InvalidResults;
-            root.* = rows.value(i, 1).u64;
+            if (rows.value(i, 0).u32 != i) return error.InvalidResults;
+            root.* = rows.value(i, 1).u32;
         }
         try r.values("row_lower", matrix.lower);
         try r.values("row_upper", matrix.upper);
         var coefficients = try r.relation("coefficient");
         defer coefficients.deinit(gpa);
-        matrix.starts = try ma.alloc(u64, count + 1);
-        matrix.columns = try ma.dupe(u64, coefficients.column(1).u64);
+        matrix.starts = try ma.alloc(u32, count + 1);
+        matrix.columns = try ma.dupe(u32, coefficients.column(1).u32);
         matrix.values = try ma.dupe(f64, coefficients.column(2).f64);
         // Sorted by (row, variable): row starts follow from the owners.
-        const owners = coefficients.column(0).u64;
-        var position: usize = 0;
+        const owners = coefficients.column(0).u32;
+        var position: u32 = 0;
         for (0..count + 1) |row| {
             while (position < owners.len and owners[position] < row) position += 1;
             matrix.starts[row] = position;
@@ -464,12 +465,12 @@ pub fn load(gpa: Allocator, io: std.Io, path: []const u8) !Loaded {
         var coefficients = try r.relation("objective_coefficient");
         defer coefficients.deinit(gpa);
         matrix.objectives = try ma.alloc(SolverModel.Matrix.Objective, objectives.row_count);
-        matrix.objective_columns = try ma.dupe(u64, coefficients.column(1).u64);
+        matrix.objective_columns = try ma.dupe(u32, coefficients.column(1).u32);
         matrix.objective_values = try ma.dupe(f64, coefficients.column(2).f64);
-        const owners = coefficients.column(0).u64;
-        var position: usize = 0;
+        const owners = coefficients.column(0).u32;
+        var position: u32 = 0;
         for (matrix.objectives, 0..) |*objective, i| {
-            const root = objectives.value(i, 0).u64;
+            const root = std.math.cast(u32, objectives.value(i, 0).u64) orelse return error.InvalidResults;
             const start = position;
             while (position < owners.len and owners[position] == root) position += 1;
             objective.* = .{ .root = root, .maximize = objectives.value(i, 1).bool, .offset = objectives.value(i, 2).f64, .start = start, .end = position };
@@ -483,7 +484,14 @@ pub fn load(gpa: Allocator, io: std.Io, path: []const u8) !Loaded {
         defer table.deinit(gpa);
         alternatives = try ma.alloc(SolverModel.Alternative, table.row_count);
         for (alternatives, 0..) |*alt, i| {
-            alt.* = .{ .root = table.value(i, 0).u64, .indicator = table.value(i, 1).u64, .active = table.value(i, 2).bool, .literal = table.value(i, 3).bool, .start = table.value(i, 4).u64, .end = table.value(i, 5).u64 };
+            alt.* = .{
+                .root = std.math.cast(u32, table.value(i, 0).u64) orelse return error.InvalidResults,
+                .indicator = std.math.cast(u32, table.value(i, 1).u64) orelse return error.InvalidResults,
+                .active = table.value(i, 2).bool,
+                .literal = table.value(i, 3).bool,
+                .start = std.math.cast(u32, table.value(i, 4).u64) orelse return error.InvalidResults,
+                .end = std.math.cast(u32, table.value(i, 5).u64) orelse return error.InvalidResults,
+            };
             if (alt.root >= roots.len or alt.indicator >= variables.len or alt.start > alt.end or alt.end > matrix.lower.len) return error.InvalidResults;
         }
     }
@@ -491,7 +499,7 @@ pub fn load(gpa: Allocator, io: std.Io, path: []const u8) !Loaded {
     {
         var table = try r.relation("largest_big_m");
         defer table.deinit(gpa);
-        if (table.row_count == 1) largest_big_m = .{ .value = table.value(0, 0).f64, .root = table.value(0, 1).u64 };
+        if (table.row_count == 1) largest_big_m = .{ .value = table.value(0, 0).f64, .root = std.math.cast(u32, table.value(0, 1).u64) orelse return error.InvalidResults };
     }
     result.model = .{ .arena = model_arena, .variables = variables, .roots = roots, .matrix = matrix, .alternatives = alternatives, .largest_big_m = largest_big_m };
     errdefer result.model.deinit();
@@ -571,7 +579,7 @@ fn identities(r: Reader, ma: Allocator) !struct { variables: []SolverModel.Varia
             if (table.value(i, 0).u64 != i) return error.InvalidResults;
             const declaration = std.math.cast(Air.RelationId, table.value(i, 1).u64) orelse return error.InvalidResults;
             v.* = .{
-                .id = i,
+                .id = std.math.cast(u32, i) orelse return error.InvalidResults,
                 .declaration = declaration,
                 .keys = &.{},
                 .column = std.math.cast(u32, table.value(i, 2).u64) orelse return error.InvalidResults,
@@ -597,7 +605,7 @@ fn identities(r: Reader, ma: Allocator) !struct { variables: []SolverModel.Varia
                 .declaration = declaration,
                 .keys = &.{},
                 .name = names.get(declaration) orelse return error.InvalidResults,
-                .root = i,
+                .root = std.math.cast(u32, i) orelse return error.InvalidResults,
                 .kind = std.meta.stringToEnum(@FieldType(SolverModel.Root, "kind"), table.value(i, 2).string) orelse return error.InvalidResults,
             };
         }
@@ -710,7 +718,7 @@ test "results round-trip the solver model and the solve, as fromRun gives them" 
     affected[0] = true;
     try save(gpa, io, path, .{
         .model = &model,
-        .selected = @fromBackingInt(model.roots.len - 1),
+        .selected = @fromBackingInt(@as(u32, @intCast(model.roots.len - 1))),
         .result = .{ .status = 7, .has_primal = true, .objective = 12.5, .best_bound = 12.0, .work = .{ .simplex_iterations = 3 } },
         .values = values,
         .sources = &.{.{ .declaration = 1, .json = "{}" }},
@@ -743,7 +751,7 @@ test "results round-trip the solver model and the solve, as fromRun gives them" 
         try std.testing.expectEqual(expected.kind, actual.kind);
     }
     inline for (.{ "lower", "upper", "values", "objective_values" }) |field| try std.testing.expectEqualSlices(f64, @field(m, field), @field(l, field));
-    inline for (.{ "starts", "columns", "roots", "objective_columns" }) |field| try std.testing.expectEqualSlices(u64, @field(m, field), @field(l, field));
+    inline for (.{ "starts", "columns", "roots", "objective_columns" }) |field| try std.testing.expectEqualSlices(u32, @field(m, field), @field(l, field));
     try std.testing.expectEqualDeep(m.objectives, l.objectives);
 
     // `fromRun` gives what `load` reads back, for a solved run and for an
@@ -757,7 +765,7 @@ test "results round-trip the solver model and the solve, as fromRun gives them" 
     const runs = [_]Run{
         .{
             .model = &model,
-            .selected = @fromBackingInt(model.roots.len - 1),
+            .selected = @fromBackingInt(@as(u32, @intCast(model.roots.len - 1))),
             .result = .{ .status = 7, .has_primal = true, .objective = 12.5, .best_bound = 12.0, .work = .{ .simplex_iterations = 3 } },
             .values = values,
             .sources = &.{ .{ .declaration = 2, .json = "{}" }, .{ .declaration = 1, .json = "{}" } },

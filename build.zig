@@ -28,23 +28,15 @@ pub fn build(b: *std.Build) void {
     const unit_test_options = b.addOptions();
     unit_test_options.addOption(bool, "benchmark", false);
     unit_test_options.addOption([]const u8, "source_root", "src");
-    const highs = b.dependency("highs", .{ .target = target, .optimize = .ReleaseFast }).artifact("highs");
     const mod = b.addModule("mica", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libcpp = true,
     });
-    mod.linkLibrary(highs);
     mod.addOptions("config", options);
     mod.addImport("test_options", test_options_module);
-    const bindings = b.addTranslateC(.{
-        .root_source_file = b.path("src/c/bindings.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    bindings.addIncludePath(highs.getEmittedIncludeTree());
-    mod.addImport("c", bindings.createModule());
+    linkHighs(b, mod);
     // The documentation `mica skill` and `mica docs` print (`cli/cli.zig`).
     addDocs(mod, b);
     const exe = b.addExecutable(.{
@@ -57,6 +49,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(exe);
+    addSite(b, options, test_options_module);
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step("run", "Run mica").dependOn(&run.step);
@@ -69,8 +62,7 @@ pub fn build(b: *std.Build) void {
     });
     unit_test_module.addOptions("config", options);
     unit_test_module.addOptions("test_options", unit_test_options);
-    unit_test_module.addImport("c", bindings.createModule());
-    unit_test_module.linkLibrary(highs);
+    linkHighs(b, unit_test_module);
     addDocs(unit_test_module, b);
     unit_test_module.addAnonymousImport("staffing_example", .{ .root_source_file = b.path("examples/staffing/src/model.mica") });
     const unit_tests = b.addTest(.{ .root_module = unit_test_module, .filters = filters });
@@ -118,6 +110,75 @@ pub fn build(b: *std.Build) void {
 }
 
 const Suite = enum { fuzz, differential_fuzz, engine_fuzz, integration, docs, examples, benchmark };
+
+/// HiGHS, built for `module`'s target, and its C API as the import `c`.
+fn linkHighs(b: *std.Build, module: *std.Build.Module) void {
+    const target = module.resolved_target.?;
+    const highs = b.dependency("highs", .{ .target = target, .optimize = .ReleaseFast }).artifact("highs");
+    module.linkLibrary(highs);
+    const bindings = b.addTranslateC(.{
+        .root_source_file = b.path("src/c/bindings.h"),
+        .target = target,
+        .optimize = module.optimize.?,
+    });
+    bindings.addIncludePath(highs.getEmittedIncludeTree());
+    module.addImport("c", bindings.createModule());
+}
+
+/// The examples the playground offers: one file each, with inline data.
+const playground_examples = [_][]const u8{
+    "staffing", "diet",              "network_flow",    "multi_commodity_network", "assembly_planning",
+    "job_shop", "workshop_schedule", "shard_balancing", "travelling_salesman",
+};
+
+/// `zig build site` writes what the Zine site in `site/` needs besides its
+/// own files: mica for the browser (`site/assets/mica.wasm`, wasm32-wasi,
+/// single-threaded), the reference as its documentation page
+/// (`site/content/docs.smd`, by `site/docs_page.zig`), the examples
+/// (`site/assets/examples/`) and the logo (from `assets/`). Then `zine` in `site/` serves it, and `zine
+/// release` builds it.
+fn addSite(b: *std.Build, options: *std.Build.Step.Options, test_options_module: *std.Build.Module) void {
+    const target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .link_libcpp = true,
+    });
+    mod.addOptions("config", options);
+    mod.addImport("test_options", test_options_module);
+    linkHighs(b, mod);
+    addDocs(mod, b);
+    const wasm = b.addExecutable(.{
+        .name = "mica",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{.{ .name = "mica", .module = mod }},
+        }),
+    });
+    const docs_page = b.addExecutable(.{
+        .name = "docs_page",
+        .root_module = b.createModule(.{ .root_source_file = b.path("site/docs_page.zig"), .target = b.graph.host }),
+    });
+    const convert = b.addRunArtifact(docs_page);
+    convert.addFileArg(b.path("src/language/mica.md"));
+    const docs = convert.addOutputFileArg("docs.smd");
+    const update = b.addUpdateSourceFiles();
+    update.addCopyFileToSource(wasm.getEmittedBin(), "site/assets/mica.wasm");
+    update.addCopyFileToSource(docs, "site/content/docs.smd");
+    update.addCopyFileToSource(b.path("assets/mica-icon-black.svg"), "site/assets/mica-icon.svg");
+    update.addCopyFileToSource(b.path("assets/mica-180.png"), "site/assets/mica-180.png");
+    for (playground_examples) |name| update.addCopyFileToSource(
+        b.path(b.fmt("examples/{s}/src/model.mica", .{name})),
+        b.fmt("site/assets/examples/{s}.mica", .{name}),
+    );
+    var index: std.Io.Writer.Allocating = .init(b.allocator);
+    std.json.Stringify.value(playground_examples, .{}, &index.writer) catch @panic("OOM");
+    update.addBytesToSource(index.written(), "site/assets/examples/index.json");
+    b.step("site", "Write mica.wasm, the documentation page and the examples into the Zine site in site/").dependOn(&update.step);
+}
 
 /// The documentation shipped in the binary, as `mica_skill`, `mica_docs`
 /// and `mica_cheatsheet`.

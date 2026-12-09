@@ -1600,7 +1600,7 @@ pub const Scan = struct {
                     .string_ids => unreachable,
                     inline else => |values| {
                         const T = @typeInfo(@TypeOf(values)).pointer.child;
-                        for (@constCast(values[0..count]), 0..) |*value, row| value.* = kernels.constant(T, rows.values[(scan.position + row) * scan.output.columns.len + col]);
+                        for (@constCast(values[0..count]), 0..) |*value, row| value.* = kernels.constant(T, rows.values[@intCast((scan.position + row) * scan.output.columns.len + col)]);
                     },
                 };
                 scan.position += count;
