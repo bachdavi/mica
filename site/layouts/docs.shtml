@@ -1,0 +1,11 @@
+<extend template="base.shtml">
+<head id="head"></head>
+<body id="body">
+    <div class="docs">
+        <nav class="toc" aria-label="Contents">
+            <p class="toc-title">Contents</p>
+            <ctx :html="$page.toc()"></ctx>
+        </nav>
+        <main class="reference" :html="$page.content()"></main>
+    </div>
+</body>

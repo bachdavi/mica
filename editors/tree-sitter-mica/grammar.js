@@ -46,6 +46,7 @@ module.exports = grammar({
   conflicts: ($) => [
     [$._expression, $.aggregate_name],
     [$._bare_relation_name, $.aggregate_name],
+    [$._literal, $._unsigned_literal],
   ],
 
   rules: {
@@ -130,8 +131,10 @@ module.exports = grammar({
 
     type: ($) => $.identifier,
 
+    // Both a body and rows may start with literals (`{ (1, 2) as Op }`,
+    // `{ (1, 2); (3, 4) }`): both are followed, and rows win where both parse.
     rows: ($) =>
-      seq('{', $.row, repeat(seq(';', $.row)), optional(';'), '}'),
+      prec.dynamic(1, seq('{', $.row, repeat(seq(';', $.row)), optional(';'), '}')),
 
     row: ($) =>
       choice(
@@ -274,8 +277,8 @@ module.exports = grammar({
 
     range: ($) => seq($._literal, '..', $._literal),
 
-    // `def p(x: i64) { 1 }` is a row, not a body: literals win over terms.
-    _literal: ($) => prec(1, choice(seq(optional('-'), choice($.integer, $.float)), $.string, $.boolean)),
+    // `def p(x: i64) { 1 }` is a row, not a body (`rows`).
+    _literal: ($) => choice(seq(optional('-'), choice($.integer, $.float)), $.string, $.boolean),
 
     _unsigned_literal: ($) => choice($.integer, $.float, $.string, $.boolean),
 

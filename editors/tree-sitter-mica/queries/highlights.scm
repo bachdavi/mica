@@ -58,6 +58,11 @@
   name: (relation_name
     (identifier) @function .))
 
+; `entity E { ..., expect positive { ... } }`: an expectation of its rows.
+(entity_expectation
+  name: (relation_name
+    (identifier) @function .))
+
 
 (call
   name: (relation_name

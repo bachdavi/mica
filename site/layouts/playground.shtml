@@ -1,0 +1,33 @@
+<extend template="base.shtml">
+<head id="head">
+    <script type="module" src="$site.asset('playground.js').link()"></script>
+</head>
+<body id="body">
+    <main class="playground">
+        <div class="toolbar">
+            <label>Example <select id="example"></select></label>
+            <label>Objective <select id="objective"><option value="">the model's only one</option></select></label>
+            <button type="button" id="run" class="primary" title="Run (Ctrl+Enter)">Run</button>
+            <button type="button" id="format" title="Format the model (mica fmt)">Format</button>
+            <button type="button" id="share" title="Copy a link to this model">Share</button>
+            <span id="status" class="status" role="status">Loading mica…</span>
+        </div>
+        <div class="panes">
+            <section class="editor" aria-label="Model">
+                <pre class="gutter" id="gutter" aria-hidden="true"></pre>
+                <div class="code">
+                    <pre aria-hidden="true"><code id="highlighted" class="mica"></code></pre>
+                    <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Mica model"></textarea>
+                </div>
+            </section>
+            <section class="results" aria-label="Results">
+                <div id="outputs"></div>
+                <details id="log-section" open>
+                    <summary>Log</summary>
+                    <pre id="log" class="log"></pre>
+                </details>
+                <p class="note">Models run in your browser: mica compiled to WebAssembly, with HiGHS. Data is inline (literals and ranges); there are no CSV files or databases here.</p>
+            </section>
+        </div>
+    </main>
+</body>

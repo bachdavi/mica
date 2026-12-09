@@ -1,0 +1,125 @@
+:root {
+  --text: #1f2328;
+  --muted: #59636e;
+  --line: #d1d9e0;
+  --soft: #f6f8fa;
+  --accent: #0b5cad;
+  --error: #b42318;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --header: 3rem;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { font: 16px/1.55 var(--sans); color: var(--text); background: #fff; }
+a { color: var(--accent); }
+code, pre { font-family: var(--mono); font-size: 0.875rem; }
+
+header.site {
+  position: sticky; top: 0; z-index: 10;
+  height: var(--header);
+  display: flex; align-items: center; gap: 2rem;
+  padding: 0 1.25rem;
+  background: #fff; border-bottom: 1px solid var(--line);
+}
+header.site .brand { display: flex; align-items: center; gap: 0.5rem; font-weight: 700; font-size: 1.15rem; color: var(--text); text-decoration: none; }
+header.site nav { display: flex; gap: 0.25rem; height: 100%; }
+header.site nav a {
+  display: flex; align-items: center; padding: 0 0.75rem;
+  color: var(--muted); text-decoration: none; border-bottom: 2px solid transparent;
+}
+header.site nav a:hover { color: var(--text); }
+header.site nav a.active { color: var(--text); border-bottom-color: var(--accent); }
+
+/* Documentation: one page, searchable with the browser's find. */
+.docs { display: grid; grid-template-columns: 17rem minmax(0, 1fr); }
+.toc {
+  position: sticky; top: var(--header); align-self: start;
+  height: calc(100vh - var(--header)); overflow-y: auto;
+  padding: 1rem 1rem 2rem 1.25rem; border-right: 1px solid var(--line);
+  font-size: 0.875rem;
+}
+.toc-title { margin: 0 0 0.5rem; font-weight: 600; }
+.toc ul { list-style: none; margin: 0; padding-left: 0.9rem; }
+.toc > ul { padding-left: 0; }
+.toc li { margin: 0.15rem 0; }
+.toc a { color: var(--text); text-decoration: none; }
+.toc a:hover { color: var(--accent); }
+.reference { max-width: 52rem; padding: 1.5rem 2.5rem 4rem; }
+.reference h1 { margin-top: 0.5rem; }
+.reference h2 { margin-top: 2.5rem; padding-top: 0.5rem; border-top: 1px solid var(--line); }
+.reference h2, .reference h3, .reference h4 { scroll-margin-top: calc(var(--header) + 0.5rem); }
+.reference pre { padding: 0.75rem 1rem; overflow-x: auto; background: var(--soft); border-radius: 6px; line-height: 1.45; }
+.reference :not(pre) > code { padding: 0.1em 0.3em; background: var(--soft); border-radius: 4px; }
+.reference table { border-collapse: collapse; }
+.reference th, .reference td { padding: 0.3rem 0.6rem; border: 1px solid var(--line); }
+@media (max-width: 52rem) {
+  .docs { grid-template-columns: 1fr; }
+  .toc { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+  .reference { padding: 1rem; }
+}
+
+/* Playground */
+.playground { display: flex; flex-direction: column; height: calc(100vh - var(--header)); }
+.toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.9rem;
+  padding: 0.5rem 1.25rem; border-bottom: 1px solid var(--line); font-size: 0.875rem;
+}
+.toolbar label { display: flex; align-items: center; gap: 0.4rem; color: var(--muted); }
+select, button { font: inherit; font-size: 0.875rem; }
+select { max-width: 16rem; padding: 0.2rem 0.3rem; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--text); }
+button { padding: 0.25rem 0.8rem; border: 1px solid var(--line); border-radius: 6px; background: var(--soft); color: var(--text); cursor: pointer; }
+button:hover { border-color: var(--muted); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+button.primary.running { background: var(--error); border-color: var(--error); }
+.status { color: var(--muted); }
+.status.failed { color: var(--error); }
+
+.panes { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); min-height: 0; }
+@media (max-width: 52rem) {
+  .playground { height: auto; }
+  .panes { grid-template-columns: 1fr; }
+  .editor { height: 60vh; }
+}
+
+/* The editor: a transparent textarea over its highlighted copy. */
+.editor { display: flex; min-height: 0; border-right: 1px solid var(--line); background: #fff; }
+.gutter, .code pre, .code textarea {
+  margin: 0; padding: 0.75rem 0.75rem 3rem;
+  font: 0.875rem/1.5 var(--mono); tab-size: 4;
+}
+.gutter {
+  flex: none; overflow: hidden; min-width: 3.25rem; text-align: right;
+  color: #8c959f; background: var(--soft); border-right: 1px solid var(--line); user-select: none;
+}
+.code { position: relative; flex: 1; min-width: 0; }
+.code pre, .code textarea {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  white-space: pre; overflow: auto; border: 0;
+}
+.code pre { pointer-events: none; color: var(--text); }
+.code textarea {
+  resize: none; outline: none; background: transparent;
+  color: transparent; caret-color: var(--text);
+}
+.code textarea::selection { background: rgba(11, 92, 173, 0.2); }
+
+.results { overflow: auto; padding: 0.75rem 1.25rem 2rem; }
+.output { margin-bottom: 1.25rem; }
+.output-head { display: flex; align-items: baseline; gap: 0.75rem; margin-bottom: 0.35rem; }
+.output-head h2 { margin: 0; font: 600 0.95rem var(--mono); }
+.output-head .rows { color: var(--muted); font-size: 0.8rem; }
+.output-head button { margin-left: auto; padding: 0.1rem 0.5rem; font-size: 0.8rem; }
+.output-head button + button { margin-left: 0; }
+.table-wrap { display: inline-block; max-width: 100%; max-height: 24rem; overflow: auto; vertical-align: top; border: 1px solid var(--line); border-radius: 6px; }
+table.rows { border-collapse: collapse; font: 0.825rem/1.4 var(--mono); }
+table.rows th, table.rows td { padding: 0.25rem 0.6rem; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+table.rows th { position: sticky; top: 0; background: var(--soft); font-weight: 600; }
+table.rows .number { text-align: right; }
+table.rows tr:last-child td { border-bottom: 0; }
+.empty { color: var(--muted); font-size: 0.875rem; }
+details summary { cursor: pointer; color: var(--muted); font-size: 0.875rem; }
+.log { margin: 0.4rem 0 0; padding: 0.6rem 0.8rem; background: var(--soft); border-radius: 6px; white-space: pre-wrap; font-size: 0.8rem; }
+.log:empty { display: none; }
+.note { color: var(--muted); font-size: 0.8rem; margin-top: 1.5rem; }

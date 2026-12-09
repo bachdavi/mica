@@ -1089,11 +1089,11 @@
         "required": true,
         "types": [
           {
-            "type": "check",
+            "type": "def",
             "named": false
           },
           {
-            "type": "def",
+            "type": "expect",
             "named": false
           },
           {
@@ -1178,7 +1178,7 @@
       "required": true,
       "types": [
         {
-          "type": "entity_check",
+          "type": "entity_expectation",
           "named": true
         },
         {
@@ -1189,7 +1189,7 @@
     }
   },
   {
-    "type": "entity_check",
+    "type": "entity_expectation",
     "named": true,
     "fields": {
       "body": {
@@ -2736,14 +2736,6 @@
     "named": false
   },
   {
-    "type": "by",
-    "named": false
-  },
-  {
-    "type": "check",
-    "named": false
-  },
-  {
     "type": "comment",
     "named": true,
     "extra": true
@@ -2762,6 +2754,10 @@
   },
   {
     "type": "exists",
+    "named": false
+  },
+  {
+    "type": "expect",
     "named": false
   },
   {

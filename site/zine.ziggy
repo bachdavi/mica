@@ -1,0 +1,20 @@
+.zine_version = "0.14.1",
+.site = .simple(.{
+    .title = "Mica",
+    // GitHub Pages serves the repository's site under its name.
+    .host_url = "https://bachdavi.github.io",
+    .url_path_prefix = "mica",
+    .content_dir_path = "content",
+    .layouts_dir_path = "layouts",
+    .assets_dir_path = "assets",
+    // Loaded by scripts, not linked from a layout.
+    .static_assets = [
+        // GitHub Pages serves the files as they are, without Jekyll.
+        ".nojekyll",
+        "mica.wasm",
+        "wasi.js",
+        "worker.js",
+        "highlight.js",
+        "examples",
+    ],
+}),
