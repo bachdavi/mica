@@ -191,7 +191,7 @@ pub fn write(gpa: std.mem.Allocator, io: std.Io, path: []const u8, entries: []co
         record.offset = end;
         end = try aligned(try add(end, record.length));
     }
-    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{});
+    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
     defer atomic.deinit(io);
     const h: Header = .{ .count = entries.len, .catalog_len = catalog_len };
     try atomic.file.writePositionalAll(io, std.mem.asBytes(&h), 0);

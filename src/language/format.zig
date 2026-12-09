@@ -885,7 +885,7 @@ fn formatFile(gpa: Allocator, io: std.Io, dir: std.Io.Dir, options: Options, pat
     const file = try dir.openFile(io, path, .{});
     defer file.close(io);
     const stat = try file.stat(io);
-    var atomic = try dir.createFileAtomic(io, path, .{ .permissions = stat.permissions });
+    var atomic = try dir.createFileAtomic(io, path, .{ .permissions = stat.permissions, .replace = true });
     defer atomic.deinit(io);
     try atomic.file.writePositionalAll(io, result, 0);
     try atomic.replace(io);
