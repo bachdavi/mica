@@ -1,5 +1,12 @@
+// Each month a factory either runs, between its minimum and maximum output
+// at a fixed cost, or stays off. Demand left unmet costs 10,000 per unit.
+// The data comes from two CSV files listed in mica.zon.
+// Solve: cd examples/factory_scheduling && mica build run
+// Expected optimum: 12,906,400.
 use std::sum;
 
+// CSV columns are unsigned integers; `as f64` converts them where they meet
+// decisions. The expectation is checked for each row before solving.
 entity FactoryMonth {
     key id: string,
     key month: u64,
@@ -7,6 +14,7 @@ entity FactoryMonth {
     max_production: u64,
     fixed_cost: u64,
     variable_cost: u64,
+    expect ordered { min_production <= max_production }
 }
 def FactoryMonth(factory, month, min_production, max_production, fixed_cost, variable_cost) {
     @"csv://factories"(factory, month, min_production, max_production, fixed_cost, variable_cost)
@@ -17,61 +25,57 @@ def MonthlyDemand(month, demand) {
     @"csv://demand"(month, demand)
 }
 
-expect positiveAndOrdered {
+// Every factory month falls in a month with demand.
+expect knownMonth {
     forall f in FactoryMonth {
-        f.min_production <= f.max_production and
-        f.min_production >= 0 and
-        f.fixed_cost >= 0 and
-        f.variable_cost >= 0 and
-        MonthlyDemand[f.month as MonthlyDemand] >= 0
+        exists m in MonthlyDemand {
+            m.month = f.month
+        }
     }
 }
 
-var status(f: FactoryMonth) -> (x: binary) {
+var running(f: FactoryMonth) -> (on: binary) {
     f in FactoryMonth
 }
-
-var production(f: FactoryMonth) -> (x: integer) {
-    f in FactoryMonth
+var production(f: FactoryMonth) -> (units: integer) {
+    units >= 0 and
+    units <= (f.max_production as f64)
+}
+var unmet(m: MonthlyDemand) -> (units: continuous) {
+    units >= 0
 }
 
-var unmetDemand(m: MonthlyDemand) -> (x: continuous) {
-    m in MonthlyDemand and
-    x >= 0
-}
-
-require bounds {
+// A factory that is off produces nothing; one that runs, at least its minimum.
+require runningRange {
     forall f in FactoryMonth {
-        production[f] <= (f.max_production as f64) * status[f] and
-        production[f] >= (f.min_production as f64) * status[f]
+        production[f] <= (f.max_production as f64) * running[f] and
+        production[f] >= (f.min_production as f64) * running[f]
     }
 }
 
 require demandMet {
     forall m in MonthlyDemand {
-        sum { production[f] for f in FactoryMonth where f.month = m.month } + unmetDemand[m] = (m.demand as f64)
+        sum { production[f] for f in FactoryMonth where f.month = m.month } + unmet[m] = (m.demand as f64)
     }
 }
 
 minimize cost {
-    10_000 * sum { unmetDemand[m] for m where MonthlyDemand(m, _) } + sum {
-        (f.fixed_cost as f64) * status[f] + (f.variable_cost as f64) * production[f]
+    sum {
+        (f.fixed_cost as f64) * running[f] + (f.variable_cost as f64) * production[f]
         for f in FactoryMonth
-    }
+    } + 10_000 * sum { unmet[m] for m in MonthlyDemand }
 }
 
-use solution;
-
 module report {
-    output production(f, m, x) {
-        super::production(f, m, x)
+    use solution;
+    use super::{FactoryMonth, production, running};
+
+    output plan(f: FactoryMonth, units) {
+        running[f] > 0.5 and
+        units = production[f]
     }
 
-    expect status {
+    expect optimal {
         solution::status = "optimal"
-    }
-
-    expect cost {
-        solution::objective = 12_906_400.0
     }
 }

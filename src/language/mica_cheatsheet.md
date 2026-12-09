@@ -71,8 +71,8 @@ shared capacity, rather than for individual variable bounds.
 - Reserved, never names: `def var require expect minimize maximize output
   module use entity insert remove update key as and or not implies
   exists forall in for where else true false`, the type names (`u8` ...
-  `bool`, `binary`, `integer`, `continuous`), `std`, `super` and `_`. Every other
-  word is a name.
+  `bool`, `binary`, `integer`, `continuous`), `std`, `super` and `_`; `solution`
+  (the run's results) is no top-level name. Every other word is a name.
 - A variable may have the name of a relation: in its scope the name is the
   variable, and the relation stays reachable as `day[]` or `day(x)`
   (`def day(day: i64) { day in 0..7 }`, `for week in week`). Variables never

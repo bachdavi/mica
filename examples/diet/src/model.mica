@@ -2,6 +2,7 @@
 // bounds at the lowest cost. Servings are fractional.
 // Solve: cd examples/diet && mica build run
 // Expected optimum: 11.8289 (rounded).
+// Sensitivity: mica query --file queries/sensitivity.mica
 use std::sum;
 
 // Price and nutrients of one serving.
@@ -65,4 +66,9 @@ require ceiling {
 
 minimize cost {
     sum { amount[f] * f.cost for f in Food }
+}
+
+output servings(f, x) {
+    x = amount[f] and
+    x > 0.0
 }

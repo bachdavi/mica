@@ -1,0 +1,8 @@
+.{
+    .name = "delivery_calendar",
+    .description = "Schedule order deliveries on working days over the holidays, from a messy order export.",
+    .model = "src/model.mica",
+    .external = .{ .csv = .{
+        .{ .name = "orders", .path = "data/orders.csv" },
+    } },
+}

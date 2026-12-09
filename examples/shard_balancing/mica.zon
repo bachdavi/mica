@@ -1,0 +1,5 @@
+.{
+    .name = "shard_balancing",
+    .description = "Spread database shard replicas over servers, evening out utilization with few moves.",
+    .model = "src/model.mica",
+}

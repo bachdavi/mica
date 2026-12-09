@@ -1529,13 +1529,20 @@ test "a module of one name and `;` is a file" {
 }
 
 test "allocation failure cleanup on success and syntax error" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkAllocationFailures, .{
+    // In release builds the testing allocator grows a slice in place on one
+    // run and not on the next, which changes the allocation count that
+    // `checkAllAllocationFailures` compares across runs: grow by allocating.
+    var vtable = std.testing.allocator.vtable.*;
+    vtable.resize = Allocator.noResize;
+    vtable.remap = Allocator.noRemap;
+    const gpa: Allocator = .{ .ptr = std.testing.allocator.ptr, .vtable = &vtable };
+    try std.testing.checkAllAllocationFailures(gpa, checkAllocationFailures, .{
         "module app::data { use std::math::{sqrt,exp}; def p(x: i64) { x = 1 } } use app::data;",
     });
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkAllocationFailures, .{
+    try std.testing.checkAllAllocationFailures(gpa, checkAllocationFailures, .{
         "def a::b(x: i64,y: i64) { (x = 1 and y = 2) or (x = 3 and y = 4) } def p(x: i64) { exists y {a::b(x,y) and not x = 0} }",
     });
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkAllocationFailures, .{
+    try std.testing.checkAllAllocationFailures(gpa, checkAllocationFailures, .{
         "def p(x: i64) { exists y {a(x) and } }",
     });
 }

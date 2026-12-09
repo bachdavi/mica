@@ -1,0 +1,33 @@
+name: CI
+
+# Unit tests only for now; full.yml holds the other suites, run by hand.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The DuckDB connector loads `$DUCKDB_HOME/lib/libduckdb` at runtime.
+  DUCKDB_VERSION: v2.0.0
+  DUCKDB_HOME: ${{ github.workspace }}/.duckdb
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # The Zig version comes from `minimum_zig_version` in build.zig.zon.
+      - uses: mlugg/setup-zig@v2
+      - name: Install libduckdb
+        run: |
+          mkdir -p "$DUCKDB_HOME/lib"
+          curl -fsSL "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/duckdb-shared-libs-linux-amd64.tar.gz" \
+            | tar xz -C "$DUCKDB_HOME/lib"
+      - name: Unit tests
+        run: zig build test

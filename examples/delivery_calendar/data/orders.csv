@@ -1,0 +1,20 @@
+order,customer,depot,placed,due,pallets
+O-101," Acme Foods"," DC-North ",2026-12-11,2026-12-15,8
+O-102,"Bistro Blu ",dc-south,2026-12-11,2026-12-16,6
+O-103,Corner Deli,DC-NORTH,2026-12-14,2026-12-16,12
+O-104,Delta Market,"Dc-South ",2026-12-14,2026-12-17,9
+O-105,Acme Foods,DC-North,2026-12-15,2026-12-18,10
+O-106," Eastside Grocer",dc-north,2026-12-15,2026-12-18,7
+O-107,Bistro Blu,DC-South,2026-12-16,2026-12-21,5
+O-108,Fern & Co,dc-south,2026-12-17,2026-12-22,11
+O-109,Corner Deli,DC-North,2026-12-18,2026-12-22,9
+O-110,Delta Market,DC-SOUTH,2026-12-21,2026-12-23,12
+O-111,Acme Foods,"dc-north ",2026-12-21,2026-12-23,15
+O-112,Grand Hotel,DC-North,2026-12-21,2026-12-24,14
+O-113,Fern & Co,DC-South,2026-12-22,2026-12-24,8
+O-114,Eastside Grocer,DC-North,2026-12-22,2026-12-28,6
+O-115,Grand Hotel,dc-south,2026-12-23,2026-12-29,10
+O-116,Bistro Blu,DC-South,2026-12-28,2026-12-31,7
+O-117,Acme Foods,DC-North,2026-12-29,2027-01-04,12
+O-118,Grand Hotel,DC-North,2026-12-21,2026-12-23,12
+O-119,Corner Deli,"DC-South",2026-12-31,2027-01-06,9

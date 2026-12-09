@@ -178,6 +178,8 @@ name the original file and line.
   use entity insert remove update key as and or not implies exists
   forall in for where else true false`. Neither are the type names `u8 u32
   u64 u128 i32 i64 f32 f64 string bool binary integer continuous`, `std`, `super`, or `_`.
+  `solution`, the run's results, is no top-level name (of a declaration or a
+  module), and `use` brings in nothing else as `solution`.
   Every other word is a name, wherever it stands.
 - A variable (head parameter, decision column, `forall`/`exists`/`for`
   variable) may have the name of a relation. Within its scope the name means

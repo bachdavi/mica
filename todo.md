@@ -5,5 +5,5 @@
 - [ ] support minizinc
 - [ ] design and implement solver plugin (bring your own solver)
 - [ ] think about user-defined functions
-- [ ] 
+- [ ] CI
 

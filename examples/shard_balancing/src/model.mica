@@ -1,0 +1,127 @@
+// Rebalance database shards: each shard keeps its replicas on servers in
+// different racks, and the plan evens out utilization, the busiest server
+// against the idlest, while moving few replicas from where they run now.
+// `peak >= max { ... }` and `trough <= min { ... }` bound decisions by the
+// largest and smallest utilization: one constraint per server each.
+// Solve: cd examples/shard_balancing && mica build run
+// Expected optimum: 16.25, within the solver's tolerances: utilization
+// between 56.25% and 62.5%, after five moves.
+use std::{count, max, min, sum};
+
+module source {
+    entity Rack { key name: string }
+    entity Server { key name: string, rack: Rack, cores: f64 }
+    // Each replica serves an equal share of the shard's load, in cores.
+    entity Shard { key name: string, load: f64, replicas: i64 }
+
+    def Rack {
+        "r1";
+        "r2";
+        "r3"
+    }
+    def Server {
+        ("db1", "r1", 16.0);
+        ("db2", "r1", 32.0);
+        ("db3", "r2", 16.0);
+        ("db4", "r2", 24.0);
+        ("db5", "r3", 32.0);
+        ("db6", "r3", 16.0)
+    }
+    def Shard {
+        ("orders", 18.0, 2);
+        ("users", 12.0, 2);
+        ("events", 16.0, 2);
+        ("search", 10.0, 2);
+        ("billing", 8.0, 2);
+        ("audit", 3.0, 1);
+        ("sessions", 9.0, 3);
+        ("catalog", 7.0, 1)
+    }
+    // Where the replicas run today.
+    def current(shard: Shard, server: Server) {
+        ("orders", "db2");
+        ("orders", "db4");
+        ("users", "db2");
+        ("users", "db5");
+        ("events", "db5");
+        ("events", "db1");
+        ("search", "db2");
+        ("search", "db3");
+        ("billing", "db5");
+        ("billing", "db4");
+        ("audit", "db6");
+        ("sessions", "db2");
+        ("sessions", "db4");
+        ("sessions", "db5");
+        ("catalog", "db1")
+    }
+
+    // A shard cannot keep more replicas apart than there are racks.
+    expect enoughRacks {
+        forall s in Shard {
+            s.replicas >= 1 and
+            (s.replicas as u64) <= count { for r in Rack }
+        }
+    }
+}
+
+module plan {
+    use source::{Rack, Server, Shard, current};
+
+    def replicaLoad(key s: Shard, cores: f64) {
+        cores = s.load / (s.replicas as f64)
+    }
+
+    var place(s: Shard, v: Server) -> (on: binary) {
+        s in Shard
+    }
+    var peak -> (percent: continuous) {
+        percent <= 100.0
+    }
+    var trough -> (percent: continuous) {
+        percent >= 0.0
+    }
+
+    // The percentage of a server's cores its replicas use.
+    def utilization(key v: Server, percent: f64) {
+        percent = sum { replicaLoad[s] * place[s, v] for s } * 100.0 / v.cores
+    }
+    // Replicas that leave the server they run on today.
+    def moves(n: f64) {
+        n = sum { 1.0 - place[s, v] for s, v where current(s, v) }
+    }
+
+    require replicated {
+        forall s in Shard {
+            sum { place[s, v] for v } = (s.replicas as f64)
+        }
+    }
+    // Replicas of one shard sit in different racks.
+    require rackSpread {
+        forall s in Shard {
+            forall r in Rack {
+                sum { place[s, v] for v in Server where v.rack = r } <= 1
+            }
+        }
+    }
+    require highest {
+        peak >= max { utilization[v] for v }
+    }
+    require lowest {
+        trough <= min { utilization[v] for v }
+    }
+
+    // The spread in percentage points; a move costs two.
+    minimize imbalance {
+        peak - trough + 2.0 * moves
+    }
+
+    output servers(v: Server, percent) {
+        percent = utilization[v]
+    }
+    // Each replica's server, and whether it runs there today.
+    output placement(s: Shard, v: Server, change) {
+        place[s, v] > 0.5 and
+        ((current(s, v) and change = "kept") or (not current(s, v) and change = "new"))
+    }
+}

@@ -11,7 +11,8 @@ def candidate(nurse: Nurse, day: i64, shift: Shift) {
 }
 // A shift other than the nurse's preferred one costs a point.
 def penalty(key nurse: Nurse, key shift: Shift, points: f64) {
-    ((preferred(nurse, shift) and points = 0) or (not preferred(nurse, shift) and points = 1))
+    (preferred(nurse, shift) and points = 0) or
+    (not preferred(nurse, shift) and points = 1)
 }
 def nextDay(day: i64, next: i64) {
     day(day) and

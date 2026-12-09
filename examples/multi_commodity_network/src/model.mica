@@ -134,4 +134,9 @@ module plan {
     minimize totalCost {
         shippingCost + supplyCost
     }
+
+    output shipments(origin, destination, product, quantity) {
+        quantity = flow[origin, destination, product] and
+        quantity > 0.0
+    }
 }

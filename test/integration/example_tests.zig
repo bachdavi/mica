@@ -4,7 +4,8 @@
 //!
 //! Every example must pass `mica build` with its base settings and with
 //! each profile of its `mica.zon`; `solves` lists the runs that must also
-//! solve, with the objective value they must report when it is exact. The
+//! solve, with the objective value they must report when it is exact, or
+//! that must be found infeasible and diagnosed. The
 //! saved evaluations of an example (`queries/*.mica`) must evaluate over its
 //! last solve listed here, with `mica query --file`.
 const std = @import("std");
@@ -23,11 +24,14 @@ const Solve = struct {
     /// The `Objective value:` line's text; null checks only that the
     /// solution is optimal (for values with rounding noise).
     objective: ?[]const u8,
+    /// The run must fail as infeasible, with a diagnosed conflict.
+    infeasible: bool = false,
 };
 
 const solves = [_]Solve{
     .{ .example = "transportation", .objective = "250" },
     .{ .example = "transportation", .profile = "peak", .objective = "324" },
+    .{ .example = "transportation", .profile = "storm", .objective = null, .infeasible = true },
     .{ .example = "staffing", .objective = "215" },
     .{ .example = "staffing", .profile = "completion_time", .objective = "7" },
     .{ .example = "staffing", .profile = "preferred_assignments", .objective = "6" },
@@ -44,7 +48,11 @@ const solves = [_]Solve{
     // 11.828861111111111: its last digits are rounding noise.
     .{ .example = "diet", .objective = null },
     .{ .example = "network_flow", .objective = "13" },
+    // 16.25 within MIP tolerances.
+    .{ .example = "shard_balancing", .objective = null },
     .{ .example = "factory_scheduling", .objective = "12906400" },
+    .{ .example = "assembly_planning", .objective = "5164" },
+    .{ .example = "delivery_calendar", .objective = "79" },
 };
 
 /// Saved evaluations of an example, evaluated over its latest run.
@@ -98,7 +106,11 @@ test "every example builds with every profile and solves to its known optimum" {
         for (solves) |solve| if (std.mem.eql(u8, solve.example, name)) {
             solved = true;
             const args: []const []const u8 = if (solve.profile) |p| &.{ "build", "run", "--profile", p } else &.{ "build", "run" };
-            if (try run(a, binary, project, args, solve.objective)) |failure| {
+            const failed = if (solve.infeasible)
+                try runInfeasible(a, binary, project, args)
+            else
+                try run(a, binary, project, args, solve.objective);
+            if (failed) |failure| {
                 failures += 1;
                 try report.writer.print("{s}:\n{s}\n", .{ name, failure });
             }
@@ -217,6 +229,26 @@ fn run(a: Allocator, binary: []const u8, project: []const u8, args: []const []co
         result.stdout,
         result.stderr,
         if (objective) |value| try std.fmt.allocPrint(a, "(expected an optimal solution with objective value {s})\n", .{value}) else "",
+    });
+}
+
+/// Runs `mica args...` in `project`, a solve that must fail as infeasible
+/// with a diagnosed conflict; null when it does, else the command and its
+/// output.
+fn runInfeasible(a: Allocator, binary: []const u8, project: []const u8, args: []const []const u8) !?[]const u8 {
+    assert(args.len >= 2 and std.mem.eql(u8, args[1], "run"));
+    const argv = try a.alloc([]const u8, args.len + 1);
+    argv[0] = binary;
+    @memcpy(argv[1..], args);
+    const result = try std.process.run(a, std.testing.io, .{ .argv = argv, .cwd = .{ .path = project } });
+    const ok = !result.term.success() and
+        std.mem.indexOf(u8, result.stderr, "\nStatus: infeasible") != null and
+        std.mem.indexOf(u8, result.stderr, "\nConflict: ") != null;
+    if (ok) return null;
+    return try std.fmt.allocPrint(a, "$ mica {s}\n{s}{s}(expected an infeasible run with a diagnosed conflict)\n", .{
+        try std.mem.join(a, " ", args),
+        result.stdout,
+        result.stderr,
     });
 }
 

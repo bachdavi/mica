@@ -1,0 +1,16 @@
+// What-if: a storm floods warehouse 2, which can send only 10 pallets.
+// The warehouses then hold 85 pallets for a demand of 125: no plan exists,
+// and the run says why.
+//
+//   mica build run --profile storm
+//   mica query solution::diagnosis
+//   mica query solution::plan::demandMet::inConflict
+
+module storm {
+    use source::Warehouse;
+
+    update Warehouse(w, supply) {
+        w = 2 and
+        supply = 10.0
+    }
+}

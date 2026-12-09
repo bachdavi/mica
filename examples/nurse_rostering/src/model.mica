@@ -117,4 +117,8 @@ module plan {
     minimize rosterCost {
         preferenceCost + 2 * fairnessCost
     }
+
+    output roster(day, shift, nurse) {
+        assigned[nurse, day, shift] > 0.5
+    }
 }

@@ -4,6 +4,7 @@
 // Prints the outputs below once the solve finishes.
 // 12 decision variables. Expected optimum: 250.
 // What-if with entity updates: mica build run --profile peak (src/scenarios/peak.mica).
+// Infeasible what-if: mica build run --profile storm (src/scenarios/storm.mica).
 use std::sum;
 
 module source {

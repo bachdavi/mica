@@ -27,7 +27,8 @@ def demand(key day: i64, key shift: Shift, needed: f64) {
 
 // Every nurse can cover days; night duty requires an additional qualification.
 def qualified(nurse: Nurse, shift: Shift) {
-    (shift = "day" or (shift = "night" and nurse != "Dara"))
+    shift = "day" or
+    (shift = "night" and nurse != "Dara")
 }
 // One preferred shift per nurse.
 def preferred(key nurse: Nurse, shift: Shift) {

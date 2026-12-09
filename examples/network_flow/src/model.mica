@@ -24,7 +24,7 @@ var flow(i: i64, j: i64) -> (x: continuous) {
     }
 }
 
-// interior nodes.
+// Nodes with arcs in and out: all but the source and the sink.
 def interiorNodes(n: i64) {
     edges(n, _, _) and
     edges(_, n, _)
@@ -38,5 +38,10 @@ require balance {
 }
 
 maximize totalFlow {
-    sum { x for j, x where flow(1, j, x) }
+    sum { flow[1, j] for j }
+}
+
+output arcs(i, j, x) {
+    x = flow[i, j] and
+    x > 0.0
 }

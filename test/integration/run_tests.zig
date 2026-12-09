@@ -2047,6 +2047,7 @@ test "query rejects redefinitions, decisions, and missing output" {
         "def model::size(k: i64, s: f64) { model::item(k) and s = 0.0 } output result(k: i64) { model::item(k) }",
         "module solution { def mine(k: i64) { model::item(k) } } output result(k: i64) { model::item(k) }",
         "output result(k: i64) { take(k, _) }",
+        "output result(s: string) { model::solution::status(s) }",
         "var extra -> (v: continuous); output result(k: i64) { model::item(k) }",
         "def other(k: i64) { model::item(k) }",
         "output result(_: i64) { model::item(0) }",
@@ -2063,16 +2064,22 @@ test "query rejects redefinitions, decisions, and missing output" {
         \\1 | def model::size(k: i64, s: f64) { model::item(k) and s = 0.0 } output result(k: i64) { model::item(k) }
         \\  | ^~~
         \\--
-        \\query:1:19: error: 'solution::mine' belongs to the saved run; expressions may not declare into 'solution'
+        \\query:1:1: error: 'solution' is reserved for the run's results; rename 'solution'
         \\  |
         \\1 | module solution { def mine(k: i64) { model::item(k) } } output result(k: i64) { model::item(k) }
-        \\  |                   ^~~
+        \\  | ^~~~~~
         \\--
         \\query:1:25: error: unknown relation 'take'
         \\  |
         \\1 | output result(k: i64) { take(k, _) }
         \\  |                         ^~~~
         \\help: did you mean 'model::take'?
+        \\--
+        \\query:1:28: error: unknown relation 'model::solution::status'
+        \\  |
+        \\1 | output result(s: string) { model::solution::status(s) }
+        \\  |                            ^~~~~
+        \\help: did you mean 'solution::status'?
         \\--
         \\query:1:1: error: expressions may not declare decisions or requirements
         \\  |

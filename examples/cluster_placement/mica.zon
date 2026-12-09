@@ -6,5 +6,4 @@
         .{ .name = "machines", .path = "data/machines.csv" },
         .{ .name = "jobs", .path = "data/jobs.csv" },
     } },
-    .solver = .highs,
 }

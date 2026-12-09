@@ -1,0 +1,155 @@
+name: Full
+
+# Every suite, the differential fuzz, benchmarks and release builds. Manual
+# only for now: Actions > Full > Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      bench-smoke:
+        description: Run the benchmarks with small inputs
+        type: boolean
+        default: true
+
+concurrency:
+  group: full-${{ github.ref }}
+
+env:
+  # The DuckDB connector loads `$DUCKDB_HOME/lib/libduckdb` at runtime.
+  DUCKDB_VERSION: v2.0.0
+  DUCKDB_HOME: ${{ github.workspace }}/.duckdb
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.optimize }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, optimize: Debug, duckdb: linux-amd64 }
+          - { os: ubuntu-latest, optimize: ReleaseFast, duckdb: linux-amd64 }
+          - { os: macos-latest, optimize: Debug, duckdb: osx-arm64 }
+    steps:
+      - uses: actions/checkout@v4
+      # The Zig version comes from `minimum_zig_version` in build.zig.zon.
+      - uses: mlugg/setup-zig@v2
+        with:
+          cache-key: ${{ matrix.optimize }}
+      - name: Install libduckdb
+        run: |
+          mkdir -p "$DUCKDB_HOME/lib"
+          curl -fsSL "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/duckdb-shared-libs-${{ matrix.duckdb }}.tar.gz" \
+            | tar xz -C "$DUCKDB_HOME/lib"
+      - name: Build
+        run: zig build -Doptimize=${{ matrix.optimize }}
+      # Each suite runs even when an earlier one fails, so one run reports all of them.
+      - name: Unit tests
+        if: ${{ !cancelled() }}
+        run: zig build test -Doptimize=${{ matrix.optimize }}
+      - name: Integration tests
+        if: ${{ !cancelled() }}
+        run: zig build test-integration -Doptimize=${{ matrix.optimize }}
+      - name: Docs
+        if: ${{ !cancelled() }}
+        run: zig build test-docs -Doptimize=${{ matrix.optimize }}
+      - name: Examples
+        if: ${{ !cancelled() }}
+        run: zig build test-examples -Doptimize=${{ matrix.optimize }}
+      - name: Fuzz seeds
+        if: ${{ !cancelled() }}
+        run: zig build test-fuzz -Doptimize=${{ matrix.optimize }}
+      - name: Engine fuzz
+        if: ${{ !cancelled() }}
+        run: zig build test-fuzz-engine -Doptimize=${{ matrix.optimize }}
+
+  # Proof check of semantics/ and the differential fuzz against the Lean oracle.
+  differential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+      - name: Install libduckdb
+        run: |
+          mkdir -p "$DUCKDB_HOME/lib"
+          curl -fsSL "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/duckdb-shared-libs-linux-amd64.tar.gz" \
+            | tar xz -C "$DUCKDB_HOME/lib"
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      # Only Mica's own build outputs: mathlib comes from its olean cache below.
+      - uses: actions/cache@v4
+        with:
+          path: semantics/.lake/build
+          key: lean-${{ hashFiles('semantics/lean-toolchain', 'semantics/lake-manifest.json', 'semantics/lakefile.toml', 'semantics/**/*.lean') }}
+          restore-keys: lean-
+      - name: Fetch mathlib cache
+        working-directory: semantics
+        run: lake exe cache get
+      - name: Check proofs
+        working-directory: semantics
+        run: lake build
+      - name: Build oracle
+        working-directory: semantics
+        run: lake build mica-oracle
+      - name: Differential fuzz
+        run: zig build test-fuzz-differential
+
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          cache-key: bench
+      - name: Install libduckdb
+        run: |
+          mkdir -p "$DUCKDB_HOME/lib"
+          curl -fsSL "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/duckdb-shared-libs-linux-amd64.tar.gz" \
+            | tar xz -C "$DUCKDB_HOME/lib"
+      # The TPC-H data the benchmark downloads or generates on first use.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/mica/tpch
+          key: tpch-${{ inputs.bench-smoke && 'smoke' || 'full' }}-${{ env.DUCKDB_VERSION }}
+      - name: Benchmarks
+        run: |
+          zig build bench -Doptimize=ReleaseFast ${{ inputs.bench-smoke && '-Dbench-smoke' || '' }} 2>&1 | tee bench.txt
+          exit "${PIPESTATUS[0]}"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '```'
+            cat bench.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: bench-${{ github.sha }}
+          path: bench.txt
+
+  release:
+    name: release (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          cache-key: release
+      - name: Build
+        run: zig build -Doptimize=ReleaseFast
+      - name: Smoke test
+        run: zig-out/bin/mica --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mica-${{ runner.os }}-${{ runner.arch }}
+          path: zig-out/bin/mica

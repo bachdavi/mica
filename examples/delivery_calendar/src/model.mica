@@ -1,0 +1,193 @@
+// Two depots deliver customer orders over the holidays. The orders come
+// from an export with untidy text: names with stray spaces, depot codes in
+// any case ("dc-north ", "DC-NORTH"), dates as YYYY-MM-DD. The model
+// cleans them with `std::string`, works in day numbers with `std::date`
+// (trucks run Monday to Friday, not on public holidays), and summarizes
+// the orders per depot with aggregates over data: count, median,
+// quantile, stddev, argmax and stringAgg.
+// Solve: cd examples/delivery_calendar && mica build run
+// Expected optimum: 79. Three large north orders are due by Christmas Eve,
+// but the trucks carry one of them a day: the Grand Hotel's goes out on
+// 28 December, four days late.
+use std::{argmax, count, median, quantile, stddev, stringAgg, sum};
+
+module source {
+    use std::date::parseDate;
+    use std::string::{lower, splitPart, trim};
+
+    // Pallets each depot's trucks carry per day.
+    entity Depot { key name: string, pallets: f64 }
+    def Depot {
+        ("north", 20.0);
+        ("south", 14.0)
+    }
+
+    // The export as it is, every column text but the pallets.
+    def export(id: string, customer: string, depot: string, placed: string, due: string, pallets: f64) {
+        @"csv://orders"(id, customer, depot, placed, due, pallets)
+    }
+
+    // The export, cleaned: "dc-north " is depot "north", dates are day
+    // numbers. A depot code that names no depot fails the cast. The head's
+    // `id` is a key of `Order`; `id as string` is its text.
+    entity Order { key id: string, customer: string, depot: Depot, placed: i64, due: i64, pallets: f64 }
+    def Order(id, customer, depot, placed, due, pallets) {
+        exists raw_customer, raw_depot, raw_placed, raw_due {
+            export(id as string, raw_customer, raw_depot, raw_placed, raw_due, pallets) and
+            customer = trim[raw_customer] and
+            depot = splitPart[lower[trim[raw_depot]], "-", 1] as Depot and
+            placed = parseDate[raw_placed] and
+            due = parseDate[raw_due]
+        }
+    }
+    // A date that does not parse has no day number and drops its order.
+    expect everyOrder {
+        forall id where export(id, ..) {
+            exists o in Order {
+                o.id = id
+            }
+        }
+    }
+
+    def holiday(day: i64) {
+        exists text {
+            holidayText(text) and
+            parseDate(text, day)
+        }
+    }
+    def holidayText {
+        "2026-12-24";
+        "2026-12-25";
+        "2026-12-26";
+        "2027-01-01"
+    }
+}
+
+module calendar {
+    use source::holiday;
+    use std::date::{makeDate, weekday};
+
+    // Three weeks from Monday 14 December 2026.
+    def horizon(day: i64) {
+        exists first, offset {
+            makeDate(2026, 12, 14, first) and
+            offset in 0..28 and
+            day = first + offset
+        }
+    }
+    // Trucks run Monday (1) to Friday (5), except on holidays.
+    def workday(day: i64) {
+        horizon(day) and
+        weekday[day] <= 5 and
+        not holiday(day)
+    }
+}
+
+module plan {
+    use source::{Depot, Order};
+    use calendar::workday;
+    use std::math::max;
+
+    // An order goes out after the day it was placed, at most a week late.
+    // Each day of waiting costs a point, each day late ten.
+    def option(key o: Order, key day: i64, cost: f64) {
+        workday(day) and
+        day > o.placed and
+        day <= o.due + 7 and
+        cost = ((day - o.placed) + 10 * max[0, day - o.due]) as f64
+    }
+
+    var deliver(o: Order, day: i64) -> (go: binary) {
+        (o, day) in option
+    }
+
+    require once {
+        forall o in Order {
+            sum { deliver[o, day] for day } = 1
+        }
+    }
+    require trucks {
+        forall d in Depot {
+            forall day in workday {
+                sum {
+                    o.pallets * deliver[o, day]
+                    for o in Order
+                    where
+                        o.depot = d and
+                        (o, day) in option
+                } <= d.pallets
+            }
+        }
+    }
+
+    minimize delay {
+        sum { option[o, day] * deliver[o, day] for o, day }
+    }
+}
+
+module report {
+    use source::{Depot, Order};
+    use plan::deliver;
+    use calendar::workday;
+    use std::date::{formatDate, isoWeek, isoYear, weekday};
+    use std::math::max;
+    use std::string::concat;
+
+    // The orders per depot, from the data alone.
+    def customer(d: Depot, name: string) {
+        exists o in Order {
+            o.depot = d and
+            name = o.customer
+        }
+    }
+    def customerPallets(key d: Depot, key name: string, total: f64) {
+        customer(d, name) and
+        total = sum { o.pallets for o in Order where o.depot = d and o.customer = name }
+    }
+    output depots(d: Depot, orders: u64, pallets: f64, median: f64, p90: f64, stddev: f64, largest: string, customers: string) {
+        orders = count { for o in Order where o.depot = d } and
+        pallets = sum { o.pallets for o in Order where o.depot = d } and
+        median = median { o.pallets for o in Order where o.depot = d } else 0.0 and
+        p90 = quantile { o.pallets, 0.9 for o in Order where o.depot = d } else 0.0 and
+        stddev = stddev { o.pallets for o in Order where o.depot = d } else 0.0 and
+        largest = argmax { name, total for name, total where customerPallets(d, name, total) } else "" and
+        customers = stringAgg { name, ", " for name where customer(d, name) } else ""
+    }
+
+    def dayName(key n: i64, name: string) {
+        (1, "Mon");
+        (2, "Tue");
+        (3, "Wed");
+        (4, "Thu");
+        (5, "Fri")
+    }
+    // ISO weeks, as 2026-W53: 28 December 2026 to 3 January 2027 are week 53
+    // of 2026, and 4 January starts week 1 of 2027.
+    def weekLabel(key day: i64, label: string) {
+        exists week, pad {
+            workday(day) and
+            isoWeek(day, week) and
+            ((week < 10 and pad = "-W0") or (week >= 10 and pad = "-W")) and
+            label = concat[isoYear[day] as string, pad, week as string]
+        }
+    }
+
+    output deliveries(o: Order, customer, date, weekday, late) {
+        exists day {
+            deliver[o, day] > 0.5 and
+            customer = o.customer and
+            date = formatDate[day] and
+            weekday = dayName[weekday[day]] and
+            late = max[0, day - o.due]
+        }
+    }
+    def week(label: string) {
+        exists day {
+            weekLabel(day, label)
+        }
+    }
+    output weeks(week, pallets) {
+        week(week) and
+        pallets = sum { o.pallets * deliver[o, day] for o, day where weekLabel(day, week) }
+    }
+}

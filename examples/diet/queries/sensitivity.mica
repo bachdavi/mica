@@ -1,0 +1,22 @@
+// What the optimal diet is sensitive to, from the saved run:
+//   mica query --file queries/sensitivity.mica
+
+// Nutrient bounds the diet sits on, with their LP shadow price: how the
+// cost changes per unit the bound rises. A higher calorie floor costs
+// more; a higher sodium ceiling saves.
+output binding(nutrient, bound, price) {
+    (bound = "floor" and solution::floor::status(nutrient, "binding") and solution::floor::shadowPrice(nutrient, price)) or
+    (bound = "ceiling" and solution::ceiling::status(nutrient, "binding") and solution::ceiling::shadowPrice(nutrient, price))
+}
+
+// How much cheaper a food left out must get before it enters the diet.
+output priceCut(food, cut) {
+    solution::amount::reducedCost(food, cut) and
+    cut > 0.000001
+}
+
+// What each food adds to the cost.
+output spend(food, cost) {
+    solution::amount::contribution("cost", food, cost) and
+    cost > 0.0
+}

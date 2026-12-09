@@ -1,0 +1,8 @@
+// Each nutrient of the optimal diet against its bounds:
+//   mica query --file queries/nutrients.mica
+use std::sum;
+
+output intake(nutrient, min, total, max) {
+    model::Nutrient(nutrient, min, max) and
+    total = sum { model::amount[f] * model::contains[f, nutrient] for f }
+}

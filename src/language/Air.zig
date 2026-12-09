@@ -1473,6 +1473,7 @@ const Analyzer = struct {
                     else => unreachable,
                 };
                 if (hasStandardSegment(name)) return a.fail(.name, a.tree.nodeMainToken(decl), "'std' is reserved for the standard library; rename '{s}'", .{name});
+                if (a.declaresResults(name, a.tree.nodeMainToken(decl))) return a.fail(.name, a.tree.nodeMainToken(decl), solution_reserved, .{name});
                 if (hasSegment(name, "super")) return a.fail(.name, a.tree.nodeMainToken(decl), "'super' names the module around this one; rename '{s}'", .{name});
                 if (primitiveSegment(name)) |segment| return a.fail(.name, a.tree.nodeMainToken(def.name), "'{s}' is a type and cannot be a name; rename '{s}'", .{ segment, name });
                 // An expectation in an entity belongs to the entity's file, and its
@@ -2182,6 +2183,7 @@ const Analyzer = struct {
                 while (parts.next()) |part| {
                     const path = try a.qualify(parent.path, part);
                     if (hasStandardSegment(path)) return a.fail(.name, a.tree.nodeMainToken(index), "'std' is reserved for the standard library; rename '{s}'", .{path});
+                    if (a.declaresResults(path, a.tree.nodeMainToken(index))) return a.fail(.name, a.tree.nodeMainToken(index), solution_reserved, .{path});
                     if (std.mem.eql(u8, part, "super")) return a.fail(.name, a.tree.nodeMainToken(index), "'super' names the module around this one; rename '{s}'", .{path});
                     const entry = try a.modules.getOrPut(a.scratch, path);
                     if (!entry.found_existing) entry.value_ptr.* = a.tree.nodeMainToken(index);
@@ -2232,6 +2234,15 @@ const Analyzer = struct {
     /// with `use solution;`.
     fn isSolution(name: []const u8) bool {
         return std.mem.eql(u8, name, "solution") or std.mem.startsWith(u8, name, "solution::");
+    }
+
+    const solution_reserved = "'solution' is reserved for the run's results; rename '{s}'";
+
+    /// Whether the declaration or module `name` (fully qualified), declared
+    /// at `token`, is the top-level `solution` or inside it, which only the
+    /// generated prelude of a query declares (`query.zig`).
+    fn declaresResults(a: *const Analyzer, name: []const u8, token: Ast.TokenIndex) bool {
+        return isSolution(name) and !a.inPrelude(token);
     }
 
     /// Whether any `::` segment of a declared name is `std`. Names written
@@ -2665,6 +2676,8 @@ const Analyzer = struct {
                 if (std.mem.eql(u8, leaf.path, "std")) continue;
                 if (std.mem.eql(u8, leaf.local, "std")) return a.fail(.name, leaf.token, "'std' is reserved for the standard library; `use` cannot bring it in as a name", .{});
                 if (std.mem.eql(u8, leaf.local, "super")) return a.fail(.name, leaf.token, "'super' names the module around this one; `use` cannot bring it in as a name", .{});
+                if (std.mem.eql(u8, leaf.local, "solution") and !std.mem.eql(u8, leaf.path, "solution"))
+                    return a.fail(.name, leaf.token, "'solution' is reserved for the run's results; `use` cannot bring in '{s}' as it", .{leaf.path});
                 const full = try a.usePath(entry.scope, leaf.path) orelse full: {
                     // The run's results are declared for the outputs alone
                     // (`query.zig`), whose analysis checks the path.
@@ -2675,6 +2688,8 @@ const Analyzer = struct {
                 // `use top;` beside `def top` brings it into the inline
                 // modules of the file.
                 if (!std.mem.eql(u8, full, local) and a.families.contains(local)) return a.fail(.name, leaf.token, "`use` of '{s}' conflicts with a local definition", .{leaf.local});
+                // `use solution;` beside a module `solution` nested here.
+                if (!std.mem.eql(u8, full, local) and isSolution(full) and a.modules.contains(local)) return a.fail(.name, leaf.token, "`use` of '{s}' conflicts with the module '{s}'; rename the module", .{ leaf.local, local });
                 // The same `use` twice is one: a query's model joins the
                 // files of the model, which may hold the same `use`.
                 if (entry.scope.aliases.get(leaf.local)) |existing| {
@@ -2690,15 +2705,15 @@ const Analyzer = struct {
     /// as `resolveText` resolves a path: from `super::`, the current module,
     /// or the root. Null when it names nothing.
     fn usePath(a: *Analyzer, scope: *Scope, path: []const u8) Error!?[]const u8 {
-        if (isStandard(path)) return if (a.isUsable(path)) path else null;
+        // `solution` is always the run's results, never a module of the
+        // model named alike.
+        if (isStandard(path) or isSolution(path)) return if (a.isUsable(path)) path else null;
         const module = moduleOf(scope);
         if (try a.fromSuper(module, path)) |full| return if (a.isUsable(full)) full else null;
         const local = try a.qualify(module.path, path);
         if (a.isUsable(local)) return local;
         const rooted = try a.qualify(module.root, path);
-        if (a.isUsable(rooted)) return rooted;
-        // A query's `solution::` relations are outside the saved model.
-        return if (a.isUsable(path)) path else null;
+        return if (a.isUsable(rooted)) rooted else null;
     }
 
     /// Whether `full` names something `use` can bring in: a declaration, a
@@ -2738,16 +2753,20 @@ const Analyzer = struct {
         if (failure == error.AnalysisFailed) {
             try a.helpUse(written);
             a.helpResults(written, name);
+            try a.helpStandard(written);
         }
-        // Queries see the run's model under a module such as `model::`.
+        // Queries see the run's model under a module such as `model::`, and
+        // the run's results under `solution::`, beside it.
         if (a.query_start != null) {
+            const query = a.inQuery(a.tree.nodeMainToken(index));
             var reserved = a.reserved.keyIterator();
             while (reserved.next()) |top| {
                 const candidate = try std.fmt.allocPrint(a.scratch, "{s}::{s}", .{ top.*, name });
-                if (a.names.contains(candidate)) {
-                    a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "did you mean '{s}'?", .{candidate});
-                    break;
-                }
+                // `model::solution::status` written in the query itself.
+                const outside = if (query and std.mem.startsWith(u8, name, top.*) and std.mem.startsWith(u8, name[top.len..], "::")) name[top.len + 2 ..] else "";
+                const found = if (a.names.contains(candidate)) candidate else if (a.names.contains(outside)) outside else continue;
+                a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "did you mean '{s}'?", .{found});
+                break;
             }
         }
         return failure;
@@ -2768,6 +2787,22 @@ const Analyzer = struct {
             const shown = if (module.root.len == 0) full else full[module.root.len + 2 ..];
             a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "'{s}' is declared in a module around this one; add `use {s};` to this file.", .{ text, shown });
             return;
+        }
+    }
+
+    /// Help for the plain name `text`, which names nothing in scope, when
+    /// it is a function of `std` (`std::math::sqrt`): the `use` that brings
+    /// it in, as for an aggregate (`aggregateKind`).
+    fn helpStandard(a: *Analyzer, text: []const u8) Error!void {
+        if (std.mem.indexOf(u8, text, "::") != null) return;
+        const last = &a.diagnostics.items[a.diagnostics.items.len - 1];
+        if (last.help != null) return;
+        for (std.meta.tags(types.Builtin.Module)) |module| {
+            const full = try std.fmt.allocPrint(a.scratch, "std::{t}::{s}", .{ module, text });
+            if (a.isUsable(full)) {
+                last.help = try std.fmt.allocPrint(a.gpa, "Add `use {s};` to this file, or write {s}.", .{ full, full });
+                return;
+            }
         }
     }
 
@@ -3288,6 +3323,7 @@ const Analyzer = struct {
             a.scope = entry.scope;
             const name = try a.qualify(entry.scope.path, try a.qualifiedName(data.name));
             if (hasStandardSegment(name)) return a.fail(.name, token, "'std' is reserved for the standard library; rename '{s}'", .{name});
+            if (a.declaresResults(name, token)) return a.fail(.name, token, solution_reserved, .{name});
             if (hasSegment(name, "super")) return a.fail(.name, token, "'super' names the module around this one; rename '{s}'", .{name});
             try a.claimDeclaration(name, token);
             try a.registerModulePrefixes(name, token);
@@ -4651,7 +4687,10 @@ const Analyzer = struct {
                 return a.fail(.type_mismatch, n.main_token, "'{s}' is a key of {s}, which has {d} key columns, so it is not one value here; pass it whole to a relation, compare it, or read a field, e.g. `{s}.{s}`", .{ text, e.name, e.width, text, a.entityFields(a.entityOf(e.relation).?)[e.key] });
             }
             const failure = a.fail(.unbound_variable, n.main_token, "variable '{s}' is not declared; use a head parameter or quantifier", .{text});
-            if (failure == error.AnalysisFailed) try a.helpUse(text);
+            if (failure == error.AnalysisFailed) {
+                try a.helpUse(text);
+                try a.helpStandard(text);
+            }
             return failure;
         }
         const ty = try a.newType();
@@ -9244,6 +9283,59 @@ test "expectations that read a decision or the solution hold after solving" {
     try snaptest.snap(@src(),
         \\after solving: solved report::worth values keys selected derived parts
         \\before solving: r$domain data data$domain
+        \\
+    ).diff(out.written());
+}
+
+test "`solution` is reserved for the run's results" {
+    try snaptest.snapOwned(@src(),
+        \\1: name: 1:1: 'solution' is reserved for the run's results; rename 'solution'
+        \\2: name: 1:1: 'solution' is reserved for the run's results; rename 'solution::mine'
+        \\3: name: 1:1: 'solution' is reserved for the run's results; rename 'solution'
+        \\4: name: 1:1: 'solution' is reserved for the run's results; rename 'solution'
+        \\5: name: 1:53: 'solution' is reserved for the run's results; `use` cannot bring in 'data' as it
+        \\6: name: 1:19: `use` of 'solution' conflicts with the module 'plan::solution'; rename the module
+        \\7: ok
+        \\8: ok
+        \\
+    , outcomesFor(&.{
+        "module solution { def mine(x: i64) { x = 1 } }",
+        "def solution::mine(x: i64) { x = 1 }",
+        "def solution(x: i64) { x = 1 }",
+        "entity solution { key n: string }",
+        "module data { def k(x: i64) { x = 1 } } use data as solution;",
+        "module plan { use solution; module solution { def mine(x: i64) { x = 1 } } }",
+        // Only the top-level name is reserved.
+        "module plan { module solution { def mine(x: i64) { x = 1 } } def r(x: i64) { solution::mine(x) } }",
+        "def r(solution: i64) { solution = 1 }",
+    }));
+}
+
+test "help for a function of std used without `use`" {
+    const gpa = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for ([_][:0]const u8{
+        "def r(x: f64) { std::math::sqrt(2.0, x) } def s(x: f64) { sqrt(2.0, x) }",
+        "def r(x: f64) { x = abs[-2.0] }",
+        "def r(x: f64) { x = pi }",
+        "def r(x: i64) { length(\"ab\", x) }",
+    }) |source| {
+        var air = try analyzeSource(gpa, source);
+        defer air.deinit();
+        try std.testing.expectEqual(@as(usize, 1), air.diagnostics.len);
+        try renderDiagnostic(air.diagnostics[0], &out.writer);
+        try out.writer.print("\n  help: {s}\n", .{air.diagnostics[0].help.?});
+    }
+    try snaptest.snap(@src(),
+        \\1:59: unknown relation 'sqrt'
+        \\  help: Add `use std::math::sqrt;` to this file, or write std::math::sqrt.
+        \\1:21: unknown relation 'abs'
+        \\  help: Add `use std::math::abs;` to this file, or write std::math::abs.
+        \\1:21: variable 'pi' is not declared; use a head parameter or quantifier
+        \\  help: Add `use std::math::pi;` to this file, or write std::math::pi.
+        \\1:17: unknown relation 'length'
+        \\  help: Add `use std::string::length;` to this file, or write std::string::length.
         \\
     ).diff(out.written());
 }

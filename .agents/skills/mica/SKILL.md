@@ -225,7 +225,8 @@ The quick reference lists all traps; the ones that cause most mistakes:
 - **Reserved words** are never names: `def var require expect minimize maximize
   output module use entity insert remove update key as and or not
   implies exists forall in for where else true false`, type names (`i64`,
-  `string`, `continuous`, ...), `std` and `_`.
+  `string`, `continuous`, ...), `std` and `_`; `solution` (the run's results)
+  is no top-level name.
 - Several objectives need `.objective = "plan::name"` (or a profile per
   objective); there is no weighting. No objective solves for feasibility.
 

@@ -1,0 +1,5 @@
+.{
+    .name = "assembly_planning",
+    .description = "Build bikes from a multi-level bill of materials: what to build and which parts to buy.",
+    .model = "src/model.mica",
+}

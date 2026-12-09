@@ -1,9 +1,5 @@
 .{
     .name = "workshop_schedule",
-    .description = "One day in a workshop: jobs on shared machines, delivery windows, overtime and an inspection slot, stated with or, not and implies.",
+    .description = "One workshop day: jobs on shared machines, delivery windows, overtime and an inspection slot.",
     .model = "src/model.mica",
-    .solver = .highs,
-    .profiles = .{
-        .{ .name = "quick", .description = "Short time limit for development.", .solver_options = .{"time_limit=10"} },
-    },
 }

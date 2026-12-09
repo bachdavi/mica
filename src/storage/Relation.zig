@@ -16,6 +16,7 @@ const Relation = @This();
 const profile = @import("../diagnostics/profile.zig");
 const progress = @import("../diagnostics/progress.zig");
 const types = @import("../types.zig");
+const snaptest = @import("../testing/snaptest.zig");
 pub const StringTable = @import("StringTable.zig");
 pub const StringIndex = StringTable.StringIndex;
 pub const Type = types.Type;
@@ -1057,53 +1058,144 @@ fn rankStrings(gpa: Allocator, table: *const StringTable, ids: []const StringInd
     for (ids, ranks) |id, *r| r.* = rank.get(id).?;
 }
 
-/// Sorts a relation whose rows `[0, split)` and `[split, row_count)` are
-/// each sorted and unique, in O(n) comparisons: a merge of the two runs.
-/// Rows in both runs are kept once. As `sortAndDeduplicate` otherwise.
-pub fn mergeSortedRuns(relation: *Relation, gpa: Allocator, split: usize) Error!void {
-    const block = profile.beginBlock("relation.merge_runs");
-    defer profile.endBlock(block);
-    assert(split <= relation.row_count);
-    if (std.debug.runtime_safety) for (1..@max(relation.row_count, 1)) |row| {
-        if (row != split) assert(relation.compareRows(row - 1, row) == .lt);
-    };
-    if (relation.sorted_unique) return;
-    if (split == 0 or split == relation.row_count or relation.compareRows(split - 1, split) == .lt) {
-        relation.sorted_unique = true;
-        return;
+/// The first index in `[start, end]` at which `context.less(index)` is
+/// false, for a `less` that is true up to some index and false after it:
+/// an exponential search from `start`, then a binary search. O(log d)
+/// calls for an answer `d` past `start`, so a sorted sequence of lookups
+/// that each start at the previous answer costs O(n log(m / n)) overall.
+pub fn gallop(context: anytype, start: usize, end: usize) usize {
+    assert(start <= end);
+    // Every index below `low` is less; `high` is `end` or not less.
+    var low = start;
+    var high = start;
+    var step: usize = 1;
+    while (high < end and context.less(high)) {
+        low = high + 1;
+        high = @min(end, high + step);
+        step *|= 2;
     }
-    const order = try gpa.alloc(usize, relation.row_count);
-    defer gpa.free(order);
-    var left: usize = 0;
-    var right: usize = split;
-    var count: usize = 0;
-    while (left < split and right < relation.row_count) {
-        switch (relation.compareRows(left, right)) {
-            .lt => {
-                order[count] = left;
-                left += 1;
-            },
-            .gt => {
-                order[count] = right;
-                right += 1;
-            },
-            .eq => {
-                order[count] = left;
-                left += 1;
-                right += 1;
-            },
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        if (context.less(mid)) low = mid + 1 else high = mid;
+    }
+    return low;
+}
+
+/// The rows of another relation, sorted, unique and disjoint from this
+/// one, ready to merge into it in place (`applyMerge`). Owned by the
+/// caller, who frees it with `deinit`.
+pub const Merge = struct {
+    /// For each row of the other relation, the number of this relation's
+    /// rows that sort before it: nondecreasing.
+    positions: []usize,
+    /// For each column, the other relation's strings as indexes into this
+    /// relation's dictionary; empty for other column types.
+    strings: [][]const StringIndex,
+
+    pub fn deinit(merge: *Merge, gpa: Allocator) void {
+        for (merge.strings) |ids| gpa.free(ids);
+        gpa.free(merge.strings);
+        gpa.free(merge.positions);
+        merge.* = undefined;
+    }
+};
+
+/// Prepares merging `other`, sorted, unique and disjoint from this sorted
+/// relation, into it: everything that can fail. Reserves the rows, finds
+/// where each of `other`'s rows goes (galloping, O(n log(m / n))
+/// comparisons for n new rows among m), and interns `other`'s strings, so
+/// only the new text is hashed. On failure the rows are unchanged; the
+/// dictionary may keep strings no row refers to. Nothing may change either
+/// relation until `applyMerge`.
+pub fn prepareMerge(relation: *Relation, gpa: Allocator, other: *const Relation) Error!Merge {
+    assert(relation.sorted_unique and other.sorted_unique);
+    if (other.schema.len != relation.schema.len) return error.ArityMismatch;
+    for (other.schema, relation.schema) |a, b| if (a != b) return error.TypeMismatch;
+    try relation.ensureUnusedCapacity(gpa, other.row_count);
+    const positions = try gpa.alloc(usize, other.row_count);
+    errdefer gpa.free(positions);
+    const strings = try gpa.alloc([]const StringIndex, relation.columns.len);
+    @memset(strings, &.{});
+    errdefer {
+        for (strings) |ids| gpa.free(ids);
+        gpa.free(strings);
+    }
+
+    const Before = struct {
+        relation: *const Relation,
+        other: *const Relation,
+        row: usize,
+        pub fn less(before: @This(), index: usize) bool {
+            return compareAcross(before.relation, index, before.other, before.row) == .lt;
         }
-        count += 1;
+    };
+    var start: usize = 0;
+    for (positions, 0..) |*position, row| {
+        start = gallop(Before{ .relation = relation, .other = other, .row = row }, start, relation.row_count);
+        // Disjoint: the row at the position, if any, sorts after.
+        assert(start == relation.row_count or compareAcross(relation, start, other, row) == .gt);
+        position.* = start;
     }
-    for (left..split) |row| {
-        order[count] = row;
-        count += 1;
+    for (relation.columns, other.columns, strings) |col, input, *ids| switch (col) {
+        .string => {
+            const interned = try gpa.alloc(StringIndex, other.row_count);
+            ids.* = interned;
+            for (input.string.items, interned) |id, *slot| slot.* = try relation.strings.insert(gpa, other.strings.get(id));
+        },
+        else => {},
+    };
+    return .{ .positions = positions, .strings = strings };
+}
+
+/// Merges `other` into this relation as `merge` (from `prepareMerge` on
+/// the same two relations) prepared it: no allocation, no comparisons, and
+/// per column one move of the rows after the first insertion point.
+pub fn applyMerge(relation: *Relation, merge: *const Merge, other: *const Relation) void {
+    assert(merge.positions.len == other.row_count);
+    assert(relation.sorted_unique and relation.frozen_buffer == null);
+    for (relation.columns, other.columns, merge.strings) |*col, input, ids| switch (col.*) {
+        inline else => |*values, tag| {
+            const source = if (tag == .string) ids else @field(input, @tagName(tag)).items;
+            insertSorted(@TypeOf(values.items[0]), values, source, merge.positions);
+        },
+    };
+    relation.row_count += other.row_count;
+    if (std.debug.runtime_safety) for (1..@max(relation.row_count, 1)) |row| {
+        assert(relation.compareRows(row - 1, row) == .lt);
+    };
+}
+
+/// Inserts `source[i]` before the element at `positions[i]` of `values`,
+/// whose capacity holds them, moving each element once, from the back.
+fn insertSorted(comptime T: type, values: *std.ArrayList(T), source: []const T, positions: []const usize) void {
+    assert(source.len == positions.len);
+    assert(values.capacity - values.items.len >= source.len);
+    const old = values.items.len;
+    values.items.len = old + source.len;
+    // Elements `[0, end)` have not moved yet.
+    var end = old;
+    var i = source.len;
+    while (i > 0) {
+        i -= 1;
+        const position = positions[i];
+        assert(position <= end);
+        std.mem.copyBackwards(T, values.items[position + i + 1 .. end + i + 1], values.items[position..end]);
+        values.items[position + i] = source[i];
+        end = position;
     }
-    for (right..relation.row_count) |row| {
-        order[count] = row;
-        count += 1;
+}
+
+/// Row `row` of `relation` against row `other_row` of `other`, of the same
+/// schema; strings compare by their text.
+fn compareAcross(relation: *const Relation, row: usize, other: *const Relation, other_row: usize) std.math.Order {
+    for (relation.columns, other.columns) |col, input| {
+        const order = switch (col) {
+            .string => |values| std.mem.order(u8, relation.strings.get(values.items[row]), other.strings.get(input.string.items[other_row])),
+            inline else => |values, tag| compare(@TypeOf(values.items[0]), values.items[row], @field(input, @tagName(tag)).items[other_row]),
+        };
+        if (order != .eq) return order;
     }
-    try relation.gatherRows(gpa, order[0..count]);
+    return .eq;
 }
 
 /// Replaces the rows by those of `order` (row indices, sorted and unique
@@ -1570,4 +1662,119 @@ test "rows sorted by their leading columns are sorted within each run" {
     defer text.deinit();
     for (0..relation.row_count) |row| try text.writer.print("{d}{s} ", .{ relation.value(row, 0).i64, relation.value(row, 1).string });
     try std.testing.expectEqualStrings("1a 1b 1c 2z 3x 3y ", text.written());
+}
+
+/// `relation`'s rows, one per line.
+fn render(gpa: Allocator, relation: *const Relation) ![]u8 {
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    errdefer text.deinit();
+    for (0..relation.row_count) |row| {
+        for (0..relation.schema.len) |col| {
+            if (col != 0) try text.writer.writeByte(' ');
+            switch (relation.value(row, col)) {
+                .string => |string| try text.writer.print("{s}", .{string}),
+                inline else => |cell| try text.writer.print("{any}", .{cell}),
+            }
+        }
+        try text.writer.writeByte('\n');
+    }
+    return text.toOwnedSlice();
+}
+
+/// A frozen relation of `rows`, sorted, as `commit` keeps known rows and
+/// deltas.
+fn sortedRelation(gpa: Allocator, rows: []const [2]Value) !Relation {
+    var relation = try Relation.init(gpa, &.{ .i64, .string });
+    errdefer relation.deinit(gpa);
+    for (rows) |row| try relation.appendRow(gpa, &row);
+    try relation.sortAndDeduplicate(gpa);
+    try relation.freeze(gpa);
+    return relation;
+}
+
+test "a disjoint sorted relation merges in place, interning only its strings" {
+    const gpa = std.testing.allocator;
+    var known = try sortedRelation(gpa, &.{
+        .{ .{ .i64 = 1 }, .{ .string = "a/b" } },
+        .{ .{ .i64 = 3 }, .{ .string = "c" } },
+        .{ .{ .i64 = 5 }, .{ .string = "a/b" } },
+        .{ .{ .i64 = 7 }, .{ .string = "e" } },
+    });
+    defer known.deinit(gpa);
+    // Before every row, between rows (two at one place), and after all.
+    var delta = try sortedRelation(gpa, &.{
+        .{ .{ .i64 = 0 }, .{ .string = "z" } },
+        .{ .{ .i64 = 3 }, .{ .string = "a/b" } },
+        .{ .{ .i64 = 3 }, .{ .string = "d" } },
+        .{ .{ .i64 = 9 }, .{ .string = "c/d" } },
+    });
+    defer delta.deinit(gpa);
+    var merge = try known.prepareMerge(gpa, &delta);
+    defer merge.deinit(gpa);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2, 4 }, merge.positions);
+    known.applyMerge(&merge, &delta);
+    const text = try render(gpa, &known);
+    defer gpa.free(text);
+    try snaptest.snap(@src(),
+        \\0 z
+        \\1 a/b
+        \\3 a/b
+        \\3 c
+        \\3 d
+        \\5 a/b
+        \\7 e
+        \\9 c/d
+        \\
+    ).diff(text);
+    // "a/b" and "c" were known: the dictionary holds each text once.
+    try std.testing.expectEqual(@as(u32, 6), known.strings.count());
+    try std.testing.expect(known.sorted_unique);
+}
+
+fn mergeAllocationCheck(gpa: Allocator) !void {
+    var known = try sortedRelation(gpa, &.{
+        .{ .{ .i64 = 1 }, .{ .string = "a" } },
+        .{ .{ .i64 = 4 }, .{ .string = "b" } },
+    });
+    defer known.deinit(gpa);
+    var delta = try sortedRelation(gpa, &.{
+        .{ .{ .i64 = 2 }, .{ .string = "c" } },
+        .{ .{ .i64 = 5 }, .{ .string = "a" } },
+    });
+    defer delta.deinit(gpa);
+    var merge = known.prepareMerge(gpa, &delta) catch |err| {
+        // The rows are unchanged.
+        const text = try render(std.testing.allocator, &known);
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqualStrings("1 a\n4 b\n", text);
+        return err;
+    };
+    defer merge.deinit(gpa);
+    known.applyMerge(&merge, &delta);
+    const text = try render(std.testing.allocator, &known);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("1 a\n2 c\n4 b\n5 a\n", text);
+}
+
+test "a failed merge preparation leaves the rows unchanged" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, mergeAllocationCheck, .{});
+}
+
+test "gallop finds the first index that is not less" {
+    const Below = struct {
+        values: []const i64,
+        target: i64,
+        pub fn less(below: @This(), index: usize) bool {
+            return below.values[index] < below.target;
+        }
+    };
+    const values = [_]i64{ 1, 3, 3, 5, 8, 13, 21, 34, 55 };
+    for ([_]i64{ 0, 1, 2, 3, 4, 13, 14, 55, 56 }) |target| {
+        const expected = for (values, 0..) |item, i| {
+            if (item >= target) break i;
+        } else values.len;
+        for (0..expected + 1) |start| {
+            try std.testing.expectEqual(expected, gallop(Below{ .values = &values, .target = target }, start, values.len));
+        }
+    }
 }

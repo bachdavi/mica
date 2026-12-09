@@ -2640,7 +2640,7 @@ test "differential: a decision sum equals a value a call or `in` binds" {
 test "differential: bundled examples" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    for ([_][]const u8{ "transportation", "staffing", "nurse_rostering", "multi_commodity_network", "workshop_schedule" }) |name| {
+    for ([_][]const u8{ "transportation", "staffing", "nurse_rostering", "multi_commodity_network", "workshop_schedule", "shard_balancing", "job_shop" }) |name| {
         // The model and its file modules, combined as a run saves them.
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();

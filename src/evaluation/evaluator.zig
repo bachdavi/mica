@@ -149,6 +149,8 @@ fn executeStage(gpa: Allocator, plan: *const Plan, state: *Database, stage: Plan
         deinitRelations(gpa, deltas);
         deltas = next;
     }
+    // The known relations grew in place round by round; compact them once.
+    for (stage.relations) |id| try state.relations[id].freeze(gpa);
     try checkKeys(gpa, plan, state, stage, options.duplicates, options.failed);
 }
 
@@ -504,15 +506,6 @@ const Runtime = struct {
         if (preserve_order) candidate.sorted_unique = true;
     }
 
-    fn copy(rt: *const Runtime, out: *Relation, source: *const Relation) Error!void {
-        const block = profile.beginBlock("eval.copy");
-        defer profile.endBlock(block);
-        const descriptors = try rt.gpa.alloc(Relation.ColumnSlice, source.schema.len);
-        defer rt.gpa.free(descriptors);
-        var scan = source.iterator(rt.batch_size, descriptors) catch unreachable;
-        while (scan.next()) |batch| try out.appendBatch(rt.gpa, batch);
-    }
-
     /// Nonrecursive stages have no consumers of a delta. Prepare all candidates
     /// before swapping, so allocation failure leaves state slots unchanged.
     fn commitNonrecursive(rt: *Runtime, candidates: []Relation) Error!void {
@@ -536,8 +529,9 @@ const Runtime = struct {
         }
     }
 
-    /// Build all new known/delta relations before replacing any state slot.
-    /// A failed allocation leaves the entire previous round unchanged.
+    /// The rows of `candidates` not yet known, as the deltas of the next
+    /// round, added to the known relations. A failed allocation leaves every
+    /// known relation's rows as they were.
     fn commit(rt: *Runtime, candidates: []Relation) Error![]Relation {
         const status = progress.start("Committing results", 0);
         defer status.end();
@@ -551,23 +545,20 @@ const Runtime = struct {
             try new.freeze(rt.gpa);
         }
         if (!hasRows(delta)) return delta;
-        const known = try rt.emptyStage();
-        var transferred = false;
-        defer if (transferred) rt.gpa.free(known) else deinitRelations(rt.gpa, known);
-        for (known, delta, rt.stage.relations) |*dest, *new, id| {
-            // Both are sorted and unique, and disjoint (`difference`): a
-            // merge, not a sort.
-            try rt.copy(dest, &rt.state.relations[id]);
-            const split = dest.row_count;
-            try rt.copy(dest, new);
-            try dest.mergeSortedRuns(rt.gpa, split);
-            try dest.freeze(rt.gpa);
+        // The known relations grow in place by their new rows (sorted,
+        // unique, and disjoint from them: `difference`), so a round costs
+        // its new rows, not everything known: only their strings are
+        // interned, and only rows after the first insertion point move.
+        // Every merge is prepared before any is applied.
+        const merges = try rt.gpa.alloc(Relation.Merge, delta.len);
+        defer rt.gpa.free(merges);
+        var prepared: usize = 0;
+        defer for (merges[0..prepared]) |*merge| merge.deinit(rt.gpa);
+        for (merges, delta, rt.stage.relations) |*merge, *new, id| {
+            merge.* = try rt.state.relations[id].prepareMerge(rt.gpa, new);
+            prepared += 1;
         }
-        for (known, rt.stage.relations) |relation, id| {
-            rt.state.relations[id].deinit(rt.gpa);
-            rt.state.relations[id] = relation;
-        }
-        transferred = true;
+        for (merges, delta, rt.stage.relations) |*merge, *new, id| rt.state.relations[id].applyMerge(merge, new);
         return delta;
     }
 
@@ -620,17 +611,21 @@ const Runtime = struct {
 
 /// The rows `offset..offset + rows` of a sorted relation that the sorted
 /// relation `known` (`known_rows` rows from `k.*`) lacks, as batch rows into
-/// `selected`: one comparison per step of a merge. Returns their number.
+/// `selected`, searching `known` from `k.*` on. Returns their number.
 fn mergeNew(compare: anytype, known_rows: usize, offset: usize, rows: usize, k: *usize, selected: []usize) usize {
+    const Before = struct {
+        compare: @TypeOf(compare),
+        row: usize,
+        pub fn less(before: @This(), index: usize) bool {
+            return before.compare.order(index, before.row) == .lt;
+        }
+    };
     var count: usize = 0;
     for (0..rows) |row| {
-        const new = while (k.* < known_rows) {
-            switch (compare.order(k.*, offset + row)) {
-                .lt => k.* += 1,
-                .eq => break false,
-                .gt => break true,
-            }
-        } else true;
+        // Galloping: few new rows among many known cost O(log) each, not a
+        // walk over every known row.
+        k.* = Relation.gallop(Before{ .compare = compare, .row = offset + row }, k.*, known_rows);
+        const new = k.* == known_rows or compare.order(k.*, offset + row) != .eq;
         if (new) {
             selected[count] = row;
             count += 1;

@@ -1,6 +1,7 @@
 //! Relational workloads for the optimizer: joins written in a bad order,
 //! late filters, join keys equated by a comparison, aggregates over joins,
-//! recursion, dead definitions, arithmetic chains, and intermediate
+//! recursion (closures, and paths that carry values and routes as in
+//! `examples/assembly_planning`), dead definitions, arithmetic chains, and intermediate
 //! definitions that inlining dissolves (a filter or a join order across
 //! them). Each program computes a relation `result` that a
 //! requirement checks (its row count must equal the expected one), so the
@@ -367,11 +368,11 @@ const closure =
     \\def result(x: i64, y: i64) { edge(x, y) or exists z { result(x, z) and edge(z, y) } }
 ;
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
+// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
 //     nodes=350
 //     optimize=1
-//     evaluation: 495.583 ms
-//     TOTAL: 495.585 ms
+//     evaluation: 38.526 ms
+//     TOTAL: 38.531 ms
 //     result rows=61425
 test "benchmark: relational transitive closure of a chain" {
     const gpa = std.testing.allocator;
@@ -383,11 +384,11 @@ test "benchmark: relational transitive closure of a chain" {
     try measure(&bench, model, "x, y", n * (n + 1) / 2);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
+// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
 //     width=33
 //     optimize=1
-//     evaluation: 491.214 ms
-//     TOTAL: 491.216 ms
+//     evaluation: 63.592 ms
+//     TOTAL: 63.597 ms
 //     result rows=313632
 test "benchmark: relational transitive closure of a grid" {
     const gpa = std.testing.allocator;
@@ -426,11 +427,11 @@ fn randomGraph(gpa: std.mem.Allocator, nodes: u32, count: usize, seed: u64) !str
     return .{ try text.toOwnedSlice(), edges };
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
+// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
 //     nodes=3200
 //     optimize=1
-//     evaluation: 533.940 ms
-//     TOTAL: 533.942 ms
+//     evaluation: 85.684 ms
+//     TOTAL: 85.690 ms
 //     result rows=276466
 test "benchmark: relational transitive closure of a random graph" {
     const gpa = std.testing.allocator;
@@ -447,11 +448,11 @@ test "benchmark: relational transitive closure of a random graph" {
     try measure(&bench, model, "x, y", try reachable(gpa, n, edges, null));
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
+// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
 //     nodes=2800
 //     optimize=1
-//     evaluation: 571.922 ms
-//     TOTAL: 571.924 ms
+//     evaluation: 382.156 ms
+//     TOTAL: 382.164 ms
 //     result rows=3511719
 test "benchmark: relational same generation" {
     const gpa = std.testing.allocator;
@@ -481,11 +482,11 @@ test "benchmark: relational same generation" {
     try measure(&bench, model, "x, y", expected);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
+// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
 //     nodes=350
 //     optimize=1
-//     evaluation: 502.165 ms
-//     TOTAL: 502.168 ms
+//     evaluation: 39.692 ms
+//     TOTAL: 39.696 ms
 //     result rows=350
 test "benchmark: relational recursion queried with a bound argument" {
     const gpa = std.testing.allocator;
@@ -882,4 +883,224 @@ test "benchmark: relational leapfrog of two filtered relations" {
         \\def result(i: i64, s: i64) { exists w, a { weight(i, w) and w >= 30 and stock(i, a) and a >= 17 and s = w + a } }
     ;
     try measureLeapfrog(&bench, inputs, result, "i, s", rows - 10);
+}
+
+/// An edge of a bill of materials: `qty` units of `to` per `from`.
+const PathEdge = struct { from: u32, to: u32, qty: f64 };
+
+/// Row counts of the three path workloads over an acyclic graph.
+const PathCounts = struct {
+    /// Distinct (item, part) with a path: the closure.
+    pairs: u64,
+    /// Distinct (item, part, level, qty): paths without their route merge
+    /// where these agree.
+    keys: u64,
+    /// Every path: the route tells them apart.
+    paths: u64,
+};
+
+/// Enumerates every path of the acyclic graph `edges` over `nodes` nodes,
+/// multiplying quantities from the start of each path, in the order the
+/// recursive rule multiplies them, so equal products are bit-equal.
+fn countPaths(gpa: std.mem.Allocator, nodes: u32, edges: []const PathEdge) !PathCounts {
+    const starts = try gpa.alloc(u32, nodes + 1);
+    defer gpa.free(starts);
+    @memset(starts, 0);
+    for (edges) |edge| starts[edge.from + 1] += 1;
+    for (1..starts.len) |i| starts[i] += starts[i - 1];
+    const sorted = try gpa.alloc(PathEdge, edges.len);
+    defer gpa.free(sorted);
+    const fill = try gpa.dupe(u32, starts[0..nodes]);
+    defer gpa.free(fill);
+    for (edges) |edge| {
+        sorted[fill[edge.from]] = edge;
+        fill[edge.from] += 1;
+    }
+
+    const Frame = struct { node: u32, level: u32, qty: f64 };
+    const Key = struct { part: u32, level: u32, qty: u64 };
+    var stack: std.ArrayList(Frame) = try .initCapacity(gpa, edges.len);
+    defer stack.deinit(gpa);
+    var keys: std.AutoHashMapUnmanaged(Key, void) = .empty;
+    defer keys.deinit(gpa);
+    const seen = try gpa.alloc(u32, nodes);
+    defer gpa.free(seen);
+    @memset(seen, std.math.maxInt(u32));
+
+    var counts: PathCounts = .{ .pairs = 0, .keys = 0, .paths = 0 };
+    for (0..nodes) |source| {
+        const s: u32 = @intCast(source);
+        keys.clearRetainingCapacity();
+        stack.clearRetainingCapacity();
+        stack.appendAssumeCapacity(.{ .node = s, .level = 0, .qty = 1.0 });
+        while (stack.pop()) |frame| {
+            if (frame.level > 0) {
+                counts.paths += 1;
+                if (seen[frame.node] != s) {
+                    seen[frame.node] = s;
+                    counts.pairs += 1;
+                }
+                try keys.put(gpa, .{ .part = frame.node, .level = frame.level, .qty = @bitCast(frame.qty) }, {});
+            }
+            for (sorted[starts[frame.node]..starts[frame.node + 1]]) |edge| {
+                // The first edge of a path is its quantity, as in the base rule.
+                const qty = if (frame.level == 0) edge.qty else frame.qty * edge.qty;
+                try stack.append(gpa, .{ .node = edge.to, .level = frame.level + 1, .qty = qty });
+            }
+        }
+        counts.keys += keys.count();
+    }
+    assert(counts.pairs <= counts.keys and counts.keys <= counts.paths);
+    return counts;
+}
+
+/// The closure of `edge`: what is inside what.
+const path_closure =
+    \\def result(item: i64, part: i64) { edge(item, part, _) }
+    \\def result(item: i64, part: i64) { exists mid { result(item, mid) and edge(mid, part, _) } }
+;
+/// Every path with its depth and the product of its quantities, as in
+/// `examples/assembly_planning`, but without the route: paths that agree on
+/// these merge.
+const path_quantities =
+    \\def result(item: i64, part: i64, level: i64, qty: f64) { edge(item, part, qty) and level = 1 }
+    \\def result(item: i64, part: i64, level: i64, qty: f64) {
+    \\    exists mid, above, qty_above, each {
+    \\        result(item, mid, above, qty_above) and edge(mid, part, each) and
+    \\        level = above + 1 and depth(level) and qty = qty_above * each
+    \\    }
+    \\}
+;
+/// `path_quantities` with the route of each path, built with `concat`: one
+/// row per path.
+const path_routes =
+    \\def result(item: i64, part: i64, level: i64, route: string, qty: f64) {
+    \\    edge(item, part, qty) and level = 1 and route = part as string
+    \\}
+    \\def result(item: i64, part: i64, level: i64, route: string, qty: f64) {
+    \\    exists mid, above, route_above, qty_above, each {
+    \\        result(item, mid, above, route_above, qty_above) and edge(mid, part, each) and
+    \\        level = above + 1 and depth(level) and
+    \\        route = std::string::concat[route_above, "/", part as string] and
+    \\        qty = qty_above * each
+    \\    }
+    \\}
+;
+
+/// Times the closure, the paths with quantities, and the paths with routes
+/// over `graph` (Mica rules defining `edge(key parent, key child, qty)`),
+/// whose edges are `edges`. `depth` exceeds the longest path, so no path is
+/// cut off.
+fn measurePaths(bench: *Bench, graph: []const u8, nodes: u32, edges: []const PathEdge, depth: u64) !void {
+    const gpa = std.testing.allocator;
+    const optimize = bench.parameter("optimize", 0, 1) == 1;
+    const counts = try countPaths(gpa, nodes, edges);
+    // The closure needs no depth; declared there, it would be dead.
+    const levels = try std.fmt.allocPrint(gpa, "def depth {{ 1..{d} }}\n", .{depth});
+    defer gpa.free(levels);
+    const workloads = [_]struct { rules: []const u8, columns: []const u8, rows: u64, label: []const u8, depth: bool }{
+        .{ .rules = path_closure, .columns = "item, part", .rows = counts.pairs, .label = "closure", .depth = false },
+        .{ .rules = path_quantities, .columns = "item, part, level, qty", .rows = counts.keys, .label = "paths with quantities", .depth = true },
+        .{ .rules = path_routes, .columns = "item, part, level, route, qty", .rows = counts.paths, .label = "paths with routes", .depth = true },
+    };
+    for (workloads) |workload| {
+        const model = try std.fmt.allocPrint(gpa, "{s}\n{s}{s}", .{ graph, if (workload.depth) levels else "", workload.rules });
+        defer gpa.free(model);
+        const times = try evaluate(bench, model, workload.columns, workload.rows, optimize);
+        bench.timing(workload.label, times.evaluation);
+    }
+    bench.report("edges={d} pairs={d} distinct quantities={d} paths={d}", .{ edges.len, counts.pairs, counts.keys, counts.paths });
+}
+
+// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
+//     nodes=150000
+//     optimize=1
+//     closure: 82.392 ms
+//     paths with quantities: 116.833 ms
+//     paths with routes: 478.002 ms
+//     edges=149999 pairs=1233495 distinct quantities=1233495 paths=1233495
+test "benchmark: relational paths through a tree" {
+    const gpa = std.testing.allocator;
+    var bench: Bench = .init(@src());
+    defer bench.deinit();
+    const n = bench.parameter("nodes", 200, 150_000);
+    const fanout = 4;
+    // Node `c`'s parent is (c - 1) / 4: one path per (ancestor, descendant).
+    const graph = try std.fmt.allocPrint(gpa,
+        \\def edge(key parent: i64, key child: i64, qty: f64) {{
+        \\    child in 1..{d} and parent = (child - 1) / {d} and qty = (child % 3 + 1) as f64
+        \\}}
+    , .{ n, fanout });
+    defer gpa.free(graph);
+    const edges = try gpa.alloc(PathEdge, n - 1);
+    defer gpa.free(edges);
+    for (edges, 1..) |*edge, child| edge.* = .{ .from = @intCast((child - 1) / fanout), .to = @intCast(child), .qty = @floatFromInt(child % 3 + 1) };
+    try measurePaths(&bench, graph, @intCast(n), edges, std.math.log2_int_ceil(u64, n) + 1);
+}
+
+// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
+//     width=200
+//     optimize=1
+//     closure: 7.219 ms
+//     paths with quantities: 12.355 ms
+//     paths with routes: 402.843 ms
+//     edges=4200 pairs=39200 distinct quantities=64400 paths=981600
+test "benchmark: relational paths through a layered graph" {
+    const gpa = std.testing.allocator;
+    var bench: Bench = .init(@src());
+    defer bench.deinit();
+    const width = bench.parameter("width", 10, 200);
+    const layers = 8;
+    const fanout = 3;
+    // Each node of a layer uses three of the next, shared with other nodes:
+    // a node starts 3 + 9 + ... paths, one per sequence of choices.
+    const graph = try std.fmt.allocPrint(gpa,
+        \\def edge(key parent: i64, key child: i64, qty: f64) {{
+        \\    exists layer, i, j {{
+        \\        layer in 0..{d} and i in 0..{d} and j in 0..{d} and
+        \\        parent = layer * {d} + i and child = (layer + 1) * {d} + (i + j * 7) % {d} and
+        \\        qty = (j + 1) as f64
+        \\    }}
+        \\}}
+    , .{ layers - 1, width, fanout, width, width, width });
+    defer gpa.free(graph);
+    const edges = try gpa.alloc(PathEdge, (layers - 1) * width * fanout);
+    defer gpa.free(edges);
+    var next: usize = 0;
+    for (0..layers - 1) |layer| for (0..width) |i| for (0..fanout) |j| {
+        edges[next] = .{
+            .from = @intCast(layer * width + i),
+            .to = @intCast((layer + 1) * width + (i + j * 7) % width),
+            .qty = @floatFromInt(j + 1),
+        };
+        next += 1;
+    };
+    assert(next == edges.len);
+    try measurePaths(&bench, graph, @intCast(layers * width), edges, layers);
+}
+
+// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
+//     nodes=500
+//     optimize=1
+//     closure: 67.372 ms
+//     paths with quantities: 120.363 ms
+//     paths with routes: 392.960 ms
+//     edges=499 pairs=124750 distinct quantities=124750 paths=124750
+test "benchmark: relational paths along a chain" {
+    const gpa = std.testing.allocator;
+    var bench: Bench = .init(@src());
+    defer bench.deinit();
+    const n = bench.parameter("nodes", 50, 500);
+    // One path per pair, as many rounds as nodes, and routes of up to n
+    // names.
+    const graph = try std.fmt.allocPrint(gpa,
+        \\def edge(key parent: i64, key child: i64, qty: f64) {{
+        \\    parent in 0..{d} and child = parent + 1 and qty = (parent % 2 + 1) as f64
+        \\}}
+    , .{n - 1});
+    defer gpa.free(graph);
+    const edges = try gpa.alloc(PathEdge, n - 1);
+    defer gpa.free(edges);
+    for (edges, 0..) |*edge, parent| edge.* = .{ .from = @intCast(parent), .to = @intCast(parent + 1), .qty = @floatFromInt(parent % 2 + 1) };
+    try measurePaths(&bench, graph, @intCast(n), edges, n);
 }

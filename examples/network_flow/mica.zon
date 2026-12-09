@@ -2,11 +2,4 @@
     .name = "network_flow",
     .description = "Maximum flow through a capacitated network.",
     .model = "src/model.mica",
-    .objective = null, // Select automatically when there is one objective.
-    .solver = .highs, // .highs or .gurobi
-    .solver_options = .{
-         "time_limit=60", // HiGHS; use "TimeLimit=60" for Gurobi.
-    },
-    .keep_runs = null, // Delete the oldest runs beyond this many.
-    .progress = false,
 }
