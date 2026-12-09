@@ -27,6 +27,7 @@ pub const Database = @import("evaluation/Database.zig");
 pub const evaluator = @import("evaluation/evaluator.zig");
 pub const Grounding = @import("evaluation/Grounding.zig");
 pub const model_builder = @import("evaluation/model.zig");
+pub const RoundResults = @import("evaluation/RoundResults.zig");
 pub const undefined_rows = @import("evaluation/undefined.zig");
 pub const DatabaseFile = @import("storage/DatabaseFile.zig");
 pub const run_results = @import("storage/run_results.zig");

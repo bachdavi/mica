@@ -34,7 +34,7 @@ const model_source =
     \\def warehouse(key w: i64, supply: f64) { @"duckdb://warehouse"(w, supply) }
     \\def store(key s: i64, demand: f64) { @"duckdb://store"(s, demand) }
     \\def route(w: i64, s: i64, cost: f64) { @"duckdb://route"(w, s, cost) }
-    \\var shipment(w: i64, s: i64) -> (n: real) { exists cost { route(w, s, cost) and n >= 0.0 } }
+    \\var shipment(w: i64, s: i64) -> (n: continuous) { exists cost { route(w, s, cost) and n >= 0.0 } }
     \\def sent(w: i64, total: f64) {
     \\    (exists supply { warehouse(w, supply) }) and
     \\    total = sum { n for s, n where shipment(w, s, n) }

@@ -76,7 +76,7 @@ def demand(key p: string, units: f64) { @"csv://demand"(p, units) }
   repeats an earlier one (it would count once). Name the variables after the
   columns they read: one named after another column of the source is an error.
 - Integer data never mixes with decision values (always `f64`): read numeric
-  columns as `f64`, or convert with `std::numeric::toF64[i]`.
+  columns as `f64`, or convert with `as`: `i as f64`.
 - Each run snapshots the columns it read into the run's `inputs.db`, so queries
   of old runs see the data as it was.
 - An entity is a keyed relation whose key is also a type:
@@ -118,7 +118,7 @@ The quick reference lists all traps; the ones that cause most mistakes:
 - **Read values with brackets**: `make[p, m]`, `machine[m]` is the
   value of the row with these keys, for a decision, a relation with `key`
   columns, or an entity. A relation without keys (one column, a keyless
-  decision `var peak -> (hours: real);`, an objective) is read by its name
+  decision `var peak -> (hours: continuous);`, an objective) is read by its name
   alone: `peak`, `plan::totalHours`, and has at most one row (a second row
   fails the run, as a duplicate key does). A read joins the formula around
   it, so a missing row makes that formula false; `cost[l] else 0.0` gives a
@@ -180,8 +180,26 @@ The quick reference lists all traps; the ones that cause most mistakes:
   `solution::` relations: checked after solving, at solved values, and
   reported like failing data (`expect solved { solution::status("optimal") }`,
   `expect fewHeavy { forall k where take[k] > 0.5 { weight[k] <= 3.0 } }`).
+  The file needs `use solution;` to read `solution::` relations: the run's
+  results are no part of the model.
   Use them for properties a model should produce without being told, rather
   than adding a requirement that forces them.
+- **Lazy requirements** state a constraint family too large to list (the
+  subtours of a tour, the violated pairs among millions) by the instances a
+  solution violates. A `def` may read the latest solution between solves:
+  `def next(i: City, j: City) { solution::tsp::go::value[i, j] > 0.5 }`
+  (the solved values of decision `tsp::go` by its keys; also
+  `solution::round`, `solution::objective`, `solution::status`), and a
+  requirement that reads such a def, in its selecting part or body, is lazy:
+  `require connected { forall t in subtour { sum { go[i, j] for i, j where
+  leaves(t, i, j) } >= 1 } }`. After each solve it adds the
+  instances that solution selects, each grounded with that solution, and the
+  run solves again until a solve adds no new constraint row. Instances keep
+  their rows, so every instance must be valid for the problem meant, and the
+  selecting part must find a violated one whenever the solution is wrong.
+  A decision's keys, objectives and changes cannot read the results, and a
+  lazy instance is one conjunction (no `or`). `mica docs --full` has the
+  complete travelling salesman model ("Lazy requirements").
 - **Linear only**: no products or division of decisions. In a requirement's
   body, `or`/`not`/`implies` over decision comparisons become binary decisions
   (big-M): the decisions involved need finite bounds, and strict comparisons
@@ -205,9 +223,9 @@ The quick reference lists all traps; the ones that cause most mistakes:
   scope the name is the variable, and `week[]` or `week(x)` reach the
   relation. An undeclared name that names a unary relation reads it.
 - **Reserved words** are never names: `def var require expect minimize maximize
-  output module use entity insert remove update key as by and or not
+  output module use entity insert remove update key as and or not
   implies exists forall in for where else true false`, type names (`i64`,
-  `string`, `real`, ...), `std` and `_`.
+  `string`, `continuous`, ...), `std` and `_`.
 - Several objectives need `.objective = "plan::name"` (or a profile per
   objective); there is no weighting. No objective solves for feasibility.
 
@@ -218,7 +236,9 @@ parameter types.
 ## Running
 
 `mica build run [--profile <name>]` prints the run ID, status, objective value,
-and, for MIPs, best bound and gap, then every output. Exit status: 0 for an
+and, for MIPs, best bound and gap on standard error, then every output on
+standard output (so `mica build run > outputs.txt` keeps only the outputs;
+for one as CSV, `mica query --csv <output>`). Exit status: 0 for an
 optimal solution or a feasible one at a solver limit, 1 for no feasible
 solution or another failure (infeasible runs are still saved and can be
 evaluated), 2 for invalid arguments or configuration. Models with parse or
@@ -238,6 +258,8 @@ Settings in `mica.zon` (`mica config` shows the effective ones,
 - `.profiles = .{ .{ .name = "quick", .solver_options = .{"time_limit=5"} } }`
   override any setting; select with `--profile quick`.
 - `.keep_runs = 20` deletes older runs after each run.
+- `.max_rounds = 50` limits the solves of a run with lazy requirements, which
+  is solved again while they add constraint rows; reaching it fails the run.
 
 Runs live in `.mica/runs/<run-id>/`. `mica runs` lists them (ID, UTC
 start, profile, status, objective, time, model files; `--status`, `--profile`
@@ -251,10 +273,12 @@ directories; everything in them is read with `mica query`.
 last solve, `mica build run` prints each output and saves it as
 `.mica/runs/<run-id>/outputs/<name>.csv`. Inside an output, decisions read
 as their solved values, so definitions computed from them and objectives are
-numbers, and `solution::` relations (below) are in scope:
+numbers, and `use solution;` brings in the `solution::` relations (below):
 
 ```mica
 // In the plan module of the model in `mica docs`.
+use solution;
+
 output made(p, m, units) { make(p, m, units) and units > 0.0 }
 output hours(h) { totalHours(h) }
 output tight(m) { solution::plan::capacity::status(m, "binding") }
@@ -272,7 +296,8 @@ but `solution::status` and `solution::diagnosis` do.
 - `model::` is the run's model with every decision at its saved value and each
   objective as a one-value relation; data relations and the model's outputs
   are there too.
-- `solution::` holds the solve results and diagnostics.
+- `solution::` holds the solve results and diagnostics; a query names it
+  without the `use solution;` a model file needs.
 
 Start broad, then narrow:
 

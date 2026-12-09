@@ -23,7 +23,7 @@ fn transportation(gpa: std.mem.Allocator, facilities: usize, customers: usize) !
     const n = facilities * customers;
     const rows = facilities + customers;
     const variables = try a.alloc(Model.Variable, n);
-    for (variables, 0..) |*v, i| v.* = .{ .id = i, .declaration = 0, .keys = &.{}, .column = 0, .name = "ship", .kind = .real, .lower = 0, .upper = std.math.inf(f64) };
+    for (variables, 0..) |*v, i| v.* = .{ .id = i, .declaration = 0, .keys = &.{}, .column = 0, .name = "ship", .kind = .continuous, .lower = 0, .upper = std.math.inf(f64) };
     const roots = try a.alloc(Model.Root, rows);
     const lower = try a.alloc(f64, rows);
     const upper = try a.alloc(f64, rows);
@@ -95,7 +95,7 @@ fn chain(gpa: std.mem.Allocator, length: usize) !Model {
     errdefer arena.deinit();
     const a = arena.allocator();
     const variables = try a.alloc(Model.Variable, length);
-    for (variables, 0..) |*v, i| v.* = .{ .id = i, .declaration = 0, .keys = &.{}, .column = 0, .name = "start", .kind = .real, .lower = 0, .upper = @floatFromInt(length / 2) };
+    for (variables, 0..) |*v, i| v.* = .{ .id = i, .declaration = 0, .keys = &.{}, .column = 0, .name = "start", .kind = .continuous, .lower = 0, .upper = @floatFromInt(length / 2) };
     const roots = try a.alloc(Model.Root, length);
     const lower = try a.alloc(f64, length);
     const upper = try a.alloc(f64, length);

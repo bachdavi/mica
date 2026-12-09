@@ -291,7 +291,7 @@ test "oracle: overflow and inexact conversions are reported" {
         \\def big { 9223372036854775807; 1 }
         \\def r { 0.5; 2.0 }
         \\def wrapped(y: i64) { exists x { big(x) and y = x + 1 } }
-        \\def converted(y: i64) { exists x { r(x) and std::numeric::toI64(x, y) } }
+        \\def converted(y: i64) { exists x { r(x) and y = x as i64 } }
         \\def total(s: i64) { s = sum { x for x where big(x) } }
         \\
     , &.{ "wrapped", "converted", "total" }, &.{});

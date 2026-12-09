@@ -10,11 +10,19 @@ arena: std.mem.Allocator,
 args: []const []const u8,
 diagnostics: *std.Io.Writer,
 help: []const u8 = "",
+/// The commands parsed so far, e.g. `build run`: the first `command_len`
+/// arguments, set by `parse`.
+command_len: usize = 0,
 
 pub const Error = error{ InvalidArguments, Help, OutOfMemory, WriteFailed };
 
 /// Strings borrow argv; collected slices belong to arena and live until it resets.
 pub fn parse(self: *Flags, comptime T: type) Error!T {
+    self.command_len = 0;
+    return self.parseCommand(T, self.args.len);
+}
+
+fn parseCommand(self: *Flags, comptime T: type, start: usize) Error!T {
     if (@hasDecl(T, "help")) self.help = T.help;
     switch (@typeInfo(T)) {
         .@"union" => |info| {
@@ -40,7 +48,8 @@ pub fn parse(self: *Flags, comptime T: type) Error!T {
             inline for (info.field_names, info.field_types) |field_name, Field| {
                 const selectable = comptime if (default) |d| !std.mem.eql(u8, field_name, d) else true;
                 if (selectable and std.mem.eql(u8, name, field_name)) {
-                    return @unionInit(T, field_name, try self.parse(Field));
+                    self.command_len = start - self.args.len;
+                    return @unionInit(T, field_name, try self.parseCommand(Field, start));
                 }
             }
             return self.fail("Unknown command", name);
@@ -117,7 +126,8 @@ fn parseValue(self: *Flags, comptime T: type, value: []const u8) Error!T {
 }
 
 fn fail(self: *Flags, message: []const u8, argument: []const u8) Error {
-    self.diagnostics.print("{s}: {s}\n", .{ message, argument }) catch return error.WriteFailed;
+    const written = if (argument.len == 0) self.diagnostics.print("{s}\n", .{message}) else self.diagnostics.print("{s}: {s}\n", .{ message, argument });
+    written catch return error.WriteFailed;
     return error.InvalidArguments;
 }
 
@@ -242,12 +252,15 @@ test "CLI flags usage errors and contextual help" {
         &.{ "mica", "run", "--mode", "invalid" },
         &.{ "mica", "run", "--keep", "-1", "a" },
     };
-    for (invalid) |args| {
+    // The commands parsed before the error, for a pointer to their help.
+    const commands = [_]usize{ 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 };
+    for (invalid, commands) |args, command_len| {
         flags.args = args;
         try std.testing.expectError(error.InvalidArguments, flags.parse(TestArgs));
+        try std.testing.expectEqual(command_len, flags.command_len);
     }
     try snaptest.snap(@src(),
-        \\Missing command: 
+        \\Missing command
         \\Unknown command: nope
         \\Missing argument: file
         \\Unexpected argument: b

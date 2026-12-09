@@ -83,7 +83,7 @@ fn measure(bench: *Bench, input: Input, kernel: []const u8, columns: []const u8,
 fn reals(gpa: std.mem.Allocator, rows: u64) !Input {
     return .{
         .definition = try std.fmt.allocPrint(gpa,
-            \\def input(i: i64, x: f64) {{ i in 0..{d} and exists k {{ std::numeric::toF64(i % 1000, k) and x = k / 1000.0 + 0.5 }} }}
+            \\def input(i: i64, x: f64) {{ i in 0..{d} and exists k {{ k = (i % 1000) as f64 and x = k / 1000.0 + 0.5 }} }}
         , .{rows}),
         .columns = "i, x",
         .rows = rows,
@@ -94,7 +94,7 @@ fn reals(gpa: std.mem.Allocator, rows: u64) !Input {
 fn groupedReals(gpa: std.mem.Allocator, rows: u64, groups: u64) !Input {
     return .{
         .definition = try std.fmt.allocPrint(gpa,
-            \\def input(i: i64, g: i64, x: f64) {{ i in 0..{d} and g = i % {d} and exists k {{ std::numeric::toF64(i % 1000, k) and x = k / 1000.0 + 0.5 }} }}
+            \\def input(i: i64, g: i64, x: f64) {{ i in 0..{d} and g = i % {d} and exists k {{ k = (i % 1000) as f64 and x = k / 1000.0 + 0.5 }} }}
         , .{ rows, groups }),
         .columns = "i, g, x",
         .rows = rows,
@@ -110,7 +110,7 @@ fn text(buffer: []u8, i: u64) []const u8 {
 fn strings(gpa: std.mem.Allocator, rows: u64) !Input {
     return .{
         .definition = try std.fmt.allocPrint(gpa,
-            \\def input(i: i64, s: string) {{ i in 0..{d} and std::string::toString((i * 7919) % 1000003, s) }}
+            \\def input(i: i64, s: string) {{ i in 0..{d} and s = ((i * 7919) % 1000003) as string }}
         , .{rows}),
         .columns = "i, s",
         .rows = rows,
@@ -251,7 +251,7 @@ test "benchmark: kernel i64 remainder" {
 //     kernel: 31.893 ms
 //     kernel throughput: 31355170 rows/s
 test "benchmark: kernel conversion i64 to f64" {
-    try mapInteger(@src(), "def result(i: i64, y: f64) { input(i) and std::numeric::toF64(i, y) }", 3_000, 1_000_000);
+    try mapInteger(@src(), "def result(i: i64, y: f64) { input(i) and y = i as f64 }", 3_000, 1_000_000);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):

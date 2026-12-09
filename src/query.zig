@@ -35,6 +35,7 @@ const Database = @import("evaluation/Database.zig");
 const Evaluator = @import("evaluation/evaluator.zig");
 const undefined_rows = @import("evaluation/undefined.zig");
 const Grounding = @import("evaluation/Grounding.zig");
+const model_build = @import("evaluation/model.zig");
 const SourceDiagnostic = @import("diagnostics/source.zig");
 const progress = @import("diagnostics/progress.zig");
 const text_table = @import("text_table.zig");
@@ -164,7 +165,13 @@ pub fn evaluate(gpa: Allocator, io: std.Io, evaluated: Run, request: Request, ou
             try err.writeAll("--csv prints a single table; declare one output.\n");
             return false;
         }
-        var grounded = (try session.ground(&analyzed, outputs, expectations, err)) orelse return false;
+        // Errors of the evaluation are collected here and written after the
+        // tables, the last thing a reader sees.
+        var errors: std.Io.Writer.Allocating = .init(a);
+        var grounded = (try session.ground(&analyzed, outputs, expectations, &errors.writer)) orelse {
+            try err.writeAll(errors.written());
+            return false;
+        };
         defer grounded.deinit(gpa);
         for (outputs, 0..) |output, i| {
             if (request.relation_sink) |sink| {
@@ -175,8 +182,14 @@ pub fn evaluate(gpa: Allocator, io: std.Io, evaluated: Run, request: Request, ou
         // (`evaluation/undefined.zig`) are errors that fail `.query` and
         // `.outputs` after their tables are printed.
         const complete = grounded.undefined_rows == 0;
-        if (!complete) try err.writeAll("Rows are missing above: operations without a result are errors; guard them (e.g. `c != 0.0 and r = l / c`).\n");
-        const held = try session.reportExpectations(&analyzed, &grounded, expectations, err);
+        if (!complete) try errors.writer.writeAll("Rows are missing above: operations without a result are errors; guard them (e.g. `c != 0.0 and r = l / c`).\n");
+        const held = try session.reportExpectations(&analyzed, &grounded, expectations, &errors.writer);
+        if (errors.written().len != 0) {
+            // A blank line ends the tables; CSV and JSON lines have none.
+            if (request.relation_sink == null and outputs.len != 0 and request.format == .table) try out.writeByte('\n');
+            try out.flush();
+            try err.writeAll(errors.written());
+        }
         if (request.output_dir) |path| if (outputs.len != 0) {
             var dir = try std.Io.Dir.cwd().createDirPathOpen(io, path, .{});
             defer dir.close(io);
@@ -450,11 +463,21 @@ const Builder = struct {
         if (loaded.objective) |v| if (std.math.isFinite(v)) try b.views.row(objective, &.{.{ .f64 = v }});
         const metric = try b.views.add("metric", &.{ "name", "value" }, &.{ .string, .f64 }, .given);
         for (loaded.metrics) |m| if (std.math.isFinite(m.value)) try b.views.row(metric, &.{ .{ .string = m.name }, .{ .f64 = m.value } });
+        // The solves of the run: several when lazy requirements added
+        // instances between them.
+        const round = try b.views.add("round", &.{"round"}, &.{.i64}, .given);
+        var solves: i64 = 1;
+        for (loaded.metrics) |m| if (std.mem.eql(u8, m.name, "rounds") and std.math.isFinite(m.value)) {
+            solves = @intFromFloat(m.value);
+        };
+        try b.views.row(round, &.{.{ .i64 = solves }});
         try w.writeAll("def solution::status(status: string) { @\"run://summary\"(status) }\n" ++
+            "def solution::round(round: i64) { @\"run://round\"(round) }\n" ++
             "def solution::objective(value: f64) { @\"run://objective\"(value) }\n" ++
             "def solution::metric(name: string, value: f64) { @\"run://metric\"(name, value) }\n");
         try b.entries.appendSlice(a, &.{
             .{ .name = "solution::status", .description = "solver status, e.g. \"optimal\"" },
+            .{ .name = "solution::round", .description = "number of solves of the run" },
             .{ .name = "solution::objective", .description = "saved value of the selected objective", .needs = .assignment },
             .{ .name = "solution::metric", .description = "solver metrics: best_bound, mip_gap, solve_seconds, iterations, mip_nodes" },
         });
@@ -818,6 +841,13 @@ const Builder = struct {
                 try keyed.view(try std.fmt.allocPrint(a, "decision_{d}", .{id}), null, value_columns, params, f64s, .{ .relation = id, .part = .value }, &.{.{
                     .name = try std.fmt.allocPrint(a, "model::{s}", .{relation.name}),
                     .description = try std.fmt.allocPrint(a, "decision ({s}) at its saved value", .{kinds.written()}),
+                    .needs = .assignment,
+                }}, &.{});
+                // The same values among the run's results, as the model
+                // itself reads them between solves (`Air.results_scheme`).
+                try keyed.view(try std.fmt.allocPrint(a, "value_{d}", .{id}), null, value_columns, params, f64s, .{ .relation = id, .part = .value }, &.{.{
+                    .name = try std.fmt.allocPrint(a, "solution::{s}::value", .{relation.name}),
+                    .description = "saved value of each decision column",
                     .needs = .assignment,
                 }}, &.{});
                 try keyed.view(try std.fmt.allocPrint(a, "reduced_cost_{d}", .{id}), null, value_columns, params, f64s, .{ .relation = id, .part = .reduced_cost }, &.{.{
@@ -1189,7 +1219,7 @@ const Session = struct {
                 if (e == error.DuplicateKey and failed != null) {
                     const relation = grounded.plan.relations[failed.?];
                     if (relation.read_prefix == 0)
-                        try err.print("Evaluation failed: '{s}' has several rows, but it is read as a value (`{s}[]`), which needs at most one\n", .{ relation.name, relation.name })
+                        try err.print("Evaluation failed: '{s}' has several rows, but it is read as a value (`{s}`), which needs at most one\n", .{ relation.name, relation.name })
                     else if (relation.read_prefix) |width|
                         try err.print("Evaluation failed: '{s}' has several rows with the same values in its first {d} column(s), but `{s}[...]` reads its value by them, which needs at most one row\n", .{ relation.name, width, relation.name })
                     else
@@ -1220,7 +1250,12 @@ const Session = struct {
                 if (unchecked.items.len == 0 or !std.mem.eql(u8, unchecked.items[unchecked.items.len - 1], own)) try unchecked.append(self.a, own);
                 continue;
             }
-            const failure = (try expectationFailure(self.gpa, self.a, &grounded.state, expectation, name)) orelse continue;
+            var failure = (try expectationFailure(self.gpa, self.a, &grounded.state, expectation, name)) orelse continue;
+            const reads = try self.a.dupe(SolverModel.ExpectFailure.Read, try model_build.expectationReads(self.a, &grounded.plan, &grounded.state, expectation.relation));
+            // The saved model's relations are read under `model::`.
+            for (reads) |*read| read.relation = std.mem.cutPrefix(u8, read.relation, "model::") orelse read.relation;
+            failure.reads = reads;
+            failure.sides = try model_build.expectationSides(self.a, &grounded.plan, &grounded.state, expectation.relation, failure.samples);
             var message: std.Io.Writer.Allocating = .init(self.a);
             try failure.write(&message.writer, relation.names, if (relation.entity) |entity| air.relations[entity].name else null);
             // Where a run reports it before solving (`main.reportExpectFailures`).
@@ -1228,6 +1263,7 @@ const Session = struct {
                 if (rule.target == expectation.relation) break grounded.plan.graph.get(rule.root).location;
             } else unreachable;
             try analyzed.located.render(err, location.start, location.end, message.written(), &.{}, null);
+            try failure.writeTable(self.a, err, relation.names);
             held = false;
         }
         if (unchecked.items.len != 0) {
@@ -1625,10 +1661,8 @@ fn show(session: Session, info: RunInfo, relations: []const Listed, names: []con
         try unknownRelation(relations, name, err);
         return false;
     };
-    if (format == .csv and picked.len > 1) {
-        try err.writeAll("--csv prints a single table; name one relation.\n");
-        return false;
-    }
+    // The command line names one relation with --csv.
+    assert(!(format == .csv and picked.len > 1));
     var explored = (try session.explore(relations, picked, err)) orelse return false;
     defer explored.analyzed.deinit(session.gpa);
     var grounded = (try session.ground(&explored.analyzed, explored.outputs, &.{}, err)) orelse return false;
@@ -1813,7 +1847,7 @@ fn cell(a: Allocator, value: Value, format: Format) ![]const u8 {
         else => return text_table.cell(a, value, .{}),
     };
     return switch (format) {
-        .table => a.dupe(u8, text),
+        .table => text_table.escapeControl(a, text),
         .jsonl => std.json.Stringify.valueAlloc(a, text, .{}),
         .csv => if (std.mem.indexOfAny(u8, text, ",\"\n\r") == null) a.dupe(u8, text) else std.fmt.allocPrint(a, "\"{s}\"", .{try std.mem.replaceOwned(u8, a, text, "\"", "\"\"")}),
     };
@@ -2092,6 +2126,9 @@ const Expectation = struct {
     /// Its instances, `{name}$domain`; null when it quantifies nothing, so
     /// it has one instance, which holds when the relation has its row.
     domain: ?Air.RelationId,
+    /// The sides of the comparison it checks (`Air.Relation.side`), for
+    /// reporting its failing instances.
+    sides: [2]?Air.RelationId = .{ null, null },
     /// Whether it reads a decision's saved values, which a run without an
     /// assignment does not have.
     reads_decisions: bool,
@@ -2118,22 +2155,27 @@ fn expectationRelations(a: Allocator, air: *const Air, model: *const Air) ![]con
         const name = air.relations[expectation.relation].name;
         expectation.reads_decisions = reads[expectation.relation];
         for (air.relations, 0..) |relation, id| {
-            if (!relation.instances) continue;
-            const of = std.mem.cutSuffix(u8, relation.name, "$domain") orelse continue;
-            if (std.mem.eql(u8, of, name)) expectation.domain = @intCast(id);
+            if (relation.instances) {
+                const of = std.mem.cutSuffix(u8, relation.name, "$domain") orelse continue;
+                if (std.mem.eql(u8, of, name)) expectation.domain = @intCast(id);
+            } else if (relation.side) for ([_][]const u8{ "$left", "$right" }, &expectation.sides) |suffix, *side| {
+                const of = std.mem.cutSuffix(u8, relation.name, suffix) orelse continue;
+                if (std.mem.eql(u8, of, name)) side.* = @intCast(id);
+            };
         }
     }
     return expectations.items;
 }
 
-/// What evaluating `outputs` and `expectations` needs: their relations and
-/// the instances of the expectations. Allocated in `a`.
+/// What evaluating `outputs` and `expectations` needs: their relations, and
+/// the instances and compared sides of the expectations. Allocated in `a`.
 fn groundedRoots(a: Allocator, outputs: []const Output, expectations: []const Expectation) ![]const Air.RelationId {
-    var list: std.ArrayList(Air.RelationId) = try .initCapacity(a, outputs.len + 2 * expectations.len);
+    var list: std.ArrayList(Air.RelationId) = try .initCapacity(a, outputs.len + 4 * expectations.len);
     for (outputs) |output| list.appendAssumeCapacity(output.relation);
     for (expectations) |expectation| {
         list.appendAssumeCapacity(expectation.relation);
         if (expectation.domain) |domain| list.appendAssumeCapacity(domain);
+        for (expectation.sides) |side| if (side) |id| list.appendAssumeCapacity(id);
     }
     return list.items;
 }

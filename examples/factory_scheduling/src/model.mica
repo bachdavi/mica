@@ -1,0 +1,77 @@
+use std::sum;
+
+entity FactoryMonth {
+    key id: string,
+    key month: u64,
+    min_production: u64,
+    max_production: u64,
+    fixed_cost: u64,
+    variable_cost: u64,
+}
+def FactoryMonth(factory, month, min_production, max_production, fixed_cost, variable_cost) {
+    @"csv://factories"(factory, month, min_production, max_production, fixed_cost, variable_cost)
+}
+
+entity MonthlyDemand { key month: u64, demand: u64 }
+def MonthlyDemand(month, demand) {
+    @"csv://demand"(month, demand)
+}
+
+expect positiveAndOrdered {
+    forall f in FactoryMonth {
+        f.min_production <= f.max_production and
+        f.min_production >= 0 and
+        f.fixed_cost >= 0 and
+        f.variable_cost >= 0 and
+        MonthlyDemand[f.month as MonthlyDemand] >= 0
+    }
+}
+
+var status(f: FactoryMonth) -> (x: binary) {
+    f in FactoryMonth
+}
+
+var production(f: FactoryMonth) -> (x: integer) {
+    f in FactoryMonth
+}
+
+var unmetDemand(m: MonthlyDemand) -> (x: continuous) {
+    m in MonthlyDemand and
+    x >= 0
+}
+
+require bounds {
+    forall f in FactoryMonth {
+        production[f] <= (f.max_production as f64) * status[f] and
+        production[f] >= (f.min_production as f64) * status[f]
+    }
+}
+
+require demandMet {
+    forall m in MonthlyDemand {
+        sum { production[f] for f in FactoryMonth where f.month = m.month } + unmetDemand[m] = (m.demand as f64)
+    }
+}
+
+minimize cost {
+    10_000 * sum { unmetDemand[m] for m where MonthlyDemand(m, _) } + sum {
+        (f.fixed_cost as f64) * status[f] + (f.variable_cost as f64) * production[f]
+        for f in FactoryMonth
+    }
+}
+
+use solution;
+
+module report {
+    output production(f, m, x) {
+        super::production(f, m, x)
+    }
+
+    expect status {
+        solution::status = "optimal"
+    }
+
+    expect cost {
+        solution::objective = 12_906_400.0
+    }
+}

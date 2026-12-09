@@ -387,12 +387,11 @@ const queries = [_]Query{
         .name = "q11",
         .source =
         \\use std::sum;
-        \\use std::numeric::toF64;
         \\def partsupp(key p: i64, key s: i64, available: i64, cost: f64) { @"duckdb://partsupp"(p, s, available, cost, _) }
         \\def supplier(key s: i64, n: i64) { @"duckdb://supplier"(s, _, _, n, ..) }
         \\def nation(key n: i64, name: string) { @"duckdb://nation"(n, name, ..) }
         \\def q11Stock(p: i64, s: i64, value: f64) {
-        \\    exists available, cost, n { partsupp(p, s, available, cost) and supplier(s, n) and nation(n, "GERMANY") and value = cost * toF64[available] }
+        \\    exists available, cost, n { partsupp(p, s, available, cost) and supplier(s, n) and nation(n, "GERMANY") and value = cost * (available as f64) }
         \\}
         \\def q11Part(p: i64) { exists s, v { q11Stock(p, s, v) } }
         \\def q11Total(t: f64) { t = sum { v for p, s, v where q11Stock(p, s, v) } }
@@ -644,7 +643,6 @@ const queries = [_]Query{
         .source =
         \\use std::sum;
         \\use std::date::parseDate;
-        \\use std::numeric::toF64;
         \\use std::string::startsWith;
         \\def item(key o: i64, key l: i64, pk: i64, s: i64, quantity: f64, ship: i64) { @"duckdb://lineitem"(o, pk, s, l, quantity, _, _, _, _, _, ship, ..) }
         \\def part(key p: i64, name: string) { @"duckdb://part"(p, name, ..) }
@@ -657,7 +655,7 @@ const queries = [_]Query{
         \\}
         \\def q20Pair(p: i64, s: i64) { forest(p) and partsupp(p, s, _) and (exists o, l, q { q20Line(o, l, p, s, q) }) }
         \\def shipped(key p: i64, key s: i64, total: f64) { q20Pair(p, s) and total = sum { q for o, l, q where q20Line(o, l, p, s, q) } }
-        \\def q20Supplier(s: i64) { exists p, available, total { partsupp(p, s, available) and shipped(p, s, total) and toF64[available] > 0.5 * total } }
+        \\def q20Supplier(s: i64) { exists p, available, total { partsupp(p, s, available) and shipped(p, s, total) and available as f64 > 0.5 * total } }
         \\def q20(key name: string, address: string) { exists s, n { q20Supplier(s) and supplier(s, name, address, n) and nation(n, "CANADA") } }
         ,
         .columns = &.{ .string, .string },

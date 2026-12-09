@@ -235,7 +235,7 @@ test "benchmark: relational group-by sum over a many-to-many join" {
     // join; a total that rounds differently fails the check.
     const model = try std.fmt.allocPrint(gpa,
         \\use std::{{sum}};
-        \\def order(o: i64, c: i64, amount: f64) {{ o in 0..{d} and c = o / 10 and exists x {{ std::numeric::toF64({s}, x) and amount = x / 10.0 }} }}
+        \\def order(o: i64, c: i64, amount: f64) {{ o in 0..{d} and c = o / 10 and exists x {{ x = ({s}) as f64 and amount = x / 10.0 }} }}
         \\def segment(c: i64, g: i64) {{ c in 0..{d} and g in 0..{d} }}
         \\def total(g: i64, t: f64) {{ g in 0..{d} and t = sum {{ amount for o, c, amount where order(o, c, amount) and segment(c, g) }} }}
         \\def all(t: f64) {{ t = sum {{ amount for o, c, amount where order(o, c, amount) }} }}
@@ -799,7 +799,7 @@ test "benchmark: relational leapfrog on a string key" {
     const rows = bench.parameter("rows", 2_000, 1_000_000);
     // Text keys compare through two string tables at every step.
     const inputs = try std.fmt.allocPrint(gpa,
-        \\def name(n: i64, k: string) {{ n in 0..{d} and std::string::toString(n, k) }}
+        \\def name(n: i64, k: string) {{ n in 0..{d} and k = n as string }}
         \\def weight(key k: string, w: i64) {{ exists n {{ name(n, k) and w = n * 3 }} }}
         \\def stock(key k: string, a: i64) {{ exists n {{ name(n, k) and a = n + 7 }} }}
     , .{rows});

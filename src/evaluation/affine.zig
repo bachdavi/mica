@@ -146,8 +146,8 @@ test "batch recipes intern one form per row" {
     defer grounding.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const x = try grounding.addVariable(.{ .declaration = 0, .column = 0, .kind = .real, .lower = 0, .upper = 1, .keys = &.{} });
-    const y = try grounding.addVariable(.{ .declaration = 0, .column = 0, .kind = .real, .lower = 0, .upper = 1, .keys = &.{} });
+    const x = try grounding.addVariable(.{ .declaration = 0, .column = 0, .kind = .continuous, .lower = 0, .upper = 1, .keys = &.{} });
+    const y = try grounding.addVariable(.{ .declaration = 0, .column = 0, .kind = .continuous, .lower = 0, .upper = 1, .keys = &.{} });
     // 2*c0 + c2*x_handle - 1 over rows (c0, handle, c2).
     const coefficient: Affine.Expr = .{ .checked_number = .{ .value = .{ .column = 2 }, .type = .i64 } };
     const two: Affine.Expr = .{ .checked_number = .{ .value = .{ .constant = .{ .f64 = 2 } }, .type = .f64 } };

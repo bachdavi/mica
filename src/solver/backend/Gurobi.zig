@@ -335,8 +335,8 @@ pub fn load(self: *Gurobi, model: *const Model, requested: ?Model.RootIndex) Err
     for (model.variables, 0..) |variable, i| {
         self.lower[i] = clamp(if (variable.kind == .binary) @max(0, variable.lower) else variable.lower);
         self.upper[i] = clamp(if (variable.kind == .binary) @min(1, variable.upper) else variable.upper);
-        self.types[i] = if (variable.kind == .real) 'C' else 'I';
-        if (variable.kind != .real) self.integer = true;
+        self.types[i] = if (variable.kind == .continuous) 'C' else 'I';
+        if (variable.kind != .continuous) self.integer = true;
         if (self.lower[i] > self.upper[i]) self.infeasible = true;
     }
 

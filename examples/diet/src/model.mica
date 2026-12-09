@@ -47,7 +47,7 @@ def contains(key f: Food, key n: Nutrient, v: f64) {
     (n = "sodium" as Nutrient and v = f.sodium)
 }
 
-var amount(f: Food) -> (x: real) {
+var amount(f: Food) -> (x: continuous) {
     x >= 0
 }
 

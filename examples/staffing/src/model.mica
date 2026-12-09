@@ -6,8 +6,8 @@
 // Expected optima: operatingCost 215, completion_time 7, preferred_assignments 6.
 //
 // All input data is written below as literal rows. Columns that multiply
-// decisions are f64; integer data read from DuckDB needs std::numeric::toF64
-// before it meets a decision.
+// decisions are f64; integer data read from DuckDB needs `as f64` before it
+// meets a decision.
 use std::sum;
 
 module source {
@@ -130,15 +130,15 @@ module plan {
     }
 
     // Real-valued decisions per task.
-    var start(t: Task) -> (hour: real) {
+    var start(t: Task) -> (hour: continuous) {
         hour >= 0.0
     }
-    var end(t: Task) -> (hour: real) {
+    var end(t: Task) -> (hour: continuous) {
         hour <= t.deadline
     }
 
     // No keys: exactly one standalone decision, with its bound in the body.
-    var makespan -> (value: real) {
+    var makespan -> (value: continuous) {
         value >= 0.0
     }
 

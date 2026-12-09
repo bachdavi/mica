@@ -47,16 +47,7 @@ fn emptyGroup(aggregate: []const u8, default: []const u8) []const u8 {
     if (std.mem.eql(u8, aggregate, "avg")) return " else -1.0";
     return default;
 }
-const kinds = [_][]const u8{ "real", "integer", "binary" };
-/// `std::numeric::to<Type>` for `ty`, e.g. `toF64`, written into `buffer`.
-fn conversionName(buffer: *[8]u8, ty: Scalar) []const u8 {
-    const name = @tagName(ty);
-    buffer[0..2].* = "to".*;
-    buffer[2] = std.ascii.toUpper(name[0]);
-    @memcpy(buffer[3..][0 .. name.len - 1], name[1..]);
-    return buffer[0 .. name.len + 2];
-}
-
+const kinds = [_][]const u8{ "continuous", "integer", "binary" };
 /// Types the typed templates draw: every numeric type, the narrow ones and
 /// `f32` (whose types the keys never take) more often.
 const numerics = [_]Scalar{ .u8, .u32, .u64, .u128, .i32, .i64, .f32, .f64, .u8, .i32, .f32, .f32 };
@@ -358,7 +349,7 @@ const Generator = struct {
             },
             10 => {
                 const domain = g.anyUnary();
-                try g.split("def r{d}(x, f, i) {{ {s}(x) and std::numeric::toF64(x, f) and std::numeric::toI64(f, i) }}\n", .{ id, domain }, "def r{d}(x, f, i) {{ std::numeric::toI64(f, i) and std::numeric::toF64(x, f) and {s}(x) }}\n", .{ id, domain });
+                try g.split("def r{d}(x, f, i) {{ {s}(x) and f = x as f64 and i = f as i64 }}\n", .{ id, domain }, "def r{d}(x, f, i) {{ i = f as i64 and f = x as f64 and {s}(x) }}\n", .{ id, domain });
             },
             // Partial operations: divisors may be zero, guarded in either
             // order, by a disjunct, or under negation.
@@ -389,7 +380,7 @@ const Generator = struct {
                 const half = g.key.half();
                 try g.split("def r{d}(x, v) {{ {s}(x) and v = x * {d} }}\n", .{ id, domain, half }, "def r{d}(x, v) {{ v = x * {d} and {s}(x) }}\n", .{ id, half, domain });
             } else {
-                try g.split("def r{d}(k, i) {{ exists w {{ weight(k, w) and std::numeric::toI64(w, i) }} }}\n", .{id}, "def r{d}(k, i) {{ exists w {{ std::numeric::toI64(w, i) and weight(k, w) }} }}\n", .{id});
+                try g.split("def r{d}(k, i) {{ exists w {{ weight(k, w) and i = w as i64 }} }}\n", .{id}, "def r{d}(k, i) {{ exists w {{ i = w as i64 and weight(k, w) }} }}\n", .{id});
             },
             // Recursion: arithmetic counting within a range, non-linear
             // closure through `or`, and reachability avoiding a lower stratum.
@@ -480,11 +471,11 @@ const Generator = struct {
             // Conversions that fail for negative or unrepresentable values.
             20 => if (g.coin()) {
                 const source = g.anyBinary();
-                try g.split("def r{d}(x, u) {{ exists y {{ {s}(x, y) and std::numeric::toU64(x - y, u) }} }}\n", .{ id, source }, "def r{d}(x, u) {{ exists y {{ std::numeric::toU64(x - y, u) and {s}(x, y) }} }}\n", .{ id, source });
+                try g.split("def r{d}(x, u) {{ exists y {{ {s}(x, y) and u = (x - y) as u64 }} }}\n", .{ id, source }, "def r{d}(x, u) {{ exists y {{ u = (x - y) as u64 and {s}(x, y) }} }}\n", .{ id, source });
             } else {
                 const domain = g.anyUnary();
                 const quarter = g.key.quarter();
-                try g.split("def r{d}(x, f) {{ {s}(x) and std::numeric::toF64(x * {d}, f) }}\n", .{ id, domain, quarter }, "def r{d}(x, f) {{ std::numeric::toF64(x * {d}, f) and {s}(x) }}\n", .{ id, quarter, domain });
+                try g.split("def r{d}(x, f) {{ {s}(x) and f = (x * {d}) as f64 }}\n", .{ id, domain, quarter }, "def r{d}(x, f) {{ f = (x * {d}) as f64 and {s}(x) }}\n", .{ id, quarter, domain });
             },
             // Equalities that propagate: join keys, constants, copies, and
             // a constant defining an arithmetic operand.
@@ -544,7 +535,7 @@ const Generator = struct {
                     const value = g.int(5);
                     const op = g.comparison();
                     const limit = g.real();
-                    try g.split("def r{d}(k, f) {{ {s}(k) and std::numeric::toF64({d}, f) and f {s} {d:.1} }}\n", .{ id, domain, value, op, limit }, "def r{d}(k, f) {{ {d:.1} {s} f and std::numeric::toF64({d}, f) and {s}(k) }}\n", .{ id, limit, flipped(op), value, domain });
+                    try g.split("def r{d}(k, f) {{ {s}(k) and f = {d} as f64 and f {s} {d:.1} }}\n", .{ id, domain, value, op, limit }, "def r{d}(k, f) {{ {d:.1} {s} f and f = {d} as f64 and {s}(k) }}\n", .{ id, limit, flipped(op), value, domain });
                 },
                 else => {
                     const source = g.anyBinary();
@@ -729,19 +720,15 @@ const Generator = struct {
         }
     }
 
-    /// `std::numeric::to<Type>` between any two numeric types: out of
+    /// `x as <type>` between any two numeric types: out of
     /// range, fractional, or inexact (`f64` to `f32`, large integers to
     /// floats) has no result; a round trip must give the value back.
     fn typedConversion(g: *Generator, id: usize) !void {
         const from = numerics[g.pick(numerics.len)];
         const to = numerics[g.pick(numerics.len)];
         const h = try g.values(from);
-        var to_buffer: [8]u8 = undefined;
-        var from_buffer: [8]u8 = undefined;
-        const to_name = conversionName(&to_buffer, to);
-        const from_name = conversionName(&from_buffer, from);
         if (g.coin()) {
-            try g.split("def r{d}(x: {t}, y: {t}) {{ r{d}(x) and std::numeric::{s}(x, y) }}\n", .{ id, from, to, h, to_name }, "def r{d}(x: {t}, y: {t}) {{ std::numeric::{s}(x, y) and r{d}(x) }}\n", .{ id, from, to, to_name, h });
+            try g.split("def r{d}(x: {t}, y: {t}) {{ r{d}(x) and y = x as {t} }}\n", .{ id, from, to, h, to }, "def r{d}(x: {t}, y: {t}) {{ y = x as {t} and r{d}(x) }}\n", .{ id, from, to, to, h });
         } else {
             // Not `=`: an equality between variables binds one from the
             // other in the written order in the oracle's translation.
@@ -752,7 +739,7 @@ const Generator = struct {
                 3 => ">",
                 else => ">=",
             };
-            try g.split("def r{d}(x: {t}, z: {t}) {{ exists y {{ r{d}(x) and std::numeric::{s}(x, y) and std::numeric::{s}(y, z) and z {s} x }} }}\n", .{ id, from, from, h, to_name, from_name, cmp }, "def r{d}(x: {t}, z: {t}) {{ exists y {{ x {s} z and std::numeric::{s}(y, z) and std::numeric::{s}(x, y) and r{d}(x) }} }}\n", .{ id, from, from, flipped(cmp), from_name, to_name, h });
+            try g.split("def r{d}(x: {t}, z: {t}) {{ exists y {{ r{d}(x) and y = x as {t} and z = y as {t} and z {s} x }} }}\n", .{ id, from, from, h, to, from, cmp }, "def r{d}(x: {t}, z: {t}) {{ exists y {{ x {s} z and z = y as {t} and y = x as {t} and r{d}(x) }} }}\n", .{ id, from, from, flipped(cmp), from, to, h });
         }
     }
 
@@ -1110,7 +1097,7 @@ const Generator = struct {
         if (g.coin()) try g.both(" and v <= {d:.1}", .{g.real() + 6});
         try g.both(" }}\n", .{});
         const flows = g.coin();
-        if (flows) try g.both("var p(x, y) -> (u: real) {{ {s}(x, y) and u >= 0.0 }}\n", .{g.anyBinary()});
+        if (flows) try g.both("var p(x, y) -> (u: continuous) {{ {s}(x, y) and u >= 0.0 }}\n", .{g.anyBinary()});
         const count = g.range(1, 3);
         for (0..count) |i| try g.requirement(i, flows);
         switch (g.pick(5)) {

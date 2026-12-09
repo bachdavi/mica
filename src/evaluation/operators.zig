@@ -444,6 +444,7 @@ pub const Graph = struct {
                     .scratch = try builtins.Scratch.init(a, data.operation.builtin.rest.len + 1, graph.options.batch_size),
                     .strings = try graph.stringArena(),
                 } else null,
+                .strings = if (data.operation == .convert and data.operation.convert == .to_string) try graph.stringArena() else null,
             } },
             .project => |data| node.data = .{ .project = try graph.openProject(data, logical.columns, physical) },
             .union_set => |data| node.data = .{
@@ -714,6 +715,12 @@ pub const Graph = struct {
             },
             .leapfrog => |join| return join.ordering,
             .project => |p| {
+                // A deduplicating sort orders its rows by every column, in
+                // output order, whatever order its input had.
+                if (p.distinct != null) {
+                    for (0..node.columns.len) |i| try keys.append(a, @intCast(i));
+                    return keys.items;
+                }
                 for (p.input.ordering) |key| {
                     const dest = std.mem.indexOfScalar(u32, p.indices, key) orelse break;
                     try keys.append(a, @intCast(dest));
@@ -1741,6 +1748,8 @@ pub const Extend = struct {
     form: ?Symbolic,
     partial: ?Partial,
     builtin: ?Builtin,
+    /// The text `as string` writes; as `Builtin.strings`, never reset.
+    strings: ?*std.heap.ArenaAllocator,
 
     pub fn isPartial(operation: @FieldType(Plan.Operator.Extend, "operation")) bool {
         return switch (operation) {
@@ -1828,7 +1837,7 @@ pub const Extend = struct {
                 @memset(defined, true);
                 const value = kernels.operand(batch, extend.definition.value);
                 const undefined_rows = switch (tag) {
-                    .convert => conversion.apply(operation, value, extend.output.columns[0], batch.row_count, defined),
+                    .convert => try conversion.apply(operation, value, extend.output.columns[0], batch.row_count, defined, if (extend.strings) |arena| arena.allocator() else null),
                     .math => Math.apply(operation, value, @constCast(extend.output.columns[0].f64[0..batch.row_count]), defined),
                     .arithmetic => Arithmetic.apply(operation.op, value, kernels.operand(batch, operation.rhs), extend.output.columns[0], batch.row_count, defined),
                     else => comptime unreachable,
@@ -1956,7 +1965,6 @@ pub const Guard = struct {
         };
         @memcpy(guard.views[0..guard.width], batch.columns[0..guard.width]);
         guard.views[guard.width] = .{ .u64 = sets };
-        std.debug.print("\n\n\n\n\n\n", .{});
         return .{ .columns = guard.views, .row_count = rows };
     }
 };
@@ -2723,6 +2731,39 @@ test "a distinct projection of rows stored in its order removes their repeats" {
     defer text.deinit();
     for (0..n.row_count) |row| try text.writer.print("{s} {d}\n", .{ n.value(row, 0).string, n.value(row, 1).u64 });
     try std.testing.expectEqualStrings("a 3\nb 1\n", text.written());
+}
+
+test "a distinct projection that sorts is ordered by its own columns" {
+    // The rows of each month pair it with every factory, ordered by
+    // factory; the distinct projection on (m, f, month) sorts them by `m`
+    // first. A leapfrog join on (f, month) that took the input's order
+    // for theirs would seek past the later months' rows.
+    const gpa = std.testing.allocator;
+    var tree = try Ast.parse(gpa,
+        \\use std::sum;
+        \\entity FM { key id: string, key month: u64, cap: f64 }
+        \\def FM(f, m, c) { ("A", 1, 1.0); ("A", 2, 10.0); ("A", 3, 100.0); ("B", 1, 1000.0); ("B", 2, 10000.0); ("B", 3, 100000.0) }
+        \\entity MD { key month: u64 }
+        \\def MD { 1; 2; 3 }
+        \\def capr(key f: FM, c: f64) { f in FM and c = f.cap }
+        \\def total(key m: MD, t: f64) { m in MD and t = sum { capr[f] for f in FM where f.month as MD = m } }
+    );
+    defer tree.deinit(gpa);
+    var air = try Air.analyzeWithOptions(gpa, &tree, .{ .optimize = true });
+    defer air.deinit();
+    try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
+    var plan = try Plan.init(gpa, &air);
+    defer plan.deinit();
+    var state = try Database.init(gpa, &plan);
+    defer state.deinit(gpa);
+    try Evaluator.execute(gpa, &plan, &state, .{});
+    const total = for (plan.relations, 0..) |relation, id| {
+        if (std.mem.eql(u8, relation.name, "total")) break &state.relations[id];
+    } else return error.MissingRelation;
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    for (0..total.row_count) |row| try text.writer.print("{d} {d}\n", .{ total.value(row, 0).u64, total.value(row, 1).f64 });
+    try std.testing.expectEqualStrings("1 1001\n2 10010\n3 100100\n", text.written());
 }
 
 test "joins of relations stored in key order leapfrog; others hash" {

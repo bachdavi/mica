@@ -104,6 +104,9 @@ effective settings, and `mica config --help` describes each one.
   (`highs.sol`).
 - `keep_runs` (default `null`, keep all): after each run, delete the oldest
   runs beyond this many.
+- `max_rounds` (default 50): the most solves of one run. A model with lazy
+  requirements is solved again while they add constraint rows (see *Lazy
+  requirements*); a run that still adds rows after this many solves fails.
 - `progress` (default `false`): draw live progress on standard error while
   `mica build run` and `mica query` work. Every run records its progress
   regardless, as JSON lines in `spans.jsonl` in its run directory
@@ -114,7 +117,7 @@ effective settings, and `mica config --help` describes each one.
   `external` (each of `duckdb` and `csv`
   replacing its list), `objective`, `solver`, `solver_options` (appended to
   the base options when the solver is unchanged), `solver_files`,
-  `keep_runs`, and `progress`.
+  `keep_runs`, `max_rounds`, and `progress`.
 
 ## Model files and modules
 
@@ -172,7 +175,7 @@ name the original file and line.
   modules): `def var require expect minimize maximize output module
   use entity insert remove update key as and or not implies exists
   forall in for where else true false`. Neither are the type names `u8 u32
-  u64 u128 i32 i64 f32 f64 string bool binary integer real`, `std`, `super`, or `_`.
+  u64 u128 i32 i64 f32 f64 string bool binary integer continuous`, `std`, `super`, or `_`.
   Every other word is a name, wherever it stands.
 - A variable (head parameter, decision column, `forall`/`exists`/`for`
   variable) may have the name of a relation. Within its scope the name means
@@ -185,11 +188,12 @@ name the original file and line.
 - By convention entities are UpperCamelCase (`Plant`), relations declared
   with `def`, `var`, `require`, `expect`, `minimize`, `maximize`, and `output`
   are lowerCamelCase (`meetDemand`), as are standard library functions
-  (`std::numeric::toF64`), and variables, head parameters, and entity fields
+  (`std::string::startsWith`), and variables, head parameters, and entity fields
   are snake_case (`max_units`). Modules are lowercase.
 - Integer literals such as `3` take any numeric type that represents them
   exactly and default to `i64`; decimal literals such as `3.0` default to
-  `f64` and may be `f32`. Strings use double quotes, e.g. `"Harbor"`; Boolean
+  `f64` and may be `f32`. An `_` may group digits in either, between two
+  digits: `10_000`, `12_906_400.0`. Strings use double quotes, e.g. `"Harbor"`; Boolean
   values are `true` and `false`.
 - Scalar types are `u8`, `u32`, `u64`, `u128`, `i32`, `i64`, `f32`, `f64`,
   `string`, and `bool`. Types are inferred from literals, external references,
@@ -207,10 +211,70 @@ name the original file and line.
   finite; see *Partial operations* below for overflow and division by zero.
 - Comparisons are `=`, `!=`, `<`, `<=`, `>`, `>=`. Equality is a relational
   condition, not an imperative assignment. Scalar arithmetic/comparisons require
-  compatible types; integer and real values are not implicitly coerced.
+  compatible types; integer and real values are not implicitly coerced:
+  convert with `as` (see *Converting values*).
 - Logic uses `and`, `or`, and `not`; use parentheses for explicit grouping.
 - Mathematical and conversion builtins are relational calls with an output
   argument, **not** scalar functions nested inside arithmetic.
+
+### Converting values
+
+`x as T` converts the value `x` to the scalar type `T`, e.g. integer data
+to the `f64` that decisions are (see *Decisions*):
+
+```mica
+def capacity { ("north", 40); ("south", 25) }
+var ship(p: string) -> (amount: continuous) { capacity(p, _) and amount >= 0 }
+require limit {
+    forall p, c where capacity(p, c) { ship[p] <= c as f64 }
+}
+maximize shipped { std::sum { ship[p] for p where capacity(p, _) } }
+```
+
+A cast is a whole term: on a side of a comparison, as an argument, or
+alone. Inside arithmetic, under `-`, or as an `else` default it needs
+parentheses, so what it converts is plain: `(c as f64) * x[p]` converts
+`c`, `(a + b) as f64` the sum, `-(x as f64)` and `(-x) as u64` differ.
+`c as f64 * x[p]` is a syntax error. A field may follow a cast,
+`(o, 2) as Op.due`.
+
+A conversion keeps the value or has none: it does not round, guess or
+pick a format. Between `u8`, `u32`, `u64`, `u128`, `i32`, `i64`, `f32`, and
+`f64` it is **exact**:
+
+| Conversion | Valid when |
+|---|---|
+| integer → integer | Within the target range |
+| float → integer | Finite, integral, and within the target range |
+| integer → float | Exactly representable in the target |
+| `f64 → f32` | Exactly representable as an `f32` |
+| Same numeric type | Identity (floating input must be finite) |
+
+A value the target does not represent has no result (*Partial
+operations*); `mica build run` reports an error with the cast's source
+location and the number of rows. `1.5 as i64` has none: round explicitly
+first, `std::math::round[x] as i64`. `9007199254740993 as f64` has none
+because it would lose precision; some larger even integers, such as
+9007199254740994, remain exactly representable. Only data converts, not
+values computed from decisions.
+
+Text and bools convert too:
+
+| Conversion | Result |
+|---|---|
+| `x as string` | The value as text: `3`, `-0.25`, `true`; a number's text has the fewest digits that read back as it, without an exponent |
+| text `as` an integer type | The integer written with an optional sign, `_` between digits, and a `0x`, `0o` or `0b` prefix for hexadecimal, octal or binary, within the range: `"-12" as i64`, `"1_000" as i64`, `"0x1F" as u8`; not `"3.0"`, `"1e3"` or `"1,000"` |
+| text `as f32` or `as f64` | The number written with an optional sign, point, exponent and `_` between digits, or in hexadecimal (`"0x1.8p3"`), rounded to the nearest value: `"2.5e1" as f64`; not `"inf"`, `"nan"` or out of range |
+| text `as bool` | `"true"` or `"false"` in any case |
+| a bool as a number | `1` for `true`, `0` for `false` |
+| a number `as bool` | `false` for 0, `true` for 1; other numbers have none |
+
+Text with surrounding spaces converts to nothing: `trim` it first
+(`std::string`). So `(x as string) as T` gives back `x` of type `T`. As for
+numbers, text that spells no value of the type has no result and the run
+reports it.
+`as` to an entity makes a key (see *Entities*); `p as string` reads the key
+of an entity with a `string` key as text.
 
 ## Relations and finite domains
 
@@ -380,7 +444,8 @@ module source {
   end of an aggregate's body (`min { c for p where site(p) and c =
   p.capacity else 0.0 } else 0.0` reads 0 for a site without a row), as
   an aggregate's own default follows its braces. Fields typed by
-  another entity chain: `s.plant.region`.
+  another entity chain: `s.plant.region`. The key field reads the key as
+  its stated scalar type, without a join: `p.id` is `p as string`.
 - A dot reads only from a key of an entity, so a dot always means an entity:
   which one is the value's type, known where the dot stands (from a head
   type, an `in` before it, or a field or read whose value is a key). On any
@@ -631,7 +696,12 @@ path may end in a module, whose members are then named through it
 (`use std::math;` reads `math::sqrt`); a path of one segment brings in a
 top-level declaration (`use window;`). `mica fmt` sorts the names in
 braces and drops braces around a single path. Qualified calls such as
-`source::item(k)` or `std::math::sqrt(k,r)` work without `use`. A `use` serves the file it is written in (in the module it is
+`source::item(k)` or `std::math::sqrt(k,r)` work without `use`. The run's results are no
+declarations of the model, so no path reaches them without one:
+`use solution;` reads `solution::status`, and `use solution::status;`
+reads `status`, in outputs and in expectations, the declarations that hold
+after solving. A definition reads a few of them between the solves of a run
+(see *Lazy requirements*). A `use` serves the file it is written in (in the module it is
 written in, and those nested there), never another file. A module nested in another cannot be named like a top-level one:
 inside `plan`, `def data::item { ... }` would declare `plan::data::item` and
 hide the module `data`, so it is an error. Rows are added to a relation in
@@ -716,12 +786,12 @@ def route {
 }
 var used(w: i64,s: i64) -> (selected: binary) { route(w,s) }
 var shipment(w: i64,s: i64) -> (pallets: integer) { route(w,s) and pallets >= 0 }
-var makespan -> (time: real) { time >= 0.0 }
+var makespan -> (time: continuous) { time >= 0.0 }
 ```
 
 Keys appear in the first parameter list; named, typed decision values appear
 in a separate list after `->`. A decision without keys has no parameter list:
-`var makespan -> (time: real)` (`var makespan() -> ...` is a syntax error:
+`var makespan -> (time: continuous)` (`var makespan() -> ...` is a syntax error:
 a decision without keys has no parentheses). A `def` without columns, a
 condition, keeps them: `def ready() { ... }`.
 Each decision must have its own type annotation;
@@ -731,12 +801,13 @@ columns, e.g. `shipment(w,s,pallets)`.
 
 - `binary`: integer-valued 0 or 1; arithmetic type `f64`.
 - `integer`: integer-valued, free lower/upper bounds unless constrained; type `f64`.
-- `real`: continuous, free lower/upper bounds unless constrained; type `f64`.
+- `continuous`: real-valued, free lower/upper bounds unless constrained; type `f64`.
 
-All decisions are real-valued in arithmetic, so binary, integer, and real
+All decisions are real-valued in arithmetic, so binary, integer, and continuous
 decisions can appear together with real coefficients. Integrality is a solver
 property of each variable. Integer-typed data still requires an explicit
-`std::numeric::toF64` conversion when combined with decisions.
+conversion when combined with decisions: `(cap as f64) * x[k]` (see
+*Converting values*).
 
 There is one variable per declaration, distinct key tuple, and decision-column
 ordinal. A declaration can have several decision columns:
@@ -760,7 +831,7 @@ Use `=`, `<=`, or `>=`, with constants or data-dependent limits:
 var shipment(w: string, s: string) -> (pallets: integer) {
     (w, s) in routeCapacity and pallets >= 1 and pallets <= routeCapacity[w, s]
 }
-var makespan -> (time: real) { time >= 0.0 }
+var makespan -> (time: continuous) { time >= 0.0 }
 var fixed -> (value: integer) { value = 3 }
 ```
 
@@ -771,7 +842,7 @@ implicit binary bounds. Contradictory bounds make the model infeasible. A
 bound's limit must be one per key: with two rows of `cap` for `k`,
 `v <= cap[k]` says `v` is below one of them, which is no
 bound, so the run fails as it does for a requirement. Mark the data's `key`,
-or say which applies: `v <= min { l for l where cap(k, l) }`.
+or say which applies: `k in item and v <= min { l for l where cap(k, l) } else 0.0`.
 The body of a `var` selects its keys from its data, as a `def` body selects
 its rows: data calls bind keys, and every part that reads no decision narrows
 them. So `cap[k] > 0.0` declares decisions only for keys
@@ -796,7 +867,7 @@ def route(key w: i64, key s: i64, cap: f64) { (1, 101, 8.0); (2, 101, 4.0) }
 def cost(key w: i64, key s: i64, c: f64) { (1, 101, 2.5); (2, 101, 3.0) }
 def demand(key s: i64, units: f64) { (101, 6.0) }
 def fee(f: f64) { f = 1.5 }
-var shipment(w: i64, s: i64) -> (pallets: real) {
+var shipment(w: i64, s: i64) -> (pallets: continuous) {
     (w, s) in route and pallets >= 0.0 and pallets <= route[w, s]
 }
 require meet {
@@ -860,7 +931,7 @@ minimize spend { fee + sum { cost[w, s] * shipment[w, s] for w, s } }
 - A read of the relation a recursive rule defines is not allowed (a read
   needs the relation complete, like `not`); call it.
 - `std` functions are read the same way, their inputs in the brackets:
-  `std::math::sqrt[x]`, `std::numeric::toF64[n]`.
+  `std::math::sqrt[x]`, `std::string::length[s]`.
 
 ### Columns computed from decisions
 
@@ -873,7 +944,7 @@ use std::sum;
 
 def route(key w: i64, key s: i64, cost: f64) { (1, 101, 2.5); (1, 102, 4.0); (2, 101, 3.0) }
 def demand(key s: i64, units: f64) { (101, 6.0); (102, 2.0) }
-var shipment(w: i64, s: i64) -> (pallets: real) { (w, s) in route and pallets >= 0.0 }
+var shipment(w: i64, s: i64) -> (pallets: continuous) { (w, s) in route and pallets >= 0.0 }
 def received(key s: i64, total: f64) {
     s in demand and total = sum { shipment[w, s] for w }
 }
@@ -882,11 +953,11 @@ minimize cost { sum { route[w, s] * shipment[w, s] for w, s } }
 ```
 
 - Such a column is an `f64`, whatever the kind of the decisions it reads
-  (`binary`, `integer`, `real`). Only value columns of `def` heads can be
+  (`binary`, `integer`, `continuous`). Only value columns of `def` heads can be
   computed from decisions; keys, including every `var` key and the keys of a
   requirement's instances, are data. An objective has no head: its one column, `value`, is
   computed from decisions. Decision columns keep their
-  `binary`/`integer`/`real` declaration.
+  `binary`/`integer`/`continuous` declaration.
 - Declaring such a column with another type is a type error:
   `incompatible scalar types: i64 and f64; a decision value is an f64, and so
   is a column computed from one: ...`.
@@ -930,7 +1001,7 @@ def recipe(key p: string, key m: string, rate: f64) {
     ("widget", "A", 2.0); ("widget", "B", 3.0); ("gizmo", "A", 5.0)
 }
 def demand(key p: string, units: f64) { ("widget", 15.0); ("gizmo", 4.0) }
-var make(p: string, m: string) -> (units: real) { (p, m) in recipe and units >= 0.0 }
+var make(p: string, m: string) -> (units: continuous) { (p, m) in recipe and units >= 0.0 }
 
 require capacity {
     forall m in machine {
@@ -969,7 +1040,9 @@ A requirement has one instance per distinct binding of its keys that
 satisfies the selecting part.
 
 The selecting part reads data, and must give every key a finite range, as a
-`def` body does for its head. It never reads decision values. It may range
+`def` body does for its head. It never reads decision values; one that reads
+the solution of the run, through a definition of the run's results, makes
+its requirement lazy (see *Lazy requirements*). It may range
 over the keys of a decision by calling it with `_` in every decision column:
 `forall p, m where make(p, m, _) { exists u { make(p, m, u) and u <= 12.0 } }`
 has one instance per key of `make`, as has `forall (p, m) in make { make[p,
@@ -1034,7 +1107,10 @@ under 24 hours, and every variable the `forall`s quantify names the
 instance. An expectation that joins several formulas with `and` is checked
 formula by formula, each with its own instances: `forall m, h where
 machine(m, h) { h > 0.0 } and forall p, r where rate(p, r) { r >= 0.0 }`
-reports the failing machines and the failing rates. A `forall` anywhere else
+reports the failing machines and the failing rates. So is a body that a
+`forall` chain ends with `and`: `forall m, h where machine(m, h) { h > 0.0
+and h < 24.0 }` reports each failing machine at the comparison it fails. A
+`forall` anywhere else
 in the formula (under `or`, `not` or `exists`) is only true or false.
 
 The instances are listed, so the ranges, filters and antecedents must give
@@ -1044,7 +1120,13 @@ every quantified variable a finite range, as a `def` body does for its head:
 
 An expectation of data is checked before solving. A run reports the failing
 instances (with `("B", 0.0)` instead: `expectation positiveCapacity fails for
-m = "B"`) as errors and stops before solving; an expectation that quantifies nothing just fails. An operation
+m = "B"`) as errors and stops before solving; an expectation that quantifies nothing just fails. When what an
+instance checks is a comparison, the report also shows what it compared:
+each side that is neither a literal nor a quantified variable, evaluated
+at the instance. With instances that is a table of the first five failing
+ones, their keys and then those sides (`-` where a side has no value,
+such as a read without a row); without, it follows the message:
+`expectation enough fails: sum { c for p, c where plant(p, c) } is 40`. An operation
 without a result (`1 / x` at `x = 0`) fails the comparison that reads it, so
 the instance fails too, and is reported with the operation. Keys (duplicate
 keys) and entity-typed data columns (values that are not keys of their
@@ -1057,20 +1139,23 @@ An expectation that reads a decision, directly or through a `def`, or a
 satisfy. It is checked after the last solve, with the outputs: as in an
 output, every decision reads as its solved value, so the formula is about
 numbers. It may select its instances by solved values, multiply decisions or
-take their median, which a requirement may not.
+take their median, which a requirement may not. The `solution` relations are
+the run's results, no part of the model: `use solution;` brings them into
+the file.
 
 ```mica
+use solution;
 use std::sum;
 
 def item(key k: i64, value: f64, weight: f64) { (1, 4.0, 2.0); (2, 3.0, 2.0); (3, 5.0, 3.0) }
 var take(k: i64) -> (x: binary) { item(k, _, _) }
 def weight(w: f64) { w = sum { x * wt for k, x, wt where take(k, x) and item(k, _, wt) } }
-require limit { weight[] <= 5.0 }
+require limit { weight <= 5.0 }
 maximize value { sum { x * v for k, x, v where take(k, x) and item(k, v, _) } }
 
 expect solved { solution::status("optimal") }
 expect worthIt { exists v { solution::objective(v) and v >= 8.0 } }
-expect light { weight[] <= 5.0 }
+expect light { weight <= 5.0 }
 expect takenAreLight { forall k where take[k] > 0.5 { exists w { item(k, _, w) and w <= 3.0 } } }
 ```
 
@@ -1101,6 +1186,119 @@ join with the routes in the body, inside the aggregate that sums the
 shipments. Selecting from the route matches instead would leave such a store
 without a constraint.
 
+### Lazy requirements
+
+Some requirements have too many instances to state: a round trip through
+every city may not close before it has seen all of them, which is one
+constraint per subset of the cities. A solution violates only a few of them,
+and those are easy to find. A lazy requirement states such a family by the
+instances a solution selects: it reads the run's results, and the model is
+solved again with the instances it adds until a solve adds none.
+
+```mica
+module data {
+    entity City { key id: string, x: f64, y: f64 }
+    def City {
+        ("a", 0.0, 0.0); ("b", 1.0, 0.0); ("c", 0.0, 1.0);
+        ("d", 9.0, 9.0); ("e", 10.0, 9.0); ("f", 9.0, 10.0)
+    }
+    def dist(key i: City, key j: City, blocks: f64) {
+        i != j and blocks = std::math::abs[i.x - j.x] + std::math::abs[i.y - j.y]
+    }
+}
+
+module tsp {
+    use data::{City, dist};
+    use solution;
+    use std::sum;
+
+    var go(i: City, j: City) -> (taken: binary) { (i, j) in dist }
+    require leave { forall i in City { sum { go[i, j] for j } = 1 } }
+    require enter { forall j in City { sum { go[i, j] for i } = 1 } }
+    minimize length { sum { dist[i, j] * go[i, j] for i, j } }
+
+    // The arcs of the latest solution: no rows before the first solve.
+    def next(i: City, j: City) { solution::tsp::go::value[i, j] > 0.5 }
+    def linked(i: City, j: City) { next(i, j) }
+    def linked(i: City, j: City) { exists k { linked(i, k) and next(k, j) } }
+    // A cycle is named by its least city.
+    def tour(key i: City, t: City) {
+        linked(i, t) and not exists j { linked(i, j) and j < t }
+    }
+    // The arcs that leave cycle `t`: from a city on it to one that is not.
+    def leaves(t: City, i: City, j: City) {
+        tour(i, t) and (i, j) in dist and not tour(j, t)
+    }
+    // The cycles that miss a city: none once the solution is one tour.
+    def subtour(t: City) { leaves(t, _, _) }
+
+    require connected {
+        forall t in subtour {
+            sum { go[i, j] for i, j where leaves(t, i, j) } >= 1
+        }
+    }
+
+    expect oneTour { not subtour(_) }
+    output route(i, j) { go[i, j] > 0.5 }
+}
+```
+
+The first solve has only `leave` and `enter`, and its cheapest solution is
+two cycles of three cities. `subtour` then holds both, so `connected` gets
+two instances, each requiring an arc out of its cycle, and the run solves
+again. The second solution is one tour, of length 40, so nothing is added
+and the run ends. It prints one line per solve that added rows (`Solve 1:
+lazy requirements add 2 constraint rows`) and the number of solves with the
+status (`Solves: 2`).
+
+- Between solves a model reads four relations of the run's results:
+  `solution::<decision>::value(keys..., columns...)`, the solved values of a
+  decision, read by its keys (`solution::tsp::go::value[i, j]`);
+  `solution::round(n)`, the number of solves so far; `solution::objective(value)`
+  and `solution::status(status)`, of the latest solve. A file reads them
+  through `use solution;`. Before the first solve they have no rows. The
+  run's other results exist after the last solve only, for outputs and
+  expectations.
+- A definition that reads them, itself or through other definitions, is
+  computed from the latest solution and evaluated again after every solve:
+  `next`, `linked`, `tour`, `leaves` and `subtour` above. It is data like any other,
+  with recursion, negation and aggregates. A decision's name in a definition
+  still means the decision, an affine value until the solve: the solved
+  value between solves is `solution::<decision>::value`.
+- A requirement that reads such a definition, in its selecting part or in
+  its body, is lazy. After each solve its selecting part selects instances,
+  and each body is grounded with the results of that solve: the `leaves` in
+  the sum above are those of the solve that selected the instance. An
+  instance keeps its rows, and one selected again under the same key gets
+  the new rows as well: all of them must hold. Nothing is ever removed.
+  `mica build` counts these requirements (`3 requirements (1 lazy)`).
+- The run ends at its fixed point: a solve whose solution makes the lazy
+  requirements produce no constraint row the model does not already have.
+  Rows are compared by what they state, so selecting an instance that
+  already holds adds it once and then ends the run.
+- Every solve is a whole solve of the model so far, and `solver_options`
+  such as a time limit apply to each. `max_rounds` in `mica.zon` (default
+  50) limits the solves: a run that still adds rows then fails, as its last
+  solution does not satisfy them. A solve without a solution (infeasible,
+  unbounded, a limit) ends the run with that outcome.
+- What is stated before the first solve cannot read the results: the keys
+  of a decision, an objective, and a change (`insert`, `remove`, `update`)
+  are errors there. Read them in a definition and a requirement.
+- An instance of a lazy requirement is one conjunction of comparisons. `or`,
+  `implies` and `not` over decision values in its body fail the run when an
+  instance is added.
+- Whether the result solves the intended problem is the model's
+  responsibility: every instance the requirement can add must hold for the
+  solutions that are meant, and it must select a violated one whenever the
+  solution is not meant. Then the last solution is an optimum of the
+  intended problem. An expectation after solving can state what the fixed
+  point must satisfy (`oneTour`).
+- After the run the instances are those of any requirement:
+  `solution::tsp::connected::status(t, status)`, and
+  `solution::tsp::connected::comparison` lists every row of an instance.
+  Outputs and `mica query` evaluate the definitions over the last solution,
+  where `subtour` is empty.
+
 ### Solver support
 
 The solver backends (HiGHS, Gurobi) accept affine LP/MIP expressions, constant
@@ -1122,9 +1320,9 @@ use std::math::abs;
 use std::{max, sum};
 
 def machine(key m: string, target: f64) { ("A", 4.0); ("B", 2.0) }
-var load(m: string) -> (hours: real) { m in machine and hours >= 1.0 }
-var peak -> (hours: real);
-var off(m: string) -> (amount: real) { m in machine }
+var load(m: string) -> (hours: continuous) { m in machine and hours >= 1.0 }
+var peak -> (hours: continuous);
+var off(m: string) -> (amount: continuous) { m in machine }
 require highest { peak >= max { load[m] for m } }
 require deviation { forall m in machine { off[m] >= abs[load[m] - machine[m]] } }
 minimize spread { peak + sum { off[m] for m } }
@@ -1155,9 +1353,9 @@ use std::sum;
 
 def job(key j: string, dur: f64) { ("cut", 3.0); ("weld", 2.0); ("paint", 4.0) }
 def site(key w: string, cap: f64) { ("north", 10.0); ("south", 8.0) }
-var start(j: string) -> (s: real) { j in job and s >= 0.0 and s <= 50.0 }
+var start(j: string) -> (s: continuous) { j in job and s >= 0.0 and s <= 50.0 }
 var open(w: string) -> (o: binary) { w in site }
-var ship(w: string) -> (q: real) { w in site and q >= 0.0 and q <= site[w] }
+var ship(w: string) -> (q: continuous) { w in site and q >= 0.0 and q <= site[w] }
 var level -> (n: integer) { n >= 0 and n <= 10 }
 // One job after the other, either way round.
 require apart {
@@ -1222,8 +1420,8 @@ table titled with its full name, and saves it as
 
 Inside an output, every decision reads as its solved value, an ordinary `f64`,
 so the model's definitions apply directly: a column computed from decisions
-is a number, and an objective a one-value relation. The `solution`
-relations (see *Querying a saved run*) are in scope too.
+is a number, and an objective a one-value relation. `use solution;` brings
+in the `solution` relations (see *Querying a saved run*), the run's results.
 
 ```mica
 use std::sum;
@@ -1235,6 +1433,7 @@ require limit { exists w { weight(w) and w <= 2.0 } }
 maximize value { sum { c * x for k, c, x where item(k, c) and take(k, x) } }
 
 module report {
+    use solution;
     use super::{item, take, value, weight};
     output taken(k, earned) { exists c { take(k, 1.0) and item(k, c) and earned = c } }
     output totals(weight, value) { weight(weight) and value(value) }
@@ -1288,14 +1487,14 @@ These take several inputs:
 | `atan2(a,b,y)` | Angle of the point (b, a) in radians; `f64` |
 
 Results remain real-valued: `round(2.5,y)` binds `y` to `3.0`, not to an
-`i64`; convert with `std::numeric`. An input outside the domain or a
+`i64`; convert with `as i64` (*Converting values*). An input outside the domain or a
 non-finite result has no output (*Partial operations*): `sqrt(-1.0, y)` holds
 for no `y` and `abs` of the least `i64` has none. Composite formulas are written
 from these, as the great-circle distance below (the haversine formula).
 
 ```mica
 def roundedDistance(cost: i64) {
-    cost = std::numeric::toI64[std::math::round[std::math::sqrt[10.0]]]
+    cost = std::math::round[std::math::sqrt[10.0]] as i64
 }
 // (depot, latitude, longitude)
 def depot {
@@ -1320,37 +1519,6 @@ def roadKm(a: string, b: string, km: f64) {
     }
 }
 ```
-
-### `std::numeric`
-
-```mica
-use std::numeric::{toF64, toI64, toU64};
-def converted(signed: i64, unsigned: u64, real_value: f64) {
-    toI64(3.0, signed) and
-    toU64(signed, unsigned) and
-    toF64(unsigned, real_value)
-}
-```
-
-These are **checked, exact representation conversions**, not rounding functions.
-Inputs must be numeric; the second argument must be a variable of the target
-type. Only data/constant conversions are supported, not decision-dependent ones.
-There is one conversion per numeric type: `toU8`, `toU32`, `toU64`,
-`toU128`, `toI32`, `toI64`, `toF32`, and `toF64`.
-
-| Conversion | Valid when |
-|---|---|
-| integer → integer | Within the target range |
-| float → integer | Finite, integral, and within the target range |
-| integer → float | Exactly representable in the target |
-| `f64 → f32` | Exactly representable as an `f32` |
-| Same numeric type | Identity (floating input must be finite) |
-
-An invalid conversion has no output (*Partial operations*); `mica build run` reports an
-error with the builtin's source location and the number of rows. For example, `toI64(1.5,n)` holds for no `n`: choose rounding
-explicitly first. `toF64(9007199254740993,x)` holds for no `x` because it
-would lose precision; some larger even integers, such as 9007199254740994,
-remain exactly representable.
 
 Rounded distances remain real-valued and can be multiplied directly by binary
 decisions. This complete model has objective 3:
@@ -1517,8 +1685,8 @@ An aggregate is computed around the innermost comparison or call that reads it,
 and `x = sum { ... }` defines `x`. Where a call already binds `x` to a decision
 value (`total(t) and t = sum { ... }` with `t` a decision or a column
 computed from decisions), the equation compares the two, as a requirement's constraint.
-`count` is a `u64` whatever reads it: declare its column `u64`, or convert it
-with `std::numeric::toI64`. Aggregates cannot appear under `not`, `or`, or
+`count` is a `u64` whatever reads it: declare its column `u64`, or convert it:
+`n = count { for k in item } as i64`. Aggregates cannot appear under `not`, `or`, or
 `forall`. A total out of range (integer overflow, a non-finite float) has no
 value, so its group has no row.
 
@@ -1587,11 +1755,12 @@ characters (Unicode code points) from 0:
 | `substring(text, start, count, s)` | `count` characters from `start`, fewer at the end; none if `start` is past the end |
 | `replace(text, from, to, s)` | Every occurrence of `from` replaced by `to` |
 | `splitPart(text, separator, i, s)` | Part `i` of `text` split at `separator`; none past the last part |
-| `parseI64(text, n)`, `parseF64(text, x)` | The number written in `text` (digits, sign, point, exponent; no spaces) |
-| `toString(value, s)` | Any value written as text: `3`, `2.5`, `true` |
+
+Text converts to and from numbers and bools with `as`, `text as i64` and
+`n as string` (*Converting values*).
 
 ```mica
-use std::string::{lower, parseI64, splitPart, trim};
+use std::string::{lower, splitPart, trim};
 // (id, text)
 def label {
     (1, "North depot");
@@ -1609,7 +1778,7 @@ def cleaned(row: i64, region: string, quantity: i64) {
     exists code, text, trimmed {
         raw(row, code, text) and trim(code, trimmed) and
         exists low { lower(trimmed, low) and splitPart(low, "-", 1, region) } and
-        parseI64(text, quantity)
+        quantity = text as i64
     }
 }
 ```
@@ -1669,7 +1838,11 @@ relational plan.
 
 Parser, analyzer, and catalog diagnostics show source excerpts and underlined
 tokens, with terminal color when available (`NO_COLOR` disables color).
-Stdout carries command data; diagnostics go to stderr.
+Standard output carries only command data: the output tables of
+`mica build run`, and what `mica query` prints (tables, `--csv`, `--jsonl`).
+The run summary (run ID, status, objective) and diagnostics go to standard
+error, so `mica build run | grep ...` and `mica query --csv plan::make > make.csv`
+see data alone. A reader that stops early (`| head`) does not fail a run.
 
 Saved artifacts contain typed variable keys, affine rows and coefficients, named
 roots, solver outcome, primal assignments when available, and source provenance.
@@ -1682,7 +1855,8 @@ answers the rest without solving again. It evaluates Mica over a saved run
 with the same rules as outputs, but the run's model is in scope under the
 `model` module: `model::plan::make`, `model::source::machine`, and the
 model's own outputs, such as `model::report::taken`. Solve results live under
-`solution`. Declare one or more outputs; parameter names become column
+`solution`, which a query names without `use solution;`: there both are
+top-level modules. Declare one or more outputs; parameter names become column
 headers. Expression names never collide with the model's, but expressions may
 not declare anything into `model` or `solution`, and may not declare decisions
 or requirements.
@@ -1698,7 +1872,8 @@ mica query --run <run-id> --jsonl --file report.mica
 
 ```mica
 // Over a run of the complete model in the quick reference (`mica docs`).
-// Declared in the model itself, these would print with every run.
+// Declared in the model itself (after `use solution;`, and without
+// `model::`), these would print with every run.
 use std::sum;
 
 def made(p: string, units: f64) {
@@ -1722,6 +1897,7 @@ parameters.
 |---|---|
 | `solution::status(status)` | Solver status, e.g. `"optimal"`, `"infeasible"`. |
 | `solution::objective(value)` | Saved value of the selected objective; no row if none. |
+| `solution::round(round)` | Number of solves of the run: 1, or more when lazy requirements added instances between them. |
 | `solution::metric(name, value)` | Recorded solver metrics: `best_bound`, `mip_gap`, `solve_seconds`, `simplex_iterations`, `ipm_iterations`, `crossover_iterations`, `pdlp_iterations`, `mip_nodes`; the final check `verification_violations` (rows, bounds and integrality violated beyond the assignment-check tolerances) and, for LPs, `verification_dual_violations` (only those available). |
 | `solution::<requirement>::status(keys..., status)` | `"violated"`, `"binding"`, or `"slack"` per instance, with the assignment-check tolerances (absolute 1e-6, relative 1e-9); violated wins over binding. |
 | `solution::<requirement>::slack(keys..., slack)` | Tightest normalized slack over the instance's comparisons; negative when violated, about 0 for satisfied equalities. |
@@ -1729,6 +1905,7 @@ parameters.
 | `solution::<requirement>::shadowPrice(keys..., price)` | LP dual of the instance's comparison, for instances with exactly one comparison. |
 | `solution::<requirement>::term(keys..., index, kind, decision, decisionKeys, column, coefficient)` | The terms of each grounded comparison (`index` as in `comparison`): `coefficient` times the decision column `column` of the instance of `decision` whose keys are written in `decisionKeys` (e.g. `"A", 3`). `kind` is `"decision"`, or `"indicator"` for the binary that switches an alternative of an `or`, `implies` or `not` on; an indicator carries the requirement's own name and keys. Needs no solution. |
 | `solution::<requirement>::limit(keys..., index, bound, limit)` | The finite bounds of each grounded comparison as the solver has them, one row per bound (`"lower"` or `"upper"`). Needs no solution. |
+| `solution::<decision>::value(keys..., columns...)` | Saved value of each decision column, as `model::<decision>`; the name a model reads between solves (*Lazy requirements*). |
 | `solution::<decision>::bound(keys..., column, bound, limit)` | The finite bounds of each decision column in the solver model, one row per bound. |
 | `solution::<decision>::reducedCost(keys..., columns...)` | LP reduced cost of each decision column. |
 | `solution::<decision>::contribution(objective, keys..., columns...)` | Objective coefficient times saved value of each decision column, per objective name. |
@@ -1781,7 +1958,7 @@ output totals(needed: f64, available: f64) {
 
 Whole relations need no Mica: `mica query amount`,
 `mica query solution::plan::capacity::status`, `mica query solution::diagnosis`. For filters, joins, and aggregates pass outputs to
-`mica query --expr '...'`, or declare them in the model:
+`mica query --expr '...'`, or declare them in the model (there after `use solution;`):
 
 The `amount` queries use the first model in this reference; `plan::capacity`
 queries use the complete model in the quick reference.
@@ -1974,7 +2151,7 @@ requirement, here `meetDemand` in the complete model of the quick reference
 (`mica docs`), inside its `plan` module:
 
 ```mica
-var unmet(p: string) -> (units: real) { p in demand and units >= 0.0 }
+var unmet(p: string) -> (units: continuous) { p in demand and units >= 0.0 }
 require meetDemand {
     forall p in demand {
         sum { make[p, m] for m } + unmet[p] >= demand[p]

@@ -82,11 +82,11 @@ module plan {
     use source::{City, Product, arc, demand, nodeProduct, shipping, supply};
 
     // Individual bounds go in var bodies and become solver variable bounds.
-    var flow(origin: City, destination: City, product: Product) -> (quantity: real) {
+    var flow(origin: City, destination: City, product: Product) -> (quantity: continuous) {
         (origin, destination, product) in shipping and
         quantity >= 0.0
     }
-    var production(node: City, product: Product) -> (quantity: real) {
+    var production(node: City, product: Product) -> (quantity: continuous) {
         exists capacity {
             supply(node, product, capacity, _) and
             quantity >= 0.0 and

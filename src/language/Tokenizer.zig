@@ -181,7 +181,6 @@ fn match(self: *Tokenizer, expected: u8) bool {
 
 // Keep number text intact; conversion and overflow checks belong to the parser.
 fn number(self: *Tokenizer) Token.Tag {
-    const start = self.index - 1;
     var tag: Token.Tag = .integer;
     if (!self.digits(self.index > 0 and std.ascii.isDigit(self.buffer[self.index - 1]))) return .invalid;
     if (self.buffer[self.index] == '.' and self.buffer[self.index + 1] != '.') {
@@ -197,7 +196,6 @@ fn number(self: *Tokenizer) Token.Tag {
         if (!std.ascii.isDigit(self.buffer[self.index])) return .invalid;
         if (!self.digits(false)) return .invalid;
     }
-    if (tag == .float and std.mem.indexOfScalar(u8, self.buffer[start..self.index], '_') != null) return .invalid;
     return tag;
 }
 
@@ -319,7 +317,8 @@ test "formulas and keywords" {
 
 test "numbers and ranges" {
     try testTokenize("1_000_000 -9_223 1_000..2_000", &.{ .integer, .minus, .integer, .integer, .range, .integer });
-    try testTokenize("1_000.0 1.0_0 1e1_0 1_0e2 1_", &.{ .invalid, .invalid, .invalid, .invalid, .invalid });
+    try testTokenize("1_000.0 1.0_0 1e1_0 1_0e2", &.{ .float, .float, .float, .float });
+    try testTokenize("1_ 1.5_ 1.5e1_", &.{ .invalid, .invalid, .invalid });
     try testTokenize("0 -42 18446744073709551615 -9223372036854775808 1.25 -0.5 1e3 2E-4 3e+2 1..2 -2..-1", &.{
         .integer, .minus, .integer, .integer, .minus,   .integer, .float, .minus,   .float, .float, .float, .float,
         .integer, .range, .integer, .minus,   .integer, .range,   .minus, .integer,
@@ -377,7 +376,7 @@ test "consume helpers" {
 }
 
 test "model declarations arrows and external references" {
-    try testTokenize("var require minimize maximize output binary integer real -> -1 x-1 @\"t\"", &.{
+    try testTokenize("var require minimize maximize output binary integer continuous -> -1 x-1 @\"t\"", &.{
         .keyword_var, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_output,
         .identifier,  .identifier,      .identifier,       .arrow,            .minus,
         .integer,     .identifier,      .minus,            .integer,          .at,

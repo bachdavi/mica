@@ -31,15 +31,15 @@ const seeds = [_][]const u8{
     "def d(x: i64,y: i64) { (x = 1 and y = 2) or (x = 2 and y = 3) } def p(x: i64,z: i64) { exists y { d(x,y) and d(y,z) } }",
     "module a { def d(x: i64) { x in 0..4 } } use a::{d}; def p(x: i64) { x in d }",
     "def label(x: string) { x = \"\\uD83D\\uDE00\" }",
-    "var v(k: i64) -> (x: integer,y: real) { k in 0..3 } require r { forall k where k in 0..3 { exists x,y { v(k,x,y) and x>=0 and y>=0.0 } } }",
-    "def d { 0..3 } var v(k: i64) -> (x: real) { d(k) } require r { forall k in d { exists x { v(k,x) and x>=0.0 } } }",
-    "def d { (0, 1.0); (1, 2.0) } var v(k: i64) -> (x: real) { d(k,_) } require r { forall k, c where d(k,c) and c > 1.0 { exists x { v(k,x) and x<=c } } }",
-    "def d { 0..3 } def e { (0, 1.0) } var v(k: i64) -> (x: real) { d(k) } require r { forall k where v(k,_) { forall j where e(k,j) { exists x { v(k,x) and x>=j } } } }",
-    "use std::{sum}; var v(k: i64) -> (x: real) { k in 0..3 } require r { exists t { t = sum { x for k, x where v(k,x) } and t<=9.0 } } require s { exists x { v(0,x) and x>=1.0 } }",
-    "var v(k: i64) -> (x: real) { k in 0..3 } require bad(k: i64) { exists x { v(k,x) and x>=0.0 } }",
-    "var v(k: i64) -> (x: real) { k in 0..3 } require r { forall k where v(k,_) { k > 1 implies exists x { v(k,x) and x>=0.0 } } }",
-    "def d { 0..3 } var v(k: i64) -> (x: real) { d(k) } require bad { forall k in d { exists x { v(k,x) and x>=0.0 } } and forall k in d { exists x { v(k,x) and x<=1.0 } } }",
-    "var x -> (v: real); minimize cost { x[] } maximize other { x[]*2.0 }",
+    "var v(k: i64) -> (x: integer,y: continuous) { k in 0..3 } require r { forall k where k in 0..3 { exists x,y { v(k,x,y) and x>=0 and y>=0.0 } } }",
+    "def d { 0..3 } var v(k: i64) -> (x: continuous) { d(k) } require r { forall k in d { exists x { v(k,x) and x>=0.0 } } }",
+    "def d { (0, 1.0); (1, 2.0) } var v(k: i64) -> (x: continuous) { d(k,_) } require r { forall k, c where d(k,c) and c > 1.0 { exists x { v(k,x) and x<=c } } }",
+    "def d { 0..3 } def e { (0, 1.0) } var v(k: i64) -> (x: continuous) { d(k) } require r { forall k where v(k,_) { forall j where e(k,j) { exists x { v(k,x) and x>=j } } } }",
+    "use std::{sum}; var v(k: i64) -> (x: continuous) { k in 0..3 } require r { exists t { t = sum { x for k, x where v(k,x) } and t<=9.0 } } require s { exists x { v(0,x) and x>=1.0 } }",
+    "var v(k: i64) -> (x: continuous) { k in 0..3 } require bad(k: i64) { exists x { v(k,x) and x>=0.0 } }",
+    "var v(k: i64) -> (x: continuous) { k in 0..3 } require r { forall k where v(k,_) { k > 1 implies exists x { v(k,x) and x>=0.0 } } }",
+    "def d { 0..3 } var v(k: i64) -> (x: continuous) { d(k) } require bad { forall k in d { exists x { v(k,x) and x>=0.0 } } and forall k in d { exists x { v(k,x) and x<=1.0 } } }",
+    "var x -> (v: continuous); minimize cost { x[] } maximize other { x[]*2.0 }",
     "def p(x: string) { @\"duckdb://schema.table\"(x, _) }",
     "def d(x: i64) { x in 0..3 } def all() { forall x in d {d(x)} }",
     "def bad(x: i64) { missing(x) }",
@@ -50,9 +50,9 @@ const seeds = [_][]const u8{
     "def bad(x: i64) { exists y,z in 0..3 { x=y } }",
     // Every scalar type: typed rows, limits, conversions, aggregates.
     "def t { (255, 1.5, true); (0, -0.5, false) } def p(x: u8, y: f32, b: bool) { t(x, y, b) and b = true }",
-    "def p(x: u128, y: u64) { x = 340282366920938463463374607431768211455 and std::numeric::toU64(x, y) }",
-    "def p(x: i32, y: u32) { x in -2..3 and std::numeric::toU32(x, y) and x * 2147483647 > -2147483648 }",
-    "def p(x: f32, y: f64, z: f32) { x = 0.1 and std::numeric::toF64(x, y) and std::numeric::toF32(y, z) and z + 3.4028234663852886e38 > x }",
+    "def p(x: u128, y: u64) { x = 340282366920938463463374607431768211455 and y = x as u64 }",
+    "def p(x: i32, y: u32) { x in -2..3 and y = x as u32 and x * 2147483647 > -2147483648 }",
+    "def p(x: f32, y: f64, z: f32) { x = 0.1 and y = x as f64 and z = y as f32 and z + 3.4028234663852886e38 > x }",
     "use std::{sum, count, avg}; def t { (1, 200); (2, 100) } def s(z: u8, n: u64, m: f64) { z = sum { v for k, v where t(k, v) } and n = count { for k, v where t(k, v) } and m = avg { v for k, v where t(k, v) } else 0.0 }",
     "def d(x: u8) { x in 0..4 } def f(x: u8, b: bool) { d(x) and (b = true or b = false) and x * 64 >= 128 }",
     "def bad(x: u8) { x = 256 }",
@@ -220,7 +220,7 @@ fn generated(_: void, smith: *Smith) !void {
         const key = integer_types[smith.index(integer_types.len)];
         try out.writer.print("module n{d} {{ def d(x: {s}) {{ x in 0..{d} }} def selected(x: {s}) {{ d(x) and (", .{ i, key, smith.valueRangeAtMost(u8, 1, 20), key });
         try formula(smith, &out.writer, 3);
-        // Decisions are floats: integer data meets them through `toF64`.
+        // Decisions are floats: integer data meets them through `as f64`.
         try out.writer.print(") }} var amount(x: {s}) -> (v: integer) {{ d(x) }} ", .{key});
         // A requirement states its instances with `forall`s (over a
         // relation, a filter, an antecedent, or nested), or not at all (one
@@ -233,7 +233,7 @@ fn generated(_: void, smith: *Smith) !void {
             3 => try out.writer.writeAll("require bound { forall x where selected(x) { forall y in d { "),
             else => try out.writer.writeAll("require bound { exists x { x = 0 and "),
         }
-        try out.writer.writeAll("exists v, f { amount(x,v) and std::numeric::toF64(x, f) and v>=");
+        try out.writer.writeAll("exists v, f { amount(x,v) and f = x as f64 and v>=");
         try scalar(smith, &out.writer, "f", 2);
         try out.writer.writeAll(if (form == 3) " } } } }" else " } } }");
         try out.writer.writeAll(" minimize cost { sum { v for x, v where amount(x,v) } }");
@@ -246,7 +246,7 @@ fn generated(_: void, smith: *Smith) !void {
             try out.writer.print("{s} ({d}, {s}, {s})", .{ if (row == 0) "" else ";", row, value.literals[smith.index(value.literals.len)], if (smith.value(bool)) "true" else "false" });
         }
         try out.writer.print(" }} def typed(x: {s}, v: {s}, b: bool) {{ d(x) and t(x, v, b) }}", .{ key, value.name });
-        try out.writer.print(" def conv(x: {s}, y: {s}) {{ exists v {{ typed(x, v, _) and std::numeric::to{c}{s}(v, y) }} }}", .{ key, target.name, std.ascii.toUpper(target.name[0]), target.name[1..] });
+        try out.writer.print(" def conv(x: {s}, y: {s}) {{ exists v {{ typed(x, v, _) and y = v as {s} }} }}", .{ key, target.name, target.name });
         try out.writer.print(" def total(s: {s}) {{ s = {s} {{ v for x, v, b where typed(x, v, b) and b {s} true }} }} }}\n", .{ value.name, switch (smith.valueRangeAtMost(u8, 0, 2)) {
             0 => "sum",
             1 => "min",

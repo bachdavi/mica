@@ -3,6 +3,7 @@
 const std = @import("std");
 const Air = @import("../language/Air.zig");
 const types = @import("../types.zig");
+const text_table = @import("../text_table.zig");
 const assert = std.debug.assert;
 pub const Matrix = @import("Matrix.zig");
 const Model = @This();
@@ -92,17 +93,101 @@ pub const ExpectFailure = struct {
     expectation: []const u8,
     count: u64,
     samples: []const []const types.Value,
+    /// The relations of at most one row the expectation reads, such as
+    /// `solution::status`: what it compared, written after the instances
+    /// when it has no `sides`.
+    reads: []const Read = &.{},
+    /// The sides of the comparison it checks that show a value, at each of
+    /// `samples` (at its one instance without keys): what each failing
+    /// instance compared. Empty for any other check.
+    sides: []const Side = &.{},
 
     pub const sample_limit = 5;
+
+    /// One side of the comparison: its source text and its value per
+    /// instance, null where it has none (a read without a row).
+    pub const Side = struct {
+        text: []const u8,
+        values: []const ?types.Value,
+    };
+
+    /// A relation the expectation reads and its one row (null when it has
+    /// none). Borrows no evaluation state.
+    pub const Read = struct {
+        relation: []const u8,
+        row: ?[]const types.Value,
+
+        /// `solution::status is "optimal"`, `total is (2, 3.5)`, or
+        /// `total has no row`.
+        pub fn write(read: Read, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            const row = read.row orelse return writer.print("{s} has no row", .{read.relation});
+            try writer.print("{s} is ", .{read.relation});
+            if (row.len > 1) try writer.writeByte('(');
+            for (row, 0..) |value, i| {
+                if (i != 0) try writer.writeAll(", ");
+                try writeKey(writer, value);
+            }
+            if (row.len > 1) try writer.writeByte(')');
+        }
+    };
 
     /// `expectation c fails`, `... for j = "huge"`, or with several
     /// instances `... for 3 instances, e.g. (m = "B", h = 0), ...`, naming
     /// the key columns `names` (empty for an expectation that quantifies
     /// nothing). An expectation in the entity named `entity` names its
     /// instances as keys of it: `... for Job "j"`, `... for Op ("A17", 1)`.
+    /// Then what it compared: without keys, the `sides`
+    /// (`expectation c fails: total[] is 5`); with keys and sides, only the
+    /// count (`... fails for 3 instances`), as `writeTable` shows them;
+    /// otherwise the `reads` (`expectation s fails: status is "optimal"`,
+    /// or `...; cap is 5` after instances).
     pub fn write(failure: ExpectFailure, writer: *std.Io.Writer, names: []const []const u8, entity: ?[]const u8) std.Io.Writer.Error!void {
         // A conjunct of an expectation is an expectation of its own, `{name}${i}`.
         try writer.print("expectation {s} fails", .{Air.displayName(failure.expectation)});
+        if (failure.sides.len != 0) {
+            if (names.len != 0) return writer.print(" for {d} instance{s}", .{ failure.count, if (failure.count == 1) "" else "s" });
+            for (failure.sides, 0..) |side, i| {
+                try writer.writeAll(if (i == 0) ": " else ", ");
+                const value = side.values[0] orelse {
+                    try writer.print("{s} has no value", .{side.text});
+                    continue;
+                };
+                try writer.print("{s} is ", .{side.text});
+                try writeKey(writer, value);
+            }
+            return;
+        }
+        try failure.writeInstances(writer, names, entity);
+        for (failure.reads, 0..) |read, i| {
+            try writer.writeAll(if (i != 0) ", " else if (names.len == 0) ": " else "; ");
+            try read.write(writer);
+        }
+    }
+
+    /// With keys and `sides`, the failing instances `samples` as a table:
+    /// a column per key (`names`), then one per side, `-` where a side has
+    /// no value, and how many instances it leaves out. Nothing otherwise.
+    pub fn writeTable(failure: ExpectFailure, a: std.mem.Allocator, writer: *std.Io.Writer, names: []const []const u8) !void {
+        if (failure.sides.len == 0 or names.len == 0) return;
+        const width = names.len + failure.sides.len;
+        const columns = try a.alloc([]const u8, width);
+        defer a.free(columns);
+        @memcpy(columns[0..names.len], names);
+        for (columns[names.len..], failure.sides) |*column, side| column.* = side.text;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const cells = try arena.allocator().alloc([]const u8, width * failure.samples.len);
+        for (failure.samples, 0..) |keys, row| {
+            const line = cells[row * width ..][0..width];
+            assert(keys.len == names.len);
+            for (line[0..keys.len], keys) |*cell, key| cell.* = try text_table.cell(arena.allocator(), key, .{});
+            for (line[keys.len..], failure.sides) |*cell, side| cell.* = if (side.values[row]) |value| try text_table.cell(arena.allocator(), value, .{}) else "-";
+        }
+        try text_table.write(a, writer, columns, cells);
+        if (failure.count > failure.samples.len) try writer.print("(first {d} of {d} instances)\n", .{ failure.samples.len, failure.count });
+    }
+
+    fn writeInstances(failure: ExpectFailure, writer: *std.Io.Writer, names: []const []const u8, entity: ?[]const u8) std.Io.Writer.Error!void {
         if (names.len == 0) return;
         try writer.writeAll(" for ");
         if (failure.count > 1) try writer.print("{d} instances, e.g. ", .{failure.count});
@@ -132,6 +217,7 @@ pub const ExpectFailure = struct {
     fn writeKey(writer: *std.Io.Writer, key: types.Value) std.Io.Writer.Error!void {
         switch (key) {
             .string => |text| try writer.print("\"{s}\"", .{text}),
+            inline .f32, .f64 => |value| try writer.print("{d}", .{value}),
             inline else => |value| try writer.print("{any}", .{value}),
         }
     }

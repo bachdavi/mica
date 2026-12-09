@@ -123,7 +123,20 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
         reducer_brace[data.reducer.end] = true;
     }
     // Marks the brackets of every read without keys, `total[]`, written
-    // `total`: one form for a read of a relation without keys.
+    // `total`: one form for a read of a relation without keys. Not where a
+    // bare name would mean something else: a variable of that name
+    // (declared anywhere in the file, which errs toward keeping them), or
+    // before `else`, which a bare identifier does not take.
+    var variables: std.StringHashMapUnmanaged(void) = .empty;
+    defer variables.deinit(gpa);
+    for (tree.nodes.items(.tag), tree.nodes.items(.data)) |node_tag, data| switch (node_tag) {
+        .typed_binding => try variables.put(gpa, tree.tokenSlice(tree.nodeMainToken(data.binding.name)), {}),
+        .variables => for (tree.extra_data.items[data.extra_range.start..data.extra_range.end]) |item| {
+            if (tree.nodeTag(item) == .identifier) try variables.put(gpa, tree.tokenSlice(tree.nodeMainToken(item)), {});
+        },
+        .key_binding => if (tree.nodeTag(data.node) == .identifier) try variables.put(gpa, tree.tokenSlice(tree.nodeMainToken(data.node)), {}),
+        else => {},
+    };
     const empty_read = try gpa.alloc(bool, tree.tokens.items.len);
     defer gpa.free(empty_read);
     @memset(empty_read, false);
@@ -133,6 +146,11 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
         const close = data.call.end;
         if (tree.tokens.items[close].tag != .bracket_close) continue;
         assert(tree.tokens.items[close - 1].tag == .bracket_open);
+        const segments = tree.nodeData(data.call.name).extra_range;
+        if (segments.end - segments.start == 1) {
+            if (tree.tokens.items[close + 1].tag == .keyword_else) continue;
+            if (variables.contains(tree.tokenSlice(tree.nodeMainToken(data.call.name)))) continue;
+        }
         // A comment between the brackets is kept, and so are they.
         if (std.mem.indexOf(u8, source[tree.tokens.items[close - 1].loc.end..tree.tokens.items[close].loc.start], "//") != null) continue;
         empty_read[close - 1] = true;
@@ -230,7 +248,7 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
     const lists = try multilineLists(gpa, &tree);
     defer lists.deinit(gpa);
     const multiline = lists.multiline;
-    const short_checks = try shortEntityChecks(gpa, &tree);
+    const short_checks = try shortEntityChecks(gpa, &tree, empty_read);
     defer gpa.free(short_checks);
     var i: usize = 0;
     while (i < tree.tokens.items.len) {
@@ -346,8 +364,9 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
                 p.trim();
                 try p.write(text);
             },
+            // An integer keeps its space before `.`: `1.e` is no token.
             .double_colon, .period => {
-                p.trim();
+                if (tag == .period and previous == .integer) try p.space() else p.trim();
                 try p.write(text);
             },
             .colon => {
@@ -425,9 +444,9 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
                 // and the connective is not in parentheses.
                 const in_reducer = reducers.items.len > 0 and reducers.items[reducers.items.len - 1].blocks == blocks.items.len;
                 const stays = argument_else[i] or (in_reducer and (!reducers.items[reducers.items.len - 1].broken or reducers.items[reducers.items.len - 1].parens != paren_depth));
-                if (bracket_depth > 0) {
-                    try p.write(text);
-                } else if (stays) {
+                // In brackets (a reducer's filter in a read's keys) it stays
+                // on the line too.
+                if (stays or bracket_depth > 0) {
                     try p.space();
                     try p.write(text);
                     try p.space();
@@ -595,7 +614,7 @@ pub fn run(gpa: Allocator, io: std.Io, options: Options, out: *std.Io.Writer, er
     const check = options.check;
     const stdin = options.stdin;
     if ((stdin and options.paths.len != 0) or (!stdin and options.paths.len == 0)) {
-        try err.writeAll(Options.help);
+        try err.writeAll(if (stdin) "--stdin formats standard input; give no files with it.\nRun 'mica fmt --help' for usage.\n" else "Give files to format, or --stdin.\nRun 'mica fmt --help' for usage.\n");
         return 2;
     }
     if (stdin) {
@@ -703,8 +722,10 @@ fn lineWidth(output: []const u8) usize {
 
 /// Per token: for the `{` of a check directly in an entity whose body is
 /// one condition (no braces, `and`, `or` or comment), the width of the body
-/// on one line; 0 for every other token. Owned by the caller.
-fn shortEntityChecks(gpa: Allocator, tree: *const Ast) Allocator.Error![]usize {
+/// on one line; 0 for every other token. The brackets of `dropped` (empty
+/// reads, written without them) do not count, so the width is the same
+/// for the formatted text. Owned by the caller.
+fn shortEntityChecks(gpa: Allocator, tree: *const Ast, dropped: []const bool) Allocator.Error![]usize {
     const tokens = tree.tokens.items;
     const widths = try gpa.alloc(usize, tokens.len);
     @memset(widths, 0);
@@ -727,6 +748,7 @@ fn shortEntityChecks(gpa: Allocator, tree: *const Ast) Allocator.Error![]usize {
                     else => {},
                 }
                 if (std.mem.indexOf(u8, tree.source[tokens[close - 1].loc.end..tokens[close].loc.start], "//") != null) break false;
+                if (dropped[close]) continue;
                 if (width != 0) width += 1;
                 width += tokens[close].loc.end - tokens[close].loc.start;
             } else false;
@@ -1067,6 +1089,56 @@ test "terms before `in` and a reducer's else after its braces" {
     try std.testing.expectEqualStrings(formatted, again);
 }
 
+test "a read without keys drops its brackets only where a bare name reads the same" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const source = "def total { 5 } def fee { 1 } def p(total: i64, x: i64) { total in 0..10 and total[] = total and x = fee[] and x = plan::cap[] and x = fee[] else 0 and x = r[sum { v for v where q(v) and v > 0 }] }\n";
+    const formatted = try format(gpa, source, "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\def total {
+        \\    5
+        \\}
+        \\def fee {
+        \\    1
+        \\}
+        \\def p(total: i64, x: i64) {
+        \\    total in 0..10 and
+        \\    total[] = total and
+        \\    x = fee and
+        \\    x = plan::cap and
+        \\    x = fee[] else 0 and
+        \\    x = r[sum { v for v where q(v) and v > 0 }]
+        \\}
+        \\
+    ).diff(formatted);
+}
+
+test "an integer keeps its space before a field, and an entity check's width ignores dropped brackets" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const source = "def p(x: f64) { x = 1 .f + 1.5 .g } entity E { a: f64 expect c { aaaaaaaaaa[ ] + bbbbbbbbbb[ ] + cccccccccc[ ] + dddddddddd[ ] + eeeeeeeeee[ ] + ffffffff[ ] > a } }\n";
+    const formatted = try format(gpa, source, "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\def p(x: f64) {
+        \\    x = 1 .f + 1.5.g
+        \\}
+        \\entity E {
+        \\    a: f64,
+        \\    expect c { aaaaaaaaaa + bbbbbbbbbb + cccccccccc + dddddddddd + eeeeeeeeee + ffffffff > a }
+        \\}
+        \\
+    ).diff(formatted);
+    const reformat = try gpa.dupeSentinel(u8, formatted, 0);
+    defer gpa.free(reformat);
+    const again = try format(gpa, reformat, "test", &err.writer);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(formatted, again);
+}
+
 test "a parenthesized group stays on its line, or is indented around a block" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
@@ -1130,7 +1202,7 @@ test "formatter handles decisions requirements objectives and external columns" 
     var diagnostics: std.Io.Writer.Allocating = .init(gpa);
     defer diagnostics.deinit();
     const formatted = try format(gpa, "// model\nmodule app{def worker(w:string){@\"duckdb://sql.workers\"(_,w)} " ++
-        "var staffing(w:string) -> (hours:integer,active:binary){worker(w)} var finish -> (value: real); " ++
+        "var staffing(w:string) -> (hours:integer,active:binary){worker(w)} var finish -> (value: continuous); " ++
         "require nonnegative {exists x{finish(x) and x>=0.0}} " ++
         "require staffed { forall w where worker(w) { exists h,a{staffing(w,h,a) and h>=a}} } " ++
         "require worked{forall w in worker{exists h{staffing(w,h,_) and h>=1.0}}} " ++
@@ -1145,7 +1217,7 @@ test "formatter handles decisions requirements objectives and external columns" 
         \\    var staffing(w: string) -> (hours: integer, active: binary) {
         \\        worker(w)
         \\    }
-        \\    var finish -> (value: real);
+        \\    var finish -> (value: continuous);
         \\    require nonnegative {
         \\        exists x {
         \\            finish(x) and
@@ -1382,7 +1454,7 @@ test "formatter preserves string contents and rejects invalid source" {
     defer gpa.free(again);
     try std.testing.expectEqualStrings(result, again);
     try std.testing.expectError(error.InvalidSource, format(gpa, "def p(x: i64) {", "test", &err.writer));
-    try std.testing.expectError(error.InvalidSource, format(gpa, "def p(x: i64) { x = 1_000.0 }", "test", &err.writer));
+    try std.testing.expectError(error.InvalidSource, format(gpa, "def p(x: i64) { x = 1__000 }", "test", &err.writer));
 }
 
 test "add-types inserts inferred head types and changes nothing else" {
@@ -1604,7 +1676,7 @@ test "a comment in a head lays its parameters out one per line" {
         \\var ship(
         \\    // one per route
         \\    from: string, to: string
-        \\) -> (amount: real, // tons
+        \\) -> (amount: continuous, // tons
         \\  used: binary) { route(from, to, _) }
         \\output plan::shipped(from, to, // the route
         \\  amount // tons
@@ -1631,7 +1703,7 @@ test "a comment in a head lays its parameters out one per line" {
         \\    from: string,
         \\    to: string,
         \\) -> (
-        \\    amount: real, // tons
+        \\    amount: continuous, // tons
         \\    used: binary,
         \\) {
         \\    route(from, to, _)

@@ -131,6 +131,12 @@ const CLIArgs = union(enum) {
             \\    .keep_runs = 20
             \\        After each run, delete the oldest runs beyond this many.
             \\
+            \\    .max_rounds = 50
+            \\        The most solves of one run. A model with lazy requirements
+            \\        (requirements that read the run's results) is solved again
+            \\        while they add constraint rows; a run that still adds rows
+            \\        after this many solves fails.
+            \\
             \\    .progress = true
             \\        Draw live progress on standard error while build run and query
             \\        work. Off by default. Independently, each run records its
@@ -142,7 +148,7 @@ const CLIArgs = union(enum) {
             \\    .profiles = .{ .{ .name = "quick", ... }, ... }
             \\        Named overrides of model, external (each of duckdb and csv
             \\        replaces its list), objective, solver, solver_options
-            \\        (appended), solver_files, keep_runs, and progress;
+            \\        (appended), solver_files, keep_runs, max_rounds, and progress;
             \\        each may have a description.
             \\
         ;
@@ -343,7 +349,8 @@ const file_run_usage =
     \\    mica run [--objective <name>] <file>
     \\
     \\DESCRIPTION
-    \\    Solve <file> and print its summary and outputs, with default
+    \\    Solve <file> and print its outputs on standard output and its
+    \\    summary on standard error, with default
     \\    settings: mica.zon is not read, so the model's data must be inline
     \\    (no external DuckDB or CSV sources). The file's file modules are
     \\    loaded as in a project.
@@ -396,6 +403,10 @@ const run_usage =
     \\    After the last solve, every output declaration is evaluated with
     \\    decisions at their solved values, printed, and saved as CSV.
     \\
+    \\    Standard output carries only the outputs' tables; the run summary
+    \\    (run ID, status, objective) and diagnostics go to standard error.
+    \\    For one output as CSV or JSON lines, use mica query --csv <output>.
+    \\
     \\OPTIONS
     \\    --profile <name>
     \\        Apply a named profile from mica.zon on top of the project
@@ -406,7 +417,7 @@ const run_usage =
     \\
     \\CONFIGURATION
     \\    Settings (name, description, external, objective, solver,
-    \\    solver_options, solver_files, keep_runs, progress,
+    \\    solver_options, solver_files, keep_runs, max_rounds, progress,
     \\    profiles) are described in
     \\    mica config --help.
     \\
@@ -531,10 +542,12 @@ pub fn main(init: std.process.Init) !void {
 
 fn run(init: std.process.Init) !u8 {
     var out_buffer: [4096]u8 = undefined;
-    var out = std.Io.File.stdout().writerStreaming(init.io, &out_buffer);
-    // Unbuffered: diagnostics reach the terminal as they are written, so a
-    // partly buffered warning never ends up behind (or inside) later stdout.
-    var err = std.Io.File.stderr().writerStreaming(init.io, &.{});
+    // On a terminal, standard output shares the screen with live progress.
+    var out: Output = .init(.stdout(), init.io, &out_buffer, std.Io.File.stdout().isTty(init.io) catch false);
+    // Without a buffer of its own: diagnostics reach the terminal line by
+    // line as they are written, so a warning never ends up behind (or
+    // inside) later stdout.
+    var err: Output = .init(.stderr(), init.io, &.{}, true);
     errdefer out.interface.flush() catch {};
     defer err.interface.flush() catch {};
     const status = try runCommand(init, &out, &err);
@@ -542,7 +555,100 @@ fn run(init: std.process.Init) !u8 {
     return status;
 }
 
-fn runCommand(init: std.process.Init, out: *std.Io.File.Writer, err: *std.Io.File.Writer) !u8 {
+/// Standard output or error.
+///
+/// Once its reader closes the pipe (`mica build run | head`), what is
+/// written is discarded instead of failing the command: a run still
+/// completes and is saved as it would be otherwise, and the exit status is
+/// the command's own.
+///
+/// With `lines`, it writes whole lines, each under the standard error lock
+/// that live progress (`std.Progress`) draws under: progress is cleared
+/// first and redrawn below, never inside a line.
+const Output = struct {
+    /// Unbuffered; `interface` buffers.
+    file: std.Io.File.Writer,
+    lines: bool,
+    closed: bool = false,
+    /// With `lines`: the start of a line not yet ended. A longer line is
+    /// written in parts.
+    pending: [4096]u8 = undefined,
+    pending_len: usize = 0,
+    interface: std.Io.Writer,
+
+    fn init(file: std.Io.File, io: std.Io, buffer: []u8, lines: bool) Output {
+        return .{
+            .file = file.writerStreaming(io, &.{}),
+            .lines = lines,
+            .interface = .{ .buffer = buffer, .vtable = &.{ .drain = drain, .flush = flush } },
+        };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        assert(data.len != 0);
+        const self: *Output = @alignCast(@fieldParentPtr("interface", w));
+        const buffered = w.buffered();
+        w.end = 0;
+        if (!self.closed) self.write(buffered, data, splat) catch try self.close();
+        return std.Io.Writer.countSplat(data, splat);
+    }
+
+    fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const self: *Output = @alignCast(@fieldParentPtr("interface", w));
+        _ = try drain(w, &.{""}, 1);
+        if (self.closed or self.pending_len == 0) return;
+        self.writeLocked(&.{self.pending[0..self.pending_len]}) catch try self.close();
+        self.pending_len = 0;
+    }
+
+    /// After a failed write: a closed pipe discards what follows; any other
+    /// error fails.
+    fn close(self: *Output) std.Io.Writer.Error!void {
+        if ((self.file.err orelse return error.WriteFailed) != error.BrokenPipe) return error.WriteFailed;
+        self.closed = true;
+        self.pending_len = 0;
+    }
+
+    fn write(self: *Output, buffered: []const u8, data: []const []const u8, splat: usize) std.Io.Writer.Error!void {
+        const last = data[data.len - 1];
+        if (!self.lines) {
+            const file = &self.file.interface;
+            try file.writeAll(buffered);
+            for (data[0 .. data.len - 1]) |bytes| try file.writeAll(bytes);
+            return file.splatBytesAll(last, splat);
+        }
+        try self.emit(buffered);
+        for (data[0 .. data.len - 1]) |bytes| try self.emit(bytes);
+        for (0..splat) |_| try self.emit(last);
+    }
+
+    /// Writes the lines `bytes` ends, after `pending`, and keeps the rest.
+    fn emit(self: *Output, bytes: []const u8) std.Io.Writer.Error!void {
+        assert(self.lines);
+        const end = if (std.mem.lastIndexOfScalar(u8, bytes, '\n')) |index| index + 1 else 0;
+        if (end != 0) {
+            try self.writeLocked(&.{ self.pending[0..self.pending_len], bytes[0..end] });
+            self.pending_len = 0;
+        }
+        const rest = bytes[end..];
+        if (self.pending_len + rest.len > self.pending.len) {
+            try self.writeLocked(&.{ self.pending[0..self.pending_len], rest });
+            self.pending_len = 0;
+            return;
+        }
+        @memcpy(self.pending[self.pending_len..][0..rest.len], rest);
+        self.pending_len += rest.len;
+    }
+
+    fn writeLocked(self: *Output, parts: []const []const u8) std.Io.Writer.Error!void {
+        const io = self.file.io;
+        _ = io.lockStderr(&.{}, null) catch return error.WriteFailed;
+        defer io.unlockStderr();
+        for (parts) |part| try self.file.interface.writeAll(part);
+    }
+};
+
+fn runCommand(init: std.process.Init, out: *Output, err: *Output) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var flags: Flags = .{ .arena = init.arena.allocator(), .args = args[1..], .diagnostics = &err.interface };
     const command = flags.parse(CLIArgs) catch |e| switch (e) {
@@ -551,7 +657,12 @@ fn runCommand(init: std.process.Init, out: *std.Io.File.Writer, err: *std.Io.Fil
             return 0;
         },
         error.InvalidArguments => {
-            try err.interface.writeAll(flags.help);
+            // A bare `mica` gets the command list; anything else a pointer
+            // to the help of the command it names.
+            if (args.len == 1) try err.interface.writeAll(flags.help) else {
+                const command = try std.mem.join(init.arena.allocator(), " ", args[1..][0..flags.command_len]);
+                try err.interface.print("Run 'mica {s}{s}--help' for usage.\n", .{ command, if (command.len == 0) "" else " " });
+            }
             return 2;
         },
         else => return e,
@@ -687,7 +798,7 @@ fn enterProject(init: std.process.Init) !ProjectConfig.Location {
 
 /// The project settings with `profile` applied; null after reporting an
 /// invalid configuration (exit status 2).
-fn loadConfig(init: std.process.Init, profile: ?[]const u8, err: *std.Io.File.Writer) !?ProjectConfig {
+fn loadConfig(init: std.process.Init, profile: ?[]const u8, err: *Output) !?ProjectConfig {
     const a = init.arena.allocator();
     const project = ProjectConfig.load(init.gpa, a, init.io, .cwd(), &err.interface) catch |e| {
         if (e == error.InvalidConfig) return null;
@@ -700,7 +811,7 @@ fn loadConfig(init: std.process.Init, profile: ?[]const u8, err: *std.Io.File.Wr
     };
 }
 
-fn queryCommand(init: std.process.Init, options: CLIArgs.Query, out: *std.Io.File.Writer, err: *std.Io.File.Writer) !u8 {
+fn queryCommand(init: std.process.Init, options: CLIArgs.Query, out: *Output, err: *Output) !u8 {
     const a = init.arena.allocator();
     const modes = @as(u8, @intFromBool(options.expr != null)) + @intFromBool(options.file != null) + @intFromBool(options.list) + @intFromBool(options.describe);
     const named = options.names.len != 0;
@@ -708,9 +819,10 @@ fn queryCommand(init: std.process.Init, options: CLIArgs.Query, out: *std.Io.Fil
         !((options.expr != null or options.file != null) and named) and
         !(options.describe and options.names.len != 1) and
         !((options.list or options.describe or (modes == 0 and !named)) and options.csv) and
+        !(options.csv and options.names.len > 1) and
         !(modes == 0 and !named and options.jsonl);
     if (!valid) {
-        try err.interface.writeAll("Give relation names, --list [prefixes], --describe <relation>, --expr, or --file (at most one); at most one of --jsonl and --csv. --csv needs a single table, and the overview is text only.\n" ++ query_usage);
+        try err.interface.writeAll("Give relation names, --list [prefixes], --describe <relation>, --expr, or --file (at most one); at most one of --jsonl and --csv. --csv needs a single table, and the overview is text only.\nRun 'mica query --help' for usage.\n");
         return 2;
     }
     const mode: compiler.query.Mode = if (options.list)
@@ -790,7 +902,7 @@ const SourceOptions = struct {
     in_memory: bool = false,
 };
 
-fn sourceCommand(init: std.process.Init, command: SourceCommand, options: SourceOptions, out: *std.Io.File.Writer, err: *std.Io.File.Writer) !u8 {
+fn sourceCommand(init: std.process.Init, command: SourceCommand, options: SourceOptions, out: *Output, err: *Output) !u8 {
     const a = init.arena.allocator();
     const solving = command == .run;
     const config = options.config;
@@ -918,17 +1030,19 @@ fn sourceCommand(init: std.process.Init, command: SourceCommand, options: Source
         const spans_path = try artifact.filePath("spans.jsonl");
         spans.attach(.cwd(), spans_path) catch |e| try err.interface.print("{s}: {s}; continuing without progress spans.\n", .{ spans_path, @errorName(e) });
     }
+    // The run's summary goes to standard error; standard output carries only
+    // its outputs, so they can be piped.
+    const summary = &err.interface;
     if (config.name) |name| {
-        try out.interface.print("Project: {s}", .{name});
-        if (options.profile) |profile| try out.interface.print(" (profile: {s})", .{profile});
-        try out.interface.writeByte('\n');
-    } else if (options.profile) |profile| try out.interface.print("Profile: {s}\n", .{profile});
-    if (!options.in_memory) try out.interface.print("Run: {s}\n", .{artifact.id});
-    try out.interface.flush();
+        try summary.print("Project: {s}", .{name});
+        if (options.profile) |profile| try summary.print(" (profile: {s})", .{profile});
+        try summary.writeByte('\n');
+    } else if (options.profile) |profile| try summary.print("Profile: {s}\n", .{profile});
+    if (!options.in_memory) try summary.print("Run: {s}\n", .{artifact.id});
     const status = try solve(init.gpa, init.io, &inputs, &plan, &config, &artifact, output_sources, .{ .path = path, .tree = &tree, .air = &air, .files = &sources }, color, &out.interface, &err.interface);
     if (config.keep_runs) |keep| {
         const deleted = try Artifact.clean(a, init.io, .cwd(), .{ .keep = keep });
-        if (deleted != 0) try out.interface.print("Deleted {d} old run{s} (keep_runs = {d}).\n", .{ deleted, if (deleted == 1) "" else "s", keep });
+        if (deleted != 0) try summary.print("Deleted {d} old run{s} (keep_runs = {d}).\n", .{ deleted, if (deleted == 1) "" else "s", keep });
     }
     return status;
 }
@@ -960,9 +1074,14 @@ fn writeCheckSummary(plan: *const compiler.Plan, air: *const compiler.Air, paths
     // their own, once per declaration (not per conjunct, `{name}${i}`).
     // Those that read `solution::` relations have none.
     var expectations: usize = 0;
-    for (plan.relations) |relation| {
+    // Requirements that read the run's results (`Plan.Relation.round`).
+    var lazy: usize = 0;
+    for (plan.relations, air.relations) |relation, analyzed| {
+        // The run's results are no declarations of the model.
+        if (analyzed.results) continue;
         if (!relation.expect) {
             counts.getPtr(relation.kind).* += 1;
+            if (relation.kind == .requirement and relation.round) lazy += 1;
         } else if (std.mem.indexOfScalar(u8, relation.name, '$') == null) expectations += 1;
     }
     for (air.after_solve) |name| {
@@ -974,11 +1093,12 @@ fn writeCheckSummary(plan: *const compiler.Plan, air: *const compiler.Air, paths
     const objectives = counts.get(.minimize) + counts.get(.maximize);
     try out.print("Model: {s}", .{paths[0]});
     if (paths.len > 1) try out.print(" + {d} more file{s}", .{ paths.len - 1, if (paths.len == 2) "" else "s" });
-    try out.print("\nDeclarations: {d} decision{s}, {d} requirement{s}, {d} expectation{s}", .{
+    try out.print("\nDeclarations: {d} decision{s}, {d} requirement{s}", .{
         counts.get(.variable),    if (counts.get(.variable) == 1) "" else "s",
         counts.get(.requirement), if (counts.get(.requirement) == 1) "" else "s",
-        expectations,             if (expectations == 1) "" else "s",
     });
+    if (lazy != 0) try out.print(" ({d} lazy)", .{lazy});
+    try out.print(", {d} expectation{s}", .{ expectations, if (expectations == 1) "" else "s" });
     if (air.after_solve.len != 0) try out.print(" ({d} after solving)", .{air.after_solve.len});
     try out.print(", {d} objective{s}, {d} definition{s}, {d} output{s}\n", .{
         objectives,            if (objectives == 1) "" else "s",
@@ -1125,6 +1245,8 @@ fn reportRecursiveChanges(err: *std.Io.Writer, sources: *const compiler.SourceSe
 fn reportEmptyRequirements(err: *std.Io.Writer, sources: *const compiler.SourceSet, plan: *const compiler.Plan, model: *const compiler.SolverModel, color: bool) !void {
     for (plan.rules, 0..) |rule, i| {
         if (rule.sink != .requirement or plan.relations[rule.target].expect) continue;
+        // A lazy requirement selects its instances after each solve.
+        if (plan.relations[rule.target].round) continue;
         const repeated = for (plan.rules[0..i]) |earlier| {
             if (earlier.target == rule.target) break true;
         } else false;
@@ -1177,6 +1299,7 @@ fn reportExpectFailures(err: *std.Io.Writer, sources: *const compiler.SourceSet,
             const location = plan.graph.get(r.root).location;
             try sources.render(err, location.start, location.end, message.written(), color);
         } else try err.print("error: {s}\n", .{message.written()});
+        try failure.writeTable(std.heap.page_allocator, err, names);
     }
     return model.expect_failures.len != 0;
 }
@@ -1429,11 +1552,12 @@ fn reportGroundingFailure(err: *std.Io.Writer, sources: *const compiler.SourceSe
         error.UnboundedDisjunct => "with this data, an alternative of this requirement (a side of `or`, or a negated comparison) constrains decisions without a finite bound, so no big-M can switch it off; bound those decisions in their `var` declarations",
         error.InexactStrictComparison => "with this data, a strict comparison of this requirement (written, or from negating a comparison) has fractional coefficients or bounds the solver cannot tighten exactly; LP/MIP solvers state only <=, >= and =, so compare integer decisions with integral coefficients, or state the other side with a margin",
         error.TooManyAlternatives => "with this data, an instance of this requirement holds under more than 1024 alternatives (combinations of `or`, negations and witnesses of an `exists`), each a binary decision; split the requirement or key the witnesses",
-        error.AmbiguousDecisionBounds => "with this data, a decision of this declaration gets its bounds from several rows with different limits (an implicit 'or' of bounds); make the limit unique per key, e.g. by marking the data's `key` columns, or state which applies, e.g. `c = min { l for l where limit(k, l) }`",
+        error.AmbiguousDecisionBounds => "with this data, a decision of this declaration gets its bounds from several rows with different limits (an implicit 'or' of bounds); make the limit unique per key, e.g. by marking the data's `key` columns, or state which applies, e.g. `v <= min { l for l where limit(k, l) } else 0.0`",
         error.UndefinedOperation => "operations without a result (see above) are errors; guard them (e.g. `c != 0.0 and r = l / c`)",
         error.DuplicateKey => "two rows have the same key, but a relation with `key` columns has one row per key",
         error.MissingKey => "values that are not keys of their entity (see above) are errors",
         error.MissingRead => "reads without a row in an aggregate's domain (see above) are errors",
+        error.LazyAlternatives => "an instance of this requirement holds under several alternatives (`or`, `implies`, `not`, or several witnesses of an `exists` over decision values), which a requirement that reads the run's results cannot add between solves; state one conjunction of comparisons",
         else => @errorName(e),
     };
     if (e == error.DuplicateKey and duplicates.len != 0) {
@@ -1456,7 +1580,7 @@ fn reportGroundingFailure(err: *std.Io.Writer, sources: *const compiler.SourceSe
             const prefix = plan.relations[duplicate.relation].read_prefix;
             const message = if (prefix == 0)
                 // Read by value (`Plan.Relation.read_prefix`): a key of no columns.
-                std.fmt.bufPrint(&buffer, "grounding failed: '{s}' has several rows, but it is read as a value (`{s}`, `{s}[]`), which needs at most one; keep one, or join its rows with a call, e.g. `exists v {{ {s}(v) and ... }}`", .{ name, name, name, name }) catch reason
+                std.fmt.bufPrint(&buffer, "grounding failed: '{s}' has several rows, but it is read as a value (`{s}`), which needs at most one; keep one, or join its rows with a call, e.g. `exists v {{ {s}(v) and ... }}`", .{ name, name, name }) catch reason
             else if (prefix) |width|
                 // Read by a prefix of its columns: a key of them.
                 if (duplicate.count == 1)
@@ -1491,8 +1615,12 @@ fn reportGroundingFailure(err: *std.Io.Writer, sources: *const compiler.SourceSe
 fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, plan: *const compiler.Plan, config: *const ProjectConfig, artifact: *Artifact, output_sources: []const compiler.Air.ExternalSource, source: compiler.source_map.Source, color: bool, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     errdefer artifact.failure("Run failed; see command diagnostics.") catch {};
     const requested = config.objective;
-    var model = (try ground(gpa, io, inputs, plan, output_sources, artifact, source, color, err)) orelse return 1;
+    var rounds: Rounds = .{};
+    defer rounds.deinit(gpa);
+    var model = (try ground(gpa, io, inputs, plan, output_sources, artifact, source, color, err, &rounds)) orelse return 1;
     defer model.deinit();
+    // Only lazy requirements need the evaluation again.
+    if (!rounds.active()) rounds.deinit(gpa);
     try reportFalseInstances(err, source.files.?, plan, &model, color);
     try reportFalseBounds(err, source.files.?, plan, &model, color);
     try reportDrops(err, source.files.?, plan, &model, color);
@@ -1544,7 +1672,7 @@ fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pla
         else => return e,
     };
     defer backend.deinit();
-    const solver = backend.interface();
+    var solver = backend.interface();
     artifact.metadata.stage = "solver_options";
     solver.setOptions(config.solver_options) catch |e| {
         if (e == error.OutOfMemory) return e;
@@ -1554,18 +1682,58 @@ fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pla
     };
     if (chosen) |index| artifact.metadata.objective = try artifact.allocator.dupe(u8, model.getRoot(index).name);
     try artifact.solverOptions(solver);
-    artifact.metadata.stage = "solving";
-    const values = try gpa.alloc(f64, model.variables.len);
+    var values = try gpa.alloc(f64, model.variables.len);
     defer gpa.free(values);
-    const solving = compiler.progress.start("Solving", 0);
-    const outcome = compiler.solve.run(gpa, solver, &model, values, chosen) catch |e| {
+    // One solve, or with lazy requirements one per round: each solution
+    // selects their instances, and the model is solved again with the
+    // constraint rows they add, until a round adds none.
+    var solves: u32 = 0;
+    const outcome = while (true) {
+        solves += 1;
+        artifact.metadata.stage = "solving";
+        const solving = compiler.progress.start("Solving", 0);
+        const solved = compiler.solve.run(gpa, solver, &model, values, chosen) catch |e| {
+            solving.end();
+            if (e == error.ValueBeyondSolverRange) return loadFailed(artifact, err, e);
+            try artifact.failure(@errorName(e));
+            try err.print("Solver failed: {s}\n", .{@errorName(e)});
+            return 1;
+        };
         solving.end();
-        if (e == error.ValueBeyondSolverRange) return loadFailed(artifact, err, e);
-        try artifact.failure(@errorName(e));
-        try err.print("Solver failed: {s}\n", .{@errorName(e)});
-        return 1;
+        // Without a solution nothing is selected: the run ends as solved.
+        if (!rounds.active() or !solved.result.has_primal) break solved;
+        artifact.metadata.stage = "grounding";
+        const added = (try nextRound(gpa, plan, &rounds, &model, values, solved.result, solves, artifact, source, color, err)) orelse return 1;
+        if (added == 0) break solved;
+        try err.print("Solve {d}: lazy requirements add {d} constraint row{s}\n", .{ solves, added, if (added == 1) "" else "s" });
+        if (solves >= config.max_rounds) {
+            try artifact.failure("Lazy requirements still add constraint rows at the round limit.");
+            try err.print("Lazy requirements still add constraint rows after {d} solve{s} (max_rounds in mica.zon), so the last solution does not satisfy them.\n", .{ solves, if (solves == 1) "" else "s" });
+            return 1;
+        }
+        var failed: ?compiler.Plan.RelationId = null;
+        const next = compiler.model_builder.build(gpa, plan, &rounds.state.?, &rounds.grounding.?, .{ .failed = &failed, .lazy = &rounds.lazy.? }) catch |e| {
+            if (e == error.OutOfMemory) return e;
+            try artifact.failure(@errorName(e));
+            try reportGroundingFailure(err, source.files.?, plan, e, failed, &.{}, color);
+            return 1;
+        };
+        model.deinit();
+        model = next;
+        // Roots are numbered again: the objective is found by its name.
+        if (chosen != null) chosen = for (model.roots, 0..) |root, i| {
+            if (root.kind != .requirement and std.mem.eql(u8, root.name, artifact.metadata.objective.?)) break @fromBackingInt(@intCast(i));
+        } else unreachable;
+        if (model.variables.len != values.len) {
+            // An added instance brought indicator columns along.
+            values = try gpa.realloc(values, model.variables.len);
+            backend.deinit();
+            backend = try compiler.backend.Instance.init(config.solver, gpa, model.variables.len, err);
+            solver = backend.interface();
+            try solver.setOptions(config.solver_options);
+            try artifact.solverOptions(solver);
+        }
     };
-    solving.end();
     // The solver holds the whole model it solved.
     if (config.solver_files.model) |format| try artifact.solverModel(solver, format);
     const result = outcome.result;
@@ -1575,6 +1743,7 @@ fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pla
         try metrics.append(gpa, .{ .name = "verification_violations", .value = @floatFromInt(outcome.verification.violations) });
         if (outcome.verification.dual_violations) |count| try metrics.append(gpa, .{ .name = "verification_dual_violations", .value = @floatFromInt(count) });
     }
+    if (rounds.active()) try metrics.append(gpa, .{ .name = "rounds", .value = @floatFromInt(solves) });
     if (config.solver_files.solution and result.has_primal) try artifact.solverSolution(solver);
     // An infeasible run saves its diagnosis, so queries never recompute it.
     var conflict: ?compiler.Conflict = null;
@@ -1610,37 +1779,38 @@ fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pla
             try err.print("Could not save results to {s}: {s}\n", .{ results_path, @errorName(e) });
             return 1;
         };
-        try out.print("Results: {s}\n", .{results_path});
+        try err.print("Results: {s}\n", .{results_path});
     }
     const label = compiler.Solver.statusName(result.status);
     artifact.metadata.solver_status = result.status;
     artifact.metadata.objective_value = result.objective;
     artifact.metadata.stage = "complete";
     try artifact.finish(label);
-    try out.print("Status: {s} ({s} {d})\n", .{ label, result.backend.name, result.status });
-    try out.writeAll(solutionLine(result.status, result.has_primal));
+    try err.print("Status: {s} ({s} {d})\n", .{ label, result.backend.name, result.status });
+    if (rounds.active()) try err.print("Solves: {d}\n", .{solves});
+    try err.writeAll(solutionLine(result.status, result.has_primal));
     if (chosen) |index| {
         const root = model.getRoot(index);
-        try out.print("Objective: {s} ({s})\n", .{ root.name, @tagName(root.kind) });
+        try err.print("Objective: {s} ({s})\n", .{ root.name, @tagName(root.kind) });
         if (result.status == compiler.Solver.Status.unbounded) {
-            try out.writeAll("Objective value: unbounded\n");
-        } else if (result.objective) |value| try out.print("Objective value: {d}\n", .{value}) else try out.writeAll("Objective value: none (no feasible solution)\n");
-    } else try out.writeAll("Objective: feasibility\n");
+            try err.writeAll("Objective value: unbounded\n");
+        } else if (result.objective) |value| try err.print("Objective value: {d}\n", .{value}) else try out.writeAll("Objective value: none (no feasible solution)\n");
+    } else try err.writeAll("Objective: feasibility\n");
     if (conflict) |found| {
         const instances = countTrue(found.affected);
         switch (found.method) {
-            .constant_contradiction, .bound_propagation, .lp_certificate => try out.print("Conflict: {d} requirement instance{s} ({s}).\n", .{ instances, if (instances == 1) "" else "s", found.method.label() }),
-            .integrality => try out.writeAll("Conflict: the LP relaxation is feasible; integrality makes the model infeasible.\n"),
-            .none => try out.print("Conflict: none found; {s}.\n", .{found.note orelse "no step proved infeasibility"}),
+            .constant_contradiction, .bound_propagation, .lp_certificate => try err.print("Conflict: {d} requirement instance{s} ({s}).\n", .{ instances, if (instances == 1) "" else "s", found.method.label() }),
+            .integrality => try err.writeAll("Conflict: the LP relaxation is feasible; integrality makes the model infeasible.\n"),
+            .none => try err.print("Conflict: none found; {s}.\n", .{found.note orelse "no step proved infeasibility"}),
         }
         // A run kept in memory cannot be evaluated later: it explains itself.
-        if (artifact.results != null) try out.writeAll("Explain it with: mica query solution::diagnosis\n");
+        if (artifact.results != null) try err.writeAll("Explain it with: mica query solution::diagnosis\n");
     }
-    if (result.best_bound) |bound| try out.print("Best bound: {d}\n", .{bound});
-    if (result.mip_gap) |gap| try out.print("MIP gap: {d}%\n", .{gap * 100});
+    if (result.best_bound) |bound| try err.print("Best bound: {d}\n", .{bound});
+    if (result.mip_gap) |gap| try err.print("MIP gap: {d}%\n", .{gap * 100});
     if (artifact.results == null) if (conflict) |found| {
-        try out.writeByte('\n');
-        try compiler.diagnosis.write(run_arena.allocator(), solved.sources, out, &model, .{
+        try err.writeByte('\n');
+        try compiler.diagnosis.write(run_arena.allocator(), solved.sources, err, &model, .{
             .certificate = if (found.method == .lp_certificate) found.certificate else null,
             .integrality = found.method == .integrality,
             .note = found.note,
@@ -1651,8 +1821,9 @@ fn solve(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pla
     // its outcome: a run without a solution has no decision values, but
     // `solution::` relations.
     if (source.air.output_count != 0 or source.air.after_solve.len != 0) {
-        try out.writeByte('\n');
-        try out.flush();
+        // Separates the summary from the outputs on a terminal, not in
+        // standard output.
+        try err.writeByte('\n');
         if (!try evaluateOutputs(gpa, io, artifact, solved, plan, source, color, out, err) and status == 0) status = 1;
     }
     return status;
@@ -1701,10 +1872,86 @@ fn renderModelDiagnostic(context: *const anyopaque, err: *std.Io.Writer, start: 
     }
 }
 
+/// What grounding leaves for the later solves of a run with lazy
+/// requirements (`Plan.Relation.round`): the evaluated relations with the
+/// input snapshot they read, the grounding their rows refer to, the results
+/// relations each solve fills, and the lazy requirements' instances so far.
+/// `ground` fills it; for any other model it is released before solving.
+const Rounds = struct {
+    snapshot: ?compiler.DatabaseFile = null,
+    state: ?compiler.Database = null,
+    grounding: ?compiler.Grounding = null,
+    results: ?compiler.RoundResults = null,
+    lazy: ?compiler.model_builder.Lazy = null,
+
+    /// Whether the model has a lazy requirement, and the evaluation is kept.
+    fn active(self: *const Rounds) bool {
+        return if (self.lazy) |lazy| lazy.pools.len != 0 else false;
+    }
+
+    fn deinit(self: *Rounds, gpa: std.mem.Allocator) void {
+        if (self.lazy) |*lazy| lazy.deinit(gpa);
+        if (self.results) |*results| results.deinit(gpa);
+        if (self.grounding) |*grounding| grounding.deinit();
+        if (self.state) |*state| state.deinit(gpa);
+        if (self.snapshot) |*file| file.deinit();
+        self.* = .{};
+    }
+};
+
+/// After a solve of a model with lazy requirements: evaluates what reads the
+/// run's results over `values`, the solution of `model`, and adds the
+/// instances the lazy requirements select to `rounds.lazy`. Returns how many
+/// constraint rows they add that the model does not have (0: the fixed
+/// point); null after reporting a failure, which is recorded in the artifact.
+fn nextRound(gpa: std.mem.Allocator, plan: *const compiler.Plan, rounds: *Rounds, model: *const compiler.SolverModel, values: []const f64, result: compiler.Solver.Result, solves: u32, artifact: *Artifact, source: compiler.source_map.Source, color: bool, err: *std.Io.Writer) !?usize {
+    assert(rounds.active() and result.has_primal);
+    const state = &rounds.state.?;
+    const grounding = &rounds.grounding.?;
+    try rounds.results.?.fill(gpa, plan, .{
+        .model = model,
+        .values = values,
+        .objective = result.objective,
+        .status = compiler.Solver.statusName(result.status),
+        .round = solves,
+    });
+    const undefined_rows = try gpa.alloc(u64, plan.graph.operators.len);
+    defer gpa.free(undefined_rows);
+    @memset(undefined_rows, 0);
+    var failed: ?compiler.Plan.RelationId = null;
+    var duplicates: std.ArrayList(compiler.evaluator.Duplicate) = .empty;
+    defer {
+        for (duplicates.items) |duplicate| gpa.free(duplicate.key);
+        duplicates.deinit(gpa);
+    }
+    const added = blk: {
+        compiler.evaluator.executeRound(gpa, plan, state, .{ .grounding = grounding, .undefined_rows = undefined_rows, .failed = &failed, .duplicates = &duplicates }) catch |e| break :blk e;
+        try reportUndefined(gpa, err, source.files.?, plan, undefined_rows, color);
+        if (compiler.undefined_rows.total(undefined_rows) != 0) {
+            failed = null;
+            break :blk error.UndefinedOperation;
+        }
+        // What grounding checks of the data holds for what the results
+        // define, too.
+        const missing_keys = try reportMissingKeys(gpa, err, source.files.?, plan, state, color);
+        const missing_casts = try reportEntityCasts(gpa, err, source.files.?, plan, source.air, state, color);
+        const missing_reads = try reportReadChecks(gpa, err, source.files.?, plan, source.air, state, color);
+        if (missing_keys or missing_casts) break :blk error.MissingKey;
+        if (missing_reads) break :blk error.MissingRead;
+        break :blk compiler.model_builder.absorb(gpa, plan, state, grounding, .{ .failed = &failed }, &rounds.lazy.?);
+    };
+    return added catch |e| {
+        if (e == error.OutOfMemory) return e;
+        try artifact.failure(@errorName(e));
+        try reportGroundingFailure(err, source.files.?, plan, e, failed, duplicates.items, color);
+        return null;
+    };
+}
+
 /// Snapshot the external sources the plan reads (and those only outputs
 /// read) into `inputs.db` (connectors are used only for that), then ground.
 /// Null after reporting a failure, which is recorded in the artifact.
-fn ground(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, plan: *const compiler.Plan, output_sources: []const compiler.Air.ExternalSource, artifact: *Artifact, source: compiler.source_map.Source, color: bool, err: *std.Io.Writer) !?compiler.SolverModel {
+fn ground(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, plan: *const compiler.Plan, output_sources: []const compiler.Air.ExternalSource, artifact: *Artifact, source: compiler.source_map.Source, color: bool, err: *std.Io.Writer, rounds: *Rounds) !?compiler.SolverModel {
     if (plan.affine.ineligible) |ineligible| {
         try artifact.failure(ineligible.reason);
         try reportGroundingFailure(err, source.files.?, plan, error.UnsupportedAffineModel, null, &.{}, color);
@@ -1716,8 +1963,7 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pl
     defer compiler.external.freeSources(gpa, sources);
     // A run kept in memory has no external sources (`Artifact.memory`), so
     // there is nothing to snapshot.
-    var snapshot: ?compiler.DatabaseFile = null;
-    defer if (snapshot) |*file| file.deinit();
+    assert(rounds.state == null);
     if (artifact.directory != null) {
         const inputs_path = try artifact.filePath("inputs.db");
         var diagnostic: compiler.external.Diagnostic = .{};
@@ -1729,19 +1975,23 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pl
             } else try err.print("Input snapshot failed: {s}\n", .{@errorName(e)});
             return null;
         };
-        snapshot = try compiler.DatabaseFile.open(gpa, io, inputs_path);
+        rounds.snapshot = try compiler.DatabaseFile.open(gpa, io, inputs_path);
     } else assert(sources.len == 0);
     artifact.metadata.stage = "grounding";
-    var state = compiler.Database.init(gpa, plan) catch |e| {
+    rounds.state = compiler.Database.init(gpa, plan) catch |e| {
         if (e == error.OutOfMemory) return e;
         try artifact.failure(@errorName(e));
         try err.print("Grounding failed: {s}\n", .{@errorName(e)});
         return null;
     };
-    defer state.deinit(gpa);
-    if (snapshot) |*file| try state.attach(gpa, plan, file, null);
-    var grounding = try compiler.Grounding.init(gpa);
-    defer grounding.deinit();
+    const state = &rounds.state.?;
+    if (rounds.snapshot) |*file| try state.attach(gpa, plan, file, null);
+    rounds.grounding = try compiler.Grounding.init(gpa);
+    const grounding = &rounds.grounding.?;
+    // No solve yet: the results a model reads have no rows.
+    rounds.results = try compiler.RoundResults.init(gpa, plan, state);
+    rounds.lazy = try compiler.model_builder.Lazy.init(gpa, plan);
+    const lazy = &rounds.lazy.?;
     const undefined_rows = try gpa.alloc(u64, plan.graph.operators.len);
     defer gpa.free(undefined_rows);
     @memset(undefined_rows, 0);
@@ -1754,13 +2004,13 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pl
     const evaluated = blk: {
         const progress = compiler.progress.start("Grounding", 0);
         defer progress.end();
-        compiler.evaluator.execute(gpa, plan, &state, .{ .grounding = &grounding, .undefined_rows = undefined_rows, .failed = &failed, .duplicates = &duplicates }) catch |e| break :blk e;
+        compiler.evaluator.execute(gpa, plan, state, .{ .grounding = grounding, .undefined_rows = undefined_rows, .failed = &failed, .duplicates = &duplicates }) catch |e| break :blk e;
         try reportUndefined(gpa, err, source.files.?, plan, undefined_rows, color);
         try recordUndefined(artifact, undefined_rows);
         if (compiler.undefined_rows.total(undefined_rows) != 0) {
             // An operation without a result fails the comparison that reads
             // it, so an expectation can fail at the same row: report those too.
-            if (compiler.model_builder.build(gpa, plan, &state, &grounding, .{ .failed = &failed })) |built| {
+            if (compiler.model_builder.build(gpa, plan, state, grounding, .{ .failed = &failed })) |built| {
                 var partial = built;
                 defer partial.deinit();
                 _ = try reportExpectFailures(err, source.files.?, plan, &partial, color);
@@ -1768,15 +2018,17 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, inputs: *const compiler.Inputs, pl
             failed = null;
             break :blk error.UndefinedOperation;
         }
-        const missing_keys = try reportMissingKeys(gpa, err, source.files.?, plan, &state, color);
-        const missing_casts = try reportEntityCasts(gpa, err, source.files.?, plan, source.air, &state, color);
-        const missing_reads = try reportReadChecks(gpa, err, source.files.?, plan, source.air, &state, color);
+        const missing_keys = try reportMissingKeys(gpa, err, source.files.?, plan, state, color);
+        const missing_casts = try reportEntityCasts(gpa, err, source.files.?, plan, source.air, state, color);
+        const missing_reads = try reportReadChecks(gpa, err, source.files.?, plan, source.air, state, color);
         if (missing_keys or missing_casts) break :blk error.MissingKey;
         if (missing_reads) break :blk error.MissingRead;
-        try reportEntityLiterals(err, source.files.?, plan, source.air, &state, color);
-        artifact.metadata.idle_changes = try idleChanges(artifact.allocator, plan, source.air, &state);
+        try reportEntityLiterals(err, source.files.?, plan, source.air, state, color);
+        artifact.metadata.idle_changes = try idleChanges(artifact.allocator, plan, source.air, state);
         try reportIdleChanges(err, source.files.?, plan, source.air, artifact.metadata.idle_changes, color);
-        break :blk compiler.model_builder.build(gpa, plan, &state, &grounding, .{ .failed = &failed });
+        // The instances lazy requirements select without a solution.
+        _ = compiler.model_builder.absorb(gpa, plan, state, grounding, .{ .failed = &failed }, lazy) catch |e| break :blk e;
+        break :blk compiler.model_builder.build(gpa, plan, state, grounding, .{ .failed = &failed, .lazy = lazy });
     };
     const model = evaluated catch |e| {
         if (e == error.OutOfMemory) return e;

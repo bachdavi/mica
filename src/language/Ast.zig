@@ -216,6 +216,9 @@ pub const Error = struct {
         reducer_default_inside,
         /// A reducer's value is not followed by `for`; `reducer` names it.
         reducer_for,
+        /// `c as f64 * x`: a cast as the operand of an operator, `-` or
+        /// `else` needs parentheses; `token` is its `as`.
+        cast_parentheses,
         /// `var x() -> (...)`: a decision without keys has no parentheses.
         empty_decision_keys,
         /// `forall x where sum { ... } > 0 { ... }`: an aggregate in a
@@ -526,8 +529,8 @@ pub fn renderError(tree: *const Ast, diagnostic: Error, writer: *std.Io.Writer) 
         .reducer_default_inside => return writer.writeAll("a reducer's default follows its braces: `min { ... } else 0.0`"),
         .tuple_parentheses => return writer.writeAll("`in` binds one variable, or several in parentheses: forall (a, b) in relation { ... }; `forall a, b where ...` takes a filter"),
         .instances_head => return writer.writeAll("a requirement or expectation has no head: `forall` states its instances, e.g. require cap { forall m in machine { load[m] <= machine[m] } }, or forall m, h where machine(m, h) { ... }"),
-        .objective_head => return writer.writeAll("an objective has no head: its body is its value, e.g. minimize cost { sum { price[k] * buy[k] for k } }, or minimize cost { fixed[] + running[] }"),
-        .objective_formula => return writer.writeAll("an objective is one term, without `for` or `where`: read the values it adds with brackets, e.g. minimize cost { fixed[] + running[] }, and define a relation for anything else"),
+        .objective_head => return writer.writeAll("an objective has no head: its body is its value, e.g. minimize cost { sum { price[k] * buy[k] for k } }, or minimize cost { fixed + running }"),
+        .objective_formula => return writer.writeAll("an objective is one term, without `for` or `where`: add up values over rows in a sum, e.g. minimize cost { fixed + sum { price[k] * buy[k] for k in item } }, and define a relation for anything else"),
         .file_module_qualified => return writer.writeAll("a file module is one name, e.g. `module data;` for data.mica; nest files by declaring `module inner;` in data.mica"),
         .rows_need_headless => return writer.writeAll("literal rows belong in a definition, e.g. def prices(key item: i64, price: f64) { (1, 5.0); (2, 7.5) }"),
         .empty_rows => return writer.writeAll("a definition without parameters lists literal rows and needs at least one; arity comes from the rows"),
@@ -540,7 +543,8 @@ pub fn renderError(tree: *const Ast, diagnostic: Error, writer: *std.Io.Writer) 
             const name = tree.tokenSlice(diagnostic.reducer.?);
             return writer.print("expected 'for', found {s}: '{s} {{' starts an aggregate, {s} {{ value for x where ... }}", .{ tokenSymbol(tree.tokenTag(diagnostic.token)), name, name });
         },
-        .empty_decision_keys => return writer.writeAll("a decision without keys has no parentheses: var makespan -> (time: real)"),
+        .empty_decision_keys => return writer.writeAll("a decision without keys has no parentheses: var makespan -> (time: continuous)"),
+        .cast_parentheses => return writer.writeAll("a cast inside arithmetic, `-` or `else` needs parentheses, so it is clear what it converts: `(c as f64) * x`, `(a + b) as f64`, `-(x as f64)`"),
         .aggregate_in_filter => {
             const name = tree.tokenSlice(diagnostic.token);
             return writer.print("an aggregate in the filter of a `forall` or `exists` needs parentheses, ({s} {{ ... }}): there `{{` starts the body", .{name});
@@ -552,7 +556,7 @@ pub fn renderError(tree: *const Ast, diagnostic: Error, writer: *std.Io.Writer) 
         .expected_literal => "literal",
         .expected_term => "identifier or literal",
         .expected_comparison => "comparison operator",
-        .invalid_token, .file_module_qualified, .rows_need_headless, .objective_head, .objective_formula, .instances_head, .tuple_parentheses, .forall_domain, .binder_term, .reducer_default_inside, .reducer_for, .empty_decision_keys, .aggregate_in_filter, .empty_rows, .missing_parameter_type, .typed_external_column => unreachable,
+        .invalid_token, .file_module_qualified, .rows_need_headless, .objective_head, .objective_formula, .instances_head, .tuple_parentheses, .forall_domain, .binder_term, .reducer_default_inside, .reducer_for, .empty_decision_keys, .aggregate_in_filter, .empty_rows, .missing_parameter_type, .typed_external_column, .cast_parentheses => unreachable,
     };
     const found = tree.tokenTag(diagnostic.token);
     try writer.print("expected {s}, found {s}", .{ expected, tokenSymbol(found) });
@@ -646,7 +650,7 @@ test "module declarations and qualified names retain exact source ranges" {
 test "model declaration views preserve keys decisions and exact source ranges" {
     const source =
         \\var choice(w: i64, t: i64) -> (x: binary) { candidate(w, t) }
-        \\var timing(t: i64) -> (start: real, end: real) { task(t) }
+        \\var timing(t: i64) -> (start: continuous, end: continuous) { task(t) }
         \\var scalar -> (x: integer);
         \\require bound { exists x { scalar(x) and x >= 0 } }
         \\minimize cost { scalar[] }
@@ -669,7 +673,7 @@ test "model declaration views preserve keys decisions and exact source ranges" {
     try std.testing.expectEqualStrings("binary", tree.getNodeSource(tree.nodeData(choice.decisions[0]).binding.value));
     const timing = tree.fullDefinition(declarations[1]).?;
     try std.testing.expectEqual(@as(usize, 2), timing.decisions.len);
-    try std.testing.expectEqualStrings("start: real", tree.getNodeSource(timing.decisions[0]));
+    try std.testing.expectEqualStrings("start: continuous", tree.getNodeSource(timing.decisions[0]));
     const scalar = tree.fullDefinition(declarations[2]).?;
     try std.testing.expect(scalar.standalone and scalar.body == null);
     try std.testing.expectEqual(@as(usize, 0), tree.fullDefinition(declarations[3]).?.parameters.len);

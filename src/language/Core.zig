@@ -1001,7 +1001,7 @@ fn renderDeclaration(core: *const Core, declaration: Declaration, w: *std.Io.Wri
         try w.writeAll(" -> (");
         for (d.parameters[keys..], 0..) |param, i| {
             if (i != 0) try w.writeAll(", ");
-            try w.print("{s}: {s}", .{ core.name(param), if (i < relation.decisions.len) @tagName(relation.decisions[i]) else "real" });
+            try w.print("{s}: {s}", .{ core.name(param), if (i < relation.decisions.len) @tagName(relation.decisions[i]) else "continuous" });
         }
         try w.writeAll(")");
     }
@@ -1172,9 +1172,9 @@ fn renderTerm(core: *const Core, ref: Ref, w: *std.Io.Writer) std.Io.Writer.Erro
             try w.writeAll(")");
         },
         .convert => |c| {
-            try w.print("{s}(", .{types.stdName(c.function)});
+            try w.writeAll("(");
             try core.renderTerm(c.input, w);
-            try w.writeAll(")");
+            try w.print(" {s})", .{c.function.syntax()});
         },
         .builtin => |b| {
             try w.print("{s}(", .{types.stdName(b.function)});
@@ -1242,7 +1242,7 @@ test "an objective is its value, a term" {
         \\  domain: exists _ { price(k, _) }
         \\
         \\def spend(t: f64)
-        \\  body: reduce { price(k, c) and buy(k, x) } sum(k, c, (c * x)) -> t
+        \\  body: exists @sum { reduce { price(k, c) and buy(k, x) } sum(k, c, (c * x)) -> @sum and t := @sum }
         \\
         \\minimize direct(value: f64)
         \\  body: reduce { buy(k, x) } sum(k, x) -> value
@@ -1335,14 +1335,14 @@ test "var bodies keep bounds apart from the keys' domain" {
         \\  body: exists c { cap(k, c) and bound v <= c and bound v >= 0 and c > 0 }
         \\  domain: exists c { cap(k, c) and c > 0 }
         \\
-        \\var fixed() -> (v: real)
+        \\var fixed() -> (v: continuous)
         \\  body: bound v = 3
         \\  domain: true
         \\
     , renderSource(
         \\def cap { (1, 3.0); (2, 0.0) }
         \\var x(k: i64) -> (v: integer) { exists c { cap(k, c) and v <= c and v >= 0.0 and c > 0.0 } }
-        \\var fixed -> (v: real) { v = 3.0 }
+        \\var fixed -> (v: continuous) { v = 3.0 }
     ));
 }
 
@@ -1387,15 +1387,15 @@ test "calls, definitions, equalities and comparisons among data connect a call t
         \\def s(k0: i64)
         \\  facts
         \\
-        \\var q1(x16: u32) -> (v0: real)
+        \\var q1(x16: u32) -> (v0: continuous)
         \\  body: exists x14, x15, x18 { t3(x14, x15, x16) and r6(x18) and e(x18) and (x15 / x18) >= 0 }
         \\  domain: exists x14, x15, x18 { t3(x14, x15, x16) and r6(x18) and e(x18) and (x15 / x18) >= 0 }
         \\
-        \\var q(k: i64) -> (v: real)
+        \\var q(k: i64) -> (v: continuous)
         \\  body: exists y { t(k) and y = (k + 1) and s(y) }
         \\  domain: exists y { t(k) and y = (k + 1) and s(y) }
         \\
-        \\var p(k: i64) -> (v: real)
+        \\var p(k: i64) -> (v: continuous)
         \\  body: exists y { t(k) and s(y) and (y - 1) = k }
         \\  domain: exists y { t(k) and s(y) and (y - 1) = k }
         \\
@@ -1405,9 +1405,9 @@ test "calls, definitions, equalities and comparisons among data connect a call t
         \\def e { 1.0 }
         \\def t { 1; 2; 3 }
         \\def s { 3; 4 }
-        \\var q1(x16: u32) -> (v0: real) { exists x14, x15, x18 { t3(x14, x15, x16) and r6(x18) and e(x18) and (x15 / x18) >= 0.0 } }
-        \\var q(k: i64) -> (v: real) { exists y { t(k) and y = k + 1 and s(y) } }
-        \\var p(k: i64) -> (v: real) { exists y { t(k) and s(y) and y - 1 = k } }
+        \\var q1(x16: u32) -> (v0: continuous) { exists x14, x15, x18 { t3(x14, x15, x16) and r6(x18) and e(x18) and (x15 / x18) >= 0.0 } }
+        \\var q(k: i64) -> (v: continuous) { exists y { t(k) and y = k + 1 and s(y) } }
+        \\var p(k: i64) -> (v: continuous) { exists y { t(k) and s(y) and y - 1 = k } }
     ));
 }
 
@@ -1431,7 +1431,7 @@ test "comparisons on data select a var's keys" {
         \\  body: exists l { t(x) and label(x, l) and l = "a" }
         \\  domain: exists l { t(x) and label(x, l) and l = "a" }
         \\
-        \\var either(x: i64) -> (v: real)
+        \\var either(x: i64) -> (v: continuous)
         \\  body: t(x) and (x = 8 or x = 9) and bound v >= 1
         \\  domain: t(x) and (x = 8 or x = 9)
         \\
@@ -1441,7 +1441,7 @@ test "comparisons on data select a var's keys" {
         \\var none(x: i64) -> (v: binary) { t(x) and x > 10 / 0 }
         \\var asserted(x: i64) -> (v: binary) { t(x) and 10 / 0 > 1 }
         \\var labelled(x: i64) -> (v: binary) { exists l { t(x) and label(x, l) and l = "a" } }
-        \\var either(x: i64) -> (v: real) { t(x) and (x = 8 or x = 9) and v >= 1.0 }
+        \\var either(x: i64) -> (v: continuous) { t(x) and (x = 8 or x = 9) and v >= 1.0 }
     ));
 }
 
@@ -1456,7 +1456,7 @@ test "negation, forall and aggregates on data filter a var's keys" {
         \\def w(k0: i64, k1: f64)
         \\  facts
         \\
-        \\var x(k: i64) -> (v: real)
+        \\var x(k: i64) -> (v: continuous)
         \\  body: exists s { t(k) and not (bad(k)) and forall j in t { j > 0 } and reduce by k { w(k, y) } sum(y, y) -> s and bound v <= s }
         \\  domain: exists s { t(k) and not (bad(k)) and forall j in t { j > 0 } and reduce by k { w(k, y) } sum(y, y) -> s }
         \\
@@ -1465,7 +1465,7 @@ test "negation, forall and aggregates on data filter a var's keys" {
         \\def t { 1; 2 }
         \\def bad { 2 }
         \\def w { (1, 5.0); (2, 6.0) }
-        \\var x(k: i64) -> (v: real) { exists s { t(k) and not bad(k) and (forall j in t { j > 0 }) and s = sum { y for y where w(k, y) } and v <= s } }
+        \\var x(k: i64) -> (v: continuous) { exists s { t(k) and not bad(k) and (forall j in t { j > 0 }) and s = sum { y for y where w(k, y) } and v <= s } }
     ));
 }
 
@@ -1545,7 +1545,7 @@ test "a cast to an entity is checked; its report holds the values reaching it th
         \\def same(p: string)
         \\  body: exists $cast { $cast := p and exists _ { Plant(p, _) } and p = $cast }
         \\
-        \\var x(p: string) -> (v: real)
+        \\var x(p: string) -> (v: continuous)
         \\  body: exists _ { Plant(p, _) }
         \\  domain: exists _ { Plant(p, _) }
         \\
@@ -1580,7 +1580,7 @@ test "a cast to an entity is checked; its report holds the values reaching it th
         \\def plants(p: Plant) { exists id { site(id, "plant") and p = id as Plant } }
         \\def big(id: string) { site(id, "plant") and (id as Plant).cap > 6.0 }
         \\def same(p: Plant) { Plant(p, _) and p = p as Plant }
-        \\var x(p: Plant) -> (v: real) { Plant(p, _) }
+        \\var x(p: Plant) -> (v: continuous) { Plant(p, _) }
         \\require r { forall id where site(id, "plant") { x[id as Plant] <= 1.0 } }
     ));
 }
@@ -1636,7 +1636,7 @@ test "a read is the value of the row with its keys, joined to the formula around
         \\def base(v: f64)
         \\  body: v := 1
         \\
-        \\var x(s: string) -> (v: real)
+        \\var x(s: string) -> (v: continuous)
         \\  body: exists $read { cost(s, $read) and Site$keys(s) and bound v <= $read }
         \\  domain: exists $read { cost(s, $read) and Site$keys(s) }
         \\
@@ -1668,7 +1668,7 @@ test "a read is the value of the row with its keys, joined to the formula around
         \\def cost(key s: Site, c: f64) { ("n", 2.0) }
         \\def tax(key s: Site, t: f64) { ("n", 0.5) }
         \\def base(v: f64) { v = 1.0 }
-        \\var x(s: Site) -> (v: real) { s in Site and v <= cost[s] }
+        \\var x(s: Site) -> (v: continuous) { s in Site and v <= cost[s] }
         \\def total(key s: Site, t: f64) { s in Site and t = x[s] * tax[s] + base[] }
         \\def cheap(s: Site) { s in Site and not cost[s] > 3.0 }
         \\def filled(s: Site, c: f64) { s in Site and c = tax[s as Site] else 0.0 }
@@ -1688,7 +1688,7 @@ test "`in` binds every column of a relation, or its keys" {
         \\def cost(a: i64, b: i64, c: f64)
         \\  facts
         \\
-        \\var x(a: i64, b: i64) -> (v: real)
+        \\var x(a: i64, b: i64) -> (v: continuous)
         \\  body: exists $other { cost(a, b, $other) }
         \\  domain: exists $other { cost(a, b, $other) }
         \\
@@ -1701,6 +1701,9 @@ test "`in` binds every column of a relation, or its keys" {
         \\require positive(a: i64, b: i64)
         \\  body: positive$domain(a, b) and exists $read { cost(a, b, $read) and $read > 0 }
         \\  domain: positive$domain(a, b)
+        \\
+        \\def positive$left(a: i64, b: i64, value: f64)
+        \\  body: positive$domain(a, b) and exists $read { cost(a, b, $read) and value := $read }
         \\
         \\def nested$domain(a: i64, b: i64, c: i64)
         \\  body: $range102(a) and pair(b, c)
@@ -1719,7 +1722,7 @@ test "`in` binds every column of a relation, or its keys" {
     , renderSource(
         \\def pair { (1, 2) }
         \\def cost(key a: i64, key b: i64, c: f64) { (1, 2, 0.5) }
-        \\var x(a: i64, b: i64) -> (v: real) { (a, b) in cost }
+        \\var x(a: i64, b: i64) -> (v: continuous) { (a, b) in cost }
         \\def both(a: i64, b: i64) { (a, b) in pair and (a, b) in cost and (a, b) in x }
         \\expect positive { forall (a, b) in cost { cost[a, b] > 0.0 } }
         \\expect nested { forall a in 1..3 { forall (b, c) in pair { a != b or c > 0 } } }
@@ -1735,11 +1738,11 @@ test "a max or min bounding a requirement is one constraint per element; abs, ma
         \\def item(i: i64, w: f64)
         \\  facts
         \\
-        \\var x(i: i64) -> (v: real)
+        \\var x(i: i64) -> (v: continuous)
         \\  body: exists $other { item(i, $other) }
         \\  domain: exists $other { item(i, $other) }
         \\
-        \\var peak() -> (v: real)
+        \\var peak() -> (v: continuous)
         \\  body: true
         \\  domain: true
         \\
@@ -1777,8 +1780,8 @@ test "a max or min bounding a requirement is one constraint per element; abs, ma
     , renderSource(
         \\use std::{min, max};
         \\def item(key i: i64, w: f64) { (1, 2.0); (2, 3.0) }
-        \\var x(i: i64) -> (v: real) { i in item }
-        \\var peak -> (v: real);
+        \\var x(i: i64) -> (v: continuous) { i in item }
+        \\var peak -> (v: continuous);
         \\require top { peak[] >= max { item[i] * x[i] for i where i in item } }
         \\require bottom { forall k in 1..3 { min { x[i] for i where i in item and i != k } >= peak[] } }
         \\require near { forall i in item { peak[] >= std::math::abs[x[i] - item[i]] } }

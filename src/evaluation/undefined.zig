@@ -83,7 +83,11 @@ pub fn describe(op: *const Plan.Operator) struct { name: []const u8, reason: []c
                 .remainder => .{ .name = "%", .reason = "division by zero" },
             },
             .math => |function| .{ .name = types.stdName(function), .reason = "the result is not a finite float" },
-            .convert => |function| .{ .name = types.stdName(function), .reason = "the value has no exact representation" },
+            .convert => |function| .{ .name = function.syntax(), .reason = switch (function) {
+                .to_bool => "only 0, 1, \"true\" and \"false\" convert",
+                .to_string => unreachable,
+                else => "the value has no exact representation, or the text spells no value of the type",
+            } },
             .builtin => |b| .{ .name = types.stdName(b.function), .reason = builtinReason(b.function) },
             .identity, .string_match => unreachable,
         },
@@ -104,16 +108,24 @@ fn builtinReason(function: types.Builtin) []const u8 {
         .length => "the text is not valid UTF-8",
         .substring => "the start is past the end of the text, or the start or count is negative",
         .split_part => "the separator is empty, or there is no part with that index",
-        .parse_i64 => "the text is not an i64",
-        .parse_f64 => "the text is not a finite number",
         .parse_date => "the text is not a valid YYYY-MM-DD date",
         .make_date => "the year, month and day are not a valid date in years 1 to 9999",
         .format_date, .year, .month, .day, .weekday, .day_of_year, .iso_week, .iso_year => "the day number is outside years 1 to 9999",
-        .min, .max, .lower, .upper, .trim, .concat, .replace, .to_string => unreachable,
+        .min, .max, .lower, .upper, .trim, .concat, .replace => unreachable,
     };
 }
 
 /// Total undefined rows.
+/// Clears the counts of the operators of side relations
+/// (`Plan.Relation.side`). A side shows what a failing expectation instance
+/// compared; where its operand has no result the side has no value, which
+/// is no error of the model (the expectation reports its own rows).
+pub fn ignoreSides(plan: *const Plan, counts: []u64) void {
+    for (plan.rules) |rule| {
+        if (plan.relations[rule.target].side) @memset(counts[rule.start..rule.end], 0);
+    }
+}
+
 pub fn total(counts: []const u64) u64 {
     var sum: u64 = 0;
     for (counts) |rows| sum += rows;

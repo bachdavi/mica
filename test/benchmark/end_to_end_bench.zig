@@ -47,7 +47,7 @@ test "benchmark: end-to-end 750k constraints 75k variables" {
     // For each k, x[k] >= 0, ..., x[k] >= 9. Minimizing their sum gives
     // x[k]=9 for every variable, objective=9*variable_count. This validates
     // the full returned assignment, not just a successful API status.
-    const source = try std.fmt.allocPrintSentinel(gpa, "def domain(k: i64) {{ k in 0..{d} }} def threshold(t: f64) {{ exists i {{ i in 0..10 and std::numeric::toF64(i,t) }} }} " ++
+    const source = try std.fmt.allocPrintSentinel(gpa, "def domain(k: i64) {{ k in 0..{d} }} def threshold(t: f64) {{ exists i {{ i in 0..10 and t = i as f64 }} }} " ++
         "var x(k: i64) -> (value: integer) {{ domain(k) }} " ++
         "require bound {{ forall k, t where domain(k) and threshold(t) {{ exists v {{ x(k,v) and v>=t }} }} }} " ++
         "use std::{{sum}}; minimize total {{ sum {{ v for k, v where x(k,v) }} }}", .{variable_count}, 0);

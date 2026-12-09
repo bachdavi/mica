@@ -26,6 +26,10 @@ solver_options: []const []const u8 = &.{},
 solver_files: SolverFiles = .{},
 /// After each run, delete the oldest runs beyond this many; null keeps all.
 keep_runs: ?u32 = null,
+/// The most solves of one run. A model with lazy requirements (requirements
+/// that read the run's results) is solved again while they add constraint
+/// rows; a run that still adds rows after this many solves fails.
+max_rounds: u32 = 50,
 /// Draw live progress on standard error while `build run` and `query` work. Runs
 /// always record their progress in `spans.jsonl` in the run directory.
 progress: bool = false,
@@ -86,6 +90,7 @@ pub const Profile = struct {
     solver_options: []const []const u8 = &.{},
     solver_files: ?SolverFiles = null,
     keep_runs: ?u32 = null,
+    max_rounds: ?u32 = null,
     progress: ?bool = null,
 };
 
@@ -125,6 +130,7 @@ const template_tail =
     \\        .solution = false,
     \\    },
     \\    .keep_runs = null, // Delete the oldest runs beyond this many.
+    \\    .max_rounds = 50, // Most solves of a run with lazy requirements.
     \\    // Draw live progress on stderr; runs always record spans.jsonl.
     \\    .progress = false,
     \\    // Select with: mica build run --profile quick
@@ -160,7 +166,7 @@ pub const starter =
     \\}
     \\
     \\module plan {
-    \\    use source::{Product};
+    \\    use source::Product;
     \\
     \\    // One decision per product. Individual bounds go directly to the
     \\    // solver as variable bounds.
@@ -170,13 +176,14 @@ pub const starter =
     \\
     \\    // Requirements express relationships and shared resource limits.
     \\    // This one is a single constraint; `forall p in Product { ... }`
-    \\    // gives one per product. `p.make` is `make[p]`.
+    \\    // gives one per product. A dot reads only entity fields, so
+    \\    // decisions are read with brackets: `make[p]`.
     \\    require capacity {
-    \\        sum { p.hours * p.make for p in Product } <= 40.0
+    \\        sum { p.hours * make[p] for p in Product } <= 40.0
     \\    }
     \\
     \\    maximize profit {
-    \\        sum { p.margin * p.make for p in Product }
+    \\        sum { p.margin * make[p] for p in Product }
     \\    }
     \\
     \\    // Printed after the solve, decisions at their values.
@@ -222,6 +229,10 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const
         try err.writeAll("mica.zon: keep_runs must be at least 1, or null to keep all runs.\n");
         return error.InvalidConfig;
     };
+    if (config.max_rounds == 0) {
+        try err.writeAll("mica.zon: max_rounds must be at least 1.\n");
+        return error.InvalidConfig;
+    }
     for (config.profiles, 0..) |profile, i| {
         if (profile.name.len == 0) {
             try err.writeAll("mica.zon: profile names must be nonempty.\n");
@@ -237,6 +248,10 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const
         }
         if (profile.keep_runs) |keep| if (keep == 0) {
             try err.print("mica.zon: profile '{s}': keep_runs must be at least 1.\n", .{profile.name});
+            return error.InvalidConfig;
+        };
+        if (profile.max_rounds) |rounds| if (rounds == 0) {
+            try err.print("mica.zon: profile '{s}': max_rounds must be at least 1.\n", .{profile.name});
             return error.InvalidConfig;
         };
         for (config.profiles[0..i]) |earlier| if (std.mem.eql(u8, earlier.name, profile.name)) {
@@ -275,6 +290,7 @@ pub fn select(self: ProjectConfig, arena: std.mem.Allocator, name: []const u8, e
     if (profile.solver) |solver| result.solver = solver;
     if (profile.solver_files) |files| result.solver_files = files;
     if (profile.keep_runs) |keep| result.keep_runs = keep;
+    if (profile.max_rounds) |rounds| result.max_rounds = rounds;
     if (profile.progress) |progress| result.progress = progress;
     result.solver_options = try self.options(arena, result.solver, profile.solver_options);
     assert(result.solver_options.len >= profile.solver_options.len);
@@ -356,6 +372,7 @@ pub fn render(self: ProjectConfig, io: std.Io, dir: std.Io.Dir, out: *std.Io.Wri
     if (self.solver_files.solution) try out.writeAll(", solution");
     try out.writeByte('\n');
     if (self.keep_runs) |keep| try out.print(label ++ "{d}\n", .{ "keep_runs", keep }) else try out.print(label ++ "all\n", .{"keep_runs"});
+    try out.print(label ++ "{d}\n", .{ "max_rounds", self.max_rounds });
     try out.print(label ++ "{s}\n", .{ "progress", if (self.progress) "live on stderr" else "off (runs record spans.jsonl)" });
     if (self.profiles.len == 0) try out.print(label ++ "none\n", .{"profiles"});
     width = 0;
@@ -669,6 +686,7 @@ test "effective settings render for people" {
         \\                threads=4
         \\solver_files    log, model (lp)
         \\keep_runs       20
+        \\max_rounds      50
         \\progress        off (runs record spans.jsonl)
         \\profiles        quick       Short limit.
         \\                production
@@ -681,6 +699,7 @@ test "effective settings render for people" {
         \\solver_options  defaults
         \\solver_files    log
         \\keep_runs       all
+        \\max_rounds      50
         \\progress        off (runs record spans.jsonl)
         \\profiles        none
         \\

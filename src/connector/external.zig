@@ -85,6 +85,8 @@ pub fn sources(gpa: Allocator, plan: *const Plan) Allocator.Error![]Source {
         if (op.data != .scan or op.data.scan.source != .external) continue;
         const scan = op.data.scan;
         const external = scan.source.external;
+        // The run's results a model reads between solves are no inputs.
+        if (Air.isResultsTable(external.table)) continue;
         assert(scan.arguments.len == external.columns.len);
         const column_types = try gpa.alloc(types.Type, external.columns.len);
         errdefer gpa.free(column_types);
@@ -97,6 +99,7 @@ pub fn sources(gpa: Allocator, plan: *const Plan) Allocator.Error![]Source {
         try result.append(gpa, candidate);
     }
     for (plan.unoptimized_sources) |source| {
+        if (Air.isResultsTable(source.table)) continue;
         const candidate: Source = .{ .table = source.table, .width = source.width, .columns = source.columns, .types = source.types };
         if (contains(result.items, candidate)) continue;
         try result.ensureUnusedCapacity(gpa, 1);

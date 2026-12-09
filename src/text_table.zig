@@ -21,7 +21,8 @@ pub const Options = struct {
     significant_digits: ?u8 = null,
 };
 
-/// Text of one cell, strings verbatim. Allocated in `a`, or static.
+/// Text of one cell; strings verbatim but for control characters (see
+/// `escapeControl`). Allocated in `a`, or static.
 pub fn cell(a: Allocator, value: Value, options: Options) Allocator.Error![]const u8 {
     return switch (value) {
         inline .u8, .u32, .u64, .u128, .i32, .i64 => |v| std.fmt.allocPrint(a, "{d}", .{v}),
@@ -31,21 +32,59 @@ pub fn cell(a: Allocator, value: Value, options: Options) Allocator.Error![]cons
             return out.written();
         },
         .bool => |v| if (v) "true" else "false",
-        .string => |text| a.dupe(u8, text),
+        .string => |text| escapeControl(a, text),
     };
 }
 
-/// Shortest representation, optionally of the value rounded to
-/// `significant_digits` (so 5.0 still prints as 5); negative zero prints as 0.
+/// `text` with each control character written as an escape (`\n`, `\r`,
+/// `\t`, else `\xHH`), so a line break in a value cannot break a table's
+/// rows. Allocated in `a`.
+pub fn escapeControl(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    const control = for (text) |byte| {
+        if (std.ascii.isControl(byte)) break true;
+    } else false;
+    if (!control) return a.dupe(u8, text);
+    var out: std.Io.Writer.Allocating = try .initCapacity(a, text.len + 8);
+    for (text) |byte| {
+        const written = switch (byte) {
+            '\n' => out.writer.writeAll("\\n"),
+            '\r' => out.writer.writeAll("\\r"),
+            '\t' => out.writer.writeAll("\\t"),
+            else => if (std.ascii.isControl(byte)) out.writer.print("\\x{x:0>2}", .{byte}) else out.writer.writeByte(byte),
+        };
+        written catch return error.OutOfMemory;
+    }
+    return out.written();
+}
+
+/// Shortest representation (see `writeShortest`), optionally of the value
+/// rounded to `significant_digits` (so 5.0 still prints as 5).
 pub fn writeFloat(writer: *std.Io.Writer, value: anytype, significant_digits: ?u8) std.Io.Writer.Error!void {
     const wide: f64 = value;
-    const digits = significant_digits orelse return writer.print("{d}", .{if (value == 0) 0 else value});
+    const digits = significant_digits orelse return writeShortest(writer, value);
     assert(digits > 0);
     var buffer: [64]u8 = undefined;
     var rounded: std.Io.Writer = .fixed(&buffer);
-    rounded.printFloat(wide, .{ .mode = .scientific, .precision = digits - 1 }) catch return writer.print("{d}", .{wide});
+    rounded.printFloat(wide, .{ .mode = .scientific, .precision = digits - 1 }) catch return writeShortest(writer, wide);
     const parsed = std.fmt.parseFloat(f64, rounded.buffered()) catch wide;
-    try writer.print("{d}", .{if (parsed == 0) 0 else parsed});
+    try writeShortest(writer, parsed);
+}
+
+/// The shortest text that reads back as `value`: in decimal notation, or in
+/// scientific notation from magnitude 1e21 and below 1e-6 (as JavaScript
+/// prints numbers), so 1e300 is not 301 digits. Negative zero prints as 0.
+/// Both notations are valid CSV and JSON numbers.
+fn writeShortest(writer: *std.Io.Writer, value: anytype) std.Io.Writer.Error!void {
+    if (value == 0) return writer.writeByte('0');
+    const magnitude = @abs(value);
+    if (magnitude >= 1e21 or magnitude < 1e-6) return writer.print("{e}", .{value});
+    try writer.print("{d}", .{value});
+}
+
+/// Columns `text` takes in a terminal: its code points (one each), or its
+/// bytes if it is not UTF-8.
+fn displayWidth(text: []const u8) usize {
+    return std.unicode.utf8CountCodepoints(text) catch text.len;
 }
 
 /// The header, a rule, and one line per row of `cells` (row-major,
@@ -57,8 +96,8 @@ pub fn write(a: Allocator, out: *std.Io.Writer, columns: []const []const u8, cel
     assert(cells.len % width == 0);
     const widths = try a.alloc(usize, width);
     defer a.free(widths);
-    for (widths, columns) |*w, name| w.* = name.len;
-    for (cells, 0..) |text, i| widths[i % width] = @max(widths[i % width], text.len);
+    for (widths, columns) |*w, name| w.* = displayWidth(name);
+    for (cells, 0..) |text, i| widths[i % width] = @max(widths[i % width], displayWidth(text));
     try line(out, columns, widths);
     for (widths, 0..) |w, col| {
         if (col != 0) try out.writeAll("-+-");
@@ -97,7 +136,7 @@ fn line(out: *std.Io.Writer, texts: []const []const u8, widths: []const usize) !
     for (texts, widths, 0..) |text, w, col| {
         if (col != 0) try out.writeAll(" | ");
         try out.writeAll(text);
-        if (col + 1 != texts.len) try out.splatByteAll(' ', w - text.len);
+        if (col + 1 != texts.len) try out.splatByteAll(' ', w - displayWidth(text));
     }
     try out.writeByte('\n');
 }
@@ -108,6 +147,8 @@ test "relations print as aligned tables with a row count" {
     defer relation.deinit(a);
     try relation.appendRow(a, &.{ .{ .string = "widget" }, .{ .f64 = 1.0 / 3.0 } });
     try relation.appendRow(a, &.{ .{ .string = "a" }, .{ .f64 = -0.0 } });
+    try relation.appendRow(a, &.{ .{ .string = "Zürich" }, .{ .f64 = 1e300 } });
+    try relation.appendRow(a, &.{ .{ .string = "line\nbreak\x01" }, .{ .f64 = -2.5e-7 } });
     try relation.sortAndDeduplicate(a);
     var empty = try Relation.init(a, &.{});
     defer empty.deinit(a);
@@ -119,11 +160,13 @@ test "relations print as aligned tables with a row count" {
     try writeRelation(a, &out.writer, "unit", &.{}, &empty, .{});
     try snaptest.snap(@src(),
         \\cost:
-        \\item   | c
-        \\-------+-------
-        \\a      | 0
-        \\widget | 0.3333
-        \\(2 rows)
+        \\item            | c
+        \\----------------+--------
+        \\Zürich          | 1e300
+        \\a               | 0
+        \\line\nbreak\x01 | -2.5e-7
+        \\widget          | 0.3333
+        \\(4 rows)
         \\unit:
         \\(1 row)
         \\

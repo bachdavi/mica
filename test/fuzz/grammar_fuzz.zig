@@ -505,7 +505,7 @@ const Generator = struct {
     fn isPartial(g: *Generator, n: Node) !bool {
         var text: std.Io.Writer.Allocating = .init(g.a);
         try n.render(&text.writer, false);
-        const markers = [_][]const u8{ " + ", " - ", " * ", " / ", " % ", "std::math::", "std::numeric::", "sum { ", "avg { " };
+        const markers = [_][]const u8{ " + ", " - ", " * ", " / ", " % ", "std::math::", " as ", "sum { ", "avg { " };
         for (markers) |m| if (std.mem.indexOf(u8, text.written(), m) != null) return true;
         return false;
     }
@@ -557,7 +557,7 @@ const Generator = struct {
             // fractional, or inexact in the target have no result.
             2, 3 => blk: {
                 const to = g.pickOf(Ty, &Ty.numerics);
-                break :blk .{ .node = .{ .leaf = try g.print("std::numeric::to{c}{s}({s}, {s})", .{ std.ascii.toUpper(to.name()[0]), to.name()[1..], try g.expr(scope.items, ty, 1), name }) }, .ty = to };
+                break :blk .{ .node = .{ .leaf = try g.print("{s} = ({s}) as {s}", .{ name, try g.expr(scope.items, ty, 1), to.name() }) }, .ty = to };
             },
             else => blk: {
                 const function = g.pickOf([]const u8, &.{ "sqrt", "floor", "sin", "cos", "asin", "degreesToRadians", "radiansToDegrees", "tan", "acos", "atan", "exp", "ln", "log10", "ceil", "round", "trunc" });
@@ -894,7 +894,7 @@ const Generator = struct {
         var value_names: std.ArrayList([]const u8) = .empty;
         for (0..values) |i| {
             const v = try g.print("v{d}", .{i});
-            const kind = g.pickOf([]const u8, &.{ "real", "integer", "binary" });
+            const kind = g.pickOf([]const u8, &.{ "continuous", "integer", "binary" });
             try declared.append(g.a, try g.print("{s}: {s}", .{ v, kind }));
             try value_names.append(g.a, v);
             if (g.chance(60)) try items.append(g.a, .{ .cmp = .{ .lhs = v, .op = ">=", .rhs = try g.literal(.f64, true) } });
@@ -907,7 +907,7 @@ const Generator = struct {
         const key_names = try g.a.alloc([]const u8, keys.len);
         for (keys, key_names) |k, *n| n.* = k.name;
         const body = try g.quantified(scope.items, key_names, .{ .conj = items.items });
-        // A decision without keys has no parentheses: `var q -> (v: real)`.
+        // A decision without keys has no parentheses: `var q -> (v: continuous)`.
         const head = if (keys.len == 0) name else try g.print("{s}({s})", .{ name, try g.typedVars(keys) });
         try out.formula(try g.print("var {s} -> ({s}) {{ ", .{ head, try std.mem.join(g.a, ", ", declared.items) }), body, " }");
         const columns = try g.a.alloc(Ty, keys.len + values);
@@ -1384,7 +1384,7 @@ test "grammar dependency check compares generated and inferred decision dependen
         \\use std::{sum};
         \\def r0 { 1; 2 }
         \\def r1(x0: i64, x1: f64) { r0(x0) and x1 = 0.5 }
-        \\var q0(x2: i64) -> (v0: real) { r0(x2) and v0 >= 0.0 }
+        \\var q0(x2: i64) -> (v0: continuous) { r0(x2) and v0 >= 0.0 }
         \\def s0(x3: i64, x4: f64) { r0(x3) and x4 = sum { 2.0 * x5 for x5 where q0(x3, x5) } }
         \\require c0 { forall x6 where s0(x6, _) { exists x7 { s0(x6, x7) and x7 <= 4.0 } } }
         \\minimize o { sum { x9 for x8, x9 where s0(x8, x9) } }

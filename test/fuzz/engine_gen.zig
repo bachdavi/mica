@@ -447,14 +447,14 @@ const Body = struct {
         unreachable;
     }
 
-    /// `std::numeric::to<Type>(x, y)`: binds `y`; no value when `x` has no
+    /// `y = x as <type>`: binds `y`; no value when `x` has no
     /// exact representation in the type.
     fn conversion(b: *Body, top: bool) !?Item {
         const g = b.g;
         const x = b.pickNumeric() orelse return null;
         const y = try g.freshVar(numeric_types[g.below(numeric_types.len)]);
         try b.bind(y, top);
-        return try g.same("std::numeric::to{c}{s}({s}, {s})", .{ std.ascii.toUpper(@tagName(y.ty)[0]), @tagName(y.ty)[1..], x.name, y.name });
+        return try g.same("{s} = {s} as {t}", .{ y.name, x.name, y.ty });
     }
 
     /// `std::math::<function>(x, y)` (or `pi(y)`): binds the `f64` `y`.
@@ -480,10 +480,10 @@ const Body = struct {
             const other = (b.pick(.string) orelse text).name;
             const Form = struct { []const u8, Ty };
             const forms = [_]Form{
-                .{ "std::string::lower({s}, {s})", .string },    .{ "std::string::upper({s}, {s})", .string },
-                .{ "std::string::trim({s}, {s})", .string },     .{ "std::string::length({s}, {s})", .i64 },
-                .{ "std::string::toString({s}, {s})", .string }, .{ "std::string::parseI64({s}, {s})", .i64 },
-                .{ "std::string::parseF64({s}, {s})", .f64 },    .{ "std::date::parseDate({s}, {s})", .i64 },
+                .{ "std::string::lower({[text]s}, {[out]s})", .string }, .{ "std::string::upper({[text]s}, {[out]s})", .string },
+                .{ "std::string::trim({[text]s}, {[out]s})", .string },  .{ "std::string::length({[text]s}, {[out]s})", .i64 },
+                .{ "{[out]s} = {[text]s} as i64", .i64 },                .{ "{[out]s} = {[text]s} as f64", .f64 },
+                .{ "{[out]s} = {[text]s} as bool", .bool },              .{ "std::date::parseDate({[text]s}, {[out]s})", .i64 },
             };
             const y = try g.freshVar(.string);
             if (g.rarely(3)) {
@@ -503,7 +503,7 @@ const Body = struct {
                 inline 0...forms.len - 1 => |i| {
                     const out = try g.freshVar(forms[i][1]);
                     try b.bind(out, top);
-                    return try g.same(forms[i][0], .{ text.name, out.name });
+                    return try g.same(forms[i][0], .{ .text = text.name, .out = out.name });
                 },
                 else => unreachable,
             }
@@ -1162,7 +1162,7 @@ fn model(g: *Gen) !void {
     for (rel.cols[1..]) |_| try rest.writer.writeAll(", _");
     const decisions = g.range(1, 3);
     for (0..decisions) |i| {
-        const kind = ([_][]const u8{ "real", "integer", "binary" })[g.below(3)];
+        const kind = ([_][]const u8{ "continuous", "integer", "binary" })[g.below(3)];
         try g.decls.append(g.a, try g.same("var x{d}(k: {t}) -> (v: {s}) {{ {s}(k{s}) and v >= 0.0 and v <= {d}.0 }}", .{ i, key, kind, rel.name, rest.written(), g.range(1, 9) }));
         // Its sum, scaled, as a decision-dependent value.
         const name = try g.relName("s");

@@ -78,16 +78,14 @@ pub fn apply(function: Builtin, operands: []const Operand, output: Relation.Colu
                 }
             }{ .x = x, .y = y });
         },
-        inline .length, .parse_i64, .parse_f64, .parse_date => |parse| {
-            const Out = if (parse == .parse_f64) f64 else i64;
+        inline .length, .parse_date => |parse| {
+            const Out = i64;
             return produce(Out, out(Out, output, rows), defined, struct {
                 text: []const []const u8,
                 inline fn at(c: @This(), row: usize) !?Out {
                     const text = c.text[row];
                     return switch (parse) {
                         .length => @intCast(std.unicode.utf8CountCodepoints(text) catch return null),
-                        .parse_i64 => if (plainNumber(text)) std.fmt.parseInt(i64, text, 10) catch null else null,
-                        .parse_f64 => if (plainNumber(text)) real(std.fmt.parseFloat(f64, text) catch return null) else null,
                         .parse_date => parseDate(text),
                         else => comptime unreachable,
                     };
@@ -144,7 +142,6 @@ pub fn apply(function: Builtin, operands: []const Operand, output: Relation.Colu
                 }
             }{ .text = text, .second = second, .third = third, .arena = arena });
         },
-        .to_string => return toString(operands[0], out(String, output, rows), defined, arena),
         .format_date => return produce(String, out(String, output, rows), defined, struct {
             days: []const i128,
             arena: Allocator,
@@ -176,7 +173,7 @@ pub fn apply(function: Builtin, operands: []const Operand, output: Relation.Colu
 /// Whether the function may have no result for some inputs.
 pub fn partial(function: Builtin) bool {
     return switch (function) {
-        .min, .max, .lower, .upper, .trim, .concat, .replace, .to_string => false,
+        .min, .max, .lower, .upper, .trim, .concat, .replace => false,
         else => true,
     };
 }
@@ -355,33 +352,6 @@ fn bind(comptime T: type, comptime field: []const u8, operand: Operand, rows: us
 }
 
 /// Decimal text of numbers, `true`/`false`, or the string itself.
-fn toString(operand: Operand, output: []String, defined: []bool, arena: Allocator) Allocator.Error!usize {
-    switch (operand) {
-        .constant => |value| {
-            const text: []const u8 = switch (value) {
-                .string => |text| text,
-                .bool => |b| if (b) "true" else "false",
-                inline else => |v| try std.fmt.allocPrint(arena, "{d}", .{v}),
-            };
-            @memset(output, .{ .text = text });
-        },
-        .column => |column| switch (column) {
-            .string, .string_ids => {
-                const buffer = try arena.alloc([]const u8, output.len);
-                for (texts(operand, buffer), output) |text, *r| r.* = .{ .text = text };
-            },
-            .bool => |items| for (items[0..output.len], output) |b, *r| {
-                r.* = .{ .text = if (b) "true" else "false" };
-            },
-            inline else => |items| for (items[0..output.len], output) |v, *r| {
-                r.* = .{ .text = try std.fmt.allocPrint(arena, "{d}", .{v}) };
-            },
-        },
-    }
-    _ = defined;
-    return 0;
-}
-
 /// Byte offset of code point `index`, or null past the end (`index` equal
 /// to the length gives `text.len`).
 fn codepointOffset(text: []const u8, index: i128) ?usize {
@@ -422,17 +392,6 @@ fn splitPart(text: []const u8, separator: []const u8, index: i128) ?[]const u8 {
         if (remaining == 0) return part;
     }
     return null;
-}
-
-/// Decimal digits, a sign, a point and an exponent only: no digit
-/// separators, hexadecimal, `inf` or `nan`, and no surrounding whitespace.
-fn plainNumber(text: []const u8) bool {
-    if (text.len == 0) return false;
-    for (text) |c| switch (c) {
-        '0'...'9', '+', '-', '.', 'e', 'E' => {},
-        else => return false,
-    };
-    return true;
 }
 
 // Dates: Howard Hinnant's days-from-civil algorithm, over 400-year eras.
@@ -563,8 +522,8 @@ fn expectValue(expected: ?types.Value, function: Builtin, inputs: []const types.
     defer arena.deinit();
     const result_type: types.Type = if (expected) |value| value.ty() else switch (function) {
         .abs, .min, .max => inputs[0].ty(),
-        .pow, .atan2, .parse_f64 => .f64,
-        .lower, .upper, .trim, .concat, .substring, .replace, .split_part, .to_string, .format_date => .string,
+        .pow, .atan2 => .f64,
+        .lower, .upper, .trim, .concat, .substring, .replace, .split_part, .format_date => .string,
         else => .i64,
     };
     const actual = try evaluateRow(function, inputs, result_type, arena.allocator());
@@ -627,21 +586,6 @@ test "string builtins count code points" {
     try expectValue(.{ .string = "" }, .split_part, &.{ .{ .string = "a,b,,c" }, .{ .string = "," }, .{ .i64 = 2 } });
     try expectValue(null, .split_part, &.{ .{ .string = "a,b" }, .{ .string = "," }, .{ .i64 = 2 } });
     try expectValue(null, .split_part, &.{ .{ .string = "a,b" }, .{ .string = "" }, .{ .i64 = 0 } });
-}
-
-test "parsing and formatting values" {
-    try expectValue(.{ .i64 = -42 }, .parse_i64, &.{.{ .string = "-42" }});
-    try expectValue(null, .parse_i64, &.{.{ .string = " 42" }});
-    try expectValue(null, .parse_i64, &.{.{ .string = "1_000" }});
-    try expectValue(null, .parse_i64, &.{.{ .string = "9223372036854775808" }});
-    try expectValue(.{ .f64 = 1.5e3 }, .parse_f64, &.{.{ .string = "1.5e3" }});
-    try expectValue(null, .parse_f64, &.{.{ .string = "inf" }});
-    try expectValue(null, .parse_f64, &.{.{ .string = "1e999" }});
-    try expectValue(null, .parse_f64, &.{.{ .string = "" }});
-    try expectValue(.{ .string = "-7" }, .to_string, &.{.{ .i32 = -7 }});
-    try expectValue(.{ .string = "2.5" }, .to_string, &.{.{ .f64 = 2.5 }});
-    try expectValue(.{ .string = "3" }, .to_string, &.{.{ .f64 = 3 }});
-    try expectValue(.{ .string = "true" }, .to_string, &.{.{ .bool = true }});
 }
 
 test "dates are day numbers" {

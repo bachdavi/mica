@@ -36,8 +36,14 @@ const solves = [_]Solve{
     .{ .example = "multi_commodity_network", .objective = "143.228" },
     .{ .example = "cluster_placement", .objective = "9.4" },
     .{ .example = "job_shop", .objective = "1" },
+    // Three solves: its lazy requirement cuts off subtours in between.
+    .{ .example = "travelling_salesman", .objective = "44" },
     // 9.5 within big-M tolerances (`examples/workshop_schedule`).
     .{ .example = "workshop_schedule", .objective = null },
+    // 11.828861111111111: its last digits are rounding noise.
+    .{ .example = "diet", .objective = null },
+    .{ .example = "network_flow", .objective = "13" },
+    .{ .example = "factory_scheduling", .objective = "12906400" },
 };
 
 /// Saved evaluations of an example, evaluated over its latest run.
@@ -97,6 +103,11 @@ test "every example builds with every profile and solves to its known optimum" {
             }
         };
 
+        if (!solved) {
+            failures += 1;
+            try report.writer.print("{s}: no entry in `solves`; add its known optimum\n\n", .{name});
+        }
+
         var queries = tmp.dir.openDir(io, queries_path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
@@ -109,11 +120,7 @@ test "every example builds with every profile and solves to its known optimum" {
             try files.append(a, try std.fs.path.join(a, &.{ queries_path, entry.name }));
         }
         std.mem.sort([]const u8, files.items, {}, lessThan);
-        // Queries read a saved run, so the example must solve one.
-        if (files.items.len != 0 and !solved) {
-            failures += 1;
-            try report.writer.print("{s}: has {s}/ but no solve to evaluate them over\n\n", .{ name, queries_path });
-        }
+        // Queries read a saved run, which every example solves.
         if (solved) for (files.items) |file| {
             if (try run(a, binary, project, &.{ "query", "--file", file }, null)) |failure| {
                 failures += 1;
@@ -127,6 +134,70 @@ test "every example builds with every profile and solves to its known optimum" {
     }
 }
 
+test "the project mica init creates is formatted and solves" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, mica_binary.path, a);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const project = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const commands = [_]struct { args: []const []const u8, objective: ?[]const u8 = null }{
+        .{ .args = &.{"init"} },
+        .{ .args = &.{ "fmt", "--check" } },
+        .{ .args = &.{ "build", "run" }, .objective = "60" },
+    };
+    for (commands) |command| {
+        if (try run(a, binary, project, command.args, command.objective)) |failure| {
+            std.debug.print("{s}\n", .{failure});
+            return error.StarterFailed;
+        }
+    }
+}
+
+test "build run writes only its outputs to standard output, and a reader that leaves early does not fail the run" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, mica_binary.path, a);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const project = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mica.zon", .data = ".{ .model = \"model.mica\" }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data =
+        \\var amount -> (v: continuous) { v >= 0.0 and v <= 2.0 }
+        \\maximize best { amount }
+        \\output shown(name: string, value: f64) { name = "x\ty" and value = amount }
+        \\
+    });
+
+    const result = try std.process.run(a, io, .{ .argv = &.{ binary, "build", "run" }, .cwd = .{ .path = project } });
+    try std.testing.expect(result.term.success());
+    // The summary is on standard error; a tab in a value is escaped.
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "\nStatus: optimal") != null);
+    try std.testing.expectEqualStrings(
+        \\shown:
+        \\name | value
+        \\-----+------
+        \\x\ty | 2
+        \\(1 row)
+        \\
+    , result.stdout);
+
+    // The reader closes the pipe before the outputs are written.
+    var child = try std.process.spawn(io, .{ .argv = &.{ binary, "build", "run" }, .cwd = .{ .path = project }, .stdout = .pipe, .stderr = .ignore });
+    child.stdout.?.close(io);
+    child.stdout = null;
+    const term = try child.wait(io);
+    try std.testing.expect(term.success());
+    const runs = try std.process.run(a, io, .{ .argv = &.{ binary, "runs", "--jsonl" }, .cwd = .{ .path = project } });
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, runs.stdout, "\n"), '\n');
+    while (lines.next()) |line| try std.testing.expect(std.mem.indexOf(u8, line, "\"status\":\"optimal\"") != null);
+}
+
 /// Runs `mica args...` in `project`; null when it succeeds (and, for a
 /// solve, reports an optimal solution with objective value `objective`),
 /// else the command and its output.
@@ -138,7 +209,7 @@ fn run(a: Allocator, binary: []const u8, project: []const u8, args: []const []co
     const solving = args.len >= 2 and std.mem.eql(u8, args[1], "run");
     const expected = if (objective) |value| try std.fmt.allocPrint(a, "\nObjective value: {s}\n", .{value}) else "";
     const ok = result.term.success() and (!solving or
-        (std.mem.indexOf(u8, result.stdout, "\nSolution: optimal\n") != null and std.mem.indexOf(u8, result.stdout, expected) != null));
+        (std.mem.indexOf(u8, result.stderr, "\nSolution: optimal\n") != null and std.mem.indexOf(u8, result.stderr, expected) != null));
     if (ok) return null;
     return try std.fmt.allocPrint(a, "$ mica {s}\n{s}{s}{s}", .{
         try std.mem.join(a, " ", args),

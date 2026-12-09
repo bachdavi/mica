@@ -66,10 +66,17 @@ pub const Relation = struct {
     key_groups: []const Air.KeyGroup = &.{},
     /// `Air.Relation.expect`.
     expect: bool = false,
+    /// `Air.Relation.side`.
+    side: bool = false,
     /// `Air.Relation.names`.
     names: []const []const u8 = &.{},
     /// `Air.Relation.entity`.
     entity: ?RelationId = null,
+    /// Whether its rows depend on the latest solve: it belongs to a stage
+    /// that is evaluated again after each solve (`Stage.round`). A
+    /// requirement that does is lazy: each round adds the instances its
+    /// rules select then.
+    round: bool = false,
 };
 /// A column of the input or a constant. As a source argument, a constant
 /// matches the source column and a column binds or checks an output column.
@@ -160,7 +167,7 @@ pub const Operator = struct {
             identity,
             arithmetic: struct { op: Arithmetic, rhs: Scalar },
             math: types.MathFunction,
-            convert: types.NumericConversion,
+            convert: types.Conversion,
             string_match: struct { function: types.StringFunction, rhs: Scalar },
             /// `value` is the first input; `rest` holds the others.
             builtin: struct { function: types.Builtin, rest: []const Scalar },
@@ -274,6 +281,11 @@ pub const Stage = struct {
     initial_rules: []const RuleId,
     recursive: bool,
     iterations: []const Iteration,
+    /// Whether a rule of the stage scans the run's results
+    /// (`Air.isResultsTable`) or a relation of such a stage. These stages
+    /// are evaluated again after each solve, in order; no other stage
+    /// reads them.
+    round: bool = false,
 };
 
 arena: std.heap.ArenaAllocator,
@@ -354,11 +366,32 @@ pub fn initWithDiagnostic(gpa: Allocator, air: *const Air, diagnostic: ?*Diagnos
             .key_of = try builder.gpa.dupe(?RelationId, source.key_of),
             .key_groups = try builder.gpa.dupe(Air.KeyGroup, source.key_groups),
             .expect = source.expect,
+            .side = source.side,
             .entity = source.entity,
         };
     }
     profile.endBlock(copy_span);
     const stages = try builder.schedule();
+    for (stages) |*stage| {
+        // Stages are in dependency order, so the relations a rule scans
+        // are marked before it.
+        const round = for (stage.initial_rules) |rule_id| {
+            const rule = builder.rules.items[rule_id];
+            const reads = for (builder.ops.items[rule.start..rule.end]) |op| {
+                if (op.data != .scan) continue;
+                switch (op.data.scan.source) {
+                    .external => |source| if (Air.isResultsTable(source.table)) break true,
+                    .relation => |id| if (relations[id].round) break true,
+                    else => {},
+                }
+            } else false;
+            if (reads) break true;
+        } else false;
+        stage.round = round;
+        if (round) for (stage.relations) |id| {
+            relations[id].round = true;
+        };
+    }
     for (stages) |stage| if (stage.recursive) {
         for (stage.relations) |id| {
             if (relations[id].guarded or std.mem.indexOfScalar(bool, relations[id].symbolic, true) != null) {
@@ -1293,13 +1326,16 @@ const Builder = struct {
             else => unreachable,
         };
         const output_count = columns.items.len;
-        // Expose symbolic constants as temporary columns so their matches use
-        // the same guard/affine path as an explicit existential equality.
-        // These columns are local to this scan and projected away below.
-        if (source == .relation) {
+        // A constant in a decision column of a `var` call tests the decision,
+        // `exists f { r(.., f, ..) and f = c }` (as the Lean export encodes
+        // it): a temporary column, compared by a guard and projected away
+        // below. A constant in another decision-dependent column stays a
+        // match, which `affine.wholeModel` rejects.
+        if (source == .relation and b.air.relations[source.relation].kind == .variable) {
+            const key_count = b.air.relations[source.relation].key_count;
             try columns.ensureTotalCapacity(b.gpa, output_count + args.len);
-            for (args, arguments, b.symbolic_columns[source.relation]) |arg, *argument, symbolic| {
-                if (!symbolic or argument.* != .constant) continue;
+            for (args, arguments, b.symbolic_columns[source.relation], 0..) |arg, *argument, symbolic, i| {
+                if (i < key_count or !symbolic or argument.* != .constant) continue;
                 argument.* = .{ .column = @intCast(columns.items.len) };
                 columns.appendAssumeCapacity(b.variable(arg));
             }
@@ -2488,7 +2524,7 @@ const Builder = struct {
         return changed;
     }
 
-    fn schedule(b: *Builder) Allocator.Error![]const Stage {
+    fn schedule(b: *Builder) Allocator.Error![]Stage {
         const status = progress.start("Scheduling dependencies", 0);
         defer status.end();
         const block = profile.beginBlock("plan.schedule");
@@ -2540,7 +2576,7 @@ const Builder = struct {
 /// and cN a positional column. Join keys use left-column=right-column pairs.
 pub fn render(plan: *const Plan, w: *std.Io.Writer) std.Io.Writer.Error!void {
     for (plan.stages, 0..) |stage, stage_index| {
-        try w.print("stage {d} ({s}):", .{ stage_index, if (stage.recursive) "fixpoint" else "once" });
+        try w.print("stage {d} ({s}{s}):", .{ stage_index, if (stage.recursive) "fixpoint" else "once", if (stage.round) ", each round" else "" });
         for (stage.relations) |id| try w.print(" @{d}:{s}", .{ id, plan.relations[id].name });
         try w.writeByte('\n');
         for (stage.initial_rules) |id| {
@@ -2624,7 +2660,7 @@ pub fn render(plan: *const Plan, w: *std.Io.Writer) std.Io.Writer.Error!void {
                         try w.print("%{d}; ", .{data.input});
                         switch (data.operation) {
                             .math => |function| try w.print("std::math::{s} ", .{types.stdName(function)}),
-                            .convert => |function| try w.print("std::numeric::{s} ", .{types.stdName(function)}),
+                            .convert => |function| try w.print("{s} ", .{function.syntax()}),
                             .string_match => |s| try w.print("std::string::{s} ", .{types.stdName(s.function)}),
                             .builtin => |f| try w.print("std::{t}::{s} ", .{ f.function.module(), types.stdName(f.function) }),
                             .identity, .arithmetic => {},
@@ -2759,7 +2795,7 @@ test "aggregates beside outer decision values group by data and explain misuse" 
         "use std::{sum}; def area(a: i64) { a in 0..3 } def tower(t: i64) { t in 0..3 } def covers(a: i64, t: i64) { area(a) and tower(t) and t >= a } " ++
             "var build(t: i64) -> (x: binary) { tower(t) } var cover(a: i64) -> (y: binary) { area(a) } " ++
             "require coverage { forall a where area(a) { exists y, s { cover(a, y) and s = sum { x for t, x where covers(a, t) and build(t, x) } and y <= s } } }",
-        "use std::{sum}; def item(i: i64) { i in 0..3 } var x(i: i64) -> (v: real) { item(i) } var y(i: i64) -> (v: real) { item(i) } " ++
+        "use std::{sum}; def item(i: i64) { i in 0..3 } var x(i: i64) -> (v: continuous) { item(i) } var y(i: i64) -> (v: continuous) { item(i) } " ++
             "minimize total { sum { v for i, v where x(i, v) } + sum { v for i, v where y(i, v) } }",
     }) |source| {
         var plan = try fromSource(gpa, source);
@@ -2841,7 +2877,7 @@ test "staffing model plans domains decisions guards and objective roots" {
 }
 
 test "constant false requirements retain rows and symbolic arithmetic builds nodes" {
-    var plan = try fromSource(std.testing.allocator, "var x -> (value: real); require impossible { exists v { x(v) and 1=2 } } " ++
+    var plan = try fromSource(std.testing.allocator, "var x -> (value: continuous); require impossible { exists v { x(v) and 1=2 } } " ++
         "require positive { exists v { x(v) and v>=0.0 } } " ++
         "minimize cost { 3.0*x[]+2.0 }");
     defer plan.deinit();
@@ -2856,7 +2892,7 @@ test "constant false requirements retain rows and symbolic arithmetic builds nod
     };
     try std.testing.expectEqual(@as(usize, 2), arithmetic);
     try std.testing.expectEqual(@as(f64, 1), Air.DecisionType.binary.defaultBounds().upper);
-    try std.testing.expectEqual(-std.math.inf(f64), Air.DecisionType.real.defaultBounds().lower);
+    try std.testing.expectEqual(-std.math.inf(f64), Air.DecisionType.continuous.defaultBounds().lower);
 }
 
 test "symbolic recursion is rejected instead of building an infinite expression graph" {
@@ -2870,7 +2906,7 @@ test "symbolic recursion is rejected instead of building an infinite expression 
 
 test "a requirement's forall binding decision values of a definition is rejected" {
     const gpa = std.testing.allocator;
-    const source: [:0]const u8 = "var x(i: i64) -> (v: real) { i in 0..2 } " ++
+    const source: [:0]const u8 = "var x(i: i64) -> (v: continuous) { i in 0..2 } " ++
         "def u(key i: i64, a: f64, b: f64) { i in 0..2 and a = x[i] and b = 2.0 * x[i] } " ++
         "require r { forall i, a, b where u(i, a, b) { a + b <= 1.0 } }";
     var tree = try Ast.parse(gpa, source);
@@ -2889,8 +2925,8 @@ test "relation facts come from the lowered rules: a definition does not guard" {
     var plan = try fromSource(std.testing.allocator,
         \\use std::{sum};
         \\def item { 1; 2 }
-        \\var x(k: i64) -> (v: real) { item(k) and v >= 1.0 }
-        \\var y(k: i64) -> (v: real) { item(k) and v >= 2.0 }
+        \\var x(k: i64) -> (v: continuous) { item(k) and v >= 1.0 }
+        \\var y(k: i64) -> (v: continuous) { item(k) and v >= 2.0 }
         \\def both(t: f64) {
         \\    exists a, b {
         \\        a = sum { v for k, v where x(k, v) } and

@@ -167,7 +167,7 @@ partial def formula (j : Json) : Except String Formula := do
   throw s!"bad formula: {j.compress}"
 
 def decKind : String → Except String DecKind
-  | "real" => pure .real | "integer" => pure .integer | "binary" => pure .binary
+  | "continuous" => pure .real | "integer" => pure .integer | "binary" => pure .binary
   | s => throw s!"bad decision kind: {s}"
 
 def decl (j : Json) : Except String Decl := do
@@ -246,7 +246,7 @@ def alternativesJson (alts : Except String Sym.Dnf) : Json :=
   | .ok d => Json.arr (d.map fun a => Json.arr (a.map rowJson).toArray).toArray
 
 def kindName : DecKind → String
-  | .real => "real" | .integer => "integer" | .binary => "binary"
+  | .real => "continuous" | .integer => "integer" | .binary => "binary"
 
 def modelJson (m : Sym.Model) : Json :=
   Json.mkObj [

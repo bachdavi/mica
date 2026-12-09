@@ -84,9 +84,9 @@ fn run(comptime scenario: Scenario, comptime location: std.builtin.SourceLocatio
     };
     const groups = variable_count / 10;
     const model = switch (scenario) {
-        .simple => "def threshold(t: f64) { exists i { i in 0..10 and std::numeric::toF64(i,t) } } " ++
+        .simple => "def threshold(t: f64) { exists i { i in 0..10 and t = i as f64 } } " ++
             "require bound { forall k, t where domain(k) and threshold(t) { exists v { x(k,v) and v>=t } } }",
-        .weighted => "use std::{sum}; def coefficient(k: i64,c: f64) { domain(k) and std::numeric::toF64(k*2+1,c) } " ++
+        .weighted => "use std::{sum}; def coefficient(k: i64,c: f64) { domain(k) and c = (k*2+1) as f64 } " ++
             "require capacity { forall k where domain(k) { exists c,v { coefficient(k,c) and x(k,v) and c*v+2*v<=1000000 } } } " ++
             "minimize cost { sum { c*v for k, c, v where coefficient(k,c) and x(k,v) } }",
         .aggregate => "use std::{sum}; def member(k: i64,g: i64) { domain(k) and g=k/10 } " ++

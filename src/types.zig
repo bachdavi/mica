@@ -1,5 +1,6 @@
 //! Scalar types used by the compiler.
 const std = @import("std");
+const assert = std.debug.assert;
 
 /// Scalar types supported by values and relation columns. Saved runs persist
 /// the tag values, so reordering must bump `run_results.format_version`.
@@ -72,8 +73,10 @@ pub const MathFunction = enum {
     radians_to_degrees,
 };
 
-/// `std::numeric::to<Type>`, one per numeric type.
-pub const NumericConversion = enum {
+/// `x as <type>`, one per scalar type: numbers convert exactly, text is
+/// read as a literal of the type and written as one, and a bool is 0 or 1
+/// (`evaluation/conversion.zig`).
+pub const Conversion = enum {
     to_u8,
     to_u32,
     to_u64,
@@ -82,10 +85,28 @@ pub const NumericConversion = enum {
     to_i64,
     to_f32,
     to_f64,
+    to_string,
+    to_bool,
 
-    pub fn target(self: NumericConversion) Type {
+    pub fn target(self: Conversion) Type {
         return switch (self) {
             inline else => |conversion| @field(Type, @tagName(conversion)[3..]),
+        };
+    }
+
+    /// The conversion as written, e.g. `as f64`.
+    pub fn syntax(self: Conversion) []const u8 {
+        return switch (self) {
+            inline else => |conversion| "as " ++ @tagName(conversion)[3..],
+        };
+    }
+
+    /// The conversion into scalar type `ty`.
+    pub fn into(ty: Type) Conversion {
+        assert(ty != .unknown);
+        return switch (ty) {
+            .unknown => unreachable,
+            inline else => |t| @field(Conversion, "to_" ++ @tagName(t)),
         };
     }
 };
@@ -110,9 +131,6 @@ pub const Builtin = enum {
     substring,
     replace,
     split_part,
-    parse_i64,
-    parse_f64,
-    to_string,
     // std::date
     parse_date,
     format_date,
@@ -130,7 +148,7 @@ pub const Builtin = enum {
     pub fn module(function: Builtin) Module {
         return switch (function) {
             .abs, .min, .max, .pow, .atan2 => .math,
-            .length, .lower, .upper, .trim, .concat, .substring, .replace, .split_part, .parse_i64, .parse_f64, .to_string => .string,
+            .length, .lower, .upper, .trim, .concat, .substring, .replace, .split_part => .string,
             .parse_date, .format_date, .make_date, .year, .month, .day, .weekday, .day_of_year, .iso_week, .iso_year => .date,
         };
     }
@@ -140,7 +158,7 @@ pub const Builtin = enum {
     pub fn arity(function: Builtin) ?usize {
         return switch (function) {
             .concat => null,
-            .abs, .length, .lower, .upper, .trim, .parse_i64, .parse_f64, .to_string => 1,
+            .abs, .length, .lower, .upper, .trim => 1,
             .parse_date, .format_date, .year, .month, .day, .weekday, .day_of_year, .iso_week, .iso_year => 1,
             .min, .max, .pow, .atan2 => 2,
             .substring, .replace, .split_part, .make_date => 3,
@@ -149,7 +167,7 @@ pub const Builtin = enum {
 };
 
 /// The Mica name of a standard library function (`MathFunction`,
-/// `NumericConversion`, `StringFunction`, `Builtin`): its snake_case tag in
+/// `StringFunction`, `Builtin`): its snake_case tag in
 /// lowerCamel case, as relations are named (`to_f64` → `toF64`).
 pub fn stdName(function: anytype) []const u8 {
     return switch (function) {
@@ -215,13 +233,15 @@ pub const Value = union(enum) {
 };
 
 test "conversions name their targets" {
-    try std.testing.expectEqual(Type.u128, NumericConversion.to_u128.target());
-    try std.testing.expectEqual(Type.f32, NumericConversion.to_f32.target());
+    try std.testing.expectEqual(Type.u128, Conversion.to_u128.target());
+    try std.testing.expectEqual(Type.string, Conversion.to_string.target());
+    inline for (Type.numerics ++ [_]Type{ .string, .bool }) |ty| try std.testing.expectEqual(ty, Conversion.into(ty).target());
+    try std.testing.expectEqualStrings("as u128", Conversion.to_u128.syntax());
     inline for (Type.numerics) |ty| _ = Type.Native(ty);
 }
 
 test "standard library names are lowerCamel" {
-    try std.testing.expectEqualStrings("toF64", stdName(NumericConversion.to_f64));
+    try std.testing.expectEqualStrings("splitPart", stdName(Builtin.split_part));
     try std.testing.expectEqualStrings("degreesToRadians", stdName(MathFunction.degrees_to_radians));
     try std.testing.expectEqualStrings("sqrt", stdName(MathFunction.sqrt));
     try std.testing.expectEqual(Builtin.split_part, stdFunction(Builtin, "splitPart").?);

@@ -16,7 +16,7 @@ def edges(i: i64, j: i64, cap: f64) {
 }
 
 // The flow on each arc, within its capacity.
-var flow(i: i64, j: i64) -> (x: real) {
+var flow(i: i64, j: i64) -> (x: continuous) {
     exists cap {
         edges(i, j, cap) and
         x <= cap and

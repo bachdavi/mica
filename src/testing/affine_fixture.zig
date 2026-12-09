@@ -7,7 +7,7 @@ pub fn create(gpa: std.mem.Allocator, columns: usize, rows: usize) !Model {
     errdefer arena.deinit();
     const a = arena.allocator();
     const variables = try a.alloc(Model.Variable, columns);
-    for (variables, 0..) |*v, i| v.* = .{ .id = i, .declaration = 0, .keys = &.{}, .column = 0, .name = "x", .kind = .real, .lower = 0, .upper = 100 };
+    for (variables, 0..) |*v, i| v.* = .{ .id = i, .declaration = 0, .keys = &.{}, .column = 0, .name = "x", .kind = .continuous, .lower = 0, .upper = 100 };
     const roots = try a.alloc(Model.Root, rows);
     const lower = try a.alloc(f64, rows);
     const upper = try a.alloc(f64, rows);

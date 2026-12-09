@@ -2,6 +2,7 @@
 //! public `mica` module; `test_suite` picks which files are compiled in.
 const suite = @import("test_suite").suite;
 const frontend_fuzz = @import("fuzz/frontend_fuzz.zig");
+const syntax_fuzz = @import("fuzz/syntax_fuzz.zig");
 const exact_fuzz = @import("fuzz/exact_fuzz.zig");
 const differential_fuzz = @import("fuzz/differential_fuzz.zig");
 const grammar_fuzz = @import("fuzz/grammar_fuzz.zig");
@@ -19,6 +20,7 @@ const end_to_end_bench = @import("benchmark/end_to_end_bench.zig");
 const evaluation_bench = @import("benchmark/evaluation_bench.zig");
 const grounding_bench = @import("benchmark/grounding_bench.zig");
 const highs_bench = @import("benchmark/highs_bench.zig");
+const lazy_round_bench = @import("benchmark/lazy_round_bench.zig");
 const kernel_bench = @import("benchmark/kernel_bench.zig");
 const key_lookup_bench = @import("benchmark/key_lookup_bench.zig");
 const operator_overhead_bench = @import("benchmark/operator_overhead_bench.zig");
@@ -32,6 +34,7 @@ comptime {
     switch (suite) {
         .fuzz => {
             _ = frontend_fuzz;
+            _ = syntax_fuzz;
             _ = exact_fuzz;
         },
         .differential_fuzz => {
@@ -56,6 +59,7 @@ comptime {
             _ = end_to_end_bench;
             _ = evaluation_bench;
             _ = grounding_bench;
+            _ = lazy_round_bench;
             _ = highs_bench;
             _ = kernel_bench;
             _ = key_lookup_bench;

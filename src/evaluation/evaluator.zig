@@ -25,6 +25,7 @@ const kernels = @import("kernels.zig");
 const affine = @import("affine.zig");
 const Grounding = @import("Grounding.zig");
 const model = @import("model.zig");
+const undefined_rows = @import("undefined.zig");
 
 pub const Options = struct {
     batch_size: usize = 1024,
@@ -59,66 +60,96 @@ pub fn execute(gpa: Allocator, plan: *const Plan, state: *Database, options: Opt
     defer status.end();
     const block = profile.beginBlock("eval.execute");
     defer profile.endBlock(block);
+    try check(plan, state, options);
+    for (state.relations) |*relation| try clear(gpa, relation);
+    defer if (options.undefined_rows) |counts| undefined_rows.ignoreSides(plan, counts);
+    for (plan.stages) |stage| try executeStage(gpa, plan, state, stage, options);
+    if (options.duplicates) |duplicates| if (duplicates.items.len != 0) {
+        if (options.failed) |failed| failed.* = duplicates.items[0].relation;
+        return error.DuplicateKey;
+    };
+}
+
+/// Evaluates again the stages that read the run's results
+/// (`Plan.Stage.round`), after `execute` and with the results of the latest
+/// solve attached to their scans (`RoundResults`). Their relations are
+/// emptied first; every other relation keeps its rows, and `grounding`
+/// keeps what earlier evaluations recorded.
+pub fn executeRound(gpa: Allocator, plan: *const Plan, state: *Database, options: Options) Error!void {
+    const status = progress.start("Evaluating results", 0);
+    defer status.end();
+    const block = profile.beginBlock("eval.execute_round");
+    defer profile.endBlock(block);
+    try check(plan, state, options);
+    for (plan.stages) |stage| if (stage.round) {
+        for (stage.relations) |id| try clear(gpa, &state.relations[id]);
+    };
+    defer if (options.undefined_rows) |counts| undefined_rows.ignoreSides(plan, counts);
+    for (plan.stages) |stage| if (stage.round) try executeStage(gpa, plan, state, stage, options);
+    if (options.duplicates) |duplicates| if (duplicates.items.len != 0) {
+        if (options.failed) |failed| failed.* = duplicates.items[0].relation;
+        return error.DuplicateKey;
+    };
+}
+
+fn check(plan: *const Plan, state: *const Database, options: Options) Error!void {
     if (options.batch_size == 0) return error.InvalidBatchSize;
     if (plan.affine.ineligible != null) return error.UnsupportedAffineModel;
     if (plan.relations.len != state.relations.len) return error.IncompatibleState;
     for (plan.relations, state.relations) |expected, actual| {
         if (actual.schema.len != expected.columns.len + @intFromBool(expected.guarded)) return error.IncompatibleState;
     }
-    for (state.relations) |*relation| try clear(gpa, relation);
-    for (plan.stages) |stage| {
-        if (stage.initial_rules.len == 0) continue;
-        if (!stage.recursive and stage.initial_rules.len == 1) if (snapshotEntry(plan, state, stage.initial_rules[0])) |entry| {
-            const block_load = profile.beginBlock("eval.load_entry");
-            defer profile.endBlock(block_load);
-            const target = &state.relations[plan.rules[stage.initial_rules[0]].target];
-            var loaded = try Relation.readTrusted(gpa, entry.source.file, entry.source.io, entry.source.offset, entry.source.length);
-            errdefer loaded.deinit(gpa);
-            try permute(gpa, &loaded, entry.order);
-            target.deinit(gpa);
-            target.* = loaded;
-            try checkKeys(gpa, plan, state, stage, options.duplicates, options.failed);
-            continue;
-        };
-        const stage_status = progress.start(plan.relations[stage.relations[0]].name, 0);
-        defer stage_status.end();
-        const stage_block = profile.beginBlock("eval.stage");
-        defer profile.endBlock(stage_block);
-        var runtime: Runtime = .{ .gpa = gpa, .plan = plan, .state = state, .stage = stage, .batch_size = options.batch_size, .disk_buffer = options.disk_buffer, .grounding = options.grounding, .undefined_rows = options.undefined_rows, .failed = options.failed };
-        const candidates = try runtime.emptyStage();
-        defer deinitRelations(gpa, candidates);
-        for (stage.initial_rules) |rule| try runtime.evaluateRule(rule, null, candidates);
-        if (!stage.recursive) {
-            try runtime.commitNonrecursive(candidates);
-            try checkKeys(gpa, plan, state, stage, options.duplicates, options.failed);
-            continue;
-        }
-        var deltas = try runtime.commit(candidates);
-        defer deinitRelations(gpa, deltas);
-        while (hasRows(deltas)) {
-            const round_status = progress.start("Recursive round", 0);
-            defer round_status.end();
-            const round_block = profile.beginBlock("eval.recursive_round");
-            defer profile.endBlock(round_block);
-            for (candidates) |*relation| relation.clearRetainingCapacity();
-            runtime.deltas = deltas;
-            for (stage.iterations) |iteration| {
-                if (iteration.delta_scan) |scan| {
-                    const id = plan.graph.get(scan).data.scan.source.relation;
-                    if (deltas[runtime.localIndex(id)].row_count == 0) continue;
-                }
-                try runtime.evaluateRule(iteration.rule, iteration.delta_scan, candidates);
-            }
-            const next = try runtime.commit(candidates);
-            deinitRelations(gpa, deltas);
-            deltas = next;
-        }
+}
+
+/// Evaluates one stage over the stages before it, to its fixed point.
+fn executeStage(gpa: Allocator, plan: *const Plan, state: *Database, stage: Plan.Stage, options: Options) Error!void {
+    if (stage.initial_rules.len == 0) return;
+    if (!stage.recursive and stage.initial_rules.len == 1) if (snapshotEntry(plan, state, stage.initial_rules[0])) |entry| {
+        const block_load = profile.beginBlock("eval.load_entry");
+        defer profile.endBlock(block_load);
+        const target = &state.relations[plan.rules[stage.initial_rules[0]].target];
+        var loaded = try Relation.readTrusted(gpa, entry.source.file, entry.source.io, entry.source.offset, entry.source.length);
+        errdefer loaded.deinit(gpa);
+        try permute(gpa, &loaded, entry.order);
+        target.deinit(gpa);
+        target.* = loaded;
         try checkKeys(gpa, plan, state, stage, options.duplicates, options.failed);
-    }
-    if (options.duplicates) |duplicates| if (duplicates.items.len != 0) {
-        if (options.failed) |failed| failed.* = duplicates.items[0].relation;
-        return error.DuplicateKey;
+        return;
     };
+    const stage_status = progress.start(plan.relations[stage.relations[0]].name, 0);
+    defer stage_status.end();
+    const stage_block = profile.beginBlock("eval.stage");
+    defer profile.endBlock(stage_block);
+    var runtime: Runtime = .{ .gpa = gpa, .plan = plan, .state = state, .stage = stage, .batch_size = options.batch_size, .disk_buffer = options.disk_buffer, .grounding = options.grounding, .undefined_rows = options.undefined_rows, .failed = options.failed };
+    const candidates = try runtime.emptyStage();
+    defer deinitRelations(gpa, candidates);
+    for (stage.initial_rules) |rule| try runtime.evaluateRule(rule, null, candidates);
+    if (!stage.recursive) {
+        try runtime.commitNonrecursive(candidates);
+        try checkKeys(gpa, plan, state, stage, options.duplicates, options.failed);
+        return;
+    }
+    var deltas = try runtime.commit(candidates);
+    defer deinitRelations(gpa, deltas);
+    while (hasRows(deltas)) {
+        const round_status = progress.start("Recursive round", 0);
+        defer round_status.end();
+        const round_block = profile.beginBlock("eval.recursive_round");
+        defer profile.endBlock(round_block);
+        for (candidates) |*relation| relation.clearRetainingCapacity();
+        runtime.deltas = deltas;
+        for (stage.iterations) |iteration| {
+            if (iteration.delta_scan) |scan| {
+                const id = plan.graph.get(scan).data.scan.source.relation;
+                if (deltas[runtime.localIndex(id)].row_count == 0) continue;
+            }
+            try runtime.evaluateRule(iteration.rule, iteration.delta_scan, candidates);
+        }
+        const next = try runtime.commit(candidates);
+        deinitRelations(gpa, deltas);
+        deltas = next;
+    }
+    try checkKeys(gpa, plan, state, stage, options.duplicates, options.failed);
 }
 
 /// Empties `relation` for a new evaluation. A relation loaded from a

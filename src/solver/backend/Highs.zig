@@ -256,7 +256,7 @@ pub fn load(self: *Highs, model: *const Model, requested: ?Model.RootIndex) Erro
     for (model.variables, 0..) |variable, i| {
         self.lower[i] = if (variable.kind == .binary) @max(0, variable.lower) else variable.lower;
         self.upper[i] = if (variable.kind == .binary) @min(1, variable.upper) else variable.upper;
-        self.integrality[i] = if (variable.kind == .real) c.kHighsVarTypeContinuous else c.kHighsVarTypeInteger;
+        self.integrality[i] = if (variable.kind == .continuous) c.kHighsVarTypeContinuous else c.kHighsVarTypeInteger;
         if (self.lower[i] > self.upper[i]) {
             // Bounds no value satisfies (e.g. [inf, -inf] for a `var` key
             // whose body is false): HiGHS rejects infinite lower bounds, so

@@ -69,11 +69,11 @@ module plan {
         }
     }
 
-    var start(j: Op) -> (hour: real) {
+    var start(j: Op) -> (hour: continuous) {
         hour >= 0.0 and
         hour <= 24.0
     }
-    var late(o: Order) -> (hours: real) {
+    var late(o: Order) -> (hours: continuous) {
         hours >= 0.0
     }
 

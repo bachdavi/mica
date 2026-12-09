@@ -76,6 +76,8 @@ pub fn attach(state: *Database, gpa: Allocator, plan: *const Plan, snapshot: *co
     defer buffer.deinit(gpa);
     for (plan.graph.operators, state.externals) |*op, *slot| {
         if (op.data != .scan or op.data.scan.source != .external) continue;
+        // The run's results are no inputs: `RoundResults` serves them.
+        if (Air.isResultsTable(op.data.scan.source.external.table)) continue;
         try buffer.resize(gpa, op.data.scan.arguments.len);
         const source = external.ofScan(op, buffer.items);
         const name = try external.entryName(gpa, source);

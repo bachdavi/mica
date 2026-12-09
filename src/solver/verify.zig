@@ -89,7 +89,7 @@ pub fn column(variable: Model.Variable, value: f64) Column {
     const upper = if (binary) @min(1, variable.upper) else variable.upper;
     return .{
         .excess = position(value, lower, upper).excess,
-        .fraction = if (variable.kind == .real) 0 else @abs(value - @round(value)),
+        .fraction = if (variable.kind == .continuous) 0 else @abs(value - @round(value)),
     };
 }
 
@@ -114,7 +114,7 @@ pub fn solution(gpa: std.mem.Allocator, model: *const Model, objective: ?Model.M
     var report: Report = .{};
     var integer = false;
     for (model.variables, values) |variable, value| {
-        integer = integer or variable.kind != .real;
+        integer = integer or variable.kind != .continuous;
         const checked = column(variable, value);
         if (checked.excess > 0) {
             report.violations += 1;

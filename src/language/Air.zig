@@ -104,7 +104,7 @@ pub const DeclarationKind = enum { relation, variable, requirement, minimize, ma
 pub const DecisionType = enum {
     binary,
     integer,
-    real,
+    continuous,
 
     /// Implicit bounds before the `var` body narrows them.
     pub fn defaultBounds(kind: DecisionType) struct { lower: f64, upper: f64 } {
@@ -155,6 +155,11 @@ pub const Relation = struct {
     /// the rows its `forall` ranges and `implies` antecedents select. Never
     /// inlined, so the body keeps the call that names its domain.
     instances: bool = false,
+    /// One side of the comparison an expectation checks, `{name}$left` or
+    /// `{name}$right`: the instance keys, then the side's value, so a run
+    /// shows what a failing instance compared. `names` ends with the side's
+    /// source text. Evaluated with its expectation, never read.
+    side: bool = false,
     /// An expectation declared in an entity: the entity, whose keys its instances
     /// are, so a run reports them as keys of it (`Job "j"`).
     entity: ?RelationId = null,
@@ -190,7 +195,25 @@ pub const Relation = struct {
     /// relations (`Program.data` in Lean is the negation). Optimization
     /// rewrites only relations that do not, so it never changes this.
     reads_decisions: bool = false,
+    /// A relation of a run's results that the model itself reads, such as
+    /// `solution::plan::make::value` (`results_scheme`): its rows come from
+    /// the latest solve, none before the first.
+    results: bool = false,
+    /// Whether it is such a relation or reads one, through any number of
+    /// relations: its rows depend on the latest solve, so a run evaluates
+    /// it again after each one. A requirement that does is lazy.
+    reads_results: bool = false,
 };
+/// The scheme of the external sources that hold a run's results
+/// (`connector/external.zig`). A model reads `<scheme>value/<decision>`,
+/// `round`, `objective` and `status` through the `solution::` relations
+/// analysis declares for it.
+pub const results_scheme = "run://";
+
+/// Whether the external source `table` holds results of the run.
+pub fn isResultsTable(table: []const u8) bool {
+    return std.mem.startsWith(u8, table, results_scheme);
+}
 pub const Definition = struct {
     pub const Bound = struct { decision: usize, side: enum { lower, upper, fixed }, value: Ref };
     bounds: []const Bound = &.{},
@@ -309,7 +332,7 @@ pub const Inst = struct {
         /// Truncated integer remainder: `lhs - (lhs / rhs) * rhs`.
         remainder: Binary,
         math: struct { function: types.MathFunction, input: Ref },
-        convert: struct { function: types.NumericConversion, input: Ref },
+        convert: struct { function: types.Conversion, input: Ref },
         string_match: struct { function: types.StringFunction, lhs: Ref, rhs: Ref },
         /// A data-only `std::` function of `inputs` (`types.Builtin`); the
         /// value is the call's output argument.
@@ -521,6 +544,11 @@ pub fn analyzeWithOptions(gpa: Allocator, tree: *const Ast, options: Options) Al
             defer profile.endBlock(span);
             for (a.relations.items, try result.calls.callers.reach(scratch.allocator(), decisions.items)) |*relation, reads| relation.reads_decisions = reads;
         }
+        if (a.results.items.len != 0) {
+            const sources = try scratch.allocator().alloc(RelationId, a.results.items.len);
+            for (sources, a.results.items) |*source, declared| source.* = declared.relation;
+            for (a.relations.items, try result.calls.callers.reach(scratch.allocator(), sources)) |*relation, reads| relation.reads_results = reads;
+        }
         // The passes below rewrite instructions in place.
         var instructions: []Inst = a.instructions.items;
         if (options.query_start == null) {
@@ -583,11 +611,11 @@ fn afterSolve(scratch: Allocator, owned: Allocator, air: *const Air, after_solve
     // a decision, all of them hold after solving.
     var names: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (air.relations) |relation| {
-        if (relation.expect and relation.kind == .requirement and relation.reads_decisions) try names.put(scratch, displayName(relation.name), {});
+        if (relation.expect and relation.kind == .requirement and (relation.reads_decisions or relation.reads_results)) try names.put(scratch, displayName(relation.name), {});
     }
     if (names.count() == 0) return null;
     const keep = try scratch.alloc(bool, air.relations.len);
-    for (keep, air.relations) |*kept, relation| kept.* = !((relation.expect or relation.instances) and names.contains(displayName(relation.name)));
+    for (keep, air.relations) |*kept, relation| kept.* = !((relation.expect or relation.instances or relation.side) and names.contains(displayName(relation.name)));
     for (names.keys()) |name| try after_solve.append(owned, name);
     return keep;
 }
@@ -733,7 +761,7 @@ pub fn observable(air: *const Air, gpa: Allocator) Allocator.Error![]bool {
         // reads them, so a duplicate key, a second row, or a value that is
         // no key of its entity never goes unnoticed (the entity is keyed, so
         // it is a root too).
-        .relation => if (relation.key_columns.len != 0 or relation.read_prefix != null or relation.key_of.len != 0 or relation.key_groups.len != 0 or isCastReport(air, @intCast(id))) roots.appendAssumeCapacity(@intCast(id)),
+        .relation => if (relation.side or relation.key_columns.len != 0 or relation.read_prefix != null or relation.key_of.len != 0 or relation.key_groups.len != 0 or isCastReport(air, @intCast(id))) roots.appendAssumeCapacity(@intCast(id)),
         .variable => {},
     };
     return air.reachable(gpa, roots.items);
@@ -876,12 +904,12 @@ test "a single literal row after a head holds its values" {
 
 test "HiGHS eligibility rejects nonlinear AIR before planning" {
     const sources = [_][:0]const u8{
-        "var x -> (v: real); minimize cost { x[]*x[] }",
-        "var x -> (v: real); def square(t: f64) { exists v { x(v) and t=v*v } } minimize cost { square[] }",
-        "var x -> (v: real); require bound { exists v { x(v) and 1.0/v>=2.0 } }",
-        "var x -> (v: real); require bound { exists v { x(v) and v>2.0 } }",
-        "var x -> (v: real); require bound { exists v { x(v) and not (v<=1.0) } }",
-        "var x -> (v: real); var b -> (u: binary); require bound { b[] >= 1 implies x[] != 2.0 }",
+        "var x -> (v: continuous); minimize cost { x[]*x[] }",
+        "var x -> (v: continuous); def square(t: f64) { exists v { x(v) and t=v*v } } minimize cost { square[] }",
+        "var x -> (v: continuous); require bound { exists v { x(v) and 1.0/v>=2.0 } }",
+        "var x -> (v: continuous); require bound { exists v { x(v) and v>2.0 } }",
+        "var x -> (v: continuous); require bound { exists v { x(v) and not (v<=1.0) } }",
+        "var x -> (v: continuous); var b -> (u: binary); require bound { b[] >= 1 implies x[] != 2.0 }",
     };
     for (sources) |source| {
         var tree = try Ast.parse(std.testing.allocator, source);
@@ -896,10 +924,10 @@ test "HiGHS eligibility rejects nonlinear AIR before planning" {
 
 test "disjunctions, negations and strict comparisons of integer decisions are eligible" {
     const sources = [_][:0]const u8{
-        "var x -> (v: real); require bound { exists v { x(v) and (v<=1.0 or v>=2.0) } }",
+        "var x -> (v: continuous); require bound { exists v { x(v) and (v<=1.0 or v>=2.0) } }",
         "var n -> (v: integer); require bound { not (n[] <= 1 and n[] >= -1) }",
         "var n -> (v: integer); require bound { n[] != 3 and not (n[] > 7) }",
-        "var x -> (v: real); var b -> (u: binary); require link { b[] >= 1 implies x[] <= 5.0 }",
+        "var x -> (v: continuous); var b -> (u: binary); require link { b[] >= 1 implies x[] <= 5.0 }",
     };
     for (sources) |source| {
         var tree = try Ast.parse(std.testing.allocator, source);
@@ -940,7 +968,7 @@ test "remainder takes integers only" {
 
 test "HiGHS eligibility preserves concrete products and affine MILP" {
     const source = "def data(k: i64,c: i64) { k in 0..3 and c=k*k } var x(k: i64) -> (v: integer) { exists c { data(k,c) } } " ++
-        "require bound { forall k where data(k,_) { exists c,r,v { data(k,c) and std::numeric::toF64(c,r) and x(k,v) and r*v+2>=0 } } }";
+        "require bound { forall k where data(k,_) { exists c,r,v { data(k,c) and r = c as f64 and x(k,v) and r*v+2>=0 } } }";
     var tree = try Ast.parse(std.testing.allocator, source);
     defer tree.deinit(std.testing.allocator);
     var air = try analyze(std.testing.allocator, &tree);
@@ -1042,7 +1070,7 @@ pub fn render(air: *const Air, w: *std.Io.Writer) std.Io.Writer.Error!void {
                 },
                 .add, .subtract, .multiply, .divide, .remainder, .range, .equal, .not_equal, .less, .less_equal, .greater, .greater_equal, .logical_and, .logical_or => |binary| try w.print("%{d}, %{d}", .{ binary.lhs, binary.rhs }),
                 .math => |math| try w.print("std::math::{s}, %{d}", .{ types.stdName(math.function), math.input }),
-                .convert => |conv| try w.print("std::numeric::{s}, %{d}", .{ types.stdName(conv.function), conv.input }),
+                .convert => |conv| try w.print("%{d} {s}", .{ conv.input, conv.function.syntax() }),
                 .string_match => |s| try w.print("std::string::{s}, %{d}, %{d}", .{ types.stdName(s.function), s.lhs, s.rhs }),
                 .builtin => |b| {
                     try w.print("std::{t}::{s}", .{ b.function.module(), types.stdName(b.function) });
@@ -1223,6 +1251,15 @@ const Analyzer = struct {
     /// Query mode: the relations holding decisions' saved values, and how
     /// many leading columns are the decision's keys (`readKeys`).
     saved_decisions: std.ArrayList(struct { relation: RelationId, keys: usize }) = .empty,
+    /// Outside query mode: whether a `use` brings in a name from `solution`.
+    uses_results: bool = false,
+    /// Outside query mode: whether a declaration other than an output or an
+    /// expectation names the run's results, so they are declared
+    /// (`declareResults`).
+    needs_results: bool = false,
+    /// Outside query mode: the `solution::` relations declared for the
+    /// model to read, each defined by one scan of `table`.
+    results: std.ArrayList(Results) = .empty,
     relations: std.ArrayList(Relation) = .empty,
     definitions: std.ArrayList(Definition) = .empty,
     instructions: std.ArrayList(Inst) = .empty,
@@ -1380,6 +1417,9 @@ const Analyzer = struct {
                 a.scope = entry.scope;
                 const def = a.tree.fullDefinition(decl).?;
                 if (def.kind == .insert_decl or def.kind == .remove_decl or def.kind == .update_decl) {
+                    // Declared so that the change is told it cannot read them
+                    // (`checkResultsReaders`).
+                    if (a.query_start == null and a.uses_results and !a.needs_results and a.readsSolution(decl)) a.needs_results = true;
                     try a.collectChange(entry, def);
                     a.declarations.items[kept] = entry;
                     kept += 1;
@@ -1410,6 +1450,9 @@ const Analyzer = struct {
                     continue;
                 }
                 if (a.skipped_outputs.contains(name) or a.skipped_expects.contains(name)) return a.fail(.name, token, "duplicate declaration '{s}'", .{name});
+                // Any other declaration that names the run's results reads
+                // them between solves (`declareResults`).
+                if (a.query_start == null and a.uses_results and !a.needs_results and a.readsSolution(decl)) a.needs_results = true;
                 const after_solve = def.kind == .expect_decl and !in_query and a.isAfterSolve(name);
                 if (a.query_start != null and !after_solve and (def.kind == .var_decl or def.kind == .require_decl or def.kind == .expect_decl)) {
                     if (in_query) return a.fail(.invalid_declaration, token, "expressions may not declare decisions or requirements", .{});
@@ -1447,33 +1490,35 @@ const Analyzer = struct {
                     // An expectation of several conjuncts is one expectation per conjunct:
                     // this relation is the first, `{name}${i}` the others.
                     const parts = try a.checkParts(def);
-                    const cols = try a.scratch.alloc(TypeVar, if (parts) |list| a.chainWidth(list[0], false) else a.arity(def));
+                    const cols = try a.scratch.alloc(TypeVar, if (parts) |list| a.chainWidth(list[0].chain, false) else a.arity(def));
                     for (cols) |*col| col.* = try a.newType();
                     try a.names.put(a.scratch, name, id);
                     try a.columns.append(a.scratch, cols);
                     const decisions = try a.gpa.alloc(DecisionType, def.decisions.len);
                     const keys = cols.len - decisions.len;
-                    if (def.standalone and keys != 0)
+                    // `var x(k: T) -> (v: continuous) {}` has no domain either.
+                    if (def.kind == .var_decl and def.body == null and keys != 0)
                         return a.fail(.invalid_declaration, token, "a keyed decision declaration requires a domain body", .{});
                     for (def.decisions, decisions, cols[keys..]) |binding_node, *decision, col| {
                         const binding = a.tree.nodeData(binding_node).binding;
                         const type_node = binding.value;
                         const type_name = a.tree.tokenSlice(a.tree.nodeMainToken(type_node));
                         decision.* = std.meta.stringToEnum(DecisionType, type_name) orelse
-                            return a.fail(.invalid_declaration, a.tree.nodeMainToken(type_node), "unknown decision type '{s}'; expected binary, integer, or real", .{type_name});
+                            return a.fail(.invalid_declaration, a.tree.nodeMainToken(type_node), "unknown decision type '{s}'; expected binary, integer, or continuous", .{type_name});
                         try a.constrain(col, bit(.f64), token);
                     }
                     if (kind == .minimize or kind == .maximize) {
                         try a.checkArity(1, cols.len, token);
                         try a.constrain(cols[0], numeric_types, token);
                     }
-                    // An expectation in an entity is one formula (`Parse.expectEntityExpectation`),
-                    // so it has no parts; its scope is named like the entity.
+                    // An expectation in an entity is one `forall` over the entity's keys
+                    // (`Parse.expectEntityExpectation`), so its parts are of the entity
+                    // too; its scope is named like the entity.
                     const entity: ?RelationId = if (entry.entity != null) a.names.get(entry.scope.path).? else null;
                     try a.relations.append(a.gpa, .{ .name = name, .columns = &.{}, .kind = kind, .key_count = keys, .decisions = decisions, .expect = def.kind == .expect_decl, .entity = entity });
                     if ((def.kind == .expect_decl or def.kind == .require_decl) and def.body != null) {
-                        if (a.chained(if (parts) |list| list[0] else def.body.?, def.kind == .require_decl)) try a.declareInstances(name, cols);
-                        if (parts) |list| for (list[1..], 2..) |part, number| try a.declarePart(try std.fmt.allocPrint(a.gpa, "{s}${d}", .{ name, number }), part);
+                        if (a.chained(if (parts) |list| list[0].chain else def.body.?, def.kind == .require_decl)) try a.declareInstances(name, cols);
+                        if (parts) |list| for (list[1..], 2..) |part, number| try a.declarePart(try std.fmt.allocPrint(a.gpa, "{s}${d}", .{ name, number }), part.chain, entity);
                     }
                     if (def.kind == .output_decl) try a.outputs.append(a.gpa, .{ .relation = id, .in_query = in_query });
                 }
@@ -1487,12 +1532,14 @@ const Analyzer = struct {
             defer profile.endBlock(block);
             try a.checkModuleShadowing();
         }
+        if (a.needs_results) try a.declareResults();
         try a.resolveUses(.declared);
         {
             const block = profile.beginBlock("air.expand_composites");
             defer profile.endBlock(block);
             try a.expandComposites();
         }
+        try a.shapeResults();
         {
             const block = profile.beginBlock("air.resolve_term_names");
             defer profile.endBlock(block);
@@ -1551,6 +1598,7 @@ const Analyzer = struct {
                 try a.lowerDefinition(entry.node);
             };
         }
+        try a.lowerResults();
         {
             const block = profile.beginBlock("air.lower_entity_keys");
             defer profile.endBlock(block);
@@ -1567,6 +1615,7 @@ const Analyzer = struct {
             try a.checkDeltas();
         }
         try a.checkDecisionDomains();
+        try a.checkResultsReaders();
         {
             const block = profile.beginBlock("air.type_external_columns");
             defer profile.endBlock(block);
@@ -1767,11 +1816,20 @@ const Analyzer = struct {
         /// its names resolve in it, then in the module around it.
         entity: bool = false,
         aliases: std.StringHashMapUnmanaged([]const u8) = .empty,
+        /// The names among `aliases` that `use` brings in from `solution`,
+        /// the run's results (`use solution;`, `use solution::status;`).
+        /// Known from the `use` declarations alone, before the others are
+        /// resolved (`resolveUses`), as `readsSolution` needs them.
+        results: std.StringHashMapUnmanaged(void) = .empty,
     };
     /// `entity`: of an expectation in an entity, the entity's declaration. Such a
     /// check is named in a scope of the entity (`source::Job::fits`), which
     /// is no module: `use` cannot name it, nor does it own a file.
     const Declaration = struct { node: Ast.Node.Index, scope: *Scope, entity: ?Ast.Node.Index = null };
+    /// A relation of the run's results (`Relation.results`). `decision` is
+    /// the `var` whose solved values it holds, with the head `parameters`
+    /// of that declaration: it has the decision's columns, keys first.
+    const Results = struct { relation: RelationId, table: []const u8, token: Ast.TokenIndex, decision: ?RelationId = null, parameters: []const Ast.Node.Index = &.{} };
     /// One `insert r ...` or `remove r ...` declaration: a relation of its
     /// own (`{scope}::insert${n}`), which nothing can name, changing the
     /// relation `target` names.
@@ -2169,6 +2227,13 @@ const Analyzer = struct {
         return std.mem.eql(u8, name, "std") or std.mem.startsWith(u8, name, "std::");
     }
 
+    /// Whether the path `name` starts at `solution`, the module of a run's
+    /// results (`query.zig`): no part of a model, whose files bring it in
+    /// with `use solution;`.
+    fn isSolution(name: []const u8) bool {
+        return std.mem.eql(u8, name, "solution") or std.mem.startsWith(u8, name, "solution::");
+    }
+
     /// Whether any `::` segment of a declared name is `std`. Names written
     /// `std` or `std::...` always resolve to the standard library, so a
     /// declaration `std` inside a module could never be called from there.
@@ -2182,7 +2247,7 @@ const Analyzer = struct {
         return false;
     }
 
-    /// Whether `name` is a primitive type (`f64`, `string`, `real`, ...),
+    /// Whether `name` is a primitive type (`f64`, `string`, `continuous`, ...),
     /// which no declaration or variable may take as its name.
     fn isPrimitive(name: []const u8) bool {
         if (std.meta.stringToEnum(types.Type, name)) |ty| return ty != .unknown;
@@ -2211,7 +2276,7 @@ const Analyzer = struct {
 
     /// `std` and its modules, which `use` declarations may name.
     fn standardModule(name: []const u8) bool {
-        if (std.mem.eql(u8, name, "std") or std.mem.eql(u8, name, "std::numeric")) return true;
+        if (std.mem.eql(u8, name, "std")) return true;
         const prefix = "std::";
         if (!std.mem.startsWith(u8, name, prefix)) return false;
         return std.meta.stringToEnum(types.Builtin.Module, name[prefix.len..]) != null;
@@ -2230,12 +2295,6 @@ const Analyzer = struct {
         const prefix = "std::math::";
         if (!std.mem.startsWith(u8, name, prefix)) return null;
         return types.stdFunction(types.MathFunction, name[prefix.len..]);
-    }
-
-    fn numericConversion(name: []const u8) ?types.NumericConversion {
-        const prefix = "std::numeric::";
-        if (!std.mem.startsWith(u8, name, prefix)) return null;
-        return types.stdFunction(types.NumericConversion, name[prefix.len..]);
     }
 
     /// `std::<module>::<function>(inputs..., output)`: the output, a
@@ -2272,9 +2331,7 @@ const Analyzer = struct {
             .concat => .{ .inputs = &.{}, .result = bit(.string) },
             .substring => .{ .inputs = &.{ bit(.string), integer_types, integer_types }, .result = bit(.string) },
             .split_part => .{ .inputs = &.{ bit(.string), bit(.string), integer_types }, .result = bit(.string) },
-            .parse_i64, .parse_date => .{ .inputs = &.{bit(.string)}, .result = bit(.i64) },
-            .parse_f64 => .{ .inputs = &.{bit(.string)}, .result = bit(.f64) },
-            .to_string => .{ .inputs = &.{all_types}, .result = bit(.string) },
+            .parse_date => .{ .inputs = &.{bit(.string)}, .result = bit(.i64) },
             .format_date => .{ .inputs = &.{integer_types}, .result = bit(.string) },
             .make_date, .year, .month, .day, .weekday, .day_of_year, .iso_week, .iso_year => .{ .inputs = &.{ integer_types, integer_types, integer_types }, .result = bit(.i64) },
         };
@@ -2304,12 +2361,6 @@ const Analyzer = struct {
         const inputs = try a.gpa.alloc(Ref, arguments.len);
         for (inputs, arguments) |*input, argument| input.* = try a.lowerTerm(argument);
         const result_type = try a.newType();
-        if (numericConversion(name)) |function| {
-            try a.checkInputs(name, 1, arguments.len, token);
-            try a.constrain(a.inst_types.items[inputs[0]].?, numeric_types, token);
-            try a.constrain(result_type, bit(function.target()), token);
-            return a.emit(token, .{ .convert = .{ .function = function, .input = inputs[0] } }, result_type);
-        }
         if (mathFunction(name)) |function| {
             try a.checkInputs(name, 1, arguments.len, token);
             try a.constrain(a.inst_types.items[inputs[0]].?, numeric_types, token);
@@ -2345,8 +2396,8 @@ const Analyzer = struct {
     /// the declarations of the modules around it are not searched. A path starts with `super::` (the module
     /// around the current one), a name of the current module or of `use`,
     /// or else at the root (`Scope.root`). A name in the current module
-    /// that does not exist when a plain `text` names nothing; `text` when a
-    /// path does.
+    /// that does not exist when a plain `text` names nothing; one at the
+    /// root when a path does.
     fn resolveText(a: *Analyzer, text: []const u8) Error![]const u8 {
         if (isStandard(text)) return text;
         const module = moduleOf(a.scope);
@@ -2363,11 +2414,9 @@ const Analyzer = struct {
             if (first.len != text.len) if (scope.aliases.get(first)) |target|
                 return try std.fmt.allocPrint(a.gpa, "{s}{s}", .{ target, text[first.len..] });
         }
-        if (first.len != text.len) {
-            // A query's `solution::` relations are outside the saved model.
-            const rooted = try a.qualify(module.root, text);
-            return if (a.names.contains(rooted)) rooted else text;
-        }
+        // The run's results are outside the saved model: its files name
+        // them through `use solution;` (the aliases above), not from here.
+        if (first.len != text.len) return try a.qualify(module.root, text);
         return try a.qualify(module.path, text);
     }
 
@@ -2602,6 +2651,10 @@ const Analyzer = struct {
             try a.useLeaves(a.tree.node(entry.node).data.use_decl.tree, "", &leaves);
             for (leaves.items) |leaf| {
                 const standard = isStandard(leaf.path);
+                if (which == .standard and isSolution(leaf.path)) {
+                    try entry.scope.results.put(a.scratch, leaf.local, {});
+                    a.uses_results = true;
+                }
                 if (standard != (which == .standard)) {
                     // Resolved before; a local definition of the name is known now.
                     if (standard and a.families.contains(try a.qualify(entry.scope.path, leaf.local)))
@@ -2612,8 +2665,12 @@ const Analyzer = struct {
                 if (std.mem.eql(u8, leaf.path, "std")) continue;
                 if (std.mem.eql(u8, leaf.local, "std")) return a.fail(.name, leaf.token, "'std' is reserved for the standard library; `use` cannot bring it in as a name", .{});
                 if (std.mem.eql(u8, leaf.local, "super")) return a.fail(.name, leaf.token, "'super' names the module around this one; `use` cannot bring it in as a name", .{});
-                const full = try a.usePath(entry.scope, leaf.path) orelse
+                const full = try a.usePath(entry.scope, leaf.path) orelse full: {
+                    // The run's results are declared for the outputs alone
+                    // (`query.zig`), whose analysis checks the path.
+                    if (a.query_start == null and isSolution(leaf.path)) break :full try a.gpa.dupe(u8, leaf.path);
                     return a.fail(.unknown_relation, leaf.token, "`use` names '{s}', which does not exist", .{leaf.path});
+                };
                 const local = try a.qualify(entry.scope.path, leaf.local);
                 // `use top;` beside `def top` brings it into the inline
                 // modules of the file.
@@ -2647,7 +2704,7 @@ const Analyzer = struct {
     /// Whether `full` names something `use` can bring in: a declaration, a
     /// module, or a part of `std`.
     fn isUsable(a: *const Analyzer, full: []const u8) bool {
-        return mathFunction(full) != null or numericConversion(full) != null or stringFunction(full) != null or builtinFunction(full) != null or std.mem.eql(u8, full, "std::math::pi") or aggregateNamed(full) != null or a.families.contains(full) or standardModule(full) or a.modules.contains(full);
+        return mathFunction(full) != null or stringFunction(full) != null or builtinFunction(full) != null or std.mem.eql(u8, full, "std::math::pi") or aggregateNamed(full) != null or a.families.contains(full) or standardModule(full) or a.modules.contains(full);
     }
 
     /// One name a `use` tree `use` declarations: `path` as written, below the group
@@ -2671,11 +2728,17 @@ const Analyzer = struct {
 
     fn relation(a: *Analyzer, index: Ast.Node.Index) Error!RelationId {
         const name = try a.resolveName(index);
-        if (a.names.get(name)) |id| return id;
+        if (a.names.get(name)) |id| {
+            if (a.relations.items[id].results) try a.checkResultsInScope(index);
+            return id;
+        }
         if (a.skipped_outputs.contains(name)) return a.outputCalled(index, name);
         const written = try a.qualifiedName(index);
         const failure = a.fail(.unknown_relation, a.tree.nodeMainToken(index), "unknown relation '{s}'", .{written});
-        if (failure == error.AnalysisFailed) try a.helpUse(written);
+        if (failure == error.AnalysisFailed) {
+            try a.helpUse(written);
+            a.helpResults(written, name);
+        }
         // Queries see the run's model under a module such as `model::`.
         if (a.query_start != null) {
             var reserved = a.reserved.keyIterator();
@@ -2706,6 +2769,22 @@ const Analyzer = struct {
             a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "'{s}' is declared in a module around this one; add `use {s};` to this file.", .{ text, shown });
             return;
         }
+    }
+
+    /// Help for `written`, which names nothing as `name`, when it reads the
+    /// run's results where they are not in scope: in a file without the
+    /// `use`, or, before solving, in a declaration that is neither an
+    /// output nor an expectation.
+    fn helpResults(a: *Analyzer, written: []const u8, name: []const u8) void {
+        const first = written[0 .. std.mem.indexOf(u8, written, "::") orelse written.len];
+        const help: []const u8 = if (a.bringsResults(first)) help: {
+            if (a.query_start != null or !isSolution(name)) return;
+            break :help results_help;
+        } else help: {
+            if (first.len == written.len or !std.mem.eql(u8, first, "solution")) return;
+            break :help "The run's results are no part of the model; add `use solution;` to this file.";
+        };
+        a.diagnostics.items[a.diagnostics.items.len - 1].help = help;
     }
 
     fn referencedRelation(a: *Analyzer, index: Ast.Node.Index) Error!RelationId {
@@ -2829,9 +2908,9 @@ const Analyzer = struct {
             const hint = if (!integer_and_float)
                 ""
             else if (computed)
-                "; a decision value is an f64, and so is a column computed from one: declare that column f64, and convert integer data with std::numeric::toF64"
+                "; a decision value is an f64, and so is a column computed from one: declare that column f64, and convert integer data with `as f64` (`n as f64`)"
             else
-                "; convert integer data with std::numeric::toF64";
+                "; convert integer data with `as f64` (`n as f64`)";
             var left: [maskNameCapacity]u8 = undefined;
             var right: [maskNameCapacity]u8 = undefined;
             return a.fail(.type_mismatch, token, "incompatible scalar types: {s} and {s}{s}", .{ maskName(&left, current), maskName(&right, mask), hint });
@@ -2892,7 +2971,7 @@ const Analyzer = struct {
             const other = if (a.cells.items[l].counted) a.cells.items[r] else a.cells.items[l];
             var name: [maskNameCapacity]u8 = undefined;
             const failure = a.fail(.type_mismatch, token, "incompatible scalar types: count is a u64, and this is {s}", .{maskName(&name, other.mask)});
-            if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = "Declare the column `u64`, or convert the count: `exists n { n = count { ... } and std::numeric::toI64(n, c) }` (`toF64` for a real).";
+            if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = "Declare the column `u64`, or convert the count: `c = count { ... } as i64` (`as f64` for a real).";
             return failure;
         }
         // A column of a table of literal rows has the type its rows state.
@@ -2901,7 +2980,7 @@ const Analyzer = struct {
             var left_name: [maskNameCapacity]u8 = undefined;
             var right_name: [maskNameCapacity]u8 = undefined;
             const failure = a.fail(.type_mismatch, token, "incompatible scalar types: {s} and {s}", .{ maskName(&left_name, a.cells.items[l].mask), maskName(&right_name, a.cells.items[r].mask) });
-            if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = "A table of literal rows without a head takes its columns' kinds from the rows: `2` is an integer and `2.0` a real, whatever reads them. Write the literals in the kind you need, give the table a head (`def cap(k: i64, c: f64) { ... }`), or convert with std::numeric::toF64.";
+            if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = "A table of literal rows without a head takes its columns' kinds from the rows: `2` is an integer and `2.0` a real, whatever reads them. Write the literals in the kind you need, give the table a head (`def cap(k: i64, c: f64) { ... }`), or convert with `as f64`.";
             return failure;
         }
         try a.constrain(l, a.cells.items[r].mask, token);
@@ -3109,7 +3188,7 @@ const Analyzer = struct {
                 if (try a.checkParts(def)) |parts| {
                     for (parts, 1..) |part, number| {
                         const id = if (number == 1) named else a.names.get(try std.fmt.allocPrint(a.scratch, "{s}${d}", .{ name, number })) orelse continue;
-                        try a.expandChain(id, part, false);
+                        try a.expandChain(id, part.chain, false);
                     }
                     return;
                 }
@@ -3182,7 +3261,9 @@ const Analyzer = struct {
     /// whole key), every parameter, or the key parameters. Null when they
     /// are one column each.
     fn binderParams(a: *Analyzer, relation_node: Ast.Node.Index, count: usize) Error!?[]const Param {
-        if (a.range_domains.contains(relation_node)) return null;
+        // A range (`1..4`) is one column; `expandComposites` runs before
+        // `lowerRangeDomains` names it.
+        if (a.tree.nodeTag(relation_node) == .range_domain) return null;
         const named = a.names.get(try a.resolveName(relation_node)) orelse return null;
         const id = a.describedBy(named);
         if (a.entityOf(id)) |entity| {
@@ -3478,29 +3559,75 @@ const Analyzer = struct {
         return a.quantified(body) or (requirement and a.epigraph(body) != null);
     }
 
-    /// The conjuncts of a headless expectation's body, when it has several and one
-    /// of them quantifies: each is then an expectation of its own, with its own
-    /// instances, so `forall x in p { ... } and forall y in q { ... }` names
-    /// the failing `x` or `y`. Null otherwise. Allocated in `scratch`.
-    fn checkParts(a: *Analyzer, def: Ast.full.Definition) Allocator.Error!?[]const Ast.Node.Index {
+    /// One check of an expectation (`checkParts`): the instances of `chain`'s
+    /// `forall`s and `implies` (none for a formula that quantifies nothing),
+    /// and `conjunct`, one conjunct of the formula that ends the chain.
+    const Part = struct { chain: Ast.Node.Index, conjunct: Ast.Node.Index };
+
+    /// The checks of an expectation, when its body is a conjunction or ends its
+    /// `forall` chain in one: each conjunct is then an expectation of its own,
+    /// with its own instances and reported at its own location, so
+    /// `forall x in p { ... } and forall y in q { ... }` names the failing `x`
+    /// or `y`, and `forall x in p { x > 0 and x < 9 }` the failing comparison.
+    /// The conjuncts of a chain share its variables and nothing else (a formula
+    /// declares no variable it does not quantify), so this is the same
+    /// formula. Null with one conjunct. Allocated in `scratch`.
+    fn checkParts(a: *Analyzer, def: Ast.full.Definition) Allocator.Error!?[]const Part {
         if (def.kind != .expect_decl) return null;
-        var list: std.ArrayList(Ast.Node.Index) = .empty;
-        try a.splitConjuncts(def.body orelse return null, &list);
-        if (list.items.len < 2) return null;
-        for (list.items) |part| if (a.quantified(part)) return list.items;
-        return null;
+        var formulas: std.ArrayList(Ast.Node.Index) = .empty;
+        try a.splitConjuncts(def.body orelse return null, &formulas);
+        var parts: std.ArrayList(Part) = .empty;
+        var conjuncts: std.ArrayList(Ast.Node.Index) = .empty;
+        for (formulas.items) |formula| {
+            conjuncts.clearRetainingCapacity();
+            try a.splitConjuncts(a.chainEnd(formula), &conjuncts);
+            for (conjuncts.items) |conjunct| try parts.append(a.scratch, .{ .chain = formula, .conjunct = conjunct });
+        }
+        if (parts.items.len < 2) return null;
+        return parts.items;
     }
 
-    /// Whether declaration `decl` names a path starting at `solution::`:
-    /// the run's results, which only exist after solving.
+    /// The formula that ends the expectation chain `body`: `body` itself
+    /// (ungrouped) when it quantifies nothing.
+    fn chainEnd(a: *const Analyzer, body: Ast.Node.Index) Ast.Node.Index {
+        var current = body;
+        while (true) {
+            current = a.ungrouped(current);
+            switch (a.tree.nodeTag(current)) {
+                .forall => current = a.tree.fullQuantifier(current).?.body,
+                .implies => {
+                    if (!a.selects(current)) return current;
+                    current = a.tree.nodeData(current).node_and_node[1];
+                },
+                else => return current,
+            }
+        }
+    }
+
+    /// Whether declaration `decl` names the run's results, which only exist
+    /// after solving: a name or path that starts with a name its file brings
+    /// in from `solution` (`Scope.results`). A variable named like one
+    /// counts too: its expectation then holds after solving as it would
+    /// before.
     fn readsSolution(a: *const Analyzer, decl: Ast.Node.Index) bool {
         const first = a.tree.firstToken(decl);
         const last = a.tree.lastToken(decl);
         var token = first;
-        while (token < last) : (token += 1) {
-            if (a.tree.tokenTag(token) != .identifier or a.tree.tokenTag(token + 1) != .double_colon) continue;
+        while (token <= last) : (token += 1) {
+            if (a.tree.tokenTag(token) != .identifier) continue;
             if (token > first and a.tree.tokenTag(token - 1) == .double_colon) continue;
-            if (std.mem.eql(u8, a.tree.tokenSlice(token), "solution")) return true;
+            if (a.bringsResults(a.tree.tokenSlice(token))) return true;
+        }
+        return false;
+    }
+
+    /// Whether a `use` the current scope sees brings `name` in from
+    /// `solution`.
+    fn bringsResults(a: *const Analyzer, name: []const u8) bool {
+        const module = moduleOf(a.scope);
+        var current: ?*Scope = a.scope;
+        while (current) |scope| : (current = fileParent(module, scope)) {
+            if (scope.results.contains(name)) return true;
         }
         return false;
     }
@@ -3531,6 +3658,141 @@ const Analyzer = struct {
 
     /// `{name}$domain`: an expectation's instances, with the expectation's columns and
     /// so their types.
+    /// What a model reads of a run before its last solve, and who reads
+    /// the rest.
+    const results_help = "Between solves a `def` or a `require` reads `solution::<decision>::value`, `solution::round`, `solution::objective` and `solution::status`; the run's other results exist after the last solve, where an `output` or an `expect` reads them.";
+
+    /// Declares the relations of a run's results that a model reads
+    /// between solves: `solution::{decision}::value` for every decision
+    /// (its keys, then its solved values), and `solution::round(n: i64)`,
+    /// `solution::objective(value: f64)` and `solution::status(status:
+    /// string)`. Each is defined by one scan of a results source
+    /// (`lowerResults`), which has no rows before the first solve.
+    fn declareResults(a: *Analyzer) Error!void {
+        assert(a.query_start == null and a.results.items.len == 0);
+        for (a.declarations.items) |entry| {
+            const def = a.tree.fullDefinition(entry.node).?;
+            if (def.kind != .var_decl) continue;
+            a.scope = entry.scope;
+            const token = a.tree.nodeMainToken(entry.node);
+            const decision_name = try a.headName(def.name);
+            const decision = a.names.get(decision_name).?;
+            const name = try std.fmt.allocPrint(a.gpa, "solution::{s}::value", .{decision_name});
+            if (a.names.contains(name)) continue;
+            // The decision's columns for now; `shapeResults` gives it
+            // their final layout.
+            const id = try a.declareResult(name, a.columns.items[decision]);
+            try a.results.append(a.scratch, .{
+                .relation = id,
+                .table = try std.fmt.allocPrint(a.gpa, results_scheme ++ "value/{s}", .{decision_name}),
+                .token = token,
+                .decision = decision,
+                .parameters = def.parameters,
+            });
+        }
+        if (a.declarations.items.len == 0) return;
+        const token = a.tree.nodeMainToken(a.declarations.items[0].node);
+        inline for (.{ .{ "round", Type.i64 }, .{ "objective", Type.f64 }, .{ "status", Type.string } }) |fixed| {
+            const name = "solution::" ++ fixed[0];
+            if (!a.names.contains(name)) {
+                const cols = try a.scratch.alloc(TypeVar, 1);
+                cols[0] = try a.newType();
+                try a.constrain(cols[0], bit(fixed[1]), token);
+                const id = try a.declareResult(name, cols);
+                try a.results.append(a.scratch, .{ .relation = id, .table = results_scheme ++ fixed[0], .token = token });
+            }
+        }
+    }
+
+    fn declareResult(a: *Analyzer, name: []const u8, cols: []const TypeVar) Error!RelationId {
+        const id: RelationId = @intCast(a.relations.items.len);
+        try a.names.put(a.scratch, name, id);
+        try a.columns.append(a.scratch, cols);
+        try a.relations.append(a.gpa, .{ .name = name, .columns = &.{}, .results = true });
+        return id;
+    }
+
+    /// Gives the solved values of each decision the decision's own columns
+    /// (after `expandComposites`), so its keys have the decision's types,
+    /// entities included, and brackets read it by them (`declaredKeys`).
+    fn shapeResults(a: *Analyzer) Error!void {
+        for (a.results.items) |result| {
+            const decision = result.decision orelse continue;
+            a.columns.items[result.relation] = a.columns.items[decision];
+            if (a.layouts.get(decision)) |layout| try a.layouts.put(a.scratch, result.relation, layout);
+            try a.saved_decisions.append(a.scratch, .{ .relation = result.relation, .keys = a.relations.items[decision].key_count });
+            try a.noteHead(result.relation, result.parameters);
+        }
+    }
+
+    /// Defines each relation of `results` by a scan of its source, every
+    /// column read in order.
+    fn lowerResults(a: *Analyzer) Error!void {
+        for (a.results.items) |result| {
+            const id = result.relation;
+            a.current_relation = id;
+            a.bindings.clearRetainingCapacity();
+            a.decision_bounds.clearRetainingCapacity();
+            const start: Ref = @intCast(a.instructions.items.len);
+            const edges_start = a.edges.items.len;
+            a.definition_start = start;
+            const cols = a.columns.items[id];
+            const params = try a.gpa.alloc(Ref, cols.len);
+            const read = try a.gpa.alloc(u32, cols.len);
+            for (params, read, cols, 0..) |*param, *column, ty, i| {
+                param.* = try a.emit(result.token, .{ .arg = try std.fmt.allocPrint(a.gpa, "k{d}", .{i}) }, ty);
+                column.* = @intCast(i);
+            }
+            const body = try a.emit(result.token, .{ .external = .{ .table = result.table, .width = @intCast(cols.len), .columns = read, .arguments = params } }, null);
+            try a.appendDefinition(id, params, &.{}, start, edges_start, body);
+        }
+    }
+
+    /// A read of the run's results needs them in scope, as in an output:
+    /// through a name the file brings in from `solution`.
+    fn checkResultsInScope(a: *Analyzer, index: Ast.Node.Index) Error!void {
+        const written = try a.qualifiedName(index);
+        const first = written[0 .. std.mem.indexOf(u8, written, "::") orelse written.len];
+        if (a.bringsResults(first)) return;
+        const failure = a.fail(.unknown_relation, a.tree.nodeMainToken(index), "unknown relation '{s}'", .{written});
+        if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = "The run's results are no part of the model; add `use solution;` to this file.";
+        return failure;
+    }
+
+    /// The keys of decisions, objectives and changes are known before the
+    /// first solve, so none of them reads the run's results, through any
+    /// number of relations.
+    fn checkResultsReaders(a: *Analyzer) Error!void {
+        if (a.results.items.len == 0) return;
+        const sources = try a.scratch.alloc(RelationId, a.results.items.len);
+        for (sources, a.results.items) |*source, result| source.* = result.relation;
+        const readers = try (try a.dependencies(true)).reach(a.scratch, sources);
+        // A change first: what reads the changed relation reads the results
+        // only through it.
+        for ([_]bool{ true, false }) |changes| for (a.edges.items) |edge| {
+            if (!readers[edge.to]) continue;
+            const from = a.relations.items[edge.from];
+            const of_change = for (a.delta_declarations.items) |declaration| {
+                if (declaration.relation == edge.from) break true;
+            } else false;
+            if (of_change != changes) continue;
+            const what: []const u8 = if (changes) "a change applies" else switch (from.kind) {
+                .variable => "the keys of a decision are known",
+                .minimize, .maximize => "an objective is stated",
+                .relation, .requirement => continue,
+            };
+            const to = a.relations.items[edge.to];
+            try a.diagnostics.append(a.gpa, .{
+                .tag = .stage,
+                .location = a.locations[edge.token],
+                .message = try std.fmt.allocPrint(a.gpa, "{s} before the first solve, but this reads '{s}', {s}", .{ what, displayName(to.name), if (to.results) "a result of the run" else "which is computed from the run's results" }),
+                .notes = if (to.results) &.{} else try a.edgeChain(edge.to),
+                .help = "A `def` may read the run's results, and a `require` that reads such a def adds its instances after each solve.",
+            });
+            return error.AnalysisFailed;
+        };
+    }
+
     fn declareInstances(a: *Analyzer, name: []const u8, cols: []TypeVar) Error!void {
         const domain = try std.fmt.allocPrint(a.gpa, "{s}$domain", .{name});
         try a.names.put(a.scratch, domain, @intCast(a.relations.items.len));
@@ -3538,14 +3800,15 @@ const Analyzer = struct {
         try a.relations.append(a.gpa, .{ .name = domain, .columns = &.{}, .instances = true });
     }
 
-    /// A further conjunct of an expectation (`checkParts`), as the expectation `name`.
-    fn declarePart(a: *Analyzer, name: []const u8, body: Ast.Node.Index) Error!void {
-        const cols = try a.scratch.alloc(TypeVar, a.chainWidth(body, false));
+    /// A further conjunct of an expectation (`checkParts`), as the expectation `name`
+    /// with the instances of `chain`; of `entity` for one in an entity.
+    fn declarePart(a: *Analyzer, name: []const u8, chain: Ast.Node.Index, entity: ?RelationId) Error!void {
+        const cols = try a.scratch.alloc(TypeVar, a.chainWidth(chain, false));
         for (cols) |*col| col.* = try a.newType();
         try a.names.put(a.scratch, name, @intCast(a.relations.items.len));
         try a.columns.append(a.scratch, cols);
-        try a.relations.append(a.gpa, .{ .name = name, .columns = &.{}, .kind = a.expectKind(), .expect = true });
-        if (a.quantified(body)) try a.declareInstances(name, cols);
+        try a.relations.append(a.gpa, .{ .name = name, .columns = &.{}, .kind = a.expectKind(), .expect = true, .entity = entity });
+        if (a.quantified(chain)) try a.declareInstances(name, cols);
     }
 
     fn arity(a: *const Analyzer, def: Ast.full.Definition) usize {
@@ -3786,22 +4049,43 @@ const Analyzer = struct {
     ///     c$domain(m, h) { machine(m, h) }
     ///     c(m, h)        { c$domain(m, h) and h > 0.0 }
     ///
-    /// and the instances of `c$domain` without a row of `c` fail.
-    fn lowerCheck(a: *Analyzer, index: Ast.Node.Index, id: RelationId, chain: Ast.Node.Index) Error!void {
+    /// and the instances of `c$domain` without a row of `c` fail. The
+    /// condition is `conjunct`, one conjunct of the formula that ends the
+    /// chain (`checkParts`), or that whole formula when null.
+    ///
+    /// When the condition of an expectation is a comparison, its sides that
+    /// show a value (`shownSides`) get a relation each, keyed like the
+    /// instances (`Relation.side`):
+    ///
+    ///     c$right(m, h, value) { c$domain(m, h) and value = cap[m] }
+    fn lowerCheck(a: *Analyzer, index: Ast.Node.Index, id: RelationId, chain: Ast.Node.Index, conjunct: ?Ast.Node.Index) Error!void {
         const token = a.tree.nodeMainToken(index);
         const domain = a.names.get(try std.fmt.allocPrint(a.scratch, "{s}$domain", .{a.relations.items[id].name})).?;
         const columns = a.columns.items[id];
         var parts: std.ArrayList(Ref) = .empty;
         defer parts.deinit(a.scratch);
-        for ([_]bool{ true, false }) |selecting| {
-            a.current_relation = if (selecting) domain else id;
+        // Found in the domain pass, where the instance variables are bound.
+        var sides: [2]?Ast.Node.Index = .{ null, null };
+        for ([_]CheckPass{ .domain, .check, .left, .right }) |pass| {
+            const selecting = pass == .domain;
+            const side: ?u1 = switch (pass) {
+                .domain, .check => null,
+                .left => 0,
+                .right => 1,
+            };
+            if (side) |which| if (sides[which] == null) continue;
+            a.current_relation = switch (pass) {
+                .domain => domain,
+                .check => id,
+                .left, .right => try a.declareSide(id, side.?, sides[side.?].?),
+            };
             a.bindings.clearRetainingCapacity();
             a.decision_bounds.clearRetainingCapacity();
             const start: Ref = @intCast(a.instructions.items.len);
             const edges_start = a.edges.items.len;
             a.definition_start = start;
             a.body_tokens = .{ a.tree.firstToken(chain), a.tree.lastToken(chain) };
-            const params = try a.gpa.alloc(Ref, columns.len);
+            const params = try a.gpa.alloc(Ref, columns.len + @intFromBool(side != null));
             const layout = a.layouts.get(id);
             var column: usize = 0;
             var variable_index: usize = 0;
@@ -3858,15 +4142,22 @@ const Analyzer = struct {
                 }
             }
             assert(column == columns.len);
+            if (conjunct) |c| assert(bound == null and a.tree.firstToken(current) <= a.tree.firstToken(c) and a.tree.lastToken(c) <= a.tree.lastToken(current));
             if (selecting) {
                 const names = try a.gpa.alloc([]const u8, params.len);
                 for (names, params) |*name, param| name.* = a.instructions.items[param].data.arg;
                 a.relations.items[id].names = names;
+                if (a.relations.items[id].expect) sides = a.shownSides(conjunct orelse current);
             }
             var body: Ref = undefined;
             if (selecting) {
                 body = parts.items[0];
                 for (parts.items[1..]) |part| body = try a.emit(token, .{ .logical_and = .{ .lhs = body, .rhs = part } }, null);
+            } else if (side) |which| {
+                const instance = try a.deltaCall(domain, params[0..columns.len], false, token);
+                const value = try a.lowerSideValue(sides[which].?);
+                params[columns.len] = value.param;
+                body = try a.emit(token, .{ .logical_and = .{ .lhs = instance, .rhs = value.formula } }, null);
             } else {
                 const instance = try a.deltaCall(domain, params, false, token);
                 const constraint = if (bound) |e| element: {
@@ -3874,11 +4165,82 @@ const Analyzer = struct {
                     const value = a.tree.nodeData(e.reducer).reducer.value;
                     const comparison = try a.lowerComparison(if (e.upper) .greater_equal else .less_equal, e.token, e.bound, value);
                     break :element try a.wrapPending(mark, comparison);
-                } else try a.lowerPredicate(current, false);
+                } else try a.lowerPredicate(conjunct orelse current, false);
                 body = try a.emit(token, .{ .logical_and = .{ .lhs = instance, .rhs = constraint } }, null);
             }
-            try a.appendDefinition(if (selecting) domain else id, params, &.{}, start, edges_start, body);
+            try a.appendDefinition(a.current_relation, params, &.{}, start, edges_start, body);
         }
+    }
+
+    const CheckPass = enum { domain, check, left, right };
+
+    /// The sides of an expectation's condition that a failing instance
+    /// shows (`Relation.side`), left then right: those of a comparison that
+    /// are neither literals nor the instance's own variables, which its keys
+    /// show. None for any other condition, or for keys of an entity with a
+    /// composite key, which are several values. Reads the bindings of the
+    /// instance variables.
+    fn shownSides(a: *const Analyzer, condition: Ast.Node.Index) [2]?Ast.Node.Index {
+        const node = a.ungrouped(condition);
+        switch (a.tree.nodeTag(node)) {
+            .equal, .not_equal, .less, .less_equal, .greater, .greater_equal => {},
+            else => return .{ null, null },
+        }
+        const pair = a.tree.nodeData(node).node_and_node;
+        if (a.compositeOf(pair[0]) != null or a.compositeOf(pair[1]) != null) return .{ null, null };
+        var result: [2]?Ast.Node.Index = undefined;
+        for (pair, &result) |operand, *shown| shown.* = if (a.showsValue(operand)) operand else null;
+        return result;
+    }
+
+    fn showsValue(a: *const Analyzer, operand: Ast.Node.Index) bool {
+        const node = a.ungrouped(operand);
+        return switch (a.tree.nodeTag(node)) {
+            .integer, .float, .string, .boolean => false,
+            .negate => switch (a.tree.nodeTag(a.ungrouped(a.tree.nodeData(node).node))) {
+                .integer, .float => false,
+                else => true,
+            },
+            // Unbound, a name reads the relation it names.
+            .identifier => a.lookupBinding(a.tree.tokenSlice(a.tree.nodeMainToken(node))) == null,
+            else => true,
+        };
+    }
+
+    /// `{name}$left` or `{name}$right` of the expectation `id` (`Relation.side`):
+    /// its columns, then the value of `operand`.
+    fn declareSide(a: *Analyzer, id: RelationId, which: u1, operand: Ast.Node.Index) Error!RelationId {
+        const side: RelationId = @intCast(a.relations.items.len);
+        const keys = a.columns.items[id];
+        const columns = try a.scratch.alloc(TypeVar, keys.len + 1);
+        @memcpy(columns[0..keys.len], keys);
+        columns[keys.len] = try a.newType();
+        try a.columns.append(a.scratch, columns);
+        const names = try a.gpa.alloc([]const u8, keys.len + 1);
+        @memcpy(names[0..keys.len], a.relations.items[id].names);
+        const first = a.tree.firstToken(operand);
+        const last = a.tree.lastToken(operand);
+        names[keys.len] = try a.gpa.dupe(u8, a.tree.source[a.tree.tokenStart(first) .. a.tree.tokenStart(last) + a.tree.tokenSlice(last).len]);
+        const name = try std.fmt.allocPrint(a.gpa, "{s}${s}", .{ a.relations.items[id].name, if (which == 0) "left" else "right" });
+        try a.relations.append(a.gpa, .{ .name = name, .columns = &.{}, .side = true, .names = names });
+        return side;
+    }
+
+    /// The head column `value` of a side relation (`declareSide`, the
+    /// current relation) and the formula `value = operand`, as an objective
+    /// lowers its term.
+    fn lowerSideValue(a: *Analyzer, operand: Ast.Node.Index) Error!struct { param: Ref, formula: Ref } {
+        const token = a.tree.firstToken(operand);
+        const columns = a.columns.items[a.current_relation];
+        const param = try a.emit(token, .{ .arg = "value" }, columns[columns.len - 1]);
+        const mark = a.pending.items.len;
+        const term = a.ungrouped(operand);
+        const formula = if (a.tree.nodeTag(term) == .reducer) try a.lowerReducer(term, param, false) else equation: {
+            const value = try a.lowerTerm(operand);
+            try a.unify(columns[columns.len - 1], a.inst_types.items[value].?, token);
+            break :equation try a.emit(token, .{ .equal = .{ .lhs = param, .rhs = value } }, null);
+        };
+        return .{ .param = param, .formula = try a.wrapPending(mark, formula) };
     }
 
     /// The `for` variables of an `epigraph` are keys of the requirement's
@@ -3916,17 +4278,26 @@ const Analyzer = struct {
         }
     }
 
-    /// A conjunct of an expectation that quantifies nothing: one instance.
+    /// An expectation, or a conjunct of one, that quantifies nothing: one
+    /// instance. A comparison's sides that show a value get a relation of
+    /// one column each (`lowerCheck`).
     fn lowerClosedCheck(a: *Analyzer, id: RelationId, body: Ast.Node.Index) Error!void {
-        a.current_relation = id;
         a.bindings.clearRetainingCapacity();
-        a.decision_bounds.clearRetainingCapacity();
-        const start: Ref = @intCast(a.instructions.items.len);
-        const edges_start = a.edges.items.len;
-        a.definition_start = start;
-        a.body_tokens = .{ a.tree.firstToken(body), a.tree.lastToken(body) };
-        const lowered = try a.lowerPredicate(body, false);
-        try a.appendDefinition(id, try a.gpa.alloc(Ref, 0), &.{}, start, edges_start, lowered);
+        const sides = a.shownSides(body);
+        for ([_]?Ast.Node.Index{ null, sides[0], sides[1] }, [_]?u1{ null, 0, 1 }) |operand, side| {
+            if (side != null and operand == null) continue;
+            a.current_relation = if (side) |which| try a.declareSide(id, which, operand.?) else id;
+            a.bindings.clearRetainingCapacity();
+            a.decision_bounds.clearRetainingCapacity();
+            const start: Ref = @intCast(a.instructions.items.len);
+            const edges_start = a.edges.items.len;
+            a.definition_start = start;
+            a.body_tokens = .{ a.tree.firstToken(body), a.tree.lastToken(body) };
+            if (operand) |node| {
+                const value = try a.lowerSideValue(node);
+                try a.appendDefinition(a.current_relation, try a.gpa.dupe(Ref, &.{value.param}), &.{}, start, edges_start, value.formula);
+            } else try a.appendDefinition(id, try a.gpa.alloc(Ref, 0), &.{}, start, edges_start, try a.lowerPredicate(body, false));
+        }
     }
 
     fn appendDefinition(a: *Analyzer, id: RelationId, params: []const Ref, domains: []const Ref, start: Ref, edges_start: usize, body: Ref) Error!void {
@@ -3984,17 +4355,18 @@ const Analyzer = struct {
             if (try a.checkParts(def)) |parts| {
                 for (parts, 1..) |part, number| {
                     const id = if (number == 1) named else a.names.get(try std.fmt.allocPrint(a.scratch, "{s}${d}", .{ a.relations.items[named].name, number })).?;
-                    if (a.quantified(part)) try a.lowerCheck(index, id, part) else try a.lowerClosedCheck(id, part);
+                    if (a.quantified(part.chain)) try a.lowerCheck(index, id, part.chain, part.conjunct) else try a.lowerClosedCheck(id, part.conjunct);
                 }
                 return;
             }
-            if (a.quantified(def.body.?)) return a.lowerCheck(index, named, def.body.?);
+            if (a.quantified(def.body.?)) return a.lowerCheck(index, named, def.body.?, null);
+            return a.lowerClosedCheck(named, def.body.?);
         }
         // A requirement states its instances like an expectation: one chain of
         // `forall`s and `implies`, then the constraint. Without a chain it
         // has no keys and one instance.
         if (def.kind == .require_decl) if (def.body) |body| {
-            if (a.chained(body, true)) return a.lowerCheck(index, named, body);
+            if (a.chained(body, true)) return a.lowerCheck(index, named, body, null);
             // One chain: the keys of its instances are the columns of the
             // requirement's `solution::` relations.
             var conjuncts: std.ArrayList(Ast.Node.Index) = .empty;
@@ -4115,7 +4487,7 @@ const Analyzer = struct {
                 ref.* = try a.emit(a.tree.nodeMainToken(row), .{ .row = values }, null);
             }
             break :blk try a.emit(a.tree.nodeMainToken(body), .{ .facts = refs }, null);
-        } else try a.emit(token, if (def.standalone) .unit else .empty, null);
+        } else try a.emit(token, if (def.kind == .var_decl) .unit else .empty, null);
         var domains: std.ArrayList(Ref) = .empty;
         for (ranged.items) |param| try domains.appendSlice(a.gpa, params[param.column..][0..a.entities.items[param.entity].width]);
         try a.appendDefinition(id, params, domains.items, start, edges_start, body);
@@ -4846,10 +5218,15 @@ const Analyzer = struct {
         return false;
     }
 
-    /// `x = sum { ... }` with `x` a variable the reducer does not read: the
-    /// reducer defines `x` itself, as an aggregate result. Null otherwise,
-    /// and where a call already binds `x` to a decision value: the equation
-    /// then compares the two (`boundSymbolically`).
+    /// `x = sum { ... }` with `x` a variable the reducer does not read and a
+    /// data value: the reducer defines `x` itself, as an aggregate result.
+    /// Wherever something else binds `x`, the planner then joins on it, which
+    /// for data is the same as comparing. Null otherwise: a reducer that reads
+    /// decisions, or an `x` a call binds to a decision value
+    /// (`boundSymbolically`), would join on a decision value, which selects no
+    /// row. The equation is then an ordinary one, and `Core` decides whether
+    /// it defines `x` or compares (`forall m, d where demand(m, d) { sum {
+    /// ... } = d }` compares).
     fn reducerEquation(a: *Analyzer, n: Ast.Node, negative: bool) Error!?Ref {
         const operands = n.data.node_and_node;
         for ([_]usize{ 0, 1 }) |side| {
@@ -4864,7 +5241,7 @@ const Analyzer = struct {
                 if (a.tree.tokenTag(@intCast(token)) == .identifier and std.mem.eql(u8, a.tree.tokenSlice(@intCast(token)), name)) break true;
             } else false;
             if (reads) continue;
-            if (try a.boundSymbolically(name)) continue;
+            if (a.readsDecisionValues(target) or try a.boundSymbolically(name)) continue;
             return try a.lowerReducer(target, variable, negative);
         }
         return null;
@@ -4936,7 +5313,7 @@ const Analyzer = struct {
                 continue;
             }
             ref.* = try a.lowerTerm(arg);
-            try a.unify(col, a.inst_types.items[ref.*].?, a.tree.nodeMainToken(arg));
+            try a.unifyColumn(id, column, a.inst_types.items[ref.*].?, a.tree.nodeMainToken(arg));
             if (!a.isVariable(ref.*) and a.instructions.items[ref.*].data != .constant) {
                 const expression = ref.*;
                 ref.* = try a.emit(token, .{ .variable = "$arithmetic" }, col);
@@ -5029,6 +5406,54 @@ const Analyzer = struct {
         var groups: std.ArrayList(Param) = .empty;
         for (layout) |param| if (param.entity != no_entity) groups.append(a.scratch, param) catch return &.{};
         return groups.items;
+    }
+
+    /// Unifies column `column` of `id` with the type `argument` of the term
+    /// at `token` that fills it. Where the column is one of several that a
+    /// key of an entity fills (a parameter `f: E`, or the entity's own
+    /// key), a scalar argument stands for one key column, and a mismatch
+    /// names that column and lists the key's columns.
+    fn unifyColumn(a: *Analyzer, id: RelationId, column: usize, argument: TypeVar, token: Ast.TokenIndex) Error!void {
+        const column_mask = a.cells.items[a.root(a.columns.items[id][column])].mask;
+        const argument_mask = a.cells.items[a.root(argument)].mask;
+        a.unify(a.columns.items[id][column], argument, token) catch |err| {
+            if (err != error.AnalysisFailed) return err;
+            const diagnostic = &a.diagnostics.items[a.diagnostics.items.len - 1];
+            if (diagnostic.tag != .type_mismatch or diagnostic.help != null) return err;
+            const group = for (a.groupsOf(id)) |g| {
+                if (column >= g.column and column < g.column + g.width) break g;
+            } else return err;
+            const name = a.relations.items[id].name;
+            const column_name = a.columnName(id, column) orelse "?";
+            const entity_name = a.entities.items[group.entity].name;
+            if (column_mask & argument_mask == 0) {
+                var column_type: [maskNameCapacity]u8 = undefined;
+                var argument_type: [maskNameCapacity]u8 = undefined;
+                diagnostic.message = try std.fmt.allocPrint(a.gpa, "column {d} of '{s}' is {s}, a {s} key column of {s}, and this is a {s}", .{ column + 1, name, column_name, maskName(&column_type, column_mask), entity_name, maskName(&argument_type, argument_mask) });
+            } else {
+                diagnostic.message = try std.fmt.allocPrint(a.gpa, "column {d} of '{s}' is {s}, a key column of {s}: {s}", .{ column + 1, name, column_name, entity_name, diagnostic.message });
+            }
+            diagnostic.help = try a.compositeHelp(id, group);
+            return err;
+        };
+    }
+
+    /// Help for a term that fills the key columns `group` of `id` one by
+    /// one: those columns, in order, and how to pass a key whole.
+    fn compositeHelp(a: *Analyzer, id: RelationId, group: Param) Error![]const u8 {
+        const e = a.entities.items[group.entity];
+        const fields = a.entityFields(a.entityOf(e.relation).?)[e.key..][0..e.width];
+        var columns: std.Io.Writer.Allocating = .init(a.scratch);
+        for (fields, 0..) |field, i| {
+            var type_name: [maskNameCapacity]u8 = undefined;
+            const mask = a.cells.items[a.root(a.columns.items[e.relation][e.key + i])].mask;
+            columns.writer.print("{s}{s}: {s}", .{ if (i == 0) "" else ", ", field, maskName(&type_name, mask) }) catch return error.OutOfMemory;
+        }
+        if (a.entityOf(a.describedBy(id)) != null)
+            return std.fmt.allocPrint(a.gpa, "The key of {s} fills {d} columns, in this order: {s}.", .{ e.name, e.width, columns.written() });
+        const parameter = a.columnName(id, group.column) orelse "?";
+        const end = std.mem.indexOfScalar(u8, parameter, '.') orelse parameter.len;
+        return std.fmt.allocPrint(a.gpa, "'{s}' is a key of {s}, and fills {d} columns, in this order: {s}. Pass one key of {s} (a variable ranged with `x in {s}`, or a parameter `x: {s}`), or give each key column.", .{ parameter[0..end], e.name, e.width, columns.written(), e.name, e.name, e.name });
     }
 
     /// A call with defaulted arguments, `r(k, v else d)`, is
@@ -5174,7 +5599,7 @@ const Analyzer = struct {
                 if (cell.mask & bit(.u64) == 0 and cell.mask & ~numeric_types == 0) {
                     var type_name: [maskNameCapacity]u8 = undefined;
                     const failure = a.fail(.type_mismatch, token, "incompatible scalar types: count is a u64, and this is {s}", .{maskName(&type_name, cell.mask)});
-                    if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = "Declare the column `u64`, or convert the count: `exists n { n = count { ... } and std::numeric::toI64(n, c) }` (`toF64` for a real).";
+                    if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = "Declare the column `u64`, or convert the count: `c = count { ... } as i64` (`as f64` for a real).";
                     return failure;
                 }
                 try a.constrain(result_type, bit(.u64), token);
@@ -5341,8 +5766,17 @@ const Analyzer = struct {
         if (try a.declaredKeys(id)) |declared| {
             const keys = declared.keys.len;
             const keys_plural = if (keys == 1) "" else "s";
-            if (width < keys)
-                return a.fail(.arity_mismatch, token, "'{s}' has {d} key column{s}, but {d} {s} given in the brackets; give every key", .{ name, keys, keys_plural, width, if (width == 1) "is" else "are" });
+            if (width < keys) {
+                const failure = a.fail(.arity_mismatch, token, "'{s}' has {d} key column{s}, but {d} {s} given in the brackets; give every key", .{ name, keys, keys_plural, width, if (width == 1) "is" else "are" });
+                // A key of an entity with a composite key, given as one
+                // of its columns, is the likely cause.
+                for (a.groupsOf(id)) |group| {
+                    if (std.mem.indexOfScalar(u32, declared.keys, group.column) == null) continue;
+                    if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = try a.compositeHelp(id, group);
+                    break;
+                }
+                return failure;
+            }
             if (keys == count)
                 return a.fail(.invalid_declaration, token, "every column of '{s}' is a key, so it has no value to read; test membership with `{s}(...)`", .{ name, name });
             if (declared.decision)
@@ -5495,7 +5929,7 @@ const Analyzer = struct {
                     continue;
                 }
                 var key = try a.lowerTerm(node);
-                try a.unify(ty, a.inst_types.items[key].?, a.tree.firstToken(node));
+                try a.unifyColumn(id, c, a.inst_types.items[key].?, a.tree.firstToken(node));
                 if (!a.isVariable(key) and a.instructions.items[key].data != .constant) {
                     // A computed key is a temporary equal to it, as for a
                     // call's argument; the witness of `else` reuses it.
@@ -5625,7 +6059,8 @@ const Analyzer = struct {
     /// Field `column` of the row of `entity` with key `key` (its key
     /// columns' values): a fresh result bound by the formula `exists _ {
     /// E(key, ..., result, ...) }` waiting in `pending`, or a value of the
-    /// key itself.
+    /// key itself. The one key field of an entity is the key as its declared
+    /// scalar type, `d as u64`: the key itself is of type `E`.
     ///
     /// `d.field else default` is the field where `d` has a row and `default`
     /// where it has none: `E(d, ..., result, ...) or (not E(d, _, ...) and
@@ -5636,7 +6071,8 @@ const Analyzer = struct {
         const columns = a.columns.items[e.relation];
         if (column >= e.key and column < e.key + e.width) {
             if (default) |node| return a.fail(.entity, a.tree.nodeMainToken(node), "'{s}' is the key of '{s}', which is the value itself and needs no default", .{ a.entityFields(entity)[column], e.name });
-            return key[column - e.key];
+            if (e.composite()) return key[column - e.key];
+            return a.plainKey(token, entity, key[0]);
         }
         const result = try a.emit(token, .{ .variable = "$field" }, columns[column]);
         const arguments = try a.gpa.alloc(Ref, columns.len);
@@ -5683,6 +6119,25 @@ const Analyzer = struct {
             const missing = try a.emit(token, .{ .logical_and = .{ .lhs = none, .rhs = fallback } }, null);
             formula = try a.emit(token, .{ .logical_or = .{ .lhs = formula, .rhs = missing } }, null);
         }
+        try a.pending.append(a.scratch, .{ .formula = formula, .result = result, .token = token, .floats = true });
+        return result;
+    }
+
+    /// `key as T` for the key `key` of `entity` with one key column, whose
+    /// field states the scalar type `T`: a fresh result equal to `key`,
+    /// waiting in `pending`. Unchecked, as it always holds.
+    fn plainKey(a: *Analyzer, token: Ast.TokenIndex, entity: u32, key: Ref) Error!Ref {
+        const e = a.entities.items[entity];
+        assert(!e.composite());
+        const fields = a.tree.listItems(a.tree.nodeData(e.node).definition.variables).?;
+        const type_node = a.tree.nodeData(a.tree.nodeData(fields[e.key]).node).binding.value;
+        const ty = try a.newType();
+        try a.annotate(ty, type_node, null);
+        const key_type = a.inst_types.items[key].?;
+        try a.constrain(ty, a.cells.items[a.root(key_type)].mask, token);
+        const result = try a.emit(token, .{ .variable = "$cast" }, ty);
+        const formula = try a.emit(token, .{ .equal = .{ .lhs = result, .rhs = key } }, null);
+        try a.casts.append(a.scratch, .{ .lhs = result, .rhs = key, .token = token });
         try a.pending.append(a.scratch, .{ .formula = formula, .result = result, .token = token, .floats = true });
         return result;
     }
@@ -5762,6 +6217,18 @@ const Analyzer = struct {
         const operand = try a.lowerTerm(n.data.node_and_node[0]);
         const type_node = n.data.node_and_node[1];
         const ty = try a.newType();
+        if (a.scalarTarget(type_node)) |target| {
+            // `x as f64`, `s as i64`, `n as string`: a conversion, which
+            // keeps the value or has none (`evaluation/conversion.zig`).
+            // A value already of a `string` or `bool` type, such as an
+            // entity's key, is cast as to an entity: it keeps its value
+            // and loses the entity.
+            const operand_mask = a.cells.items[a.root(a.inst_types.items[operand].?)].mask;
+            if (target.isNumeric() or operand_mask != bit(target)) {
+                try a.annotate(ty, type_node, null);
+                return a.emit(token, .{ .convert = .{ .function = .into(target), .input = operand } }, ty);
+            }
+        }
         try a.annotate(ty, type_node, null);
         const operand_type = a.inst_types.items[operand].?;
         try a.constrain(ty, a.cells.items[a.root(operand_type)].mask, token);
@@ -5779,6 +6246,15 @@ const Analyzer = struct {
         try a.casts.append(a.scratch, .{ .lhs = result, .rhs = operand, .token = token, .site = site, .check = check, .formula = formula });
         try a.pending.append(a.scratch, .{ .formula = formula, .result = result, .token = token, .floats = true });
         return result;
+    }
+
+    /// The scalar type a cast's `type_node` names, unless an entity of
+    /// that name is in scope.
+    fn scalarTarget(a: *const Analyzer, type_node: Ast.Node.Index) ?Type {
+        const text = a.tree.tokenSlice(a.tree.nodeMainToken(type_node));
+        if (a.findEntity(text) != null) return null;
+        const ty = std.meta.stringToEnum(Type, text) orelse return null;
+        return if (ty == .unknown) null else ty;
     }
 
     /// Whether formula `binder` binds every variable of `variables`.
@@ -5906,7 +6382,7 @@ const Analyzer = struct {
                 if (a.tree.nodeTag(argument) != .identifier) continue;
                 const token = a.tree.nodeMainToken(argument);
                 const variable = a.lookup(a.tree.tokenSlice(token)) orelse continue;
-                try a.unify(a.columns.items[id][key], a.inst_types.items[variable].?, token);
+                try a.unifyColumn(id, key, a.inst_types.items[variable].?, token);
             }
         }
     }
@@ -6153,17 +6629,6 @@ const Analyzer = struct {
                         try a.constrain(ty, bit(.f64), n.main_token);
                         const value = try a.emit(n.main_token, .{ .constant = .{ .f64 = std.math.pi } }, ty);
                         return a.emit(n.main_token, .{ .equal = .{ .lhs = result, .rhs = value } }, null);
-                    }
-                    if (numericConversion(name)) |function| {
-                        try a.checkArity(2, call.arguments.len, n.main_token);
-                        const input = try a.lowerTerm(call.arguments[0]);
-                        const result = try a.lowerTerm(call.arguments[1]);
-                        if (!a.isVariable(result)) return a.fail(.invalid_declaration, n.main_token, "the result of a std::numeric conversion goes in a variable, e.g. `std::numeric::toF64(n, x)`", .{});
-                        try a.constrain(a.inst_types.items[input].?, numeric_types, n.main_token);
-                        const result_type = a.inst_types.items[result].?;
-                        try a.constrain(result_type, bit(function.target()), n.main_token);
-                        const expression = try a.emit(n.main_token, .{ .convert = .{ .function = function, .input = input } }, result_type);
-                        return a.emit(n.main_token, .{ .equal = .{ .lhs = result, .rhs = expression } }, null);
                     }
                     if (mathFunction(name)) |function| {
                         try a.checkArity(2, call.arguments.len, n.main_token);
@@ -6927,15 +7392,16 @@ const Analyzer = struct {
         }
     };
 
-    /// After inference: `as` keeps a value's scalar type. To an entity, it
-    /// converts a scalar value; a value already of that entity needs no
-    /// check (the cast is the identity), and one of another entity is an
-    /// error, since the keys of two entities are unrelated.
+    /// After inference: `as` to an entity, or of a `string` or `bool` to
+    /// its own type, keeps a value's scalar type (other casts convert). To
+    /// an entity, it converts a scalar value; a value already of that
+    /// entity needs no check (the cast is the identity), and one of another
+    /// entity is an error, since the keys of two entities are unrelated.
     fn checkCasts(a: *Analyzer) Error!void {
         for (a.casts.items) |cast| {
             const lhs = a.instructions.items[cast.lhs].result_kind.scalar;
             const rhs = a.instructions.items[cast.rhs].result_kind.scalar;
-            if (lhs != rhs) return a.fail(.type_mismatch, cast.token, "`as` changes which kind of key a value is, not its type: {t} is not {t}; convert numbers with std::numeric", .{ rhs, lhs });
+            if (lhs != rhs) return a.fail(.type_mismatch, cast.token, "a key of this entity is {t}, not {t}; convert the value first: `x as {t} as ...`", .{ lhs, rhs, lhs });
             const index = cast.site orelse {
                 // A key value of `(a, b) as E` may be of its column's entity.
                 const into = a.cells.items[a.root(a.inst_types.items[cast.lhs].?)].entity;
@@ -7742,20 +8208,27 @@ const Analyzer = struct {
     }
 };
 
-test "numeric conversion requires numeric input correct arity and typed output" {
-    const a = std.testing.allocator;
-    for ([_][:0]const u8{
-        "def r(x: i64) { std::numeric::toI64(1) }",
-        "def r(x: i64) { std::numeric::toI64(true,x) }",
-        "def r(x: i64) { std::numeric::toU64(\"1\",x) }",
-        "def r(x: i64) { std::numeric::toI64(1.0,2) and x=1 }",
-        "def r(x: i64) { std::numeric::toI64(1.0,x) and x=1.0 }",
-        "use std::numeric::{toString}; def r(x: i64) { x=1 }",
-    }) |source| {
-        var air = try analyzeSource(a, source);
-        defer air.deinit();
-        try std.testing.expect(air.diagnostics.len > 0);
-    }
+test "`as` converts between scalar types and keeps the type of entity keys" {
+    try snaptest.snapOwned(@src(),
+        \\1: ok
+        \\2: ok
+        \\3: ok
+        \\4: type_mismatch: 1:19: incompatible scalar types: i64 and f64; convert integer data with `as f64` (`n as f64`)
+        \\5: ok
+        \\6: ok
+        \\7: ok
+        \\8: ok
+        \\
+    , outcomesFor(&.{
+        "def r(x: f64) { x = 1 as f64 } def s(y: u8) { exists x { r(x) and y = (x * 2.0) as u8 } }",
+        "def r(x: i64) { x = true as i64 }",
+        "def r(x: u64) { x = \"1\" as u64 }",
+        "def r(x: i64) { x = 1.0 as f64 }",
+        "def r(x: string) { x = 1 as string }",
+        "entity Month { key m: u64 } def Month(m) { m in 1..12 } def r(x: Month) { exists i { i in 1..3 and x = i as Month } }",
+        "entity Month { key m: u64 } def Month(m) { m in 1..12 } def r(x: Month) { exists i { i in 1..3 and x = i as u64 as Month } }",
+        "entity Month { key m: u64 } def Month(m) { m in 1..12 } def r(m: Month, f: f64) { Month(m) and f = m as f64 }",
+    }));
 }
 
 fn analyzeSource(gpa: Allocator, source: [:0]const u8) Allocator.Error!Air {
@@ -7897,14 +8370,14 @@ test "annotated parameters fix column types" {
         try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
     }
     try snaptest.snapOwned(@src(),
-        \\1: invalid_declaration: 1:10: unknown type 'real'; expected u8, u32, u64, u128, i32, i64, f32, f64, string, or bool
+        \\1: invalid_declaration: 1:10: unknown type 'continuous'; expected u8, u32, u64, u128, i32, i64, f32, f64, string, or bool
         \\2: type_mismatch: 1:22: incompatible scalar types: string and numeric
         \\3: type_mismatch: 1:27: incompatible scalar types: u64 and i64
         \\4: type_mismatch: 1:19: incompatible scalar types: u64 and i32/i64/float
         \\5: syntax_error: 1:9: expected identifier, found ')'
         \\
     , diagnosticsFor(&.{
-        "def p(x: real) {}",
+        "def p(x: continuous) {}",
         "def p(x: string) { x = 1 }",
         "def p(x: u64) {} def p(x: i64) {}",
         "def p(x: u64) { x = -1 }",
@@ -7919,7 +8392,6 @@ test "`..` must be the only one in its list, leave columns over, and stand for r
         \\3: syntax_error: 1:33: `..` stands for the remaining columns of a relation; 'std::math::sqrt' takes its arguments one by one
         \\4: change: 1:50: an insert gives every column a value; `..` (the remaining columns) is for remove and update
         \\5: arity_mismatch: 1:38: expected 2 columns, found 3 besides `..`
-        \\6: syntax_error: 1:50: `..` stands for the remaining columns of a relation; 'std::numeric::toF64' takes its arguments one by one
         \\
     , diagnosticsFor(&.{
         "def r(a: i64, b: i64) { a = 1 and b = 2 } def p(x: i64) { r(.., x, ..) }",
@@ -7927,7 +8399,6 @@ test "`..` must be the only one in its list, leave columns over, and stand for r
         "def p(x: f64) { std::math::sqrt(.., x) }",
         "def r(key a: i64, b: i64) { (1, 2) } insert r(a, ..) { a = 3 }",
         "def r(key a: i64, b: i64) { (1, 2) } update r(a, b, c, ..) { a = 1 and b = 2 and c = 3 }",
-        "def p(x: i64) { x = 1 and std::numeric::toF64(x, ..) }",
     }));
 }
 
@@ -7954,7 +8425,7 @@ test "semantic diagnostics" {
         .{ .source = "def p(x: i64) { exists x {x = 1} }", .tag = .duplicate_variable },
         .{ .source = "def p(x: i64) { x = 1 and exists y { y = 1 and exists y { y = 2 } } }", .tag = .duplicate_variable },
         .{ .source = "use std::{count}; def q(x: i64) { x = 1 } def p(x: i64, n: u64) { q(x) and n = count { for x where q(x) } }", .tag = .duplicate_variable },
-        .{ .source = "var v -> (x: real) { exists x { x = 1.0 } }", .tag = .duplicate_variable },
+        .{ .source = "var v -> (x: continuous) { exists x { x = 1.0 } }", .tag = .duplicate_variable },
         .{ .source = "def domain(x: i64) { x = 1 } def p(x: i64) { forall y in domain {x = y} }", .tag = .unsafe_variable },
         .{ .source = "module data { def item { 1 } } module plan { def data::item { 4 } }", .tag = .name },
         .{ .source = "module plan { module data { def item { 4 } } } module data { def item { 1 } }", .tag = .name },
@@ -7983,8 +8454,8 @@ test "semantic diagnostics" {
         .{ .source = "def a(i: i64) { i = 0 } def a(i: i64) { exists j { b(j) and i = j * 2 } } def b(i: i64) { a(i) }", .tag = .unsafe_variable },
         .{ .source = "def s(t: string) { t = \"a\" } def s(t: string) { exists u { s(u) and std::string::concat(u, \"a\", t) } }", .tag = .unsafe_variable },
         // A reducer that hides a key of the decision value it adds up.
-        .{ .source = "use std::{sum}; def k { 1; 2 } var u(i: i64) -> (x: real) { k(i) } def tot(t: f64) { t = sum { x for x where u(_, x) } }", .tag = .invalid_aggregate },
-        .{ .source = "use std::{sum}; def k { 1; 2 } def pair { (1, 7) } var u(i: i64) -> (x: real) { k(i) } def tot(t: f64) { t = sum { x for p, x where exists i { pair(i, p) and u(i, x) } } }", .tag = .invalid_aggregate },
+        .{ .source = "use std::{sum}; def k { 1; 2 } var u(i: i64) -> (x: continuous) { k(i) } def tot(t: f64) { t = sum { x for x where u(_, x) } }", .tag = .invalid_aggregate },
+        .{ .source = "use std::{sum}; def k { 1; 2 } def pair { (1, 7) } var u(i: i64) -> (x: continuous) { k(i) } def tot(t: f64) { t = sum { x for p, x where exists i { pair(i, p) and u(i, x) } } }", .tag = .invalid_aggregate },
         // A headless table's integers are integers, whatever reads them.
         .{ .source = "def w { (1, 5) } def p(x: f64) { w(_, x) }", .tag = .type_mismatch },
         .{ .source = "def w { (1, 5.0) } def p(x: i64) { w(_, x) }", .tag = .type_mismatch },
@@ -8041,7 +8512,7 @@ test "finite ranges are order independent and respect boolean scopes" {
         "def m(i: i64) { i = 3 } def m(i: i64) { exists j, k { m(j) and m(k) and std::math::min(j, k, i) } }",
         // The width of a headless table's numbers is inferred; their kind is not.
         "def w { (1, 5); (2, 6.5) } def p(x: f32) { w(_, x) } def q(k: u8) { w(k, _) }",
-        "use std::{sum}; def k { 1; 2 } var u(i: i64) -> (x: real) { k(i) } def per(i: i64, t: f64) { k(i) and t = sum { x for x where u(i, x) } }",
+        "use std::{sum}; def k { 1; 2 } var u(i: i64) -> (x: continuous) { k(i) } def per(i: i64, t: f64) { k(i) and t = sum { x for x where u(i, x) } }",
     }) |source| {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
@@ -8116,7 +8587,7 @@ test "allocation failure cleanup" {
 test "ranges require unary integer facts" {
     try snaptest.snapOwned(@src(),
         \\1: arity_mismatch: 1:25: expected 1 columns, found 2
-        \\2: type_mismatch: 1:25: incompatible scalar types: integer and float; convert integer data with std::numeric::toF64
+        \\2: type_mismatch: 1:25: incompatible scalar types: integer and float; convert integer data with `as f64` (`n as f64`)
         \\3: type_mismatch: 1:27: incompatible scalar types: integer and bool
         \\4: type_mismatch: 1:25: incompatible scalar types: integer and string
         \\
@@ -8161,7 +8632,7 @@ test "module and use diagnostics" {
 
 test "names of types and aggregates: diagnostics" {
     try snaptest.snapOwned(@src(),
-        \\1: name: 1:7: 'real' is a type and cannot be a name; rename this variable
+        \\1: name: 1:7: 'continuous' is a type and cannot be a name; rename this variable
         \\2: name: 1:5: 'f64' is a type and cannot be a name; rename 'f64'
         \\3: invalid_aggregate: 1:21: the aggregate 'sum' is not in scope
         \\4: invalid_aggregate: 1:37: 'mode' is not an aggregate; the aggregates in std are sum, count, min, max, avg, argmin, argmax, median, quantile, stddev, stringAgg
@@ -8171,7 +8642,7 @@ test "names of types and aggregates: diagnostics" {
         \\8: entity: 1:72: 'Site' is an entity, not a value: range its keys with `x in Site`, or read a field of a key, `x.field`
         \\
     , diagnosticsFor(&.{
-        "def t(real: f64) { real = 1.0 }",
+        "def t(continuous: f64) { continuous = 1.0 }",
         "def f64(x: f64) { x = 1.0 }",
         "def t(x: f64) { x = sum { 1.0 for k in 0..3 } }",
         "use std::{sum}; def t(x: f64) { x = mode { 1.0 for k in 0..3 } }",
@@ -8508,7 +8979,7 @@ test "a module sees its declarations and its file's `use`; a path starts at `sup
 }
 
 test "insert and remove change relations of other files" {
-    const data: SourceSet.File = .{ .path = "src/data.mica", .module = "data", .text = "def lease { (\"a\", 1.0); (\"b\", 2.0) }\ndef doubled(d: string, c: f64) { exists x { lease(d, x) and c = 2.0 * x } }\ndef edge { (1, 2) }\ndef reach(a: i64, b: i64) { edge(a, b) or exists m { reach(a, m) and edge(m, b) } }\nvar buy(d: string) -> (x: real) { lease(d, _) }\nrequire some { exists x { buy(\"a\", x) and x >= 1.0 } }\n" };
+    const data: SourceSet.File = .{ .path = "src/data.mica", .module = "data", .text = "def lease { (\"a\", 1.0); (\"b\", 2.0) }\ndef doubled(d: string, c: f64) { exists x { lease(d, x) and c = 2.0 * x } }\ndef edge { (1, 2) }\ndef reach(a: i64, b: i64) { edge(a, b) or exists m { reach(a, m) and edge(m, b) } }\nvar buy(d: string) -> (x: continuous) { lease(d, _) }\nrequire some { exists x { buy(\"a\", x) and x >= 1.0 } }\n" };
     const model: SourceSet.File = .{ .path = "src/model.mica", .text = "module data;\n" };
     const cases = [_][]const SourceSet.File{
         // Rows, a filter with `_`, untyped heads typed by the target, an
@@ -8554,6 +9025,8 @@ test "keys, entities, and updates: diagnostics" {
         "entity E { key id: string } def fine(e: E) { E(e) and e = \"a\" }",
         "entity E { key id: string } def E(id: string) { id = \"a\" } def ok(e: E) { E(e) }",
         "entity E { key id: string, cost: f64 } def E { (\"a\", 1.0) } update E(e, c) { e = \"a\" and exists old { E(e, old) and c = 2.0 * old } }",
+        // The key field of a one-column key is of its stated scalar type, as a composite key's are.
+        "entity D { key m: u64, q: f64 } entity F { key id: string, key m: u64 } def ok(f: F, d: D, n: u64) { f.m = d.m and n = d.m }",
     }) |source| {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
@@ -8572,7 +9045,7 @@ test "keys, entities, and updates: diagnostics" {
         \\
     , diagnosticsFor(&.{
         "def r(key a: i64, b: f64) { (1, 2.0) } def r(a: i64, key b: f64) { (2, 3.0) }",
-        "def d { 1 } var x(key k: i64) -> (v: real) { d(k) }",
+        "def d { 1 } var x(key k: i64) -> (v: continuous) { d(k) }",
         // Updates need a key, and take theirs from the relation.
         "def r(a: i64, b: f64) { (1, 2.0) } update r(a, b) { a = 1 and b = 3.0 }",
         "def r(key a: i64, b: f64) { (1, 2.0) } update r(key a, b) { a = 1 and b = 3.0 }",
@@ -8621,7 +9094,7 @@ test "a dot reads only fields an entity declares: diagnostics" {
     // A relation keyed by an entity is read with brackets.
     for ([_][:0]const u8{
         "entity E { key id: string, cap: f64 } def load(key e: E, l: f64) { e in E and l = 1.0 } def r(e: E) { e in E and load[e] <= e.cap }",
-        "entity E { key id: string, cap: f64 } var x(e: E) -> (v: real) { v >= 0.0 } require fits { forall e in E { x[e] <= e.cap } }",
+        "entity E { key id: string, cap: f64 } var x(e: E) -> (v: continuous) { v >= 0.0 } require fits { forall e in E { x[e] <= e.cap } }",
     }) |source| {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
@@ -8630,13 +9103,13 @@ test "a dot reads only fields an entity declares: diagnostics" {
     }
     try snaptest.snapOwned(@src(),
         \\1: entity: 1:117: 'E' has no field 'load' (it has no fields besides its key), and a dot reads only fields; read the relation 'load' with brackets, `load[...]`
-        \\2: entity: 1:109: 'E' has no field 'x' (its fields are cap), and a dot reads only fields; read the relation 'x' with brackets, `x[...]`
+        \\2: entity: 1:115: 'E' has no field 'x' (its fields are cap), and a dot reads only fields; read the relation 'x' with brackets, `x[...]`
         \\3: entity: 1:139: 'E' has no field 'route' (it has no fields besides its key), and a dot reads only fields; read the relation 'route' with brackets, `route[...]`
         \\4: entity: 1:93: 'E' has no field 'big' (it has no fields besides its key), and a dot reads only fields; test the relation 'big' with `big(...)`
         \\
     , diagnosticsFor(&.{
         "entity E { key id: string } def load(key e: E, l: f64) { e in E and l = 1.0 } def r(e: E, l: f64) { e in E and l = e.load }",
-        "entity E { key id: string, cap: f64 } var x(e: E) -> (v: real) { v >= 0.0 } require fits { forall e in E { e.x <= e.cap } }",
+        "entity E { key id: string, cap: f64 } var x(e: E) -> (v: continuous) { v >= 0.0 } require fits { forall e in E { e.x <= e.cap } }",
         "entity E { key id: string } def route(key a: E, key b: E, c: f64) { a in E and b in E and c = 1.0 } def r(e: E, c: f64) { e in E and c = e.route }",
         "entity E { key id: string } def big(e: E) { e in E } def r(e: E, b: bool) { e in E and b = e.big }",
     }));
@@ -8677,11 +9150,47 @@ test "composite keys: diagnostics" {
     }));
 }
 
+test "composite keys: a forall over a range in an expectation" {
+    var air = try analyzeSource(std.testing.allocator, "entity E { key a: string, key b: string } expect x { forall p in 1..2 { p = 1 } }");
+    defer air.deinit();
+    try std.testing.expectEqual(0, air.diagnostics.len);
+}
+
+test "composite keys: a scalar argument names the key column it fills" {
+    const fm = "use std::sum; entity FM { key id: string, key month: u64, c: f64 } var production(f: FM) -> (x: integer) { FM(f, ..) } ";
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    for ([_][:0]const u8{
+        // Key columns swapped in a read, a call, and a read of the entity.
+        fm ++ "minimize cost { sum { c * production[m, f] for m, f, c where FM(f, m, c) } }",
+        fm ++ "def p(f: FM, y: f64) { FM(f, _) and y = 1.0 } expect e { forall m, f, y where FM(f, m, _) and p(m, f, y) { y > 0.0 } }",
+        fm ++ "expect e { forall m, f where FM(f, m, _) { FM[m, f] > 0.0 } }",
+        // One key column where the key takes two.
+        fm ++ "minimize cost { sum { c * production[f] for m, f, c where FM(f, m, c) } }",
+    }, 1..) |source, i| {
+        var air = try analyzeSource(std.testing.allocator, source);
+        defer air.deinit();
+        try std.testing.expectEqual(@as(usize, 1), air.diagnostics.len);
+        try out.writer.print("{d}: {s}\n  help: {s}\n", .{ i, air.diagnostics[0].message, air.diagnostics[0].help.? });
+    }
+    try snaptest.snapOwned(@src(),
+        \\1: column 1 of 'production' is f.id, a string key column of FM, and this is a u64
+        \\  help: 'f' is a key of FM, and fills 2 columns, in this order: id: string, month: u64. Pass one key of FM (a variable ranged with `x in FM`, or a parameter `x: FM`), or give each key column.
+        \\2: column 1 of 'p' is f.id, a string key column of FM, and this is a u64
+        \\  help: 'f' is a key of FM, and fills 2 columns, in this order: id: string, month: u64. Pass one key of FM (a variable ranged with `x in FM`, or a parameter `x: FM`), or give each key column.
+        \\3: column 1 of 'FM' is id, a string key column of FM, and this is a u64
+        \\  help: The key of FM fills 2 columns, in this order: id: string, month: u64.
+        \\4: 'production' has 2 key columns, but 1 is given in the brackets; give every key
+        \\  help: 'f' is a key of FM, and fills 2 columns, in this order: id: string, month: u64. Pass one key of FM (a variable ranged with `x in FM`, or a parameter `x: FM`), or give each key column.
+        \\
+    , try out.toOwnedSlice());
+}
+
 test "requirements constrain decisions, expectations read data or the solution" {
     for ([_][:0]const u8{
-        "def d { 1; 2 } var x(k: i64) -> (v: real) { d(k) } require r { forall k where d(k) { exists v { x(k, v) and v >= 1.0 } } }",
+        "def d { 1; 2 } var x(k: i64) -> (v: continuous) { d(k) } require r { forall k where d(k) { exists v { x(k, v) and v >= 1.0 } } }",
         "def d { 1; 2 } expect c { forall k in d { k > 0 } }",
-        "def d { 1; 2 } var x(k: i64) -> (v: real) { d(k) } expect c { forall k in d { exists v { x(k, v) and v >= 1.0 } } }",
+        "def d { 1; 2 } var x(k: i64) -> (v: continuous) { d(k) } expect c { forall k in d { exists v { x(k, v) and v >= 1.0 } } }",
     }) |source| {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
@@ -8699,7 +9208,7 @@ test "expectations that read a decision or the solution hold after solving" {
     const gpa = std.testing.allocator;
     var air = try analyzeSource(gpa,
         \\def d { 1; 2 }
-        \\var x(k: i64) -> (v: real) { d(k) }
+        \\var x(k: i64) -> (v: continuous) { d(k) }
         \\def total(t: f64) { t = std::sum { v for k, v where x(k, v) } }
         \\require r { forall k in d { x[k] >= 1.0 } }
         \\expect data { forall k in d { k > 0 } }
@@ -8708,7 +9217,12 @@ test "expectations that read a decision or the solution hold after solving" {
         \\expect selected { forall k where x[k] > 1.5 { k = 2 } }
         \\expect derived { total[] <= 3.0 }
         \\expect parts { forall k in d { k > 0 } and forall k in d { x[k] < 5.0 } }
+        \\use solution;
         \\expect solved { solution::status("optimal") }
+        \\module report {
+        \\    use solution::objective;
+        \\    expect worth { objective >= 1.0 }
+        \\}
     );
     defer air.deinit();
     try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
@@ -8728,10 +9242,105 @@ test "expectations that read a decision or the solution hold after solving" {
     }
     try out.writer.writeByte('\n');
     try snaptest.snap(@src(),
-        \\after solving: solved values keys selected derived parts
+        \\after solving: solved report::worth values keys selected derived parts
         \\before solving: r$domain data data$domain
         \\
     ).diff(out.written());
+}
+
+test "a model reads the run's results through `use solution`" {
+    const gpa = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for ([_][:0]const u8{
+        "expect solved { solution::status(\"optimal\") }",
+        "module data { use solution; } expect solved { solution::status = \"optimal\" }",
+        "module data { use solution; def s(t: string) { solution::status(t) } } def state(s: string) { solution::status(s) }",
+        // Between solves a model reads a few results only.
+        "use solution; var x -> (v: continuous); require r { x >= 1.0 } def tight(s: string) { solution::r::status(s) }",
+        "use solution::metric; def nodes(n: f64) { metric(\"mip_nodes\", n) }",
+    }) |source| {
+        var air = try analyzeSource(gpa, source);
+        defer air.deinit();
+        try std.testing.expectEqual(@as(usize, 1), air.diagnostics.len);
+        try renderDiagnostic(air.diagnostics[0], &out.writer);
+        try out.writer.print("\n  help: {s}\n", .{air.diagnostics[0].help.?});
+    }
+    try snaptest.snap(@src(),
+        \\1:17: unknown relation 'solution::status'
+        \\  help: The run's results are no part of the model; add `use solution;` to this file.
+        \\1:47: unknown relation 'solution::status'
+        \\  help: The run's results are no part of the model; add `use solution;` to this file.
+        \\1:95: unknown relation 'solution::status'
+        \\  help: The run's results are no part of the model; add `use solution;` to this file.
+        \\1:87: unknown relation 'solution::r::status'
+        \\  help: Between solves a `def` or a `require` reads `solution::<decision>::value`, `solution::round`, `solution::objective` and `solution::status`; the run's other results exist after the last solve, where an `output` or an `expect` reads them.
+        \\1:43: unknown relation 'metric'
+        \\  help: Between solves a `def` or a `require` reads `solution::<decision>::value`, `solution::round`, `solution::objective` and `solution::status`; the run's other results exist after the last solve, where an `output` or an `expect` reads them.
+        \\
+    ).diff(out.written());
+}
+
+test "defs and requirements read the run's results between solves" {
+    const gpa = std.testing.allocator;
+    var air = try analyzeSource(gpa,
+        \\use solution;
+        \\use solution::round;
+        \\def d { 1; 2 }
+        \\var x(k: i64) -> (v: continuous) { d(k) and v >= 0.0 and v <= 9.0 }
+        \\def high(k: i64) { solution::x::value[k] > 1.5 }
+        \\def later(k: i64) { high(k) and round > 1 }
+        \\def state(s: string) { solution::status(s) and solution::objective > 0.0 }
+        \\require floor { forall k in d { x[k] >= 1.0 } }
+        \\require cap { forall k in later { x[k] <= 1.0 } }
+        \\expect low { not high(_) }
+        \\expect data { forall k in d { k > 0 } }
+        \\minimize total { std::sum { x[k] for k } }
+    );
+    defer air.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for (air.diagnostics) |diagnostic| {
+        try renderDiagnostic(diagnostic, &out.writer);
+        try out.writer.writeByte('\n');
+    }
+    // What reads the results is evaluated again after each solve; `cap`
+    // is lazy, and `low` holds after the last solve.
+    try out.writer.writeAll("after solving:");
+    for (air.after_solve) |name| try out.writer.print(" {s}", .{name});
+    try out.writer.writeAll("\nresults:");
+    for (air.relations) |relation| if (relation.results) {
+        try out.writer.print(" {s}/{d}", .{ relation.name, relation.columns.len });
+    };
+    try out.writer.writeAll("\nreads results:");
+    for (air.relations) |relation| if (relation.reads_results and !relation.results) try out.writer.print(" {s}", .{relation.name});
+    try out.writer.writeByte('\n');
+    try snaptest.snap(@src(),
+        \\after solving: low
+        \\results: solution::x::value/2 solution::round/1 solution::objective/1 solution::status/1
+        \\reads results: high later state cap cap$domain low
+        \\
+    ).diff(out.written());
+}
+
+test "decisions, objectives and changes do not read the run's results" {
+    try snaptest.snapOwned(@src(),
+        \\1: stage: 1:156: the keys of a decision are known before the first solve, but this reads 'high', which is computed from the run's results
+        \\2: stage: 1:74: the keys of a decision are known before the first solve, but this reads 'solution::round', a result of the run
+        \\3: stage: 1:115: an objective is stated before the first solve, but this reads 'last', which is computed from the run's results
+        \\4: stage: 1:86: a change applies before the first solve, but this reads 'solution::x::value', a result of the run
+        \\5: ok
+        \\
+    , outcomesFor(&.{
+        // Through a def.
+        "use solution; def d { 1; 2 } var x(k: i64) -> (v: continuous) { d(k) } def high(k: i64) { solution::x::value[k] > 1.5 } var y(k: i64) -> (v: continuous) { high(k) }",
+        // Directly.
+        "use solution; def d { 1; 2 } var x(k: i64) -> (v: continuous) { d(k) and solution::round > 1 }",
+        "use solution; var x -> (v: continuous) { v >= 0.0 } def last(o: f64) { o = solution::objective } minimize t { x + last }",
+        "use solution; def d { 1; 2 } var x(k: i64) -> (v: continuous) { d(k) } insert d(k) { solution::x::value(k, _) }",
+        // A requirement's body reads them as data, like its selecting part.
+        "use solution; def d { 1; 2 } var x(k: i64) -> (v: continuous) { d(k) } require r { forall k in d { x[k] >= solution::x::value[k] else 0.0 } }",
+    }));
 }
 
 test "a change applies after the fixed point of the relation it changes" {
@@ -8918,22 +9527,22 @@ test "inline range type diagnostics and allocation failure cleanup" {
 
 test "an objective has no head, and its value is one number" {
     try snaptest.snapOwned(@src(),
-        \\1: syntax_error: 1:34: an objective has no head: its body is its value, e.g. minimize cost { sum { price[k] * buy[k] for k } }, or minimize cost { fixed[] + running[] }
-        \\2: syntax_error: 1:37: expected identifier or literal, found '}'
-        \\3: syntax_error: 1:39: an objective is one term, without `for` or `where`: read the values it adds with brackets, e.g. minimize cost { fixed[] + running[] }, and define a relation for anything else
-        \\4: unbound_variable: 1:37: variable 'v' is not declared; use a head parameter or quantifier
-        \\5: syntax_error: 1:39: an objective is one term, without `for` or `where`: read the values it adds with brackets, e.g. minimize cost { fixed[] + running[] }, and define a relation for anything else
+        \\1: syntax_error: 1:40: an objective has no head: its body is its value, e.g. minimize cost { sum { price[k] * buy[k] for k } }, or minimize cost { fixed + running }
+        \\2: syntax_error: 1:43: expected identifier or literal, found '}'
+        \\3: syntax_error: 1:45: an objective is one term, without `for` or `where`: add up values over rows in a sum, e.g. minimize cost { fixed + sum { price[k] * buy[k] for k in item } }, and define a relation for anything else
+        \\4: unbound_variable: 1:43: variable 'v' is not declared; use a head parameter or quantifier
+        \\5: syntax_error: 1:45: an objective is one term, without `for` or `where`: add up values over rows in a sum, e.g. minimize cost { fixed + sum { price[k] * buy[k] for k in item } }, and define a relation for anything else
         \\6: type_mismatch: 1:34: incompatible scalar types: f64 and string
-        \\7: invalid_declaration: 1:63: 'cost' is a requirement or objective, not a callable relation
+        \\7: invalid_declaration: 1:69: 'cost' is a requirement or objective, not a callable relation
         \\
     , diagnosticsFor(&.{
-        "var x -> (v: real); minimize cost(t: f64) { x(t) }",
-        "var x -> (v: real); minimize cost { }",
-        "var x -> (v: real); minimize cost { v for v }",
-        "var x -> (v: real); minimize cost { v }",
-        "var x -> (v: real); minimize cost { v where x(v) }",
+        "var x -> (v: continuous); minimize cost(t: f64) { x(t) }",
+        "var x -> (v: continuous); minimize cost { }",
+        "var x -> (v: continuous); minimize cost { v for v }",
+        "var x -> (v: continuous); minimize cost { v }",
+        "var x -> (v: continuous); minimize cost { v where x(v) }",
         "def name { \"a\" } minimize cost { name[] }",
-        "var x -> (v: real); minimize cost { x[] } def twice(t: f64) { cost(t) }",
+        "var x -> (v: continuous); minimize cost { x[] } def twice(t: f64) { cost(t) }",
     }));
 }
 
@@ -9060,7 +9669,7 @@ test "math builtins validate arity types names and bound inputs" {
         "def out(y: i64) { std::math::sin(0,1,y) }",
         "def out(y: i64) { std::math::sin(\"text\",y) }",
         "def out(y: i64) { std::math::sqrt(true,y) }",
-        "def out(y: i64) { std::numeric::toI64(1,y) and std::math::sin(0,y) }",
+        "def out(y: i64) { y = 1 as i64 and std::math::sin(0,y) }",
         "def out(y: f64) { exists x { std::math::sin(x,y) } }",
         "def out(y: i64) { y=0 and std::math::sin(0,1) }",
         "def out(y: i64) { std::math::unknown(0,y) }",
@@ -9125,7 +9734,7 @@ test "model declarations and external columns retain their meaning in AIR" {
     try snaptest.snapOwned(@src(),
         \\relation @0 worker(string)
         \\variable @1 assigned(string, f64) keys=1 decisions=binary
-        \\variable @2 schedule(string, f64, f64) keys=1 decisions=real,real
+        \\variable @2 schedule(string, f64, f64) keys=1 decisions=continuous,continuous
         \\variable @3 limit(f64) keys=0 decisions=integer
         \\requirement @4 capacity(string)
         \\relation @5 capacity$domain(string)
@@ -9146,8 +9755,8 @@ test "model declarations and external columns retain their meaning in AIR" {
         \\# Begin Relation AIR: schedule:
         \\  %6: string = arg("w") // 4:14
         \\  %7: f64 = arg("start") // 4:29
-        \\  %8: f64 = arg("end") // 4:42
-        \\  %9: formula = call(@0, %6) // 4:55
+        \\  %8: f64 = arg("end") // 4:48
+        \\  %9: formula = call(@0, %6) // 4:67
         \\  yield %9
         \\# End Relation AIR: schedule
         \\# Begin Relation AIR: limit:
@@ -9197,7 +9806,7 @@ test "model declarations and external columns retain their meaning in AIR" {
         \\use std::{sum};
         \\def worker(w: string) { @"duckdb://unattached.workers"(_, w) }
         \\var assigned(w: string) -> (selected: binary) { worker(w) }
-        \\var schedule(w: string) -> (start: real, end: real) { worker(w) }
+        \\var schedule(w: string) -> (start: continuous, end: continuous) { worker(w) }
         \\var limit -> (value: integer);
         \\require capacity { forall w where
         \\    worker(w) { exists selected, value {
@@ -9211,12 +9820,12 @@ test "model declarations and external columns retain their meaning in AIR" {
 
 test "declaration bounds must be conjunctive comparisons with data" {
     for ([_][:0]const u8{
-        "var x -> (v: real) { v > 1 }",
-        "var x -> (v: real) { v <= 1 or v >= 3 }",
-        "var x -> (v: real) { not v = 0 }",
-        "var x -> (v: real, w: real) { v <= w }",
-        "var x -> (v: real, w: real) { v <= w+1 }",
-        "def data { 1 } var x -> (v: real) { data(v) }",
+        "var x -> (v: continuous) { v > 1 }",
+        "var x -> (v: continuous) { v <= 1 or v >= 3 }",
+        "var x -> (v: continuous) { not v = 0 }",
+        "var x -> (v: continuous, w: continuous) { v <= w }",
+        "var x -> (v: continuous, w: continuous) { v <= w+1 }",
+        "def data { 1 } var x -> (v: continuous) { data(v) }",
     }) |source| {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
@@ -9228,30 +9837,32 @@ test "declaration bounds must be conjunctive comparisons with data" {
 test "model declaration diagnostics" {
     try snaptest.snapOwned(@src(),
         \\1: syntax_error: 1:12: expected ':', found ')'
-        \\2: invalid_declaration: 1:14: unknown decision type 'string'; expected binary, integer, or real
+        \\2: invalid_declaration: 1:14: unknown decision type 'string'; expected binary, integer, or continuous
         \\3: invalid_declaration: 1:1: a keyed decision declaration requires a domain body
-        \\4: syntax_error: 1:12: expected ':', found ','
-        \\5: syntax_error: 1:21: expected '{', found ':'
-        \\6: duplicate_variable: 1:22: duplicate variable 'a'
-        \\7: name: 1:25: duplicate declaration 'x'
-        \\8: name: 1:23: duplicate declaration 'x'
-        \\9: syntax_error: 1:32: literal rows belong in a definition, e.g. def prices(key item: i64, price: f64) { (1, 5.0); (2, 7.5) }
-        \\10: stage: 1:54: the keys of 'y' must be data (known before solving), but this reads 'x', a decision
-        \\11: stage: 1:81: the keys of 'y' must be data (known before solving), but this reads 'alias', which is decision-dependent
-        \\12: type_mismatch: 1:17: incompatible scalar types: f64 and string
-        \\13: invalid_declaration: 1:31: 'r' is a requirement or objective, not a callable relation
-        \\14: syntax_error: 1:23: external columns take their types from the definition; remove the `: type`
-        \\15: invalid_literal: 1:17: external table name must not be empty
-        \\16: uninferred_type: 1:39: cannot infer the type of column 3 of 't'; bind it to a head parameter or compare it with a typed value
-        \\17: type_mismatch: 1:57: incompatible scalar types: string and numeric
+        \\4: invalid_declaration: 1:1: a keyed decision declaration requires a domain body
+        \\5: syntax_error: 1:12: expected ':', found ','
+        \\6: syntax_error: 1:21: expected '{', found ':'
+        \\7: duplicate_variable: 1:22: duplicate variable 'a'
+        \\8: name: 1:25: duplicate declaration 'x'
+        \\9: name: 1:23: duplicate declaration 'x'
+        \\10: syntax_error: 1:32: literal rows belong in a definition, e.g. def prices(key item: i64, price: f64) { (1, 5.0); (2, 7.5) }
+        \\11: stage: 1:54: the keys of 'y' must be data (known before solving), but this reads 'x', a decision
+        \\12: stage: 1:81: the keys of 'y' must be data (known before solving), but this reads 'alias', which is decision-dependent
+        \\13: type_mismatch: 1:17: incompatible scalar types: f64 and string
+        \\14: invalid_declaration: 1:31: 'r' is a requirement or objective, not a callable relation
+        \\15: syntax_error: 1:23: external columns take their types from the definition; remove the `: type`
+        \\16: invalid_literal: 1:17: external table name must not be empty
+        \\17: uninferred_type: 1:39: cannot infer the type of column 3 of 't'; bind it to a head parameter or compare it with a typed value
+        \\18: type_mismatch: 1:57: incompatible scalar types: string and numeric
         \\
     , diagnosticsFor(&.{
         "var x -> (a);",
         "var x -> (a: string);",
         "var x(i: i64) -> (a: binary);",
+        "var x(i: i64) -> (a: binary) {}",
         "var x -> (a, b): binary;",
         "var x -> (a: binary): binary;",
-        "var x -> (a: binary, a: real);",
+        "var x -> (a: binary, a: continuous);",
         "def x(a: i64) { a = 1 } var x -> (a: binary);",
         "var x -> (a: binary); var x -> (b: binary);",
         "var x(i: i64) -> (a: binary) { (1, 0) }",
@@ -9271,9 +9882,9 @@ test "a head column computed from decisions is an f64, in every definition of a 
     var writer: std.Io.Writer.Allocating = .init(gpa);
     defer writer.deinit();
     for ([_][:0]const u8{
-        "var x(k: i64) -> (v: real) { k = 1 } def c(k: i64, s: f64) { exists v { x(k, v) and s = 2.0 * v } }",
-        "var x -> (v: real); def c(s: f64) { x(s) } def c(s: f64) { s = 1.0 }",
-        "var x(k: i64) -> (v: real) { k = 1 } def c(k: i64, s: i64) { exists v { x(k, v) and s = 2 * v } }",
+        "var x(k: i64) -> (v: continuous) { k = 1 } def c(k: i64, s: f64) { exists v { x(k, v) and s = 2.0 * v } }",
+        "var x -> (v: continuous); def c(s: f64) { x(s) } def c(s: f64) { s = 1.0 }",
+        "var x(k: i64) -> (v: continuous) { k = 1 } def c(k: i64, s: i64) { exists v { x(k, v) and s = 2 * v } }",
         "var x -> (v: integer); def c(s: i64) { x(s) }",
     }, 1..) |source, i| {
         var air = try analyzeSource(gpa, source);
@@ -9288,8 +9899,8 @@ test "a head column computed from decisions is an f64, in every definition of a 
     try snaptest.snap(@src(),
         \\1:
         \\2:
-        \\3: type_mismatch: 1:87: incompatible scalar types: i64 and f64; a decision value is an f64, and so is a column computed from one: declare that column f64, and convert integer data with std::numeric::toF64
-        \\4: type_mismatch: 1:42: incompatible scalar types: f64 and i64; a decision value is an f64, and so is a column computed from one: declare that column f64, and convert integer data with std::numeric::toF64
+        \\3: type_mismatch: 1:93: incompatible scalar types: i64 and f64; a decision value is an f64, and so is a column computed from one: declare that column f64, and convert integer data with `as f64` (`n as f64`)
+        \\4: type_mismatch: 1:42: incompatible scalar types: f64 and i64; a decision value is an f64, and so is a column computed from one: declare that column f64, and convert integer data with `as f64` (`n as f64`)
         \\
     ).diff(writer.written());
 }
@@ -9301,7 +9912,7 @@ test "a definition of a decision value does not select rows" {
     var air = try analyzeSource(std.testing.allocator,
         \\use std::{sum};
         \\def item { 1; 2 }
-        \\var x(k: i64) -> (v: real) { item(k) and v >= 1.0 }
+        \\var x(k: i64) -> (v: continuous) { item(k) and v >= 1.0 }
         \\def doubled(k: i64, t: f64) { exists v { x(k, v) and t = 2.0 * v } }
         \\minimize total { sum { t for k, t where doubled(k, t) } }
     );
@@ -9311,7 +9922,7 @@ test "a definition of a decision value does not select rows" {
     var tested = try analyzeSource(std.testing.allocator,
         \\use std::{sum};
         \\def item { 1; 2 }
-        \\var x(k: i64) -> (v: real) { item(k) and v >= 1.0 }
+        \\var x(k: i64) -> (v: continuous) { item(k) and v >= 1.0 }
         \\def large(k: i64, t: f64) { x(k, t) and t >= 2.0 }
         \\minimize total { sum { t for k, t where large(k, t) } }
     );
@@ -9328,7 +9939,7 @@ test "a group ranges over a domain, not over a projection of data" {
         \\4: ok
         \\5: ok
         \\6: ok
-        \\7: invalid_aggregate: 1:136: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k: Entity`), a relation's keys (`k in relation`), or a call of every column
+        \\7: invalid_aggregate: 1:142: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k: Entity`), a relation's keys (`k in relation`), or a call of every column
         \\8: ok
         \\
     , outcomesFor(&.{
@@ -9338,8 +9949,8 @@ test "a group ranges over a domain, not over a projection of data" {
         "use std::{sum}; def e { (1, 2); (1, 3); (2, 4) } def p(key k: i64, v: i64) { (1, 2); (2, 3) } def keyed(k: i64, s: i64) { p(k, _) and s = sum { v for v where e(k, v) } }",
         "use std::{sum}; def e { (1, 2); (1, 3); (2, 4) } def p(key k: i64, v: i64) { (1, 2); (2, 3) } def derived(j: i64, s: i64) { exists k { p(k, _) and j = k + 1 and s = sum { v for v where e(j, v) } } }",
         "use std::{sum}; entity Item { key id: i64 } def Item { 1; 2 } def e(k: Item, v: i64) { (1, 2) } def typed(k: Item, s: i64) { e(k, _) and s = sum { v for v where e(k, v) } }",
-        "use std::{sum}; def e { (1, 2); (2, 3) } def keys { 1; 2 } var x(k: i64) -> (v: real) { keys(k) } require r { forall k where e(k, _) { sum { x[j] for j where e(j, k) } <= 1.0 } }",
-        "use std::{sum}; def e { (1, 2); (2, 3) } def keys { 1; 2 } var x(k: i64) -> (v: real) { keys(k) } require r { forall k in keys where e(k, _) { sum { x[j] for j where e(j, k) } <= 1.0 } }",
+        "use std::{sum}; def e { (1, 2); (2, 3) } def keys { 1; 2 } var x(k: i64) -> (v: continuous) { keys(k) } require r { forall k where e(k, _) { sum { x[j] for j where e(j, k) } <= 1.0 } }",
+        "use std::{sum}; def e { (1, 2); (2, 3) } def keys { 1; 2 } var x(k: i64) -> (v: continuous) { keys(k) } require r { forall k in keys where e(k, _) { sum { x[j] for j where e(j, k) } <= 1.0 } }",
     }));
 }
 
@@ -9347,10 +9958,10 @@ test "a decision-valued reducer variable must be used in the value" {
     // `v` depends on a decision: it identifies nothing, so rows of `x` that
     // differ only in `v` would merge unless the value reads it.
     for ([_]struct { source: [:0]const u8, ok: bool }{
-        .{ .source = "use std::{sum}; def item { 1; 2 } var x(k: i64) -> (v: real) { item(k) } minimize t { sum { v for k, v where x(k, v) } }", .ok = true },
-        .{ .source = "use std::{count}; def item { 1; 2 } var x(k: i64) -> (v: real) { item(k) } def n(c: u64) { c = count { for k where x(k, _) } }", .ok = true },
-        .{ .source = "use std::{count}; def item { 1; 2 } var x(k: i64) -> (v: real) { item(k) } def n(c: u64) { c = count { for k, v where x(k, v) } }", .ok = false },
-        .{ .source = "use std::{sum}; def item { 1; 2 } var x(k: i64) -> (v: real) { item(k) } def s(c: i64) { c = sum { k for k, v where x(k, v) } }", .ok = false },
+        .{ .source = "use std::{sum}; def item { 1; 2 } var x(k: i64) -> (v: continuous) { item(k) } minimize t { sum { v for k, v where x(k, v) } }", .ok = true },
+        .{ .source = "use std::{count}; def item { 1; 2 } var x(k: i64) -> (v: continuous) { item(k) } def n(c: u64) { c = count { for k where x(k, _) } }", .ok = true },
+        .{ .source = "use std::{count}; def item { 1; 2 } var x(k: i64) -> (v: continuous) { item(k) } def n(c: u64) { c = count { for k, v where x(k, v) } }", .ok = false },
+        .{ .source = "use std::{sum}; def item { 1; 2 } var x(k: i64) -> (v: continuous) { item(k) } def s(c: i64) { c = sum { k for k, v where x(k, v) } }", .ok = false },
     }) |case| {
         var air = try analyzeSource(std.testing.allocator, case.source);
         defer air.deinit();
@@ -9370,7 +9981,7 @@ test "columns that hold decision values are read off the syntax before lowering,
         \\def total(i: i64, t: f64) { k(i) and i > 5 and t = 0.0 }
         \\def alias(i: i64, s: f64) { exists x { u(i, x) and s = x + 1.0 } }
         \\def double(a: f64, b: f64) { b = 2.0 * a }
-        \\var u(i: i64) -> (x: real) { k(i) }
+        \\var u(i: i64) -> (x: continuous) { k(i) }
     );
     defer air.deinit();
     var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -9400,7 +10011,7 @@ test "columns that hold decision values are read off the syntax before lowering,
 test "the columns that depend on decisions are inferred" {
     const gpa = std.testing.allocator;
     var air = try analyzeSource(gpa,
-        \\var x(k: i64) -> (v: real) { k = 1 or k = 2 }
+        \\var x(k: i64) -> (v: continuous) { k = 1 or k = 2 }
         \\def weight(k: i64, w: f64) { k = 1 and w = 2.0 }
         \\def spend(k: i64, s: f64) { exists v, w { x(k, v) and weight(k, w) and s = w * v } }
         \\def spend(k: i64, s: f64) { k = 2 and s = 0.0 }
@@ -9433,7 +10044,7 @@ test "the columns that depend on decisions are inferred" {
 }
 
 test "outputs are sinks skipped before solving" {
-    var air = try analyzeSource(std.testing.allocator, "var x -> (v: real) { v >= 0 } module report { output shown(v) { x(v) } }");
+    var air = try analyzeSource(std.testing.allocator, "var x -> (v: continuous) { v >= 0 } module report { output shown(v) { x(v) } }");
     defer air.deinit();
     try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
     try std.testing.expectEqual(@as(usize, 1), air.output_count);
@@ -9465,7 +10076,7 @@ test "model compiler allocation failures and borrowed source teardown" {
                     \\    var assigned(id: string) -> (selected: binary, amount: integer) {
                     \\        exists name { source(id, name) }
                     \\    }
-                    \\    var scalar -> (value: real);
+                    \\    var scalar -> (value: continuous);
                     \\    def offset(x: f64, y: f64) { y = x + 1 }
                     \\    require capacity { forall id where
                     \\        source(id, _) { exists selected, amount, adjusted {
@@ -9572,16 +10183,16 @@ test "use lookup finds the relations it names and retains local conflicts" {
 }
 
 test "a dot after a read, terms before `in`, a reducer's default: diagnostics" {
-    const prefix = "entity E { key id: string, w: f64 } def E { (\"a\", 1.0) } def one(key i: i64, w: f64) { (1, 2.0) } def owner(key i: i64, e: E) { (1, \"a\") } var x(i: i64) -> (v: real) { i in one } ";
+    const prefix = "entity E { key id: string, w: f64 } def E { (\"a\", 1.0) } def one(key i: i64, w: f64) { (1, 2.0) } def owner(key i: i64, e: E) { (1, \"a\") } var x(i: i64) -> (v: continuous) { i in one } ";
     try snaptest.snapOwned(@src(),
-        \\1: entity: 1:206: 'one[...]' is already its value, not a key of an entity: a dot reads a field of an entity's key
-        \\2: entity: 1:196: 'x[...]' is already its value, not a key of an entity: a dot reads a field of an entity's key
-        \\3: entity: 1:208: 'E' has no field 'nope'; its fields are w
-        \\4: syntax_error: 1:198: `forall`, `exists` and `for` declare variables: write names here, e.g. forall k in r { ... } or forall (a, b) in r { ... }; to test a term, write `k + 1 in r` as a formula, e.g. after `where`
-        \\5: syntax_error: 1:234: `forall`, `exists` and `for` declare variables: write names here, e.g. forall k in r { ... } or forall (a, b) in r { ... }; to test a term, write `k + 1 in r` as a formula, e.g. after `where`
-        \\6: type_mismatch: 1:219: incompatible types: i64 and E
-        \\7: syntax_error: 1:249: a reducer's default follows its braces: `min { ... } else 0.0`
-        \\8: invalid_aggregate: 1:270: sum of a group without contributions is 0, so it takes no `else`
+        \\1: entity: 1:212: 'one[...]' is already its value, not a key of an entity: a dot reads a field of an entity's key
+        \\2: entity: 1:202: 'x[...]' is already its value, not a key of an entity: a dot reads a field of an entity's key
+        \\3: entity: 1:214: 'E' has no field 'nope'; its fields are w
+        \\4: syntax_error: 1:204: `forall`, `exists` and `for` declare variables: write names here, e.g. forall k in r { ... } or forall (a, b) in r { ... }; to test a term, write `k + 1 in r` as a formula, e.g. after `where`
+        \\5: syntax_error: 1:240: `forall`, `exists` and `for` declare variables: write names here, e.g. forall k in r { ... } or forall (a, b) in r { ... }; to test a term, write `k + 1 in r` as a formula, e.g. after `where`
+        \\6: type_mismatch: 1:225: incompatible types: i64 and E
+        \\7: syntax_error: 1:255: a reducer's default follows its braces: `min { ... } else 0.0`
+        \\8: invalid_aggregate: 1:276: sum of a group without contributions is 0, so it takes no `else`
         \\
     , diagnosticsFor(&.{
         // A dot after a read reads a field of the entity its value is a key of.
@@ -9600,29 +10211,29 @@ test "a dot after a read, terms before `in`, a reducer's default: diagnostics" {
 }
 
 test "reads, key iteration and bounding reducers: diagnostics" {
-    const prefix = "def item(key i: i64, w: f64, t: f64) { (1, 2.0, 3.0) } def pair { (1, 2) } def set(i: i64) { i = 1 } var x(i: i64) -> (v: real) { i in item } var peak -> (v: real); ";
+    const prefix = "def item(key i: i64, w: f64, t: f64) { (1, 2.0, 3.0) } def pair { (1, 2) } def set(i: i64) { i = 1 } var x(i: i64) -> (v: continuous) { i in item } var peak -> (v: continuous); ";
     try snaptest.snapOwned(@src(),
-        \\1: arity_mismatch: 1:186: 'pair' has 2 columns, and 2 are given in the brackets, which leaves no value to read; test membership with `pair(...)`
-        \\2: arity_mismatch: 1:186: 'set' has 1 column, and 1 is given in the brackets, which leaves no value to read; test membership with `set(...)`
-        \\3: arity_mismatch: 1:186: 'x' has 1 key column, but 2 are given in the brackets; the columns after its keys are decisions, which select no row
-        \\4: arity_mismatch: 1:186: 'item' has 1 key column, but 0 are given in the brackets; give every key
-        \\5: unbound_variable: 1:191: '_' (any value) cannot select the row of a read, which has at most one value; call 'pair' to take any row, e.g. `pair(..., _, ...)`
-        \\6: invalid_declaration: 1:186: 'item' has several value columns (w, t), and brackets read one value; bind them with a call, `item(i, w, t)`
-        \\7: invalid_declaration: 1:187: 'std::string::contains' is a test, not a value: write it as a formula, std::string::contains(text, fragment)
-        \\8: invalid_declaration: 1:212: 'std::math::sqrt' is a function and has a value for every input; `else` gives a default to a relation's missing row
-        \\9: arity_mismatch: 1:186: 'std::math::sqrt' takes 1 input in its brackets, found 2
-        \\10: arity_mismatch: 1:187: 'pair' has 2 columns and declares no keys, but 1 variable is bound with `in`; bind every column, mark its keys with `key`, or use `where pair(...)`
-        \\11: arity_mismatch: 1:200: 'item' has 3 columns, 1 of them keys, but 2 variables are bound with `in`; bind its keys or every column
-        \\12: syntax_error: 1:192: `in` binds one variable, or several in parentheses: forall (a, b) in relation { ... }; `forall a, b where ...` takes a filter
-        \\13: syntax_error: 1:175: a requirement or expectation has no head: `forall` states its instances, e.g. require cap { forall m in machine { load[m] <= machine[m] } }, or forall m, h where machine(m, h) { ... }
-        \\14: stage: 1:232: 'v' holds a value of decision 'x', but the `for` variables of a max that bounds a requirement name its constraints, one per element, so they must be data
-        \\15: nonlinear: 1:204: a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element
-        \\16: nonlinear: 1:209: a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element
-        \\17: nonlinear: 1:187: the absolute value of a decision-dependent value is linear only as a lower bound's other side: write `x >= std::math::abs[...]`
-        \\18: nonlinear: 1:188: the larger of decision-dependent values is linear only as a lower bound's other side: write `x >= std::math::max[a, b]`
-        \\19: unbound_variable: 1:216: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
-        \\20: unbound_variable: 1:216: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
-        \\21: unbound_variable: 1:218: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
+        \\1: arity_mismatch: 1:198: 'pair' has 2 columns, and 2 are given in the brackets, which leaves no value to read; test membership with `pair(...)`
+        \\2: arity_mismatch: 1:198: 'set' has 1 column, and 1 is given in the brackets, which leaves no value to read; test membership with `set(...)`
+        \\3: arity_mismatch: 1:198: 'x' has 1 key column, but 2 are given in the brackets; the columns after its keys are decisions, which select no row
+        \\4: arity_mismatch: 1:198: 'item' has 1 key column, but 0 are given in the brackets; give every key
+        \\5: unbound_variable: 1:203: '_' (any value) cannot select the row of a read, which has at most one value; call 'pair' to take any row, e.g. `pair(..., _, ...)`
+        \\6: invalid_declaration: 1:198: 'item' has several value columns (w, t), and brackets read one value; bind them with a call, `item(i, w, t)`
+        \\7: invalid_declaration: 1:199: 'std::string::contains' is a test, not a value: write it as a formula, std::string::contains(text, fragment)
+        \\8: invalid_declaration: 1:224: 'std::math::sqrt' is a function and has a value for every input; `else` gives a default to a relation's missing row
+        \\9: arity_mismatch: 1:198: 'std::math::sqrt' takes 1 input in its brackets, found 2
+        \\10: arity_mismatch: 1:199: 'pair' has 2 columns and declares no keys, but 1 variable is bound with `in`; bind every column, mark its keys with `key`, or use `where pair(...)`
+        \\11: arity_mismatch: 1:212: 'item' has 3 columns, 1 of them keys, but 2 variables are bound with `in`; bind its keys or every column
+        \\12: syntax_error: 1:204: `in` binds one variable, or several in parentheses: forall (a, b) in relation { ... }; `forall a, b where ...` takes a filter
+        \\13: syntax_error: 1:187: a requirement or expectation has no head: `forall` states its instances, e.g. require cap { forall m in machine { load[m] <= machine[m] } }, or forall m, h where machine(m, h) { ... }
+        \\14: stage: 1:244: 'v' holds a value of decision 'x', but the `for` variables of a max that bounds a requirement name its constraints, one per element, so they must be data
+        \\15: nonlinear: 1:216: a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element
+        \\16: nonlinear: 1:221: a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element
+        \\17: nonlinear: 1:199: the absolute value of a decision-dependent value is linear only as a lower bound's other side: write `x >= std::math::abs[...]`
+        \\18: nonlinear: 1:200: the larger of decision-dependent values is linear only as a lower bound's other side: write `x >= std::math::max[a, b]`
+        \\19: unbound_variable: 1:228: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
+        \\20: unbound_variable: 1:228: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
+        \\21: unbound_variable: 1:230: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
         \\
     , diagnosticsFor(&.{
         // No value left, the wrong number of keys, `_`, several values.

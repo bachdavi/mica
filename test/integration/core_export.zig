@@ -183,7 +183,7 @@ const Elaborator = struct {
                 try w.writeAll(",\"cols\":[");
                 for (d.parameters[keys.len..], 0..) |col, i| {
                     if (i != 0) try w.writeAll(",");
-                    const kind = if (i < relation.decisions.len) @tagName(relation.decisions[i]) else "real";
+                    const kind = if (i < relation.decisions.len) @tagName(relation.decisions[i]) else "continuous";
                     try w.print("[\"v{d}\",\"{s}\"]", .{ col, kind });
                 }
                 try w.writeAll("],\"body\":");
@@ -309,7 +309,11 @@ const Elaborator = struct {
                 .rhs = try e.term(pair.rhs),
             } },
             .math => |m| .{ .app = .{ .function = @tagName(m.function), .arg = try e.term(m.input) } },
-            .convert => |c| .{ .app = .{ .function = @tagName(c.function), .arg = try e.term(c.input) } },
+            // The oracle converts between numbers only.
+            .convert => |c| if (!c.function.target().isNumeric() or !e.air.instructions[c.input].result_kind.scalar.isNumeric())
+                return error.Unsupported
+            else
+                .{ .app = .{ .function = @tagName(c.function), .arg = try e.term(c.input) } },
             .string_match => |s| .{ .string_test = .{ .function = @tagName(s.function), .lhs = try e.term(s.lhs), .rhs = try e.term(s.rhs) } },
             else => return error.Unsupported,
         };

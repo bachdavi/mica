@@ -51,11 +51,11 @@ module plan {
         i < k
     }
 
-    var start(j: Job) -> (hour: real) {
+    var start(j: Job) -> (hour: continuous) {
         hour >= 0.0 and
         hour <= 12.0
     }
-    var late(j: Job) -> (hours: real) {
+    var late(j: Job) -> (hours: continuous) {
         hours >= 0.0
     }
     var overtime(m: Machine) -> (used: binary) {

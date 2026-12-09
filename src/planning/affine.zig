@@ -237,7 +237,7 @@ fn wholeModel(a: A, plan: *const Plan, analysis: Analysis) !?Ineligible {
         const scan = op.data.scan;
         const rel = plan.relations[scan.source.relation];
         for (scan.arguments, 0..) |arg, i| {
-            if (rel.symbolic[i] and arg != .column) return .{ .op = id, .reason = "a decision-dependent value cannot be matched against a constant in a call; compare it in a `require` instead" };
+            if (rel.symbolic[i] and arg != .column) return .{ .op = id, .reason = "this call matches a decision-dependent value against a constant, and a decision value selects no row; give it its own variable and compare the two, e.g. `r[k] = c` or `exists t { r(k, t) and t = c }` rather than `r(k, c)`" };
             if (arg != .column) continue;
             for (scan.arguments[0..i], rel.symbolic[0..i]) |prev, prev_symbolic| {
                 if (prev == .column and prev.column == arg.column and (rel.symbolic[i] or prev_symbolic)) return .{ .op = id, .reason = "the same variable is passed for a decision-dependent value and another column of one call; compare them in a `require` instead" };
@@ -274,7 +274,7 @@ fn wholeModel(a: A, plan: *const Plan, analysis: Analysis) !?Ineligible {
                 }
             },
             .join => |j| for (j.keys) |key| {
-                if (plan.graph.get(j.left).columns[key.left].symbolic or plan.graph.get(j.right).columns[key.right].symbolic) return .{ .op = id, .reason = "decision-dependent values cannot be used as join keys (e.g. as an argument that must equal another value); compare them with a requirement instead" };
+                if (plan.graph.get(j.left).columns[key.left].symbolic or plan.graph.get(j.right).columns[key.right].symbolic) return .{ .op = id, .reason = "this matches a decision-dependent value against another value of the same variable, and a decision value selects no row; give it its own variable and compare the two, e.g. `r[k] = v` or `exists t { r(k, t) and t = v }` rather than `r(k, v)`" };
             },
             .reduce => |r| {
                 if (plan.graph.get(r.input).guarded) return .{ .op = id, .reason = "which contributions an aggregate has must be data, but this filter compares decision-dependent values" };
@@ -602,7 +602,7 @@ fn testEvaluate(expr: Expr) anyerror!f64 {
 test "Plan owns typed affine recipes after source and AIR teardown" {
     const a = std.testing.allocator;
     var plan = blk: {
-        const source = try a.dupeSentinel(u8, "var x -> (v: real); require bound { exists v { x(v) and (2.0*v+3.0)/2.0 <= 9.0 } }", 0);
+        const source = try a.dupeSentinel(u8, "var x -> (v: continuous); require bound { exists v { x(v) and (2.0*v+3.0)/2.0 <= 9.0 } }", 0);
         defer a.free(source);
         var tree = try Ast.parse(a, source);
         defer tree.deinit(a);

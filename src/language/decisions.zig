@@ -56,7 +56,7 @@ pub fn run(scratch: Allocator, owned: Allocator, air: *const Air) Allocator.Erro
     @memset(analysis.guards, false);
     @memset(analysis.guarded, false);
     analysis.solve(core.declarations);
-    // The same fixed point seeded with only the `real` decision columns:
+    // The same fixed point seeded with only the `continuous` decision columns:
     // which values depend on a continuous decision. A strict comparison of
     // such a value (written, or the complement of a negated one) has no
     // exact LP/MIP form; over integer decisions it tightens by one.
@@ -65,7 +65,7 @@ pub fn run(scratch: Allocator, owned: Allocator, air: *const Air) Allocator.Erro
         cols.* = try scratch.alloc(bool, relation.columns.len);
         @memset(cols.*, false);
         if (relation.kind != .variable) continue;
-        for (relation.decisions, cols.*[relation.key_count..][0..relation.decisions.len]) |kind, *col| col.* = kind == .real;
+        for (relation.decisions, cols.*[relation.key_count..][0..relation.decisions.len]) |kind, *col| col.* = kind == .continuous;
     }
     var reals: Analysis = .{
         .air = air,
@@ -97,7 +97,7 @@ const Analysis = struct {
     columns: []const []bool,
     /// Per relation: some row of it holds only under decision values.
     guarded: []bool,
-    /// The analysis seeded with only `real` decision columns (`run`):
+    /// The analysis seeded with only `continuous` decision columns (`run`):
     /// whether a value depends on a continuous decision.
     reals: ?*const Analysis = null,
     changed: bool = false,

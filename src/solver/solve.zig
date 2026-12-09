@@ -47,7 +47,7 @@ fn testModel(items: []const []const u8, groups: usize, demand: f64) !Model {
     const roots = try a.alloc(Model.Root, row_count + 1);
     for (items, variables, roots[0..n], 0..) |item, *variable, *root, i| {
         const keys = try a.dupe(types.Value, &.{.{ .string = item }});
-        variable.* = .{ .id = i, .declaration = 0, .keys = keys, .column = 0, .name = "make", .kind = .real, .lower = 0, .upper = std.math.inf(f64) };
+        variable.* = .{ .id = i, .declaration = 0, .keys = keys, .column = 0, .name = "make", .kind = .continuous, .lower = 0, .upper = std.math.inf(f64) };
         root.* = .{ .declaration = 1, .keys = keys, .name = "cap", .root = i, .kind = .requirement };
     }
     for (roots[n..row_count], 0..) |*root, g| {

@@ -1591,8 +1591,8 @@ test "constant folding: comparisons, conversions and truth constants, defined va
         \\def kept(x: i64) { p(x) and 1 < 2 }
         \\def branch(x: i64) { p(x) and (2 < 1 or x > 1) }
         \\def refuted(x: i64) { p(x) and not (1 = 1) }
-        \\def converted(x: i64, f: f64) { p(x) and std::numeric::toF64(3, f) }
-        \\def inexact(x: i64, i: i64) { p(x) and std::numeric::toI64(2.5, i) }
+        \\def converted(x: i64, f: f64) { p(x) and f = 3 as f64 }
+        \\def inexact(x: i64, i: i64) { p(x) and i = 2.5 as i64 }
         \\def twice(x: i64) { p(x) and x = 1 and x = 2 }
         \\def undefinedKept(x: i64) { p(x) and ("ab" = "ab" or 1 / 0 = 1) }
         \\def text(x: i64) { p(x) and std::string::startsWith("abc", "ab") }
@@ -1643,18 +1643,18 @@ test "constant folding: comparisons, conversions and truth constants, defined va
         \\  %15: i64 = arg("x") // 5:15
         \\  %16: f64 = arg("f") // 5:23
         \\  %17: formula = call(@0, %15) // 5:33
-        \\  %18: f64 = constant(3) // 5:42
-        \\  %19: formula = equal(%16, %18) // 5:42
-        \\  %20: formula = logical_and(%17, %19) // 5:42
+        \\  %18: f64 = constant(3) // 5:48
+        \\  %19: formula = equal(%16, %18) // 5:44
+        \\  %20: formula = logical_and(%17, %19) // 5:44
         \\  yield %20
         \\# End Relation AIR: converted
         \\# Begin Relation AIR: inexact:
         \\  %21: i64 = arg("x") // 6:13
         \\  %22: i64 = arg("i") // 6:21
         \\  %23: formula = call(@0, %21) // 6:31
-        \\  %24: f64 = constant(2.5) // 6:60
-        \\  %25: i64 = convert(std::numeric::toI64, %24) // 6:40
-        \\  %26: formula = equal(%22, %25) // 6:40
+        \\  %24: f64 = constant(2.5) // 6:44
+        \\  %25: i64 = convert(%24 as i64) // 6:48
+        \\  %26: formula = equal(%22, %25) // 6:42
         \\  %27: formula = logical_and(%23, %26) // 6:36
         \\  yield %27
         \\# End Relation AIR: inexact
@@ -2229,7 +2229,7 @@ test "keyed call merging: calls of one conjunction with equal keys read one row"
         \\def apart(p: Plant, c: f64) { Plant(p, ..) and (c = p.capacity or not Plant(p, "north", ..) and c = p.cost) }
         \\def unkeyed(x: i64) { edge(x, _) and edge(x, 2) }
         \\def summed(p: Plant, t: f64) { Plant(p, ..) and t = sum { a * p.cost * p.capacity for w, a where price(p, w, a, _) } }
-        \\var make(p: Plant) -> (q: real) { Plant(p, ..) and q >= 0.0 }
+        \\var make(p: Plant) -> (q: continuous) { Plant(p, ..) and q >= 0.0 }
         \\require limit { forall p in Plant { exists q { make(p, q) and q <= p.capacity and q * p.cost <= 100.0 } } }
         \\maximize total { sum { q * p.cost * p.capacity for p, q where make(p, q) } }
     , false);
@@ -2247,7 +2247,7 @@ test "keyed call merging: calls of one conjunction with equal keys read one row"
         \\relation @9 apart(string, f64)
         \\relation @10 unkeyed(i64)
         \\relation @11 summed(string, f64)
-        \\variable @12 make(string, f64) keys=1 decisions=real
+        \\variable @12 make(string, f64) keys=1 decisions=continuous
         \\requirement @13 limit(string)
         \\relation @14 limit$domain(string)
         \\maximize @15 total(f64)
@@ -2440,15 +2440,15 @@ test "keyed call merging: calls of one conjunction with equal keys read one row"
         \\# Begin Relation AIR: make:
         \\  %146: string = arg("p") // 15:10
         \\  %147: f64 = arg("q") // 15:24
-        \\  %148: string = variable("_") // 15:44
-        \\  %149: f64 = variable("_") // 15:44
-        \\  %150: f64 = variable("_") // 15:44
-        \\  %151: formula = call(@0, %146, %148, %149, %150) // 15:35
-        \\  %152: formula = exists(%148, %149, %150; %151) // 15:35
-        \\  %153: f64 = constant(0) // 15:57
-        \\  %154: f64 = variable("$bound") // 15:54
-        \\  %155: formula = equal(%154, %153) // 15:54
-        \\  %156: formula = logical_and(%152, %155) // 15:48
+        \\  %148: string = variable("_") // 15:50
+        \\  %149: f64 = variable("_") // 15:50
+        \\  %150: f64 = variable("_") // 15:50
+        \\  %151: formula = call(@0, %146, %148, %149, %150) // 15:41
+        \\  %152: formula = exists(%148, %149, %150; %151) // 15:41
+        \\  %153: f64 = constant(0) // 15:63
+        \\  %154: f64 = variable("$bound") // 15:60
+        \\  %155: formula = equal(%154, %153) // 15:60
+        \\  %156: formula = logical_and(%152, %155) // 15:54
         \\  yield %156
         \\# End Relation AIR: make
         \\# Begin Relation AIR: limit$domain:

@@ -44,13 +44,96 @@ pub const Options = struct {
     /// normalization, before big-M lowering simplifies it with the bounds
     /// (for comparing with the semantics). Alternatives live in `arena`.
     record: ?Record = null,
+    /// The instances of the lazy requirements (`Plan.Relation.round`): a
+    /// model with any is built from these, not from the rows of the latest
+    /// evaluation, which holds one round's instances.
+    lazy: ?*const Lazy = null,
 
     pub const Record = struct { arena: Allocator, list: *std.ArrayList(Disjunction) };
     /// A root and its alternatives, sorted sets of closed grounding rows.
     pub const Disjunction = struct { root: u64, alternatives: []const []const Grounding.RowId };
 };
 
-pub const Error = operators.Error || error{ ObjectiveNotUnique, InexactObjectiveValue, InvalidInput, UnboundedDisjunct, InexactStrictComparison };
+pub const Error = operators.Error || error{ ObjectiveNotUnique, InexactObjectiveValue, InvalidInput, UnboundedDisjunct, InexactStrictComparison, LazyAlternatives };
+
+/// The instances the lazy requirements of a plan have so far. A lazy
+/// requirement selects its instances from the results of the latest solve
+/// (`Plan.Relation.round`), so each round's evaluation holds only the
+/// instances of that round. They accumulate here, by key: an instance
+/// selected again holds the rows of every round that selected it, each
+/// grounded with the data of its round. `absorb` adds a round.
+///
+/// Lifetimes: owned by the caller of `init`; guard sets and rows are IDs of
+/// the `Grounding` every round records into, which must outlive it.
+pub const Lazy = struct {
+    /// One per lazy requirement, in rule order.
+    pools: []Pool,
+    /// Per `Grounding.RowId`: whether an instance of a pool has the row.
+    known: std.DynamicBitSetUnmanaged = .{},
+
+    pub const Pool = struct {
+        requirement: Plan.RelationId,
+        /// The instances, sorted by key: the requirement's columns, then
+        /// the guard set (`Grounding.SetId`) of the instance's rows.
+        instances: Relation,
+    };
+
+    pub fn init(gpa: Allocator, plan: *const Plan) Relation.Error!Lazy {
+        var count: usize = 0;
+        for (plan.rules) |rule| count += @intFromBool(isLazy(plan, rule));
+        const pools = try gpa.alloc(Pool, count);
+        errdefer gpa.free(pools);
+        var initialized: usize = 0;
+        errdefer for (pools[0..initialized]) |*made| made.instances.deinit(gpa);
+        var schema: std.ArrayList(types.Type) = .empty;
+        defer schema.deinit(gpa);
+        for (plan.rules) |rule| {
+            if (!isLazy(plan, rule)) continue;
+            schema.clearRetainingCapacity();
+            try schema.appendSlice(gpa, plan.relations[rule.target].columns);
+            try schema.append(gpa, .u64);
+            pools[initialized] = .{ .requirement = rule.target, .instances = try Relation.init(gpa, schema.items) };
+            initialized += 1;
+        }
+        return .{ .pools = pools };
+    }
+
+    pub fn deinit(lazy: *Lazy, gpa: Allocator) void {
+        for (lazy.pools) |*owned| owned.instances.deinit(gpa);
+        gpa.free(lazy.pools);
+        lazy.known.deinit(gpa);
+        lazy.* = undefined;
+    }
+
+    fn isLazy(plan: *const Plan, rule: Plan.Rule) bool {
+        const relation = plan.relations[rule.target];
+        return rule.sink == .requirement and relation.round and !relation.expect;
+    }
+
+    fn pool(lazy: *const Lazy, requirement: Plan.RelationId) ?*const Pool {
+        for (lazy.pools) |*candidate| if (candidate.requirement == requirement) return candidate;
+        return null;
+    }
+};
+
+/// Adds the instances the lazy requirements have in `state`, after an
+/// evaluation of the round's stages (`Evaluator.executeRound`), to `lazy`.
+/// Returns how many constraint rows they add that no instance had: with
+/// none, the solved model already states everything the round selects,
+/// and the run has reached its fixed point.
+pub fn absorb(gpa: Allocator, plan: *const Plan, state: *const Database, grounding: *Grounding, options: Options, lazy: *Lazy) Error!usize {
+    var builder: Builder = .{ .gpa = gpa, .a = undefined, .plan = plan, .state = state, .grounding = grounding, .options = options, .pending_arena = .init(gpa), .scratch = .init(gpa) };
+    defer builder.deinit();
+    var added: usize = 0;
+    for (plan.rules) |rule| {
+        if (!Lazy.isLazy(plan, rule)) continue;
+        const target = for (lazy.pools) |*candidate| {
+            if (candidate.requirement == rule.target) break candidate;
+        } else unreachable;
+        added += try builder.absorb(rule, target, &lazy.known);
+    }
+    return added;
+}
 
 /// Build the solver input after `Evaluator.execute` filled `state` and
 /// `grounding`. Roots are ordered stage by stage, rule by rule.
@@ -204,7 +287,80 @@ const Builder = struct {
     /// One root per instance; the rows of its guard sets (false if the body
     /// has no row for the instance): one set is a conjunction of rows,
     /// several are alternatives (`instance`).
+    /// The roots of a lazy requirement: its instances so far.
+    fn pooled(b: *Builder, rule: Plan.Rule, pool: *const Lazy.Pool) Error!void {
+        const width = b.plan.relations[rule.target].columns.len;
+        const stated = &pool.instances;
+        assert(stated.schema.len == width + 1);
+        const keys = try b.gpa.alloc(types.Value, width);
+        defer b.gpa.free(keys);
+        for (0..stated.row_count) |row| {
+            for (keys, 0..) |*key, col| key.* = stated.value(row, col);
+            const root = try b.addRoot(rule, .requirement, keys);
+            try b.instance(rule.target, root, &.{stated.column(width).u64[row]});
+        }
+    }
+
+    /// Merges the instances of the lazy requirement of `rule` in `state`
+    /// into `pool` (`absorb`), marking their rows in `known`. Returns how
+    /// many rows were not marked before.
+    fn absorb(b: *Builder, rule: Plan.Rule, pool: *Lazy.Pool, known: *std.DynamicBitSetUnmanaged) Error!usize {
+        const relation = &b.state.relations[rule.target];
+        const width = b.plan.relations[rule.target].columns.len;
+        const guarded = b.plan.relations[rule.target].guarded;
+        assert(relation.schema.len == width + @intFromBool(guarded) and relation.sorted_unique);
+        var domain = try b.instances(rule, width);
+        defer domain.deinit(b.gpa);
+        if (domain.row_count == 0) return 0;
+        const old = &pool.instances;
+        var merged = try Relation.init(b.gpa, old.schema);
+        errdefer merged.deinit(b.gpa);
+        try merged.ensureTotalCapacityPrecise(b.gpa, old.row_count + domain.row_count);
+        const tuple = try b.gpa.alloc(types.Value, width + 1);
+        defer b.gpa.free(tuple);
+        var added: usize = 0;
+        var matched: usize = 0;
+        var kept: usize = 0;
+        for (0..domain.row_count) |row| {
+            // All three are sorted by the key columns; merge.
+            while (kept < old.row_count and compareKeys(old, kept, &domain, row, width) == .lt) : (kept += 1) {
+                for (tuple, 0..) |*value, col| value.* = old.value(kept, col);
+                try merged.appendRow(b.gpa, tuple);
+            }
+            while (matched < relation.row_count and compareKeys(relation, matched, &domain, row, width) == .lt) matched += 1;
+            var end = matched;
+            while (end < relation.row_count and compareKeys(relation, end, &domain, row, width) == .eq) end += 1;
+            // Several rows are alternatives, which the rows of an earlier
+            // round cannot be conjoined with as one guard set.
+            if (end - matched > 1) return b.fail(rule.target, error.LazyAlternatives);
+            var set: u64 = if (end == matched) Grounding.false_set else if (guarded) relation.column(width).u64[matched] else Grounding.true_set;
+            if (kept < old.row_count and compareKeys(old, kept, &domain, row, width) == .eq) {
+                set = try b.grounding.conjoin(old.column(width).u64[kept], set);
+                kept += 1;
+            }
+            for (b.grounding.members(set)) |member| {
+                if (member >= known.bit_length) try known.resize(b.gpa, @max(@as(usize, member) + 1, known.bit_length * 2), false);
+                if (known.isSet(member)) continue;
+                known.set(member);
+                added += 1;
+            }
+            for (tuple[0..width], 0..) |*value, col| value.* = domain.value(row, col);
+            tuple[width] = .{ .u64 = set };
+            try merged.appendRow(b.gpa, tuple);
+        }
+        while (kept < old.row_count) : (kept += 1) {
+            for (tuple, 0..) |*value, col| value.* = old.value(kept, col);
+            try merged.appendRow(b.gpa, tuple);
+        }
+        // Appended in key order, one row per key.
+        try merged.sortAndDeduplicate(b.gpa);
+        old.deinit(b.gpa);
+        pool.instances = merged;
+        return added;
+    }
+
     fn requirement(b: *Builder, rule: Plan.Rule) Error!void {
+        if (b.options.lazy) |lazy| if (lazy.pool(rule.target)) |pool| return b.pooled(rule, pool);
         const relation = &b.state.relations[rule.target];
         const width = b.plan.relations[rule.target].columns.len;
         const guarded = b.plan.relations[rule.target].guarded;
@@ -242,7 +398,7 @@ const Builder = struct {
             try b.instance(rule.target, root, sets);
         }
         if (expect) {
-            if (failures != 0) try b.expect_failures.append(b.gpa, .{ .declaration = rule.target, .expectation = try b.a.dupe(u8, b.plan.relations[rule.target].name), .count = failures, .samples = samples.items });
+            if (failures != 0) try b.expect_failures.append(b.gpa, .{ .declaration = rule.target, .expectation = try b.a.dupe(u8, b.plan.relations[rule.target].name), .count = failures, .samples = samples.items, .reads = try expectationReads(b.a, b.plan, b.state, rule.target), .sides = try expectationSides(b.a, b.plan, b.state, rule.target, samples.items) });
             return;
         }
         try b.dropped(rule, &domain);
@@ -951,6 +1107,80 @@ fn compareKeys(relation: *const Relation, row: usize, domain: *const Relation, d
         if (order != .eq) return order;
     }
     return .eq;
+}
+
+/// The relations the rules of the expectation `target` scan that hold at
+/// most one row, each once, in the order of their first scans
+/// (`ExpectFailure.reads`). The
+/// expectation's own generated relations (`name$...`), relations without
+/// columns, and relations computed from decisions are left out. Names and
+/// rows are copied into `a`.
+pub fn expectationReads(a: Allocator, plan: *const Plan, state: *const Database, target: Plan.RelationId) Allocator.Error![]const SolverModel.ExpectFailure.Read {
+    var reads: std.ArrayList(SolverModel.ExpectFailure.Read) = .empty;
+    var seen: std.ArrayList(Plan.RelationId) = .empty;
+    for (plan.rules) |rule| {
+        if (rule.target != target) continue;
+        for (rule.start..rule.end) |op_id| {
+            const op = plan.graph.get(@intCast(op_id));
+            if (op.data != .scan or op.data.scan.source != .relation) continue;
+            const id = op.data.scan.source.relation;
+            if (std.mem.indexOfScalar(Plan.RelationId, seen.items, id) != null) continue;
+            try seen.append(a, id);
+            const relation = plan.relations[id];
+            const stored = &state.relations[id];
+            if (std.mem.indexOfScalar(u8, relation.name, '$') != null or relation.columns.len == 0) continue;
+            if (std.mem.indexOfScalar(bool, relation.symbolic, true) != null or stored.row_count > 1) continue;
+            const row: ?[]const types.Value = if (stored.row_count == 0) null else row: {
+                const values = try a.alloc(types.Value, relation.columns.len);
+                for (values, 0..) |*value, col| value.* = stored.value(0, col);
+                break :row try copyValues(a, values);
+            };
+            try reads.append(a, .{ .relation = try a.dupe(u8, relation.name), .row = row });
+        }
+    }
+    return reads.items;
+}
+
+/// The values of the sides of the comparison the expectation `target`
+/// checks (`Air.Relation.side`, `{name}$left` and `{name}$right`) at each of
+/// `samples`, the keys of failing instances; at its one instance when it
+/// has no keys (`samples` empty). Empty when it checks no comparison.
+/// Allocated in `a`.
+pub fn expectationSides(a: Allocator, plan: *const Plan, state: *const Database, target: Plan.RelationId, samples: []const []const types.Value) Allocator.Error![]const SolverModel.ExpectFailure.Side {
+    const width = plan.relations[target].columns.len;
+    assert(samples.len != 0 or width == 0);
+    const no_keys = [_][]const types.Value{&.{}};
+    const instances = if (width == 0) no_keys[0..] else samples;
+    var sides: std.ArrayList(SolverModel.ExpectFailure.Side) = .empty;
+    for ([_][]const u8{ "left", "right" }) |which| {
+        const name = try std.fmt.allocPrint(a, "{s}${s}", .{ plan.relations[target].name, which });
+        const id = for (plan.relations, 0..) |relation, id| {
+            if (std.mem.eql(u8, relation.name, name)) break id;
+        } else continue;
+        const relation = plan.relations[id];
+        assert(relation.columns.len == width + 1 and relation.names.len == width + 1);
+        const stored = &state.relations[id];
+        const values = try a.alloc(?types.Value, instances.len);
+        for (values, instances) |*value, keys| {
+            assert(keys.len == width);
+            value.* = for (0..stored.row_count) |row| {
+                const matches = for (keys, 0..) |key, col| {
+                    if (!sameValue(key, stored.value(row, col))) break false;
+                } else true;
+                if (matches) break (try copyValues(a, &.{stored.value(row, width)}))[0];
+            } else null;
+        }
+        try sides.append(a, .{ .text = try a.dupe(u8, relation.names[width]), .values = values });
+    }
+    return sides.items;
+}
+
+fn sameValue(x: types.Value, y: types.Value) bool {
+    if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+    return switch (x) {
+        .string => |text| std.mem.eql(u8, text, y.string),
+        inline else => |value, tag| value == @field(y, @tagName(tag)),
+    };
 }
 
 fn copyValues(a: Allocator, values: []const types.Value) Allocator.Error![]const types.Value {

@@ -1,0 +1,6 @@
+.{
+    .name = "travelling_salesman",
+    .description = "The shortest round trip through every city, with a lazy requirement: subtours are cut off as solutions show them, and the model is solved again until its solution is one tour.",
+    .model = "src/model.mica",
+    .solver = .highs,
+}

@@ -98,6 +98,14 @@ pub fn build(b: *std.Build) void {
                 module.addAnonymousImport("mica_cheatsheet", .{ .root_source_file = b.path("src/language/mica_cheatsheet.md") });
             },
             .examples => module.addOptions("mica_binary", binary),
+            // `syntax_fuzz.zig` generates from the grammar file, and checks
+            // it against the docs' snippets.
+            .fuzz => {
+                module.addAnonymousImport("mica_ebnf", .{ .root_source_file = b.path("src/language/mica.ebnf") });
+                module.addAnonymousImport("mica_skill", .{ .root_source_file = b.path(".agents/skills/mica/SKILL.md") });
+                module.addAnonymousImport("mica_docs", .{ .root_source_file = b.path("src/language/mica.md") });
+                module.addAnonymousImport("mica_cheatsheet", .{ .root_source_file = b.path("src/language/mica_cheatsheet.md") });
+            },
             else => {},
         }
         const tests = b.addTest(.{ .root_module = module, .filters = if (filters.len == 0) entry.filters else filters });

@@ -1,40 +1,59 @@
-//! `std::numeric::to*` conversions. Dispatch once per batch, then convert typed
-//! values. A value converts only if it is exactly representable in the target
-//! (finite and integral for float -> integer, in range for every integer
-//! target, and round-tripping for integer -> float and f64 -> f32).
+//! `x as <type>` conversions. Dispatch once per batch on the target and the
+//! input's shape, then convert typed values. Every conversion keeps the
+//! value or has none:
+//! - a number converts only if it is exactly representable in the target
+//!   (finite and integral for float -> integer, in range for every integer
+//!   target, and round-tripping for integer -> float and f64 -> f32);
+//! - text converts if it spells a value of the target as Zig's `std.fmt`
+//!   reads it (`parse`): an integer (`_`, `0x`, `0o`, `0b` allowed), a
+//!   finite float, or `true` / `false` in any case;
+//! - a bool is 1 or 0, and only 0 and 1 are bools;
+//! - every value converts to text (`format`), which reads back as the same
+//!   value.
 const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("../types.zig");
 const Relation = @import("../storage/Relation.zig");
 const kernels = @import("kernels.zig");
 const vectors = @import("vector.zig");
+const Allocator = std.mem.Allocator;
 
 pub const Error = error{InexactConversion};
 
 /// Convert `count` values of `input` into the target-typed `output` column.
-/// A value without an exact representation clears `defined[row]`, which must
-/// start true, and converts to zero. Returns the number of such rows.
-pub fn apply(function: types.NumericConversion, input: kernels.Operand, output: Relation.ColumnSlice, count: usize, defined: []bool) usize {
+/// A value without a result clears `defined[row]`, which must start true,
+/// and converts to zero (`false`, `""`). Returns the number of such rows.
+/// Text written by `as string` is allocated in `strings`, which must
+/// outlive every reader of the column (it is null for other targets).
+pub fn apply(function: types.Conversion, input: kernels.Operand, output: Relation.ColumnSlice, count: usize, defined: []bool, strings: ?Allocator) Allocator.Error!usize {
     assert(output.columnType() == function.target());
     switch (function) {
+        .to_string => {
+            try format(input, @constCast(output.string[0..count]), strings.?);
+            return 0;
+        },
         inline else => |conversion| {
             const Target = @FieldType(types.Value, @tagName(conversion.target()));
             const destination = @constCast(@field(output, @tagName(conversion.target()))[0..count]);
             switch (input) {
-                .constant => |value| switch (value) {
-                    inline .u8, .u32, .u64, .u128, .i32, .i64, .f32, .f64 => |number| {
-                        @memset(destination, convert(Target, number) catch {
-                            @memset(destination, 0);
-                            @memset(defined[0..count], false);
-                            return count;
-                        });
-                        return 0;
-                    },
-                    else => unreachable,
+                .constant => |value| {
+                    const result = constantInto(Target, value) orelse {
+                        @memset(destination, zero(Target));
+                        @memset(defined[0..count], false);
+                        return count;
+                    };
+                    @memset(destination, result);
+                    return 0;
                 },
                 .column => |column| switch (column) {
                     inline .u8, .u32, .u64, .u128, .i32, .i64, .f32, .f64 => |items| {
                         const Source = @typeInfo(@TypeOf(items)).pointer.child;
+                        if (Target == bool) return perRow(Target, destination, defined[0..count], struct {
+                            items: []const Source,
+                            fn at(k: @This(), row: usize) ?Target {
+                                return into(Target, k.items[row]);
+                            }
+                        }{ .items = items[0..count] });
                         const Kernel = struct {
                             items: []const Source,
                             pub inline fn scalar(k: @This(), row: usize) Error!Target {
@@ -46,25 +65,125 @@ pub fn apply(function: types.NumericConversion, input: kernels.Operand, output: 
                         };
                         return vectors.map(Target, comptime vectorizable(Source, Target), Kernel{ .items = items[0..count] }, destination, defined[0..count]);
                     },
-                    else => unreachable,
+                    .bool => |items| return perRow(Target, destination, defined[0..count], struct {
+                        items: []const bool,
+                        fn at(k: @This(), row: usize) ?Target {
+                            return into(Target, k.items[row]);
+                        }
+                    }{ .items = items[0..count] }),
+                    .string, .string_ids => switch (kernels.Text.of(input)) {
+                        inline else => |text, shape| return perRow(Target, destination, defined[0..count], struct {
+                            text: @TypeOf(text),
+                            fn at(k: @This(), row: usize) ?Target {
+                                return parse(Target, kernels.textAt(shape, k.text, row));
+                            }
+                        }{ .text = text }),
+                    },
                 },
             }
         },
     }
 }
 
-/// `function` of one constant; null without an exact representation.
-pub fn constant(function: types.NumericConversion, value: types.Value) ?types.Value {
+/// `function` of one constant; null without a result, and for `as string`
+/// of a number, whose text evaluation writes.
+pub fn constant(function: types.Conversion, value: types.Value) ?types.Value {
     return switch (function) {
-        inline else => |conversion| switch (value) {
-            inline .u8, .u32, .u64, .u128, .i32, .i64, .f32, .f64 => |number| @unionInit(
-                types.Value,
-                @tagName(conversion.target()),
-                convert(@FieldType(types.Value, @tagName(conversion.target())), number) catch return null,
-            ),
-            else => unreachable,
+        .to_string => switch (value) {
+            .string => value,
+            .bool => |b| .{ .string = if (b) "true" else "false" },
+            else => null,
         },
+        inline else => |conversion| @unionInit(
+            types.Value,
+            @tagName(conversion.target()),
+            constantInto(@FieldType(types.Value, @tagName(conversion.target())), value) orelse return null,
+        ),
     };
+}
+
+fn constantInto(comptime Target: type, value: types.Value) ?Target {
+    return switch (value) {
+        inline else => |v| into(Target, v),
+    };
+}
+
+/// `value` (a number, a bool or text) as a `Target` (a number or a bool);
+/// null without an exact counterpart.
+fn into(comptime Target: type, value: anytype) ?Target {
+    const Source = @TypeOf(value);
+    if (Source == []const u8) return parse(Target, value);
+    if (Source == bool) {
+        if (Target == bool) return value;
+        return if (@typeInfo(Target) == .float) @as(Target, if (value) 1 else 0) else @as(Target, @intFromBool(value));
+    }
+    if (Target == bool) return if (value == 0) false else if (value == 1) true else null;
+    return convert(Target, value) catch null;
+}
+
+/// The value `text` spells in `Target`, as Zig's `std.fmt` reads it: an
+/// integer with an optional sign, `_` between digits and a `0x`, `0o` or
+/// `0b` prefix, in range (`parseInt`, base 0); a float also with a point,
+/// an exponent or in hexadecimal (`parseFloat`), finite (not `inf`, `nan`
+/// or out of range); `true` or `false` in any case. No whitespace, and no
+/// float text for an integer (`3.0`).
+pub fn parse(comptime Target: type, text: []const u8) ?Target {
+    if (Target == bool) {
+        if (std.ascii.eqlIgnoreCase(text, "true")) return true;
+        if (std.ascii.eqlIgnoreCase(text, "false")) return false;
+        return null;
+    }
+    if (@typeInfo(Target) == .float) {
+        const value = std.fmt.parseFloat(Target, text) catch return null;
+        if (!std.math.isFinite(value)) return null;
+        return if (value == 0) 0 else value;
+    }
+    return std.fmt.parseInt(Target, text, 0) catch null;
+}
+
+/// Each value of `input` as text: a number in decimal (the shortest digits
+/// that read back as it), `true` or `false`, and text unchanged.
+fn format(input: kernels.Operand, output: []Relation.String, strings: Allocator) Allocator.Error!void {
+    switch (input) {
+        .constant => |value| @memset(output, .{ .text = switch (value) {
+            .string => |text| text,
+            .bool => |b| if (b) "true" else "false",
+            inline .u8, .u32, .u64, .u128, .i32, .i64, .f32, .f64 => |v| try std.fmt.allocPrint(strings, "{d}", .{v}),
+        } }),
+        .column => |column| switch (column) {
+            .string, .string_ids => switch (kernels.Text.of(input)) {
+                inline else => |text, shape| for (output, 0..) |*result, row| {
+                    result.* = .{ .text = kernels.textAt(shape, text, row) };
+                },
+            },
+            .bool => |items| for (items[0..output.len], output) |b, *result| {
+                result.* = .{ .text = if (b) "true" else "false" };
+            },
+            inline .u8, .u32, .u64, .u128, .i32, .i64, .f32, .f64 => |items| for (items[0..output.len], output) |v, *result| {
+                result.* = .{ .text = try std.fmt.allocPrint(strings, "{d}", .{v}) };
+            },
+        },
+    }
+}
+
+/// `context.at(row)` for each row; a row without one gets zero and a
+/// cleared `defined`. Returns the number of such rows.
+fn perRow(comptime Target: type, destination: []Target, defined: []bool, context: anytype) usize {
+    var missing: usize = 0;
+    for (destination, defined, 0..) |*result, *ok, row| {
+        if (context.at(row)) |value| {
+            result.* = value;
+        } else {
+            result.* = zero(Target);
+            ok.* = false;
+            missing += 1;
+        }
+    }
+    return missing;
+}
+
+fn zero(comptime T: type) T {
+    return if (T == bool) false else 0;
 }
 
 pub fn convert(comptime Target: type, value: anytype) Error!Target {
@@ -200,11 +319,11 @@ test "narrow and wide targets convert exactly" {
 test "batch conversion writes typed output" {
     var output: [3]i64 = undefined;
     var defined: [3]bool = @splat(true);
-    try std.testing.expectEqual(0, apply(.to_i64, .{ .column = .{ .f64 = &.{ 1, -2, 0 } } }, .{ .i64 = &output }, 3, &defined));
+    try std.testing.expectEqual(0, try apply(.to_i64, .{ .column = .{ .f64 = &.{ 1, -2, 0 } } }, .{ .i64 = &output }, 3, &defined, null));
     try std.testing.expectEqualSlices(i64, &.{ 1, -2, 0 }, &output);
-    try std.testing.expectEqual(0, apply(.to_i64, .{ .constant = .{ .u64 = 7 } }, .{ .i64 = &output }, 2, &defined));
+    try std.testing.expectEqual(0, try apply(.to_i64, .{ .constant = .{ .u64 = 7 } }, .{ .i64 = &output }, 2, &defined, null));
     try std.testing.expectEqualSlices(i64, &.{ 7, 7 }, output[0..2]);
-    try std.testing.expectEqual(1, apply(.to_i64, .{ .column = .{ .f64 = &.{ 1, 0.5 } } }, .{ .i64 = &output }, 2, &defined));
+    try std.testing.expectEqual(1, try apply(.to_i64, .{ .column = .{ .f64 = &.{ 1, 0.5 } } }, .{ .i64 = &output }, 2, &defined, null));
     try std.testing.expectEqualSlices(bool, &.{ true, false }, defined[0..2]);
 }
 
@@ -214,7 +333,7 @@ test "a column converts in vector chunks; a chunk with an inexact value is repla
     input[20] = 0.5;
     var output: [input.len]i64 = undefined;
     var defined: [input.len]bool = @splat(true);
-    const missing = apply(.to_i64, .{ .column = .{ .f64 = &input } }, .{ .i64 = &output }, input.len, &defined);
+    const missing = try apply(.to_i64, .{ .column = .{ .f64 = &input } }, .{ .i64 = &output }, input.len, &defined, null);
     try std.testing.expectEqual(1, missing);
     for (output, defined, 0..) |value, ok, i| {
         if (i == 20) {
@@ -225,4 +344,45 @@ test "a column converts in vector chunks; a chunk with an inexact value is repla
             try std.testing.expectEqual(@as(i64, @intCast(i)) - 18, value);
         }
     }
+}
+
+test "text converts when it spells a value of the target" {
+    try std.testing.expectEqual(@as(?i64, -42), parse(i64, "-42"));
+    try std.testing.expectEqual(@as(?u8, 255), parse(u8, "255"));
+    try std.testing.expectEqual(@as(?f64, 1.5e3), parse(f64, "1.5e3"));
+    try std.testing.expectEqual(@as(?f32, 0.1), parse(f32, "0.1"));
+    try std.testing.expectEqual(@as(?bool, true), parse(bool, "true"));
+    try std.testing.expectEqual(@as(?f64, 0), parse(f64, "-0.0"));
+    try std.testing.expectEqual(@as(?i64, 1000), parse(i64, "1_000"));
+    try std.testing.expectEqual(@as(?i64, -31), parse(i64, "-0x1F"));
+    try std.testing.expectEqual(@as(?u8, 15), parse(u8, "0o17"));
+    try std.testing.expectEqual(@as(?u32, 5), parse(u32, "0b101"));
+    try std.testing.expectEqual(@as(?f64, 1000.5), parse(f64, "1_000.5"));
+    try std.testing.expectEqual(@as(?f64, 12), parse(f64, "0x1.8p3"));
+    try std.testing.expectEqual(@as(?bool, false), parse(bool, "FALSE"));
+    const rejected = .{
+        parse(i64, " 42"),  parse(i64, "1,000"), parse(i64, "9223372036854775808"),
+        parse(u8, "256"),   parse(u64, "-1"),    parse(i64, "3.0"),
+        parse(i64, "1e3"),  parse(f64, "inf"),   parse(f64, "-Infinity"),
+        parse(f64, "NaN"),  parse(f64, "1e999"), parse(f64, ""),
+        parse(f64, "1.5 "), parse(bool, "yes"),  parse(bool, "1"),
+    };
+    inline for (rejected) |result| try std.testing.expectEqual(null, result);
+}
+
+test "bools are 0 and 1, and every value has text" {
+    try std.testing.expectEqual(@as(?i64, 1), into(i64, true));
+    try std.testing.expectEqual(@as(?f64, 0), into(f64, false));
+    try std.testing.expectEqual(@as(?bool, true), into(bool, @as(f64, 1)));
+    try std.testing.expectEqual(@as(?bool, null), into(bool, @as(i64, 2)));
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var output: [4]Relation.String = undefined;
+    try format(.{ .column = .{ .f64 = &.{ 2.5, 3, -0.125, 1e20 } } }, &output, arena.allocator());
+    for (output, [_][]const u8{ "2.5", "3", "-0.125", "100000000000000000000" }) |text, expected| try std.testing.expectEqualStrings(expected, text.text);
+    try format(.{ .column = .{ .bool = &.{ true, false, true, false } } }, &output, arena.allocator());
+    try std.testing.expectEqualStrings("false", output[1].text);
+    try std.testing.expectEqualStrings("-7", constant(.to_string, .{ .string = "-7" }).?.string);
+    try std.testing.expectEqual(@as(?types.Value, .{ .i32 = -7 }), constant(.to_i32, .{ .string = "-7" }));
+    try std.testing.expectEqual(@as(?types.Value, null), constant(.to_string, .{ .i64 = 3 }));
 }

@@ -689,7 +689,7 @@ fn integralScale(self: *const Grounding, row: RowId) ?f64 {
     const terms = self.rowTerms(row);
     var scale: f64 = 1;
     for (terms.variables, terms.coefficients) |variable, coefficient| {
-        if (self.variables.items[variable].kind == .real or boxed(coefficient)) return null;
+        if (self.variables.items[variable].kind == .continuous or boxed(coefficient)) return null;
         var bits: u32 = 0;
         while (@floor(coefficient * scale) != coefficient * scale) : (bits += 1) {
             if (bits == 52) return null;
@@ -903,8 +903,8 @@ test "init frees everything when an allocation fails" {
 test "forms intern by value and sets by members" {
     var g = try Grounding.init(std.testing.allocator);
     defer g.deinit();
-    const x = try g.addVariable(.{ .declaration = 0, .column = 0, .kind = .real, .lower = 0, .upper = 1, .keys = &.{.{ .string = "k" }} });
-    const y = try g.addVariable(.{ .declaration = 0, .column = 0, .kind = .real, .lower = 0, .upper = 1, .keys = &.{} });
+    const x = try g.addVariable(.{ .declaration = 0, .column = 0, .kind = .continuous, .lower = 0, .upper = 1, .keys = &.{.{ .string = "k" }} });
+    const y = try g.addVariable(.{ .declaration = 0, .column = 0, .kind = .continuous, .lower = 0, .upper = 1, .keys = &.{} });
     // 2y + x + 3, built in two different orders, is one form.
     g.begin();
     try g.addForm(y, 2);

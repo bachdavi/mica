@@ -248,7 +248,7 @@ fn expectEntityFields(p: *Parse) Error!Node.Index {
     return p.addNode(.{ .tag = .variables, .main_token = main, .data = .{ .extra_range = try p.listToSpan(p.scratch.items[top..]) } });
 }
 
-/// EntityCheck <- 'check' RelationName '{' Predicate '}'
+/// EntityExpectation <- 'expect' RelationName '{' Predicate '}'
 /// An expectation of every row of the entity, its fields in scope as variables.
 /// It is the expectation `forall keys in E { exists others { E(fields) and body } }`
 /// (`forall keys in E { body }` without other fields), whose instances are
@@ -395,8 +395,8 @@ fn expectDefinition(p: *Parse) Error!Node.Index {
     const top = p.scratch.items.len;
     defer p.scratch.shrinkRetainingCapacity(top);
     const variables = if (kind == .var_decl) blk: {
-        // `var start(j: Job) -> (at: real)`; without keys, `var makespan ->
-        // (time: real)`: no parentheses, as a fact or a requirement has none.
+        // `var start(j: Job) -> (at: continuous)`; without keys, `var makespan ->
+        // (time: continuous)`: no parentheses, as a fact or a requirement has none.
         const keys = p.tok_i;
         if (p.eatToken(.paren_open) != null) {
             if (p.tokenTag(p.tok_i) == .paren_close) return p.fail(.empty_decision_keys);
@@ -439,7 +439,9 @@ fn expectDefinition(p: *Parse) Error!Node.Index {
     _ = try p.expectToken(.brace_open);
     // `def route(key from: string, key to: string, cost: f64) { rows }`: the
     // head names, types, and keys the columns of literal rows.
-    const rows = p.looksLikeRows();
+    // Literal rows are the body of a definition or a change only; others
+    // read a predicate, which rows are not.
+    const rows = kind != .output_decl and !bare and p.looksLikeRows();
     if (rows and kind == .var_decl) return p.fail(.rows_need_headless);
     const body = if (p.tokenTag(p.tok_i) == .brace_close) 0 else if (rows) try p.expectRows() else try p.expectPredicate();
     const end = try p.expectToken(.brace_close);
@@ -485,7 +487,8 @@ fn expectRow(p: *Parse) Error!Node.Index {
 }
 
 /// Literal rows start with `(literal,` (unless the parentheses close
-/// before `in`, a tuple's membership), `(literal)` ending a row, or a
+/// before a token that goes on with a predicate: `in`, a tuple's
+/// membership, or `as`, a key's cast), `(literal)` ending a row, or a
 /// literal followed by `;`, `..` or the closing `}`. None of these starts
 /// a predicate: a literal is never a predicate, and `(literal)` is one only
 /// as the operand of a comparison, arithmetic or `in`, which follows it.
@@ -497,22 +500,24 @@ fn looksLikeRows(p: *const Parse) bool {
     if (!isLiteral(p.tokenTag(i))) return false;
     const next = p.tokenTag(i + 1);
     if (!grouped) return next == .semicolon or next == .range or next == .brace_close;
-    if (next == .comma) return !p.closesBeforeIn(i + 1);
+    if (next == .comma) return !p.continuesAfterGroup(i + 1);
     if (next != .paren_close) return false;
     const after = p.tokenTag(i + 2);
     return after == .semicolon or after == .brace_close;
 }
 
-/// Whether the parentheses open at token `i` close right before `in`.
-/// Scans the first row only: the first `;`, `}` or end of input stops it.
-fn closesBeforeIn(p: *const Parse, start: TokenIndex) bool {
+/// Whether the parentheses open at token `i` close before a token that
+/// goes on with a predicate (`(a, 1) in r`, `(o, 2) as Op ...`) rather than
+/// one that ends a row (`;`, `}`). Scans the first row only: the first `;`,
+/// `}` or end of input stops it.
+fn continuesAfterGroup(p: *const Parse, start: TokenIndex) bool {
     var depth: usize = 1;
     var i = start;
     while (true) : (i += 1) switch (p.tokenTag(i)) {
         .paren_open, .bracket_open, .brace_open => depth += 1,
         .paren_close, .bracket_close => {
             depth -= 1;
-            if (depth == 0) return p.tokenTag(i + 1) == .keyword_in;
+            if (depth == 0) return p.tokenTag(i + 1) != .semicolon and p.tokenTag(i + 1) != .brace_close;
         },
         .semicolon, .brace_close, .eof => return false,
         else => {},
@@ -547,13 +552,18 @@ fn expectParameters(p: *Parse, close: Token.Tag) Error!Node.Index {
     return p.addNode(.{ .tag = .variables, .main_token = main, .data = .{ .extra_range = try p.listToSpan(p.scratch.items[top..]) } });
 }
 
-/// Parameter <- 'key'? identifier (':' identifier)?
+/// Parameter <- 'key'? identifier (':' identifier)? / '..'
 fn expectParameter(p: *Parse) Error!Node.Index {
     if (p.allow_rest) if (try p.eatRest()) |rest| return rest;
     if (p.eatToken(.keyword_key) != null) {
-        const parameter = try p.expectParameter();
+        const parameter = try p.expectNamedParameter();
         return p.addNode(.{ .tag = .key_binding, .main_token = p.nodes.items(.main_token)[parameter], .data = .{ .node = parameter } });
     }
+    return p.expectNamedParameter();
+}
+
+/// identifier (':' identifier)?
+fn expectNamedParameter(p: *Parse) Error!Node.Index {
     const variable = try p.expectIdentifier();
     if (p.eatToken(.colon) == null) {
         // Reported where `:` belongs; the message names the parameter before it.
@@ -619,6 +629,8 @@ fn expectArithmetic(p: *Parse, min_prec: u8) Error!Node.Index {
         if (prec < min_prec) break;
         const main = p.nextToken();
         const rhs = try p.expectArithmetic(prec + 1);
+        try p.rejectCast(lhs);
+        try p.rejectCast(rhs);
         lhs = try p.addNode(.{ .tag = tag, .main_token = main, .data = .{ .node_and_node = .{ lhs, rhs } } });
     }
     return lhs;
@@ -637,6 +649,7 @@ fn postfix(p: *Parse, operand: Node.Index) Error!Node.Index {
     if (p.nodes.items(.tag)[node] == .read and p.tokenTag(p.tok_i) == .keyword_else) {
         const main_else = p.nextToken();
         const default = try p.expectScalarPrimary();
+        try p.rejectCast(default);
         return p.addNode(.{ .tag = .field_default, .main_token = main_else, .data = .{ .node_and_node = .{ node, default } } });
     }
     while (true) {
@@ -649,6 +662,7 @@ fn postfix(p: *Parse, operand: Node.Index) Error!Node.Index {
             if (p.tokenTag(p.tok_i) == .keyword_else) {
                 const main_else = p.nextToken();
                 const default = try p.expectScalarPrimary();
+                try p.rejectCast(default);
                 return p.addNode(.{ .tag = .field_default, .main_token = main_else, .data = .{ .node_and_node = .{ node, default } } });
             }
         } else if (p.tokenTag(p.tok_i) == .keyword_as) {
@@ -659,9 +673,17 @@ fn postfix(p: *Parse, operand: Node.Index) Error!Node.Index {
     }
 }
 
+/// A cast is no operand of `+ - * / %`, `-` or `else` unless it is in
+/// parentheses: `-x as u64` would read as `(-x) as u64` but be
+/// `-(x as u64)`.
+fn rejectCast(p: *Parse, node: Node.Index) Error!void {
+    if (p.nodes.items(.tag)[node] == .cast) return p.failMsg(.{ .tag = .cast_parentheses, .token = p.nodes.items(.main_token)[node] });
+}
+
 fn expectPrimary(p: *Parse) Error!Node.Index {
     if (p.eatToken(.minus)) |main| {
         const operand = try p.expectScalarPrimary();
+        try p.rejectCast(operand);
         return p.addNode(.{ .tag = .negate, .main_token = main, .data = .{ .node = operand } });
     }
     if (p.tokenTag(p.tok_i) == .paren_open) {
@@ -765,6 +787,7 @@ fn expectAggregate(p: *Parse, main: TokenIndex) Error!Node.Index {
     // `min { ... } else 0.0`: the default after the braces, as a read's
     // follows its brackets. It binds as tightly as a read's.
     const default: Node.Index = if (p.eatToken(.keyword_else) != null) try p.expectScalarPrimary() else 0;
+    if (default != 0) try p.rejectCast(default);
     return p.addNode(.{ .tag = .reducer, .main_token = main, .data = .{ .reducer = .{ .value = value, .variables = variables, .body = body, .default = default, .end = end } } });
 }
 
@@ -874,6 +897,10 @@ fn expectExpr(p: *Parse, min_prec: u8) Error!Node.Index {
         if (prec <= 2) {
             if (!p.isPredicate(lhs) or !p.isPredicate(rhs)) return p.fail(.expected_comparison);
         } else if (p.isPredicate(lhs) or p.isPredicate(rhs)) return p.fail(.expected_term);
+        if (prec >= 4) {
+            try p.rejectCast(lhs);
+            try p.rejectCast(rhs);
+        }
         lhs = try p.addNode(.{ .tag = tag, .main_token = main, .data = .{ .node_and_node = .{ lhs, rhs } } });
     }
     return lhs;
@@ -915,6 +942,8 @@ fn expectAtom(p: *Parse) Error!Node.Index {
             const first = try p.expectExpr(0);
             if (p.tokenTag(p.tok_i) != .comma) {
                 _ = try p.expectToken(.paren_close);
+                // What follows the parentheses is outside them.
+                p.aggregates = aggregates;
                 return p.postfix(try p.addNode(.{ .tag = .grouped, .main_token = main, .data = .{ .node = first } }));
             }
             if (p.isPredicate(first)) return p.fail(.expected_comparison);
@@ -924,6 +953,7 @@ fn expectAtom(p: *Parse) Error!Node.Index {
             while (p.eatToken(.comma) != null) try p.scratch.append(p.gpa, try p.expectTerm());
             _ = try p.expectToken(.paren_close);
             const tuple = try p.addNode(.{ .tag = .tuple, .main_token = main, .data = .{ .extra_range = try p.listToSpan(p.scratch.items[top..]) } });
+            p.aggregates = aggregates;
             // `(o, s) as Op`: a key of an entity with a composite key, from
             // its key values.
             if (p.tokenTag(p.tok_i) == .keyword_as) return p.postfix(tuple);
@@ -966,6 +996,7 @@ fn expectAtom(p: *Parse) Error!Node.Index {
             const arg = if (p.tokenTag(p.tok_i) == .keyword_else) arg: {
                 const main_else = p.nextToken();
                 const default = try p.expectTerm();
+                try p.rejectCast(default);
                 break :arg try p.addNode(.{ .tag = .defaulted, .main_token = main_else, .data = .{ .node_and_node = .{ value, default } } });
             } else value;
             try p.scratch.append(p.gpa, arg);
@@ -1134,6 +1165,8 @@ test "a name before a brace in a term is an aggregate, except in a quantifier's 
         "def out(s: i64) { s = mode { x } }",
         "expect c { forall x where p(x) and sum { v for v where q(x, v) } > 0 { r(x) } }",
         "expect c { forall x where p(x) and x > sum { v for v where q(x, v) } { r(x) } }",
+        // After the parentheses the filter goes on: `s {` starts the body.
+        "expect c { forall k in p where not (k, k) as E . f else t >= (k).x else s { q(k) } }",
     }) |source| {
         var bad = try Ast.parse(gpa, source);
         defer bad.deinit(gpa);
@@ -1149,6 +1182,7 @@ test "a name before a brace in a term is an aggregate, except in a quantifier's 
         \\1: expected 'for', found '}': 'mode {' starts an aggregate, mode { value for x where ... }
         \\1: an aggregate in the filter of a `forall` or `exists` needs parentheses, (sum { ... }): there `{` starts the body
         \\1: an aggregate in the filter of a `forall` or `exists` needs parentheses, (sum { ... }): there `{` starts the body
+        \\0
         \\
     ).diff(err.written());
 }
@@ -1248,6 +1282,75 @@ test "membership takes terms, a binder names, a reducer's default follows its br
         \\`forall`, `exists` and `for` declare variables: write names here, e.g. forall k in r { ... } or forall (a, b) in r { ... }; to test a term, write `k + 1 in r` as a formula, e.g. after `where`
         \\`forall`, `exists` and `for` declare variables: write names here, e.g. forall k in r { ... } or forall (a, b) in r { ... }; to test a term, write `k + 1 in r` as a formula, e.g. after `where`
         \\a reducer's default follows its braces: `min { ... } else 0.0`
+        \\
+    ).diff(out.written());
+}
+
+test "a cast is a whole term: parenthesized inside arithmetic, `-` and `else`" {
+    const gpa = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for ([_][:0]const u8{
+        "def a(y: f64) { y = x as f64 and x as f64 <= y and r(x as f64) and r[x as f64] = y }",
+        "def a(y: f64) { y = (c as f64) * x + ((a + b) as f64) and y = (a + b) as f64 and y = -(x as f64) and y = (-x) as f64 }",
+        "def a(y: f64) { y = x as u64 as E and y = s as P.cap * 2.0 and y = (o, 2) as Op.due + 1.0 }",
+        "use std::sum; def a(y: f64) { y = sum { (c as f64) * v for v } as f64 and y = r[k] else (0 as f64) }",
+        "expect e { forall k where x as f64 > 0.0 { k = 1 } }",
+    }) |source| {
+        var tree = try Ast.parse(gpa, source);
+        defer tree.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), tree.errors.items.len);
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            if (tag == .cast) try out.writer.print("cast: {s}\n", .{tree.getNodeSource(@intCast(i))});
+        }
+    }
+    for ([_][:0]const u8{
+        "def a(y: f64) { y = c as f64 * x }",
+        "def a(y: f64) { y = x * c as f64 }",
+        "def a(y: f64) { y = 1.0 + (2 as f64 - x) }",
+        "def a(y: u64) { y = -x as u64 }",
+        "def a(y: f64) { y = r[k] else 0 as f64 }",
+        "def a(y: f64) { y = d.f else 0 as f64 }",
+        "use std::sum; def a(y: f64) { y = sum { v for v } else 0 as f64 }",
+        "def a(y: f64) { r(x as f64 * 2.0) }",
+        "def a(y: f64) { r(x else 0 as f64) }",
+        "expect e { forall k where x as f64 * 2.0 > 0.0 { k = 1 } }",
+    }) |source| {
+        var bad = try Ast.parse(gpa, source);
+        defer bad.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), bad.errors.items.len);
+        const e = bad.errors.items[0];
+        try std.testing.expectEqual(Ast.Error.Tag.cast_parentheses, e.tag);
+        try out.writer.print("{s}: at {d}\n", .{ source, bad.tokens.items[e.token].loc.start });
+    }
+    try snaptest.snap(@src(),
+        \\cast: x as f64
+        \\cast: x as f64
+        \\cast: x as f64
+        \\cast: x as f64
+        \\cast: c as f64
+        \\cast: (a + b) as f64
+        \\cast: (a + b) as f64
+        \\cast: x as f64
+        \\cast: (-x) as f64
+        \\cast: x as u64
+        \\cast: x as u64 as E
+        \\cast: s as P
+        \\cast: (o, 2) as Op
+        \\cast: c as f64
+        \\cast: sum { (c as f64) * v for v } as f64
+        \\cast: 0 as f64
+        \\cast: x as f64
+        \\def a(y: f64) { y = c as f64 * x }: at 22
+        \\def a(y: f64) { y = x * c as f64 }: at 26
+        \\def a(y: f64) { y = 1.0 + (2 as f64 - x) }: at 29
+        \\def a(y: u64) { y = -x as u64 }: at 23
+        \\def a(y: f64) { y = r[k] else 0 as f64 }: at 32
+        \\def a(y: f64) { y = d.f else 0 as f64 }: at 31
+        \\use std::sum; def a(y: f64) { y = sum { v for v } else 0 as f64 }: at 57
+        \\def a(y: f64) { r(x as f64 * 2.0) }: at 20
+        \\def a(y: f64) { r(x else 0 as f64) }: at 27
+        \\expect e { forall k where x as f64 * 2.0 > 0.0 { k = 1 } }: at 28
         \\
     ).diff(out.written());
 }
@@ -1386,17 +1489,25 @@ test "headless definitions hold literal rows" {
     try std.testing.expectEqual(Node.Tag.range, tree.nodeTag(tree.listItems(tree.fullDefinition(decls[2]).?.body.?).?[0]));
     for ([_]struct { source: [:0]const u8, tag: Ast.Error.Tag }{
         .{ .source = "def p {}", .tag = .empty_rows },
-        .{ .source = "var p(x: i64) -> (v: real) { (1, 2) }", .tag = .rows_need_headless },
+        .{ .source = "var p(x: i64) -> (v: continuous) { (1, 2) }", .tag = .rows_need_headless },
         .{ .source = "def p { x }", .tag = .expected_literal },
         .{ .source = "def p { (1, }", .tag = .expected_literal },
         .{ .source = "def p { (1, 2) (3, 4) }", .tag = .expected_token },
+        // Rows are the body of a definition or a change only.
+        .{ .source = "output o(x) { 1 }", .tag = .expected_comparison },
+        .{ .source = "require r { 1; 2 }", .tag = .expected_comparison },
+        .{ .source = "expect e { (1, 2) }", .tag = .expected_token },
+        // `key` once, before a name.
+        .{ .source = "def p(key key x: i64) { x = 1 }", .tag = .expected_token },
+        .{ .source = "insert p(key ..) { true = true }", .tag = .expected_token },
     }) |case| {
         var bad = try Ast.parse(std.testing.allocator, case.source);
         defer bad.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.tag, bad.errors.items[0].tag);
     }
-    // A predicate may still start with a literal or a parenthesis.
-    var predicate = try Ast.parse(std.testing.allocator, "def p(x: i64) { 1 = x } def q(x: i64) { (1 = x) }");
+    // A predicate may still start with a literal or a parenthesis, and a
+    // tuple's cast starts one too.
+    var predicate = try Ast.parse(std.testing.allocator, "def p(x: i64) { 1 = x } def q(x: i64) { (1 = x) } update q(x: i64) { (\"a\", 1) as E = x }");
     defer predicate.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), predicate.errors.items.len);
 }

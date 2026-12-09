@@ -137,7 +137,7 @@ pub fn init(gpa: Allocator, model: *const Model) !Propagation {
     self.queued = try gpa.alloc(bool, rows);
     try self.events.ensureTotalCapacity(gpa, @min(n + rows, 1 << 16));
     for (model.variables, 0..) |v, i| {
-        self.integer[i] = v.kind != .real;
+        self.integer[i] = v.kind != .continuous;
         const lo = if (v.kind == .binary) @max(0, v.lower) else v.lower;
         const hi = if (v.kind == .binary) @min(1, v.upper) else v.upper;
         self.declared_lower[i] = if (self.integer[i]) @ceil(lo - integer_tolerance) else lo;
@@ -494,7 +494,7 @@ test "propagation explains binary decisions forced to zero by oversized coeffici
     const inf = std.math.inf(f64);
     // Two agents can each take the task only with load 3 > capacity 2, but
     // the task must be covered. The LP relaxation (x=y=0.5) is feasible.
-    var model = try testModel(gpa, &.{ decision(.binary), decision(.binary), decision(.real) }, &.{
+    var model = try testModel(gpa, &.{ decision(.binary), decision(.binary), decision(.continuous) }, &.{
         .{ .lower = -inf, .upper = 2, .terms = &.{.{ 0, 3 }} },
         .{ .lower = -inf, .upper = 2, .terms = &.{.{ 1, 3 }} },
         .{ .lower = 0, .upper = 10, .terms = &.{.{ 2, 1 }} },
@@ -542,7 +542,7 @@ test "propagation detects integer parity, continuous chains, and fixpoints" {
     }
     {
         // x >= 2 via x - y >= 0 and y >= 2, but x <= 1: a pure LP conflict.
-        var model = try testModel(gpa, &.{ decision(.real), decision(.real) }, &.{
+        var model = try testModel(gpa, &.{ decision(.continuous), decision(.continuous) }, &.{
             .{ .lower = 2, .upper = inf, .terms = &.{.{ 1, 1 }} },
             .{ .lower = 0, .upper = inf, .terms = &.{ .{ 0, 1 }, .{ 1, -1 } } },
             .{ .lower = -inf, .upper = 1, .terms = &.{.{ 0, 1 }} },

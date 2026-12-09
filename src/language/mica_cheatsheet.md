@@ -21,7 +21,7 @@ module plan {
     use source::{demand, machine, recipe};
     use std::sum;
     // One decision per recipe: `(p, m) in recipe` binds its keys.
-    var make(p: string, m: string) -> (units: real) { (p, m) in recipe and units >= 0.0 }
+    var make(p: string, m: string) -> (units: continuous) { (p, m) in recipe and units >= 0.0 }
     // One instance per machine: `forall` selects the instances, and its
     // variable `m` is their key. The braces hold the constraint. The sum
     // ranges over every `p` that has the rows its value reads.
@@ -48,7 +48,7 @@ standard, efficient way to bound a decision: bounds go directly to the solver's
 variable-bound APIs, avoiding extra constraint rows and coefficients.
 
 ```mica
-var amount -> (v: real) { v >= 0.0 and v <= 10.0 }
+var amount -> (v: continuous) { v >= 0.0 and v <= 10.0 }
 var fixed -> (v: integer) { v = 3 }
 var shipment(w: string, s: string) -> (pallets: integer) {
     (w, s) in routeCapacity and pallets >= 0 and pallets <= routeCapacity[w, s]
@@ -59,7 +59,7 @@ Use `=`, `>=`, or `<=` between a decision column and a numeric data expression;
 bounds can be joined with `and` and nested in `exists`, not under `or`. The
 body selects the keys from its data, as a `def` body selects its rows: a key
 without a `routeCapacity` row gets no decision; keep it with a default
-(`routeCapacity[w, s] else 10.0`) or bound it in a `require`. Integer and real
+(`routeCapacity[w, s] else 10.0`) or bound it in a `require`. Integer and continuous
 decisions are free by default; binary decisions have implicit bounds 0/1.
 Use `require` for relationships between decisions and limits on sums, such as
 shared capacity, rather than for individual variable bounds.
@@ -71,7 +71,7 @@ shared capacity, rather than for individual variable bounds.
 - Reserved, never names: `def var require expect minimize maximize output
   module use entity insert remove update key as and or not implies
   exists forall in for where else true false`, the type names (`u8` ...
-  `bool`, `binary`, `integer`, `real`), `std`, `super` and `_`. Every other
+  `bool`, `binary`, `integer`, `continuous`), `std`, `super` and `_`. Every other
   word is a name.
 - A variable may have the name of a relation: in its scope the name is the
   variable, and the relation stays reachable as `day[]` or `day(x)`
@@ -84,7 +84,7 @@ shared capacity, rather than for individual variable bounds.
 - `output name(col, ...) { predicate }` reports the solution: `mica build
   run` prints it after the last solve and saves `outputs/<name>.csv` in the
   run directory. Decisions read as their solved values, so columns
-  computed from them and objectives are numbers; `solution::` relations are in scope.
+  computed from them and objectives are numbers; `use solution;` brings in the `solution::` relations.
   Nothing calls an output (share logic through a `def`), and its head may
   omit types: `output busy(m, u) { make(_, m, u) and u > 10.0 }`.
   `mica build` checks outputs before anything is solved.
@@ -102,8 +102,8 @@ shared capacity, rather than for individual variable bounds.
   `@"duckdb://db.table"(id, _, cost)` (`db` optional with one
   database) or `@"csv://name"(store, qty)`, with each source
   listed under `.external` in `mica.zon`.
-- Decisions: `var name(key: type, ...) -> (v: binary|integer|real, ...) { key domain and bounds }`;
-  a keyless decision has no parentheses and needs no body: `var x -> (v: real);`.
+- Decisions: `var name(key: type, ...) -> (v: binary|integer|continuous, ...) { key domain and bounds }`;
+  a keyless decision has no parentheses and needs no body: `var x -> (v: continuous);`.
 - Reading a value: `make[p, m]` is the value of the row with these keys, a
   term. It works for a decision (its keys are the columns before `->`), a
   relation with `key` columns, and an entity. Without keys the brackets
@@ -132,7 +132,7 @@ shared capacity, rather than for individual variable bounds.
   is one instance.
   `expect name { forall x in rel { ... } }` states a formula that must
   hold: of data, checked before solving, or reading decisions or
-  `solution::` relations, checked after it at solved values; `minimize`/`maximize name { value }` has no head: its
+  `solution::` relations (`use solution;`), checked after it at solved values; `minimize`/`maximize name { value }` has no head: its
   body is its value, a term such as `sum { ... }` or `cost + penalty`;
   it must ground to exactly one value.
 - Logic: `and`, `or`, `not`, `a implies b` (`not a or b`), `exists v, w {
@@ -157,12 +157,13 @@ shared capacity, rather than for individual variable bounds.
   (the module around), `use data::item;` (from the top level), `use top;`.
   A path names any declaration; a module belongs to one file. `//` comments.
 - Builtins are relations whose last argument is the value, read like any
-  other: `std::math::sqrt[x]`, `std::numeric::toF64[i]`,
+  other: `std::math::sqrt[x]`,
   `std::string::concat[a, b]`, `std::date::parseDate[text]`, or as a call,
   `std::math::sqrt(x, y)`; `std::string::contains(text, fragment)` is a
   test. `std::math` also has
   `round`, `ceil`, `abs`, `min`, `pow`, `sin`, `asin`; `std::string` `trim`,
-  `lower`, `splitPart`, `parseF64`, `toString`; dates are `i64` day numbers.
+  `lower`, `splitPart`; dates are `i64` day numbers. `as` converts text
+  and bools too: `"12" as i64`, `n as string`, `b as f64` (1 or 0).
 - Aggregates are terms, `name { value for binder } [else d]`,
   from `std`: bring them into scope in each file that reads them,
   `use std::{sum, count};`, or qualify them,
@@ -198,8 +199,11 @@ shared capacity, rather than for individual variable bounds.
    unless it is used as a real. A literal table without a head is what its
    rows say: write `35.0`, not `35`, for data that meets decision values. Decision values
    are `f64`, and typed integer data (DuckDB integer columns) never mixes with
-   reals: convert it with `std::numeric::toF64(i, f)` before combining it with
-   decisions.
+   reals: convert it with `as`, `i as f64`, before combining it with
+   decisions. Inside arithmetic a cast takes parentheses, `(cap as f64) * x[k]`;
+   `cap as f64 * x[k]` is a syntax error. `as`
+   converts between numeric types exactly: `2.5 as i64` has no value and fails
+   the run, so round first (`std::math::round[x] as i64`).
 2. **Aggregates add one contribution per assignment of the `for` variables.**
    `sum { cost for cost where price(_, cost) }` over costs 5, 5, 8 gives 13, not
    18: list what tells rows apart, `sum { price[item] for item }`. The other
@@ -210,7 +214,7 @@ shared capacity, rather than for individual variable bounds.
 3. **Aggregates need a conjunctive scope**: not inside `not`, `or`, or `forall`.
    They are brought into scope like any name, per file: `use std::sum;`
    in one file does not serve another.
-4. **No implicit nonnegativity.** Integer and real decisions are free by default.
+4. **No implicit nonnegativity.** Integer and continuous decisions are free by default.
    Declare bounds in the `var` body (see above), not separate requirements.
 5. **Linear only**: no decision × decision or division by a decision. Data-only
    arithmetic is fine. In a requirement's body, `or`, `not` and `implies` over
@@ -244,8 +248,20 @@ shared capacity, rather than for individual variable bounds.
    that must be true: `expect name { forall k in data { data[k] > 0.0 } }`. The
    quantified variables name the rows a run reports as failing. An
    expectation that reads decisions or `solution::` relations is checked
-   after solving, at solved values: `expect solved { solution::status("optimal") }`,
+   after solving, at solved values: `expect solved { solution::status("optimal") }`
+   (in a file with `use solution;`: the run's results are no part of the model),
    `expect light { forall k where take[k] > 0.5 { weight[k] <= 3.0 } }`.
+   **Lazy requirements** state a family too large to list by the instances a
+   solution violates. A `def` may read the latest solution,
+   `def next(i: City, j: City) { solution::tsp::go::value[i, j] > 0.5 }` (also
+   `solution::round`, `objective`, `status`; with `use solution;`), and a
+   requirement that reads such a def, in its selecting part or body
+   (`forall t in subtour { ... }`), is lazy: after each solve it adds the
+   instances the solution selects, grounded with that solution, and the run
+   solves again until a solve adds no new constraint row (at most
+   `.max_rounds` solves, default 50). Instances keep their rows; a decision's
+   keys, objectives and changes cannot read the results. `mica docs --full`
+   has a travelling salesman model.
 7. **Several objectives** need `.objective = "plan::name"` in `mica.zon`;
    there is no weighting. No objective solves for feasibility.
 8. **`not` and `forall`** need their variables bound by the surrounding formula;
@@ -281,6 +297,7 @@ describes them:
     .solver_options = .{"time_limit=60"},
     .solver_files = .{ .model = .lp, .solution = true },  // runs always keep the log
     .keep_runs = 50,              // delete older runs after each run
+    .max_rounds = 50,             // most solves of a run with lazy requirements
     .profiles = .{ .{ .name = "quick", .solver_options = .{"time_limit=5"} } },
 }
 ```
@@ -312,7 +329,7 @@ mica fmt a.mica b.mica          # these files; --stdin formats stdin to stdout
 
 `query` answers questions the outputs do not, without solving again: the
 saved model is under `model::` with decisions at their saved values (its
-outputs too, e.g. `model::plan::production`), and results under `solution::`, e.g.
+outputs too, e.g. `model::plan::production`), and results under `solution::` (no `use` needed in a query), e.g.
 `solution::plan::capacity::status(m, s)` ("binding", "slack", "violated"),
 `solution::plan::capacity::inConflict(m)`, `solution::certificate(name, keys, bound, limit, multiplier)`,
 `solution::diagnosis(line, text)`, `solution::metric(name,

@@ -121,7 +121,7 @@ const expectations = [_]Expectation{
     .{ .anchor = "output amounts(k, value)", .arguments = &.{"amounts"}, .csv = "k,value\n0,2\n1,2\n2,2\n" },
     // *Partial operations*: `ratio` only for i = 1.
     .{ .anchor = "def ratio(i: i64, r: f64)", .arguments = &.{"ratio"}, .csv = "i,r\n1,0.5\n" },
-    // `std::numeric`: "This complete model has objective 3".
+    // `std::math`: "This complete model has objective 3".
     .{ .anchor = "floor(distance+0.5, c)", .arguments = &.{"total"}, .csv = "value\n3\n" },
     // Reducers: the total is 18; each distinct cost once is 13.
     .{ .anchor = "def itemCount(n: u64)", .arguments = &.{"total"}, .csv = "t\n18\n" },
@@ -466,22 +466,109 @@ test "a run names the failing instances of each conjunct of an expectation, besi
         \\def q { 1; 2 }
         \\expect both { forall x in q { x > 1 } and forall y in p { q(y) } and exists z { p(z) and z > 5 } }
         \\expect ratio { forall x where p(x) { 6 / x > 2 } }
+        \\expect range { forall x in p { x >= 1 and x < 3 and x != 2 } }
         \\
     );
     const failure = try project.run(a, &.{ "build", "run" }) orelse return error.TestUnexpectedResult;
-    // The messages, without the run's id and the quoted source lines.
+    // The report, without the run's id. `ratio` shows the side of its
+    // comparison per failing instance, with no value where `/` has none.
     var messages: std.Io.Writer.Allocating = .init(a);
     var lines = std.mem.splitScalar(u8, failure, '\n');
-    while (lines.next()) |line| if (std.mem.indexOf(u8, line, "error: ") != null or std.mem.indexOf(u8, line, "grounding failed") != null) try messages.writer.print("{s}\n", .{line});
+    while (lines.next()) |line| if (!std.mem.startsWith(u8, line, "Run: ")) try messages.writer.print("{s}\n", .{line});
     try snaptest.snap(@src(),
+        \\$ mica build run
         \\src/model.mica:4:40: error: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float)
+        \\  |
+        \\4 | expect ratio { forall x where p(x) { 6 / x > 2 } }
+        \\  |                                        ^
         \\src/model.mica:3:33: error: expectation both fails for x = 1
+        \\  |
+        \\3 | expect both { forall x in q { x > 1 } and forall y in p { q(y) } and exists z { p(z) and z > 5 } }
+        \\  |                                 ^
         \\src/model.mica:3:59: error: expectation both fails for 2 instances, e.g. (y = 0), (y = 3)
+        \\  |
+        \\3 | expect both { forall x in q { x > 1 } and forall y in p { q(y) } and exists z { p(z) and z > 5 } }
+        \\  |                                                           ^
         \\src/model.mica:3:70: error: expectation both fails
-        \\src/model.mica:4:44: error: expectation ratio fails for 2 instances, e.g. (x = 0), (x = 3)
+        \\  |
+        \\3 | expect both { forall x in q { x > 1 } and forall y in p { q(y) } and exists z { p(z) and z > 5 } }
+        \\  |                                                                      ^~~~~~
+        \\src/model.mica:4:44: error: expectation ratio fails for 2 instances
+        \\  |
+        \\4 | expect ratio { forall x where p(x) { 6 / x > 2 } }
+        \\  |                                            ^
+        \\x | 6 / x
+        \\--+------
+        \\0 | -
+        \\3 | 2
+        \\src/model.mica:5:34: error: expectation range fails for x = 0
+        \\  |
+        \\5 | expect range { forall x in p { x >= 1 and x < 3 and x != 2 } }
+        \\  |                                  ^~
+        \\src/model.mica:5:45: error: expectation range fails for x = 3
+        \\  |
+        \\5 | expect range { forall x in p { x >= 1 and x < 3 and x != 2 } }
+        \\  |                                             ^
+        \\src/model.mica:5:55: error: expectation range fails for x = 2
+        \\  |
+        \\5 | expect range { forall x in p { x >= 1 and x < 3 and x != 2 } }
+        \\  |                                                       ^~
         \\src/model.mica: grounding failed: operations without a result (see above) are errors; guard them (e.g. `c != 0.0 and r = l / c`)
         \\
+        \\
     ).diff(messages.written());
+}
+
+test "a model brings the run's results in with `use solution`; a query has them in scope" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var project = try Project.init(a);
+    defer project.deinit();
+    try project.write("mica.zon", ".{ .model = \"src/model.mica\" }\n");
+    const model =
+        \\var make(k: i64) -> (x: continuous) { k in 1..3 and x <= 3.0 }
+        \\maximize total { make[1] + make[2] }
+        \\module report {
+        \\    USE
+        \\    output state(s, v) { solution::status(s) and solution::objective(v) }
+        \\}
+        \\
+    ;
+    try project.write("src/model.mica", try std.mem.replaceOwned(u8, a, model, "USE", "use super::make;"));
+    const failure = try project.run(a, &.{"build"}) orelse return error.TestUnexpectedResult;
+    try snaptest.snap(@src(),
+        \\$ mica build
+        \\src/model.mica:5:26: error: unknown relation 'solution::status'
+        \\  |
+        \\5 |     output state(s, v) { solution::status(s) and solution::objective(v) }
+        \\  |                          ^~~~~~~~
+        \\help: The run's results are no part of the model; add `use solution;` to this file.
+        \\
+    ).diff(failure);
+
+    try project.write("src/model.mica", try std.mem.replaceOwned(u8, a, model, "USE", "use solution;"));
+    var out: std.Io.Writer.Allocating = .init(a);
+    for ([_][]const []const u8{
+        &.{ "build", "run" },
+        &.{ "query", "--csv", "--expr", "output state(s: string, v: f64) { solution::status(s) and solution::objective(v) }" },
+    }) |args| switch (try project.output(a, args)) {
+        .failed => |text| {
+            std.debug.print("{s}\n", .{text});
+            return error.TestUnexpectedResult;
+        },
+        .stdout => |text| try out.writer.writeAll(text[std.mem.indexOf(u8, text, "report::state") orelse 0 ..]),
+    };
+    try snaptest.snap(@src(),
+        \\report::state:
+        \\s       | v
+        \\--------+--
+        \\optimal | 6
+        \\(1 row)
+        \\s,v
+        \\optimal,6
+        \\
+    ).diff(out.written());
 }
 
 test "snippets are fenced Mica, sh --expr arguments, and inline query expressions and what-ifs" {
