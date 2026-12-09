@@ -1,0 +1,114 @@
+// The shortest round trip through every city. Without more, the cheapest
+// way to leave and enter every city once is a few short cycles, one per
+// cluster of cities, and ruling out every such cycle up front takes a
+// constraint per subset of the cities. So `connected` is a lazy requirement:
+// it reads the solution, selects the cycles that miss a city, and requires
+// an arc out of each. The run solves again with these instances until a
+// solution has no such cycle: one tour.
+// Solve: cd examples/travelling_salesman && mica build run
+// Expected optimum: 44.
+module data {
+    use std::math::abs;
+
+    entity City { key id: string, x: f64, y: f64 }
+
+    def City {
+        ("a1", 0.0, 0.0);
+        ("a2", 1.0, 0.0);
+        ("a3", 0.0, 2.0);
+        ("b1", 10.0, 0.0);
+        ("b2", 11.0, 1.0);
+        ("b3", 10.0, 2.0);
+        ("c1", 5.0, 9.0);
+        ("c2", 6.0, 10.0);
+        ("c3", 4.0, 10.0)
+    }
+
+    // Streets run along a grid.
+    def dist(key i: City, key j: City, blocks: f64) {
+        i != j and
+        blocks = abs[i.x - j.x] + abs[i.y - j.y]
+    }
+}
+
+module tsp {
+    use data::{City, dist};
+    use solution;
+    use std::sum;
+
+    var go(i: City, j: City) -> (taken: binary) {
+        (i, j) in dist
+    }
+
+    require leave {
+        forall i in City {
+            sum { go[i, j] for j } = 1
+        }
+    }
+    require enter {
+        forall j in City {
+            sum { go[i, j] for i } = 1
+        }
+    }
+
+    minimize length {
+        sum { dist[i, j] * go[i, j] for i, j }
+    }
+
+    // The arcs of the latest solution: no rows before the first solve.
+    def next(i: City, j: City) {
+        solution::tsp::go::value[i, j] > 0.5
+    }
+    // The cities on the cycle of `i`, itself included.
+    def linked(i: City, j: City) {
+        next(i, j)
+    }
+    def linked(i: City, j: City) {
+        exists k {
+            linked(i, k) and
+            next(k, j)
+        }
+    }
+    // A cycle is named by its least city.
+    def tour(key i: City, t: City) {
+        linked(i, t) and
+        not exists j {
+            linked(i, j) and
+            j < t
+        }
+    }
+    // The arcs that leave cycle `t`: from a city on it to one that is not.
+    def leaves(t: City, i: City, j: City) {
+        tour(i, t) and
+        (i, j) in dist and
+        not tour(j, t)
+    }
+    // The cycles that miss a city: none once the solution is one tour.
+    def subtour(t: City) {
+        leaves(t, _, _)
+    }
+
+    // Lazy: `subtour` reads the solution, which depends on this requirement.
+    // Each solve adds the instances it selects; a cycle named like an
+    // earlier one adds its row to that instance.
+    require connected {
+        forall t in subtour {
+            sum { go[i, j] for i, j where leaves(t, i, j) } >= 1
+        }
+    }
+
+    // The fixed point, checked after the last solve.
+    expect oneTour {
+        not subtour(_)
+    }
+
+    output route(i, j, blocks) {
+        go[i, j] > 0.5 and
+        blocks = dist[i, j]
+    }
+    // Every row the lazy requirement added, with the arcs that leave its
+    // cycle in the final tour.
+    output cuts(t, index, leaving) {
+        solution::tsp::connected::comparison(t, index, leaving, "lower", _)
+    }
+}

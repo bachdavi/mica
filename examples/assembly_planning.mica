@@ -1,0 +1,193 @@
+// A bike workshop decides how many bikes of each model to build this week
+// and which parts to buy. Bikes are made of assemblies (wheels, frames),
+// assemblies of parts, and a part may be reached along several paths: a
+// city bike's bolts sit in its wheels, its frame and its drivetrain.
+// Recursion over the bill of materials multiplies quantities along every
+// path and adds them up per part, before anything is solved. Parts that
+// take longer to arrive than the week can only come from stock.
+// Solve: cd examples/assembly_planning && mica build run
+// Expected optimum: 5164. Four road bikes use all twelve carbon tubes,
+// which take three weeks to arrive; four city bikes fill the workshop.
+use std::sum;
+use std::string::concat;
+
+module source {
+    // Bikes, assemblies and parts. Assembly hours per unit; parts have none.
+    entity Item { key name: string, hours: f64 }
+
+    def Item {
+        ("city", 1.5);
+        ("road", 2.0);
+        ("wheel", 0.5);
+        ("cityFrame", 1.0);
+        ("roadFrame", 1.5);
+        ("drivetrain", 0.75);
+        ("rim", 0.0);
+        ("spoke", 0.0);
+        ("hub", 0.0);
+        ("bolt", 0.0);
+        ("steelTube", 0.0);
+        ("carbonTube", 0.0);
+        ("chain", 0.0);
+        ("gear", 0.0)
+    }
+    // Bikes for sale: price, and how many customers want this week.
+    def product(key i: Item, price: f64, demand: f64) {
+        ("city", 420.0, 12.0);
+        ("road", 900.0, 8.0)
+    }
+    // Bought parts: unit cost, units in stock, days to arrive.
+    def part(key i: Item, cost: f64, stock: f64, lead_days: i64) {
+        ("rim", 12.0, 40.0, 5);
+        ("spoke", 0.2, 800.0, 3);
+        ("hub", 15.0, 20.0, 14);
+        ("bolt", 0.05, 500.0, 2);
+        ("steelTube", 8.0, 30.0, 7);
+        ("carbonTube", 40.0, 12.0, 21);
+        ("chain", 10.0, 0.0, 4);
+        ("gear", 6.0, 10.0, 4)
+    }
+    // One level of the bill of materials: units of `child` per `parent`.
+    def bom(key parent: Item, key child: Item, qty: f64) {
+        ("city", "wheel", 2.0);
+        ("city", "cityFrame", 1.0);
+        ("city", "drivetrain", 1.0);
+        ("city", "bolt", 6.0);
+        ("road", "wheel", 2.0);
+        ("road", "roadFrame", 1.0);
+        ("road", "drivetrain", 1.0);
+        ("road", "bolt", 4.0);
+        ("wheel", "rim", 1.0);
+        ("wheel", "spoke", 32.0);
+        ("wheel", "hub", 1.0);
+        ("wheel", "bolt", 2.0);
+        ("cityFrame", "steelTube", 3.0);
+        ("cityFrame", "bolt", 4.0);
+        ("roadFrame", "carbonTube", 3.0);
+        ("roadFrame", "bolt", 2.0);
+        ("drivetrain", "chain", 1.0);
+        ("drivetrain", "gear", 2.0);
+        ("drivetrain", "bolt", 3.0)
+    }
+    def workshopHours {
+        40.0
+    }
+    def weekDays {
+        7
+    }
+}
+
+module bom {
+    use source::{Item, bom};
+
+    // Levels of the bill of materials; deeper paths are cut off.
+    def depth {
+        1..10
+    }
+
+    // `part` is somewhere inside `item`.
+    def contains(item: Item, part: Item) {
+        bom(item, part, _)
+    }
+    def contains(item: Item, part: Item) {
+        exists mid {
+            contains(item, mid) and
+            bom(mid, part, _)
+        }
+    }
+    expect acyclic {
+        forall i in Item {
+            not contains(i, i)
+        }
+    }
+
+    // Every path from `item` down to `part`: its depth, the items along it,
+    // and the units of `part` per `item` along it. The depth steps by one
+    // and stays within `depth`, so the recursion ends; the route tells
+    // apart paths of equal depth and quantity, which `perUnit` adds up.
+    def path(item: Item, part: Item, level: i64, route: string, qty: f64) {
+        bom(item, part, qty) and
+        level = 1 and
+        route = part as string
+    }
+    def path(item: Item, part: Item, level: i64, route: string, qty: f64) {
+        exists mid, above, route_above, qty_above, each {
+            path(item, mid, above, route_above, qty_above) and
+            bom(mid, part, each) and
+            level = above + 1 and
+            depth(level) and
+            route = concat[route_above, "/", part as string] and
+            qty = qty_above * each
+        }
+    }
+
+    // Units of `part` in one `item`, over all its paths.
+    def perUnit(key item: Item, key part: Item, qty: f64) {
+        contains(item, part) and
+        qty = sum { q for level, route, q where path(item, part, level, route, q) }
+    }
+
+    // Where the bolts of a city bike sit, one row per path.
+    output cityBolts(route, qty) {
+        path("city" as Item, "bolt" as Item, _, route, qty)
+    }
+}
+
+module plan {
+    use source::{Item, part, product, weekDays, workshopHours};
+    use bom::perUnit;
+
+    // Assembly hours of one bike, its assemblies included.
+    def labour(key i: Item, hours: f64) {
+        product(i, ..) and
+        hours = i.hours + sum { perUnit[i, a] * a.hours for a }
+    }
+
+    var build(i: Item) -> (units: integer) {
+        exists demand {
+            product(i, _, demand) and
+            units >= 0 and
+            units <= demand
+        }
+    }
+    // Only parts that arrive within the week can be bought.
+    var buy(q: Item) -> (units: continuous) {
+        exists lead_days {
+            part(q, _, _, lead_days) and
+            lead_days <= weekDays and
+            units >= 0.0
+        }
+    }
+
+    // The parts in the bikes built come from stock or are bought.
+    def used(key q: Item, units: f64) {
+        part(q, ..) and
+        units = sum { perUnit[i, q] * build[i] for i }
+    }
+    require material {
+        forall q, stock where part(q, _, stock, _) {
+            used[q] <= stock + (buy[q] else 0.0)
+        }
+    }
+    require hours {
+        sum { labour[i] * build[i] for i } <= workshopHours
+    }
+
+    maximize profit {
+        sum { price * build[i] for i, price where product(i, price, _) } - sum {
+            cost * buy[q] else 0.0
+            for q, cost
+            where
+                part(q, cost, _, _)
+        }
+    }
+
+    output bikes(i: Item, units) {
+        units = build[i]
+    }
+    output parts(q: Item, used, stock, bought) {
+        part(q, _, stock, _) and
+        used = used[q] and
+        bought = buy[q] else 0.0
+    }
+}

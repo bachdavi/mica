@@ -1,0 +1,74 @@
+// The diet problem: buy fast food that keeps each nutrient within its daily
+// bounds at the lowest cost. Servings are fractional.
+// Solve: cd examples/diet && mica build run
+// Expected optimum: 11.8289 (rounded).
+// Sensitivity: mica query --file queries/sensitivity.mica
+use std::sum;
+
+// Price and nutrients of one serving.
+entity Food {
+    key name: string,
+    cost: f64,
+    calories: f64,
+    protein: f64,
+    fat: f64,
+    sodium: f64,
+}
+def Food {
+    ("hamburger", 2.49, 410, 24, 26, 730);
+    ("chicken", 2.89, 420, 32, 10, 1190);
+    ("hotdog", 1.50, 560, 20, 32, 1800);
+    ("fries", 1.89, 380, 4, 19, 270);
+    ("macaroni", 2.09, 320, 12, 10, 930);
+    ("pizza", 1.99, 320, 15, 12, 820);
+    ("salad", 2.49, 320, 31, 12, 1230);
+    ("milk", 0.89, 100, 8, 2.5, 125);
+    ("icecream", 1.59, 330, 8, 10, 180);
+}
+
+// Daily bounds.
+entity Nutrient {
+    key name: string,
+    min: f64,
+    max: f64,
+}
+def Nutrient {
+    ("calories", 1800, 2200);
+    ("protein", 91, 200);
+    ("fat", 0, 65);
+    ("sodium", 0, 1779);
+}
+
+// Each food's fields as rows, one per nutrient, so a requirement can range
+// over nutrients.
+def contains(key f: Food, key n: Nutrient, v: f64) {
+    (n = "calories" as Nutrient and v = f.calories) or
+    (n = "protein" as Nutrient and v = f.protein) or
+    (n = "fat" as Nutrient and v = f.fat) or
+    (n = "sodium" as Nutrient and v = f.sodium)
+}
+
+var amount(f: Food) -> (x: continuous) {
+    x >= 0
+}
+
+require floor {
+    forall n in Nutrient {
+        sum { amount[f] * contains[f, n] for f in Food } >= n.min
+    }
+}
+
+require ceiling {
+    forall n in Nutrient {
+        sum { amount[f] * contains[f, n] for f in Food } <= n.max
+    }
+}
+
+minimize cost {
+    sum { amount[f] * f.cost for f in Food }
+}
+
+output servings(f, x) {
+    x = amount[f] and
+    x > 0.0
+}

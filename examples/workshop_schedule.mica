@@ -1,0 +1,130 @@
+// Self-contained, synthetic one-day workshop schedule. It shows logic over
+// decisions: `or`, `not`, `implies` with a decision antecedent, `!=`, and an
+// `exists` with several witnesses, each lowered to binary decisions.
+// Solve: cd examples/workshop_schedule && mica build run
+// Inspect: mica query plan::schedule
+// Hours count from 8:00 (hour 0); the regular shift ends at hour 8 (16:00).
+// Objective: weighted lateness + 10 per machine on overtime + the inspection
+// hour (earlier is better).
+// Expected optimum: 9.5, reported within the solver's tolerances (an
+// indicator within 1e-6 of on relaxes its alternative slightly). The plate
+// can only start in its 2-3 window once the mill is free (1.5 hours late),
+// the shaft is half an hour late at weight 2, and the lathe's 6.5 hours of
+// work put the inspection at hour 7; no machine needs overtime.
+use std::sum;
+
+module source {
+    entity Machine { key name: string }
+    def Machine {
+        "lathe";
+        "mill"
+    }
+
+    entity Job { key name: string, machine: Machine, hours: f64, due: f64, weight: f64 }
+    def Job {
+        ("shaft", "lathe", 3.0, 4.0, 2.0);
+        ("bushing", "lathe", 1.5, 3.0, 1.0);
+        ("flange", "lathe", 2.0, 8.0, 1.0);
+        ("bracket", "mill", 2.5, 5.0, 2.0);
+        ("housing", "mill", 3.5, 8.0, 3.0);
+        ("plate", "mill", 1.0, 2.0, 1.0)
+    }
+    // A job picked up by a courier must start in one of its windows.
+    def window(j: Job, opens: f64, closes: f64) {
+        ("housing", 0.0, 1.0);
+        ("housing", 4.0, 5.0);
+        ("plate", 2.0, 3.0);
+        ("plate", 6.0, 7.0)
+    }
+    // The end of the regular shift, in hours from 8:00.
+    def regular {
+        8.0
+    }
+}
+
+module plan {
+    use source::{Job, Machine, regular, window};
+
+    // Pairs of jobs that share a machine, each pair once.
+    def pair(i: Job, k: Job) {
+        i.machine = k.machine and
+        i < k
+    }
+
+    var start(j: Job) -> (hour: continuous) {
+        hour >= 0.0 and
+        hour <= 12.0
+    }
+    var late(j: Job) -> (hours: continuous) {
+        hours >= 0.0
+    }
+    var overtime(m: Machine) -> (used: binary) {
+        m in Machine
+    }
+    // The quality inspection starts on the hour.
+    var inspection -> (hour: integer) {
+        hour >= 0 and
+        hour <= 12
+    }
+
+    // Two jobs on one machine run one after the other, in either order.
+    require oneAtATime {
+        forall (i, k) in pair {
+            start[i] + i.hours <= start[k] or
+            start[k] + k.hours <= start[i]
+        }
+    }
+    // A courier job starts in one of its windows: an `exists` with one
+    // witness per window, any of which may hold.
+    require pickup {
+        forall j where window(j, _, _) {
+            exists opens, closes {
+                window(j, opens, closes) and
+                start[j] >= opens and
+                start[j] <= closes
+            }
+        }
+    }
+    // Without overtime a machine's jobs end within the regular shift. The
+    // antecedent reads a decision, so it constrains rather than selects.
+    require shift {
+        forall j in Job {
+            overtime[j.machine] <= 0 implies start[j] + j.hours <= regular
+        }
+    }
+    require lateness {
+        forall j in Job {
+            late[j] >= start[j] + j.hours - j.due
+        }
+    }
+    // The inspection follows the lathe's work, and not at lunch (hour 4)
+    // or during the stand-up (hours 1 to 2).
+    require inspected {
+        forall j in Job where j.machine = "lathe" {
+            start[j] + j.hours <= inspection
+        }
+    }
+    require breaks {
+        inspection != 4 and
+        not (inspection >= 1 and inspection <= 2)
+    }
+
+    minimize cost {
+        sum { j.weight * late[j] for j in Job } + sum { 10.0 * overtime[m] for m in Machine } + inspection
+    }
+
+    output schedule(j, machine, from, to, lateness) {
+        j in Job and
+        machine = j.machine and
+        from = start[j] and
+        to = from + j.hours and
+        lateness = late[j]
+    }
+    output overtimeUsed(m) {
+        m in Machine and
+        overtime[m] > 0.5
+    }
+    output inspectionHour(h) {
+        h = inspection
+    }
+}

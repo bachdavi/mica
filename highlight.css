@@ -1,0 +1,13 @@
+/* Token colors for the docs' code blocks (Zine, from the tree-sitter
+   grammar's captures) and the playground's editor (highlight.js). */
+.comment { color: #6e7781; font-style: italic; }
+.keyword { color: #a62641; }
+.string { color: #1c653d; }
+.number, .constant, .boolean { color: #8250a3; }
+.function { color: #0b5cad; }
+.function_call { color: #0b5cad; }
+.function_builtin { color: #6639a6; }
+.type { color: #075985; }
+.property, .variable_parameter { color: #953800; }
+.operator { color: #525e6d; }
+.punctuation_bracket, .punctuation_delimiter, .punctuation_special { color: #57606a; }
