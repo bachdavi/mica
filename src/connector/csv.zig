@@ -148,10 +148,10 @@ pub const Records = struct {
     }
 };
 
-/// The header of the CSV file at `path`, read only as far as its first
-/// record. Names live in `scratch`.
-pub fn header(scratch: Allocator, io: std.Io, path: []const u8, diagnostic: *external.Diagnostic) Error![]const []const u8 {
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |e| return readFailed(diagnostic, e);
+/// The header of the CSV file at `path` (relative to `dir`), read only as
+/// far as its first record. Names live in `scratch`.
+pub fn header(scratch: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, diagnostic: *external.Diagnostic) Error![]const []const u8 {
+    const file = dir.openFile(io, path, .{}) catch |e| return readFailed(diagnostic, e);
     defer file.close(io);
     var buffer = try scratch.alloc(u8, 4096);
     while (true) {
@@ -176,13 +176,14 @@ pub fn header(scratch: Allocator, io: std.Io, path: []const u8, diagnostic: *ext
     }
 }
 
-/// Read `source`'s columns of the CSV file at `path` as a frozen set.
-pub fn load(gpa: Allocator, io: std.Io, path: []const u8, source: external.Source, diagnostic: ?*external.Diagnostic) Error!Relation {
+/// Read `source`'s columns of the CSV file at `path` (relative to `dir`) as a
+/// frozen set.
+pub fn load(gpa: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, source: external.Source, diagnostic: ?*external.Diagnostic) Error!Relation {
     const block = profile.beginBlock("connector.csv_load");
     defer profile.endBlock(block);
     var ignored: external.Diagnostic = .{};
     const d = diagnostic orelse &ignored;
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |e| switch (e) {
+    const text = dir.readFileAlloc(io, path, gpa, .unlimited) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return readFailed(d, e),
     };
@@ -460,17 +461,17 @@ test "csv header reads only the first record, across buffer growth" {
     try tmp.dir.writeFile(io, .{ .sub_path = "short.csv", .data = "a,b" });
     const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
     var diagnostic: external.Diagnostic = .{};
-    const wide = try header(a, io, try std.fs.path.join(a, &.{ directory, "wide.csv" }), &diagnostic);
+    const wide = try header(a, io, .cwd(), try std.fs.path.join(a, &.{ directory, "wide.csv" }), &diagnostic);
     try std.testing.expectEqual(@as(usize, 2), wide.len);
     try std.testing.expectEqual(@as(usize, long.len + 5), wide[1].len);
     // A byte-order mark must not make an unquoted field cut at the end of
     // the prefix look complete.
     try tmp.dir.writeFile(io, .{ .sub_path = "bom.csv", .data = try std.fmt.allocPrint(a, "\xEF\xBB\xBFid,{s},last\n1,2,3\n", .{long}) });
-    const bom = try header(a, io, try std.fs.path.join(a, &.{ directory, "bom.csv" }), &diagnostic);
+    const bom = try header(a, io, .cwd(), try std.fs.path.join(a, &.{ directory, "bom.csv" }), &diagnostic);
     try std.testing.expectEqual(@as(usize, 3), bom.len);
     try std.testing.expectEqualStrings("last", bom[2]);
-    const short = try header(a, io, try std.fs.path.join(a, &.{ directory, "short.csv" }), &diagnostic);
+    const short = try header(a, io, .cwd(), try std.fs.path.join(a, &.{ directory, "short.csv" }), &diagnostic);
     try std.testing.expectEqualStrings("b", short[1]);
-    try std.testing.expectError(error.ReadFailed, header(a, io, try std.fs.path.join(a, &.{ directory, "absent.csv" }), &diagnostic));
+    try std.testing.expectError(error.ReadFailed, header(a, io, .cwd(), try std.fs.path.join(a, &.{ directory, "absent.csv" }), &diagnostic));
     try std.testing.expectEqualStrings("FileNotFound", diagnostic.message);
 }

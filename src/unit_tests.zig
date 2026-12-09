@@ -67,8 +67,20 @@ const DuckDbInputs = @import("connector/DuckDbInputs.zig");
 const DuckDbLibrary = @import("connector/DuckDbLibrary.zig");
 const duckdb_connector = @import("connector/duckdb.zig");
 const Inputs = @import("connector/Inputs.zig");
+const Report = @import("diagnostics/Report.zig");
+const Compilation = @import("pipeline/Compilation.zig");
+const execute = @import("pipeline/execute.zig");
+const cli = @import("cli/cli.zig");
+const commands = @import("cli/commands.zig");
+const Output = @import("cli/Output.zig");
 
 comptime {
+    _ = Report;
+    _ = Compilation;
+    _ = execute;
+    _ = cli;
+    _ = commands;
+    _ = Output;
     _ = Tokenizer;
     _ = Catalog;
     _ = csv;

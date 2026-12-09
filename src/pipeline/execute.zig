@@ -1,0 +1,670 @@
+//! A run of a compiled model, as `mica build run` and `mica run` perform it:
+//! snapshot the external sources it reads, ground it, solve it (again after
+//! each solve while lazy requirements add rows), diagnose an infeasible
+//! model, save the results, and evaluate the outputs over them.
+//!
+//! The run's summary and every diagnostic go to `err`; `out` carries only
+//! the outputs, so they can be piped. What happened is recorded in the
+//! `Artifact`, which also says where the run is saved (nowhere for a run
+//! kept in memory).
+const std = @import("std");
+const assert = std.debug.assert;
+const Compilation = @import("Compilation.zig");
+const Rounds = @import("Rounds.zig");
+const Artifact = @import("../Artifact.zig");
+const ProjectConfig = @import("../ProjectConfig.zig");
+const Air = @import("../language/Air.zig");
+const Plan = @import("../planning/Plan.zig");
+const SolverModel = @import("../solver/Model.zig");
+const Solver = @import("../solver/Solver.zig");
+const backend = @import("../solver/backend.zig");
+const solve = @import("../solver/solve.zig");
+const Conflict = @import("../solver/Conflict.zig");
+const diagnosis = @import("../solver/diagnosis.zig");
+const Database = @import("../evaluation/Database.zig");
+const DatabaseFile = @import("../storage/DatabaseFile.zig");
+const Grounding = @import("../evaluation/Grounding.zig");
+const RoundResults = @import("../evaluation/RoundResults.zig");
+const evaluator = @import("../evaluation/evaluator.zig");
+const model_builder = @import("../evaluation/model.zig");
+const undefined_rows = @import("../evaluation/undefined.zig");
+const external = @import("../connector/external.zig");
+const run_results = @import("../storage/run_results.zig");
+const source_map = @import("../diagnostics/source_map.zig");
+const progress = @import("../diagnostics/progress.zig");
+const Report = @import("../diagnostics/Report.zig");
+const types = @import("../types.zig");
+const query = @import("../query.zig");
+const snaptest = @import("../testing/snaptest.zig");
+
+/// Runs `compilation` (planned) with `config`'s objective, solver and
+/// limits. Returns the exit status: 0 when the solve succeeded and every
+/// output and expectation held, 1 when the run failed, 2 for a setting the
+/// model or the solver cannot use. The artifact records the outcome either
+/// way.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, config: *const ProjectConfig, artifact: *Artifact, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    errdefer artifact.failure("Run failed; see command diagnostics.") catch {};
+    const plan = &compilation.plan.?;
+    const report = compilation.reporter(err);
+    var rounds: Rounds = .{};
+    defer rounds.deinit(gpa);
+    var model = (try ground(gpa, io, compilation, artifact, err, &rounds)) orelse return 1;
+    defer model.deinit();
+    // Only lazy requirements need the evaluation again.
+    if (!rounds.active()) rounds.deinit(gpa);
+    try report.falseInstances(&model);
+    try report.falseBounds(&model);
+    try report.drops(&model);
+    try report.emptyRequirements(&model);
+    try report.largeBigM(&model);
+    if (try report.expectFailures(&model)) {
+        try artifact.failure("An expectation failed.");
+        try err.print("{s}: expectations fail (see above)\n", .{compilation.paths[0]});
+        return 1;
+    }
+    artifact.metadata.stage = "objective_selection";
+    var chosen: ?SolverModel.RootIndex = null;
+    if (try selectObjective(&model, config.objective, artifact, err)) |selection| chosen = selection.root else return 2;
+    var instance = backend.Instance.init(config.solver, gpa, model.variables.len, err) catch |e| switch (e) {
+        error.GurobiUnavailable => {
+            try artifact.failure("Gurobi is not installed.");
+            try err.writeAll("Gurobi: no libgurobi found; set GUROBI_HOME to the installation (the directory containing lib/).\n");
+            return 2;
+        },
+        error.GurobiEnvironment => {
+            try artifact.failure("Gurobi environment failed to start.");
+            try err.writeAll("Gurobi: the environment did not start; check the license (GRB_LICENSE_FILE).\n");
+            return 2;
+        },
+        else => return e,
+    };
+    defer instance.deinit();
+    var solver = instance.interface();
+    artifact.metadata.stage = "solver_options";
+    solver.setOptions(config.solver_options) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        try artifact.failure("Invalid solver options.");
+        try err.print("Invalid {s} options; expected supported name=value assignments.\n", .{solver.info().name});
+        return 2;
+    };
+    if (chosen) |index| artifact.metadata.objective = try artifact.allocator.dupe(u8, model.getRoot(index).name);
+    try artifact.solverOptions(solver);
+    var values = try gpa.alloc(f64, model.variables.len);
+    defer gpa.free(values);
+    // One solve, or with lazy requirements one per round: each solution
+    // selects their instances, and the model is solved again with the
+    // constraint rows they add, until a round adds none.
+    var solves: u32 = 0;
+    const outcome = while (true) {
+        solves += 1;
+        artifact.metadata.stage = "solving";
+        const solving = progress.start("Solving", 0);
+        const solved = solve.run(gpa, solver, &model, values, chosen) catch |e| {
+            solving.end();
+            try artifact.failure(@errorName(e));
+            if (e == error.ValueBeyondSolverRange) {
+                try err.writeAll("Solver lowering failed: a bound or coefficient of magnitude 1e20 or more cannot be passed to HiGHS, which reads such values as infinite\n");
+            } else try err.print("Solver failed: {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        solving.end();
+        // Without a solution nothing is selected: the run ends as solved.
+        if (!rounds.active() or !solved.result.has_primal) break solved;
+        artifact.metadata.stage = "grounding";
+        const added = (try nextRound(gpa, compilation, &rounds, &model, values, solved.result, solves, artifact, err)) orelse return 1;
+        if (added == 0) break solved;
+        try err.print("Solve {d}: lazy requirements add {d} constraint row{s}\n", .{ solves, added, plural(added) });
+        if (solves >= config.max_rounds) {
+            try artifact.failure("Lazy requirements still add constraint rows at the round limit.");
+            try err.print("Lazy requirements still add constraint rows after {d} solve{s} (max_rounds in mica.zon), so the last solution does not satisfy them.\n", .{ solves, plural(solves) });
+            return 1;
+        }
+        var failed: ?Plan.RelationId = null;
+        const next = model_builder.build(gpa, plan, &rounds.state.?, &rounds.grounding.?, .{ .failed = &failed, .lazy = &rounds.lazy.? }) catch |e| {
+            if (e == error.OutOfMemory) return e;
+            try artifact.failure(@errorName(e));
+            try report.groundingFailure(e, failed, &.{});
+            return 1;
+        };
+        model.deinit();
+        model = next;
+        // Roots are numbered again: the objective is found by its name.
+        if (chosen != null) chosen = for (model.roots, 0..) |root, i| {
+            if (root.kind != .requirement and std.mem.eql(u8, root.name, artifact.metadata.objective.?)) break @fromBackingInt(@intCast(i));
+        } else unreachable;
+        if (model.variables.len != values.len) {
+            // An added instance brought indicator columns along.
+            values = try gpa.realloc(values, model.variables.len);
+            instance.deinit();
+            instance = try backend.Instance.init(config.solver, gpa, model.variables.len, err);
+            solver = instance.interface();
+            try solver.setOptions(config.solver_options);
+            try artifact.solverOptions(solver);
+        }
+    };
+    // The solver holds the whole model it solved.
+    if (config.solver_files.model) |format| try artifact.solverModel(solver, format);
+    const result = outcome.result;
+    var metrics: std.ArrayList(run_results.Results.Metric) = .empty;
+    defer metrics.deinit(gpa);
+    if (result.has_primal) {
+        try metrics.append(gpa, .{ .name = "verification_violations", .value = @floatFromInt(outcome.verification.violations) });
+        if (outcome.verification.dual_violations) |count| try metrics.append(gpa, .{ .name = "verification_dual_violations", .value = @floatFromInt(count) });
+    }
+    if (rounds.active()) try metrics.append(gpa, .{ .name = "rounds", .value = @floatFromInt(solves) });
+    if (config.solver_files.solution and result.has_primal) try artifact.solverSolution(solver);
+    // An infeasible run saves its diagnosis, so queries never recompute it.
+    var conflict: ?Conflict = null;
+    defer if (conflict) |*found| found.deinit(gpa);
+    if (result.status == Solver.Status.infeasible) {
+        artifact.metadata.stage = "diagnosis";
+        const diagnosing = progress.start("Diagnosing infeasibility", 0);
+        defer diagnosing.end();
+        conflict = Conflict.analyze(gpa, &model, solver.vtable.diagnostics) catch |e| {
+            try artifact.failure(@errorName(e));
+            try err.print("Infeasibility diagnosis failed: {s}\n", .{@errorName(e)});
+            return 1;
+        };
+    }
+    // Lives until the outputs and the diagnosis below are written.
+    var run_arena = std.heap.ArenaAllocator.init(gpa);
+    defer run_arena.deinit();
+    const source = compilation.source();
+    const solved: run_results.Run = .{
+        .model = &model,
+        .selected = chosen,
+        .result = result,
+        .values = values,
+        .diagnosis = if (conflict) |*found| run_results.diagnosis(found) else null,
+        .sources = try source_map.entries(run_arena.allocator(), source),
+        .metrics = metrics.items,
+    };
+    if (artifact.results) |results_path| {
+        artifact.metadata.stage = "saving";
+        const saving = progress.start("Saving results", 0);
+        defer saving.end();
+        run_results.save(gpa, io, results_path, solved) catch |e| {
+            try artifact.failure(@errorName(e));
+            try err.print("Could not save results to {s}: {s}\n", .{ results_path, @errorName(e) });
+            return 1;
+        };
+        try err.print("Results: {s}/{s}\n", .{ artifact.directory.?, Artifact.results_file });
+    }
+    const label = Solver.statusName(result.status);
+    artifact.metadata.solver_status = result.status;
+    artifact.metadata.objective_value = result.objective;
+    artifact.metadata.stage = "complete";
+    try artifact.finish(label);
+    try err.print("Status: {s} ({s} {d})\n", .{ label, result.backend.name, result.status });
+    if (rounds.active()) try err.print("Solves: {d}\n", .{solves});
+    try err.writeAll(solutionLine(result.status, result.has_primal));
+    if (chosen) |index| {
+        const root = model.getRoot(index);
+        try err.print("Objective: {s} ({t})\n", .{ root.name, root.kind });
+        if (result.status == Solver.Status.unbounded) {
+            try err.writeAll("Objective value: unbounded\n");
+        } else if (result.objective) |value| try err.print("Objective value: {d}\n", .{value}) else try out.writeAll("Objective value: none (no feasible solution)\n");
+    } else try err.writeAll("Objective: feasibility\n");
+    if (conflict) |found| {
+        const instances = std.mem.count(bool, found.affected, &.{true});
+        switch (found.method) {
+            .constant_contradiction, .bound_propagation, .lp_certificate => try err.print("Conflict: {d} requirement instance{s} ({s}).\n", .{ instances, plural(instances), found.method.label() }),
+            .integrality => try err.writeAll("Conflict: the LP relaxation is feasible; integrality makes the model infeasible.\n"),
+            .none => try err.print("Conflict: none found; {s}.\n", .{found.note orelse "no step proved infeasibility"}),
+        }
+        // A run kept in memory cannot be evaluated later: it explains itself.
+        if (artifact.results != null) try err.writeAll("Explain it with: mica query solution::diagnosis\n");
+    }
+    if (result.best_bound) |bound| try err.print("Best bound: {d}\n", .{bound});
+    if (result.mip_gap) |gap| try err.print("MIP gap: {d}%\n", .{gap * 100});
+    if (artifact.results == null) if (conflict) |found| {
+        try err.writeByte('\n');
+        try diagnosis.write(run_arena.allocator(), solved.sources, err, &model, .{
+            .certificate = if (found.method == .lp_certificate) found.certificate else null,
+            .integrality = found.method == .integrality,
+            .note = found.note,
+        });
+    };
+    var status: u8 = if (result.succeeded()) 0 else 1;
+    // Outputs and expectations are evaluated after the last solve, whatever
+    // its outcome: a run without a solution has no decision values, but
+    // `solution::` relations.
+    if (source.air.output_count != 0 or source.air.after_solve.len != 0) {
+        // Separates the summary from the outputs on a terminal, not in
+        // standard output.
+        try err.writeByte('\n');
+        if (!try evaluateOutputs(gpa, io, compilation, artifact, solved, out, err) and status == 0) status = 1;
+    }
+    return status;
+}
+
+const Selection = struct { root: ?SolverModel.RootIndex };
+
+/// The objective root `requested` names, or the model's only objective
+/// (none: a feasibility solve). Null after reporting an unknown, ambiguous
+/// or missing selection, which is recorded in the artifact.
+fn selectObjective(model: *const SolverModel, requested: ?[]const u8, artifact: *Artifact, err: *std.Io.Writer) !?Selection {
+    var chosen: ?SolverModel.RootIndex = null;
+    var objectives: usize = 0;
+    for (model.roots, 0..) |root, i| {
+        if (root.kind == .requirement) continue;
+        objectives += 1;
+        const name = requested orelse {
+            chosen = @fromBackingInt(@intCast(i));
+            continue;
+        };
+        if (!std.mem.eql(u8, name, root.name)) continue;
+        if (chosen != null) {
+            try artifact.failure("Objective name is ambiguous.");
+            try err.print("Objective name is ambiguous: {s}\n", .{name});
+            return null;
+        }
+        chosen = @fromBackingInt(@intCast(i));
+    }
+    if ((requested != null and chosen == null) or (requested == null and objectives > 1)) {
+        try artifact.failure(if (requested != null) "Unknown objective." else "Multiple objectives; select one with objective in mica.zon.");
+        if (requested) |name| try err.print("Unknown objective: {s}\n", .{name}) else try err.writeAll("Multiple objectives; set .objective in mica.zon (or in a profile).\n");
+        try err.writeAll("Available objectives:\n");
+        for (model.roots) |root| if (root.kind != .requirement) {
+            try err.print("  {s} ({t})\n", .{ root.name, root.kind });
+        };
+        if (objectives == 0) try err.writeAll("  (none: remove .objective for a feasibility solve)\n");
+        return null;
+    }
+    return .{ .root = chosen };
+}
+
+/// Prints the model's outputs over the run just solved, and reports its
+/// expectations that fail after solving: from its saved files, also written
+/// as CSV to `outputs/`, or from `solved` for a run kept in memory. False
+/// after an output or an expectation failed.
+fn evaluateOutputs(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, artifact: *const Artifact, solved: run_results.Run, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
+    const plan = &compilation.plan.?;
+    // Grounding reported these operations without a result already.
+    const reported = try gpa.alloc(usize, artifact.metadata.undefined_rows.len);
+    defer gpa.free(reported);
+    for (reported, artifact.metadata.undefined_rows) |*offset, pair| offset.* = plan.graph.get(@intCast(pair[0])).location.start;
+    const request: query.Request = .{
+        .model = compilation.sources.?.text,
+        .model_path = compilation.paths[0],
+        .model_diagnostics = compilation.modelDiagnostics(),
+        .mode = .outputs,
+        .output_dir = if (artifact.directory != null) try artifact.filePath("outputs") else null,
+        .color = compilation.color,
+        .reported = reported,
+    };
+    if (artifact.results) |results_path| return query.run(gpa, io, .{ .results = results_path }, request, out, err);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const results = try run_results.fromRun(arena.allocator(), solved);
+    return query.evaluate(gpa, io, .{ .results = &results, .inputs = null }, request, out, err);
+}
+
+/// The `Solution:` line of a run summary.
+fn solutionLine(status: i32, has_primal: bool) []const u8 {
+    const unbounded = "Solution: none: the objective is unbounded, it improves without limit. A decision it rewards usually lacks a bound (decisions are free by default)";
+    if (status == Solver.Status.unbounded)
+        return if (has_primal) unbounded ++ "; the saved values are one feasible assignment, not an optimum.\n" else unbounded ++ ".\n";
+    if (!has_primal) return "Solution: no feasible solution found.\n";
+    return if (status == Solver.Status.optimal) "Solution: optimal\n" else "Solution: feasible (not proven optimal)\n";
+}
+
+/// After a solve of a model with lazy requirements: evaluates what reads the
+/// run's results over `values`, the solution of `model`, and adds the
+/// instances the lazy requirements select to `rounds.lazy`. Returns how many
+/// constraint rows they add that the model does not have (0: the fixed
+/// point); null after reporting a failure, which is recorded in the artifact.
+fn nextRound(gpa: std.mem.Allocator, compilation: *const Compilation, rounds: *Rounds, model: *const SolverModel, values: []const f64, result: Solver.Result, solves: u32, artifact: *Artifact, err: *std.Io.Writer) !?usize {
+    assert(rounds.active() and result.has_primal);
+    const plan = &compilation.plan.?;
+    const air = &compilation.air.?;
+    const report = compilation.reporter(err);
+    const state = &rounds.state.?;
+    const grounding = &rounds.grounding.?;
+    try rounds.results.?.fill(gpa, plan, .{
+        .model = model,
+        .values = values,
+        .objective = result.objective,
+        .status = Solver.statusName(result.status),
+        .round = solves,
+    });
+    const counts = try gpa.alloc(u64, plan.graph.operators.len);
+    defer gpa.free(counts);
+    @memset(counts, 0);
+    var failed: ?Plan.RelationId = null;
+    var duplicates: std.ArrayList(evaluator.Duplicate) = .empty;
+    defer {
+        for (duplicates.items) |duplicate| gpa.free(duplicate.key);
+        duplicates.deinit(gpa);
+    }
+    const added = blk: {
+        evaluator.executeRound(gpa, plan, state, .{ .grounding = grounding, .undefined_rows = counts, .failed = &failed, .duplicates = &duplicates }) catch |e| break :blk e;
+        try report.undefinedOperations(gpa, counts);
+        if (undefined_rows.total(counts) != 0) {
+            failed = null;
+            break :blk error.UndefinedOperation;
+        }
+        // What grounding checks of the data holds for what the results
+        // define, too.
+        const missing_keys = try report.missingKeys(gpa, state);
+        const missing_casts = try report.entityCasts(gpa, air, state);
+        const missing_reads = try report.readChecks(gpa, air, state);
+        if (missing_keys or missing_casts) break :blk error.MissingKey;
+        if (missing_reads) break :blk error.MissingRead;
+        break :blk model_builder.absorb(gpa, plan, state, grounding, .{ .failed = &failed }, &rounds.lazy.?);
+    };
+    return added catch |e| {
+        if (e == error.OutOfMemory) return e;
+        try artifact.failure(@errorName(e));
+        try report.groundingFailure(e, failed, duplicates.items);
+        return null;
+    };
+}
+
+/// Snapshot the external sources the plan reads (and those only outputs
+/// read) into `inputs.db` (connectors are used only for that), then ground.
+/// Null after reporting a failure, which is recorded in the artifact.
+fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, artifact: *Artifact, err: *std.Io.Writer, rounds: *Rounds) !?SolverModel {
+    const plan = &compilation.plan.?;
+    const air = &compilation.air.?;
+    const report = compilation.reporter(err);
+    if (plan.affine.ineligible) |ineligible| {
+        try artifact.failure(ineligible.reason);
+        try report.groundingFailure(error.UnsupportedAffineModel, null, &.{});
+        return null;
+    }
+    artifact.metadata.stage = "snapshot";
+    const plan_sources = try external.sources(gpa, plan);
+    const sources = try external.appendSources(gpa, plan_sources, compilation.output_sources);
+    defer external.freeSources(gpa, sources);
+    // A run kept in memory has no external sources (`Artifact.memory`), so
+    // there is nothing to snapshot.
+    assert(rounds.state == null);
+    if (artifact.directory != null) {
+        const inputs_path = try artifact.filePath("inputs.db");
+        var diagnostic: external.Diagnostic = .{};
+        compilation.inputs.snapshot(gpa, sources, inputs_path, &diagnostic) catch |e| {
+            if (e == error.OutOfMemory) return e;
+            try artifact.failure(@errorName(e));
+            if (diagnostic.message.len != 0) {
+                try err.print("Input snapshot failed: {f}\n", .{diagnostic});
+            } else try err.print("Input snapshot failed: {s}\n", .{@errorName(e)});
+            return null;
+        };
+        rounds.snapshot = try DatabaseFile.open(gpa, io, inputs_path);
+    } else assert(sources.len == 0);
+    artifact.metadata.stage = "grounding";
+    rounds.state = Database.init(gpa, plan) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        try artifact.failure(@errorName(e));
+        try err.print("Grounding failed: {s}\n", .{@errorName(e)});
+        return null;
+    };
+    const state = &rounds.state.?;
+    if (rounds.snapshot) |*file| try state.attach(gpa, plan, file, null);
+    rounds.grounding = try Grounding.init(gpa);
+    const grounding = &rounds.grounding.?;
+    // No solve yet: the results a model reads have no rows.
+    rounds.results = try RoundResults.init(gpa, plan, state);
+    rounds.lazy = try model_builder.Lazy.init(gpa, plan);
+    const lazy = &rounds.lazy.?;
+    const counts = try gpa.alloc(u64, plan.graph.operators.len);
+    defer gpa.free(counts);
+    @memset(counts, 0);
+    var failed: ?Plan.RelationId = null;
+    var duplicates: std.ArrayList(evaluator.Duplicate) = .empty;
+    defer {
+        for (duplicates.items) |duplicate| gpa.free(duplicate.key);
+        duplicates.deinit(gpa);
+    }
+    const evaluated = blk: {
+        const grounding_progress = progress.start("Grounding", 0);
+        defer grounding_progress.end();
+        evaluator.execute(gpa, plan, state, .{ .grounding = grounding, .undefined_rows = counts, .failed = &failed, .duplicates = &duplicates }) catch |e| break :blk e;
+        try report.undefinedOperations(gpa, counts);
+        try recordUndefined(artifact, counts);
+        if (undefined_rows.total(counts) != 0) {
+            // An operation without a result fails the comparison that reads
+            // it, so an expectation can fail at the same row: report those too.
+            if (model_builder.build(gpa, plan, state, grounding, .{ .failed = &failed })) |built| {
+                var partial = built;
+                defer partial.deinit();
+                _ = try report.expectFailures(&partial);
+            } else |e| if (e == error.OutOfMemory) return e;
+            failed = null;
+            break :blk error.UndefinedOperation;
+        }
+        const missing_keys = try report.missingKeys(gpa, state);
+        const missing_casts = try report.entityCasts(gpa, air, state);
+        const missing_reads = try report.readChecks(gpa, air, state);
+        if (missing_keys or missing_casts) break :blk error.MissingKey;
+        if (missing_reads) break :blk error.MissingRead;
+        try report.entityLiterals(air, state);
+        artifact.metadata.idle_changes = try Report.findIdleChanges(artifact.allocator, plan, air, state);
+        try report.idleChanges(air, artifact.metadata.idle_changes);
+        // The instances lazy requirements select without a solution.
+        _ = model_builder.absorb(gpa, plan, state, grounding, .{ .failed = &failed }, lazy) catch |e| break :blk e;
+        break :blk model_builder.build(gpa, plan, state, grounding, .{ .failed = &failed, .lazy = lazy });
+    };
+    const model = evaluated catch |e| {
+        if (e == error.OutOfMemory) return e;
+        try artifact.failure(@errorName(e));
+        try report.groundingFailure(e, failed, duplicates.items);
+        return null;
+    };
+    artifact.metadata.drops = try dupeDrops(artifact.allocator, model.drops);
+    return model;
+}
+
+/// Sparse (operator, rows) pairs of `counts`, for `Metadata.undefined_rows`.
+fn recordUndefined(artifact: *Artifact, counts: []const u64) !void {
+    var pairs: std.ArrayList([2]u64) = .empty;
+    for (counts, 0..) |count, op| if (count != 0) try pairs.append(artifact.allocator, .{ op, count });
+    artifact.metadata.undefined_rows = pairs.items;
+}
+
+/// A deep copy of `drops` in `a`.
+fn dupeDrops(a: std.mem.Allocator, drops: []const SolverModel.Drop) ![]const SolverModel.Drop {
+    const copy = try a.alloc(SolverModel.Drop, drops.len);
+    for (copy, drops) |*to, from| {
+        const samples = try a.alloc([]const types.Value, from.samples.len);
+        for (samples, from.samples) |*sample, keys| {
+            const values = try a.alloc(types.Value, keys.len);
+            for (values, keys) |*value, key| value.* = switch (key) {
+                .string => |text| .{ .string = try a.dupe(u8, text) },
+                else => key,
+            };
+            sample.* = values;
+        }
+        to.* = .{ .declaration = from.declaration, .requirement = try a.dupe(u8, from.requirement), .changed = try a.dupe(u8, from.changed), .kind = from.kind, .count = from.count, .samples = samples };
+    }
+    return copy;
+}
+
+fn plural(count: usize) []const u8 {
+    return if (count == 1) "" else "s";
+}
+
+/// Compiles `model` (a single file) and runs it in memory with `config`, as
+/// `mica run` does; what it prints to standard output, then to standard
+/// error, and its exit status.
+fn runForTest(model: []const u8, config: ProjectConfig) ![]u8 {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data = model });
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    var compilation: Compilation = undefined;
+    defer compilation.deinit();
+    const status: u8 = if (try compilation.init(gpa, arena.allocator(), io, .{ .dir = tmp.dir, .roots = &.{"model.mica"} }, &err.writer)) blk: {
+        var artifact = Artifact.memory(arena.allocator(), io, .{ .objective = config.objective });
+        break :blk try run(gpa, io, &compilation, &config, &artifact, &out.writer, &err.writer);
+    } else 1;
+    return std.fmt.allocPrint(gpa, "{s}--- stderr\n{s}--- status {d}\n", .{ out.written(), err.written(), status });
+}
+
+fn expectRun(model: []const u8, config: ProjectConfig, snapshot: anytype) !void {
+    const got = try runForTest(model, config);
+    defer std.testing.allocator.free(got);
+    try snapshot.diff(got);
+}
+
+test "a run solves, prints its summary and outputs, and reports failed expectations" {
+    const model =
+        \\use std::sum;
+        \\def demand(key k: i64, n: f64) { (1, 3.0); (2, 4.0) }
+        \\var ship(k: i64) -> (v: continuous) { k in demand and v >= 0.0 and v <= 10.0 }
+        \\require meet { forall k in demand { ship[k] >= demand[k] } }
+        \\minimize cost { sum { ship[k] for k } }
+        \\output plan(k, v) { k in demand and v = ship[k] }
+        \\expect small { forall k in demand { ship[k] <= 3.5 } }
+        \\
+    ;
+    try expectRun(model, .{}, snaptest.snap(@src(),
+        \\plan:
+        \\k | v
+        \\--+--
+        \\1 | 3
+        \\2 | 4
+        \\(2 rows)
+        \\
+        \\--- stderr
+        \\Status: optimal (HiGHS 7)
+        \\Solution: optimal
+        \\Objective: cost (minimize)
+        \\Objective value: 7
+        \\Best bound: 7
+        \\
+        \\model.mica:7:37: error: expectation small fails for 1 instance
+        \\  |
+        \\7 | expect small { forall k in demand { ship[k] <= 3.5 } }
+        \\  |                                     ^~~~
+        \\k | ship[k]
+        \\--+--------
+        \\2 | 4
+        \\Expectations fail after solving (see above).
+        \\--- status 1
+        \\
+    ));
+    try expectRun(model, .{ .objective = "profit" }, snaptest.snap(@src(),
+        \\--- stderr
+        \\Unknown objective: profit
+        \\Available objectives:
+        \\  cost (minimize)
+        \\--- status 2
+        \\
+    ));
+}
+
+test "a run reports infeasible requirements and data errors at the source" {
+    // The bound and the requirement conflict.
+    try expectRun(
+        \\def cap(key k: i64, n: f64) { (1, 2.0) }
+        \\var x(k: i64) -> (v: continuous) { k in cap and v >= 0.0 and v <= cap[k] }
+        \\require over { forall k in cap { x[k] >= 5.0 } }
+        \\
+    , .{}, snaptest.snap(@src(),
+        \\--- stderr
+        \\Status: infeasible (HiGHS 8)
+        \\Solution: no feasible solution found.
+        \\Objective: feasibility
+        \\Conflict: 1 requirement instance (bound propagation).
+        \\
+        \\Conflicting requirements and decision bounds:
+        \\  Contradiction: over(k=1) [lower]: 5 <= (1 * x(k=1).v)
+        \\     the largest achievable activity is 2, but the lower bound is 5 (short by 3)
+        \\  Declared decision bounds used:
+        \\    x(k=1).v <= 2 (continuous)
+        \\
+        \\Source for over(k=1):
+        \\  model.mica:3
+        \\require over { forall k in cap { x[k] >= 5.0 } }
+        \\
+        \\Each step follows from the listed requirement and decision bounds; these requirements conflict even when integer decisions may take fractional values.
+        \\The displayed conflict is not necessarily the only conflict.
+        \\
+        \\Next steps:
+        \\  Check the data behind it: evaluate the `model::` data relations these requirements read.
+        \\  Decide what may give: soften requirements in a copy of the model, e.g. `over`; see "Soft requirements" in `mica docs --full`.
+        \\--- status 1
+        \\
+    ));
+    // Two rows with one key.
+    try expectRun(
+        \\def cap(key k: i64, n: f64) { (1, 2.0); (1, 3.0) }
+        \\var x(k: i64) -> (v: continuous) { k in cap and v >= 0.0 and v <= cap[k] }
+        \\
+    , .{}, snaptest.snap(@src(),
+        \\--- stderr
+        \\model.mica:1:31: error: grounding failed: 'cap' has two rows with key (1), but a relation with `key` columns has one row per key; keep one
+        \\  |
+        \\1 | def cap(key k: i64, n: f64) { (1, 2.0); (1, 3.0) }
+        \\  |                               ^
+        \\--- status 1
+        \\
+    ));
+    // An operation without a result.
+    try expectRun(
+        \\def stock(key k: i64, n: i64) { (1, 6); (2, 0) }
+        \\def share(key k: i64, s: i64) { k in stock and s = 6 % stock[k] }
+        \\var x(k: i64) -> (v: continuous) { k in share and v >= 0.0 }
+        \\
+    , .{}, snaptest.snap(@src(),
+        \\--- stderr
+        \\model.mica:2:54: error: '%' has no result for 1 row of 'share' (division by zero)
+        \\  |
+        \\2 | def share(key k: i64, s: i64) { k in stock and s = 6 % stock[k] }
+        \\  |                                                      ^
+        \\model.mica: grounding failed: operations without a result (see above) are errors; guard them (e.g. `c != 0.0 and r = l / c`)
+        \\--- status 1
+        \\
+    ));
+}
+
+test "a lazy requirement is solved again until a solve adds no row" {
+    const model =
+        \\use solution;
+        \\use std::sum;
+        \\def need(key k: i64, n: f64) { (1, 3.0); (2, 0.0); (3, 1.0) }
+        \\var x(k: i64) -> (v: continuous) { k in need and v >= 0.0 and v <= 9.0 }
+        \\minimize total { sum { x[k] for k } }
+        \\def short(k: i64) { solution::x::value[k] < need[k] }
+        \\require enough { forall k in short { x[k] >= need[k] } }
+        \\output level(k, v) { k in need and v = x[k] }
+        \\
+    ;
+    try expectRun(model, .{}, snaptest.snap(@src(),
+        \\level:
+        \\k | v
+        \\--+--
+        \\1 | 3
+        \\2 | 0
+        \\3 | 1
+        \\(3 rows)
+        \\--- stderr
+        \\Solve 1: lazy requirements add 2 constraint rows
+        \\Status: optimal (HiGHS 7)
+        \\Solves: 2
+        \\Solution: optimal
+        \\Objective: total (minimize)
+        \\Objective value: 4
+        \\Best bound: 4
+        \\
+        \\--- status 0
+        \\
+    ));
+    // One solve is not enough.
+    try expectRun(model, .{ .max_rounds = 1 }, snaptest.snap(@src(),
+        \\--- stderr
+        \\Solve 1: lazy requirements add 2 constraint rows
+        \\Lazy requirements still add constraint rows after 1 solve (max_rounds in mica.zon), so the last solution does not satisfy them.
+        \\--- status 1
+        \\
+    ));
+}

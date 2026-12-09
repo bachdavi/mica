@@ -31,6 +31,8 @@ const Inputs = @This();
 
 io: std.Io,
 connection: DuckDbLibrary.Connection = null,
+/// The directory relative CSV paths are read from: the project's.
+dir: std.Io.Dir = .cwd(),
 csv_files: []const ProjectConfig.CsvFile = &.{},
 
 pub fn catalog(self: *Inputs) Catalog {
@@ -58,7 +60,7 @@ fn lookup(context: *anyopaque, scratch: Allocator, table: []const u8) Allocator.
                 .message = try std.fmt.allocPrint(scratch, "no CSV source '{s}'; list it under .csv in {s}", .{ location.name, ProjectConfig.filename }),
             } };
             var diagnostic: external.Diagnostic = .{};
-            const names = csv.header(scratch, self.io, file.path, &diagnostic) catch |e| switch (e) {
+            const names = csv.header(scratch, self.io, self.dir, file.path, &diagnostic) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return .{ .failure = .{
                     .kind = .catalog_error,
@@ -138,7 +140,7 @@ pub fn load(self: *const Inputs, gpa: Allocator, source: external.Source, diagno
                 diagnostic.message = "not listed under .csv in " ++ ProjectConfig.filename;
                 return error.UnknownSource;
             };
-            return csv.load(gpa, self.io, file.path, source, diagnostic) catch |e| {
+            return csv.load(gpa, self.io, self.dir, file.path, source, diagnostic) catch |e| {
                 if (e == error.ReadFailed) {
                     var buffer: [512]u8 = undefined;
                     diagnostic.setMessage(std.fmt.bufPrint(&buffer, "cannot read {s}: {s}", .{ file.path, diagnostic.message }) catch diagnostic.message);

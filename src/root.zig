@@ -1,6 +1,7 @@
 //! The mica library used by `main.zig`: the Mica frontend (AST, AIR),
-//! planning, evaluation into a solver model, solver backends, run storage, and
-//! the `mica query` engine over saved runs.
+//! planning, evaluation into a solver model, solver backends, run storage,
+//! the `mica query` engine over saved runs, the run pipeline, and the
+//! command line itself (`cli`).
 pub const Ast = @import("language/Ast.zig");
 pub const Air = @import("language/Air.zig");
 pub const Flags = @import("Flags.zig");
@@ -50,6 +51,10 @@ pub const Highs = @import("solver/backend/Highs.zig");
 pub const Propagation = @import("solver/Propagation.zig");
 pub const Iis = @import("solver/Iis.zig");
 pub const diagnosis = @import("solver/diagnosis.zig");
+pub const Report = @import("diagnostics/Report.zig");
+pub const Compilation = @import("pipeline/Compilation.zig");
+pub const execute = @import("pipeline/execute.zig");
+pub const cli = @import("cli/cli.zig");
 
 // Test support shared by the in-file unit tests and the suites under test/.
 pub const snaptest = @import("testing/snaptest.zig");

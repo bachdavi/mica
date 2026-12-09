@@ -1,6 +1,6 @@
-//! CLI run storage under `.mica/runs`, rooted at the working directory
-//! (the project directory) unless a function takes a `dir`. Strings are owned
-//! by the caller's run-lifetime allocator. A run made by `memory` keeps its
+//! CLI run storage under `.mica/runs` of a project directory, which every
+//! function that finds or makes a run takes as `dir`. Strings are owned by
+//! the caller's run-lifetime allocator. A run made by `memory` keeps its
 //! metadata without a directory and writes nothing.
 const std = @import("std");
 const assert = std.debug.assert;
@@ -11,9 +11,15 @@ const ProjectConfig = @import("ProjectConfig.zig");
 const snaptest = @import("testing/snaptest.zig");
 
 id: []const u8,
-/// Null for a run kept in memory (`memory`).
+/// The absolute path of the project directory; empty for a run kept in
+/// memory. Files of the run are written by absolute path, since solver
+/// backends resolve paths against the process's working directory.
+root: []const u8,
+/// `.mica/runs/<id>`, relative to `root`, as runs are shown; null for a run
+/// kept in memory (`memory`).
 directory: ?[]const u8,
-/// The run's `results.db`; null for a run kept in memory.
+/// The absolute path of the run's `results.db`; null for a run kept in
+/// memory.
 results: ?[]const u8,
 allocator: std.mem.Allocator,
 io: std.Io,
@@ -69,36 +75,39 @@ pub const Settings = struct {
     profile: ?[]const u8 = null,
 };
 
-/// External sources (`ProjectConfig.Database` or `CsvFile`) with absolute
-/// paths, in `a`; names are borrowed.
-fn absoluteSources(a: std.mem.Allocator, io: std.Io, sources: anytype) ![]@TypeOf(sources[0]) {
+/// External sources (`ProjectConfig.Database` or `CsvFile`, relative to
+/// `dir`) with absolute paths, in `a`; names are borrowed.
+fn absoluteSources(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sources: anytype) ![]@TypeOf(sources[0]) {
     const Source = @TypeOf(sources[0]);
     const result = try a.alloc(Source, sources.len);
     for (result, sources) |*absolute, source| absolute.* = .{
         .name = source.name,
         // A missing file is reported when it is read.
-        .path = std.Io.Dir.cwd().realPathFileAlloc(io, source.path, a) catch source.path,
+        .path = dir.realPathFileAlloc(io, source.path, a) catch source.path,
     };
     return result;
 }
 
-/// `source` is the combined model text (see `SourceSet`), saved as `model.mica`.
-pub fn create(a: std.mem.Allocator, io: std.Io, source_paths: []const []const u8, source: []const u8, settings: Settings) !Artifact {
-    const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, ".mica/runs");
+/// A new run in `dir`'s `.mica/runs`. `source_paths` are relative to `dir`;
+/// `source` is the combined model text (see `SourceSet`), saved as
+/// `model.mica`.
+pub fn create(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, source_paths: []const []const u8, source: []const u8, settings: Settings) !Artifact {
+    try dir.createDirPath(io, runs_directory);
+    const root = try dir.realPathFileAlloc(io, ".", a);
     const timestamp = now(io);
     var sequence: usize = 0;
     while (true) : (sequence += 1) {
         const id = try std.fmt.allocPrint(a, "{d}-{d}", .{ timestamp, sequence });
-        const directory = try std.fmt.allocPrint(a, ".mica/runs/{s}", .{id});
-        cwd.createDir(io, directory, .default_dir) catch |e| switch (e) {
+        const directory = try std.fmt.allocPrint(a, runs_directory ++ "/{s}", .{id});
+        dir.createDir(io, directory, .default_dir) catch |e| switch (e) {
             error.PathAlreadyExists => continue,
             else => return e,
         };
         var artifact: Artifact = .{
             .id = id,
+            .root = root,
             .directory = directory,
-            .results = try std.fmt.allocPrint(a, "{s}/" ++ results_file, .{directory}),
+            .results = try std.fs.path.join(a, &.{ root, directory, results_file }),
             .allocator = a,
             .io = io,
             .metadata = .{
@@ -108,11 +117,11 @@ pub fn create(a: std.mem.Allocator, io: std.Io, source_paths: []const []const u8
                 .created_unix_ms = timestamp,
                 .source_paths = blk: {
                     const paths = try a.alloc([]const u8, source_paths.len);
-                    for (paths, source_paths) |*absolute, path| absolute.* = try cwd.realPathFileAlloc(io, path, a);
+                    for (paths, source_paths) |*absolute, path| absolute.* = try dir.realPathFileAlloc(io, path, a);
                     break :blk paths;
                 },
-                .input_databases = try absoluteSources(a, io, settings.databases),
-                .input_csv = try absoluteSources(a, io, settings.csv),
+                .input_databases = try absoluteSources(a, io, dir, settings.databases),
+                .input_csv = try absoluteSources(a, io, dir, settings.csv),
                 .solver_version = "",
                 .objective = settings.objective,
             },
@@ -129,6 +138,7 @@ pub fn memory(a: std.mem.Allocator, io: std.Io, settings: Settings) Artifact {
     assert(settings.databases.len == 0 and settings.csv.len == 0);
     return .{
         .id = "",
+        .root = "",
         .directory = null,
         .results = null,
         .allocator = a,
@@ -147,9 +157,14 @@ pub fn memory(a: std.mem.Allocator, io: std.Io, settings: Settings) Artifact {
     };
 }
 
-/// A file in the run directory; only for a saved run.
+/// The absolute path of a file in the run directory; only for a saved run.
 pub fn filePath(self: *const Artifact, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.directory.?, name });
+    return std.fs.path.join(self.allocator, &.{ self.root, self.directory.?, name });
+}
+
+/// The absolute path of the run directory; only for a saved run.
+fn absoluteDirectory(self: *const Artifact) ![]const u8 {
+    return std.fs.path.join(self.allocator, &.{ self.root, self.directory.? });
 }
 
 /// Whether the run saved `results.db`; runs that fail before solving, and
@@ -161,9 +176,8 @@ pub fn hasResults(self: *const Artifact) bool {
 }
 
 pub fn write(self: *const Artifact, name: []const u8, contents: []const u8) !void {
-    const directory = self.directory orelse return;
-    const path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ directory, name });
-    try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = contents });
+    if (self.directory == null) return;
+    try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = try self.filePath(name), .data = contents });
 }
 
 pub fn save(self: *const Artifact) !void {
@@ -179,7 +193,8 @@ pub fn solverOptions(self: *Artifact, solver: Solver) !void {
     self.metadata.solver = info.name;
     self.metadata.solver_version = info.version;
     // Without a directory the solver keeps its default: no log at all.
-    const directory = self.directory orelse return;
+    if (self.directory == null) return;
+    const directory = try self.absoluteDirectory();
     solver.configureOutput(directory) catch |e| if (e != error.UnsupportedOperation) return e;
     const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/solver.options", .{directory}, 0);
     solver.writeOptions(path) catch |e| {
@@ -193,16 +208,16 @@ pub fn solverOptions(self: *Artifact, solver: Solver) !void {
 
 /// Saves the solver's model as `<stem>.mps` or `<stem>.lp`, after loading.
 pub fn solverModel(self: *Artifact, solver: Solver, format: ProjectConfig.SolverFiles.ModelFormat) !void {
-    const directory = self.directory orelse return;
-    const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}.{s}", .{ directory, solver.info().file_stem, @tagName(format) }, 0);
+    if (self.directory == null) return;
+    const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}.{s}", .{ try self.absoluteDirectory(), solver.info().file_stem, @tagName(format) }, 0);
     solver.writeModel(path) catch |e| if (e != error.UnsupportedOperation) return e;
 }
 
 /// Saves the solver's native solution file as `<stem>.sol`, after a run that
 /// found a solution.
 pub fn solverSolution(self: *Artifact, solver: Solver) !void {
-    const directory = self.directory orelse return;
-    const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}.sol", .{ directory, solver.info().file_stem }, 0);
+    if (self.directory == null) return;
+    const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}.sol", .{ try self.absoluteDirectory(), solver.info().file_stem }, 0);
     solver.writeSolution(path) catch |e| if (e != error.UnsupportedOperation) return e;
 }
 
@@ -223,13 +238,16 @@ pub fn isPath(value: []const u8) bool {
     return std.mem.indexOfAny(u8, value, "/\\") != null or std.mem.endsWith(u8, value, ".db");
 }
 
-pub fn resolve(a: std.mem.Allocator, io: std.Io, value: []const u8) ![]const u8 {
+/// The results database a `--run` value names: a path as it is, or the
+/// absolute path of a run's in `dir`. Allocated in `a`.
+pub fn resolve(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, value: []const u8) ![]const u8 {
     if (isPath(value)) return value;
     if (value.len == 0) return error.InvalidRunId;
     for (value) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-') return error.InvalidRunId;
-    const result = try std.fmt.allocPrint(a, ".mica/runs/{s}/" ++ results_file, .{value});
-    try std.Io.Dir.cwd().access(io, result, .{});
-    return result;
+    var buffer: [256]u8 = undefined;
+    const relative = std.fmt.bufPrint(&buffer, runs_directory ++ "/{s}/" ++ results_file, .{value}) catch return error.InvalidRunId;
+    try dir.access(io, relative, .{});
+    return dir.realPathFileAlloc(io, relative, a);
 }
 
 const runs_directory = ".mica/runs";
@@ -485,11 +503,12 @@ pub fn clean(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, cleanup: Cleanup
 }
 
 /// A run's results; see `storage/run_results.zig`.
-const results_file = "results.db";
+pub const results_file = "results.db";
 
-/// Returns an owned path to the newest timestamp/sequence run with results.
-pub fn latest(a: std.mem.Allocator, io: std.Io) ![]const u8 {
-    var runs = std.Io.Dir.cwd().openDir(io, ".mica/runs", .{ .iterate = true }) catch |err| switch (err) {
+/// Returns an owned absolute path to the results of the newest
+/// (timestamp, sequence) run in `dir` that has them.
+pub fn latest(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]const u8 {
+    var runs = dir.openDir(io, runs_directory, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return error.NoSavedRuns,
         else => return err,
     };
@@ -511,13 +530,14 @@ pub fn latest(a: std.mem.Allocator, io: std.Io) ![]const u8 {
             error.FileNotFound => continue,
             else => return err,
         };
-        const path = try std.fmt.allocPrint(a, ".mica/runs/{s}", .{relative});
         if (best) |previous| a.free(previous);
-        best = path;
+        best = try a.dupe(u8, relative);
         best_time = timestamp;
         best_sequence = sequence;
     }
-    return best orelse error.NoSavedRuns;
+    const found = best orelse return error.NoSavedRuns;
+    defer a.free(found);
+    return runs.realPathFileAlloc(io, found, a);
 }
 
 /// Writes a run directory with `metadata` (JSON) and an empty results file.
@@ -599,4 +619,50 @@ test "runs list, filter, show, and clean" {
         \\No saved runs in .mica/runs.
         \\
     ).diff(out.written());
+}
+
+test "a run is made in its project directory, and found by ID and as the latest" {
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/model.mica", .data = "def p(x: i64) { x = 1 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "demand.csv", .data = "k\n1\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var run = try create(a, io, tmp.dir, &.{"src/model.mica"}, "def p(x: i64) { x = 1 }\n", .{
+        .csv = &.{.{ .name = "demand", .path = "demand.csv" }},
+        .project = "demo",
+    });
+    var out: std.Io.Writer.Allocating = .init(a);
+    // Without results the run is not the latest.
+    try out.writer.print("latest without results: {t}\n", .{if (latest(a, io, tmp.dir)) |_| error.Found else |e| e});
+    try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/" ++ results_file, .{run.directory.?}), .data = "" });
+    try run.finish("optimal");
+    try out.writer.print("directory: {s}\nresults: {s}\nby ID: {s}\nlatest: {s}\nsources: {s}, csv {s}\n", .{
+        run.directory.?,
+        run.results.?,
+        try resolve(a, io, tmp.dir, run.id),
+        try latest(a, io, tmp.dir),
+        run.metadata.source_paths[0],
+        run.metadata.input_csv[0].path,
+    });
+    try out.writer.print("unknown ID: {t}\npath: {s}\n", .{
+        if (resolve(a, io, tmp.dir, "9-9")) |_| error.Found else |e| e,
+        try resolve(a, io, tmp.dir, "elsewhere/results.db"),
+    });
+    const shown = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, out.written(), root, "<root>"), run.id, "<id>");
+    try snaptest.snap(@src(),
+        \\latest without results: NoSavedRuns
+        \\directory: .mica/runs/<id>
+        \\results: <root>/.mica/runs/<id>/results.db
+        \\by ID: <root>/.mica/runs/<id>/results.db
+        \\latest: <root>/.mica/runs/<id>/results.db
+        \\sources: <root>/src/model.mica, csv <root>/demand.csv
+        \\unknown ID: FileNotFound
+        \\path: elsewhere/results.db
+        \\
+    ).diff(shown);
 }

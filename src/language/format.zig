@@ -610,7 +610,10 @@ pub const Options = struct {
     paths: []const []const u8 = &.{},
 };
 
-pub fn run(gpa: Allocator, io: std.Io, options: Options, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+/// Formats `options.paths`, relative to `dir`, in place, or standard input.
+/// Returns the exit status: 1 when a file does not parse (or, with
+/// `options.check`, is not formatted), 2 for invalid options.
+pub fn run(gpa: Allocator, io: std.Io, dir: std.Io.Dir, options: Options, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const check = options.check;
     const stdin = options.stdin;
     if ((stdin and options.paths.len != 0) or (!stdin and options.paths.len == 0)) {
@@ -633,7 +636,7 @@ pub fn run(gpa: Allocator, io: std.Io, options: Options, out: *std.Io.Writer, er
     }
     var status: u8 = 0;
     for (options.paths) |path| {
-        formatFile(gpa, io, options, path, out, err) catch |e| {
+        formatFile(gpa, io, dir, options, path, out, err) catch |e| {
             if (e == error.OutOfMemory) return e;
             if (e != error.InvalidSource and e != error.Unformatted) try err.print("{s}: {s}\n", .{ path, @errorName(e) });
             status = 1;
@@ -868,9 +871,9 @@ fn headParen(tokens: []const Tokenizer.Token, open: usize) bool {
     };
 }
 
-fn formatFile(gpa: Allocator, io: std.Io, options: Options, path: []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !void {
+fn formatFile(gpa: Allocator, io: std.Io, dir: std.Io.Dir, options: Options, path: []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !void {
     const check = options.check;
-    const source = try std.Io.Dir.cwd().readFileAllocOptions(io, path, gpa, .unlimited, .of(u8), 0);
+    const source = try dir.readFileAllocOptions(io, path, gpa, .unlimited, .of(u8), 0);
     defer gpa.free(source);
     const result = try rewrite(gpa, options, source, path, err);
     defer gpa.free(result);
@@ -879,10 +882,10 @@ fn formatFile(gpa: Allocator, io: std.Io, options: Options, path: []const u8, ou
         try out.print("{s}\n", .{path});
         return error.Unformatted;
     }
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    const file = try dir.openFile(io, path, .{});
     defer file.close(io);
     const stat = try file.stat(io);
-    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .permissions = stat.permissions });
+    var atomic = try dir.createFileAtomic(io, path, .{ .permissions = stat.permissions });
     defer atomic.deinit(io);
     try atomic.file.writePositionalAll(io, result, 0);
     try atomic.replace(io);

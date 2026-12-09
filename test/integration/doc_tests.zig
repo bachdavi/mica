@@ -24,9 +24,9 @@ const snaptest = mica.snaptest;
 const Doc = struct { name: []const u8, text: []const u8 };
 
 const docs = [_]Doc{
-    .{ .name = "mica.md", .text = @embedFile("mica_docs") },
-    .{ .name = "mica_cheatsheet.md", .text = @embedFile("mica_cheatsheet") },
-    .{ .name = "SKILL.md", .text = @embedFile("mica_skill") },
+    .{ .name = "mica.md", .text = mica.cli.docs.full },
+    .{ .name = "mica_cheatsheet.md", .text = mica.cli.docs.cheatsheet },
+    .{ .name = "SKILL.md", .text = mica.cli.docs.skill },
 };
 
 const Snippet = struct {

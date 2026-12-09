@@ -1,0 +1,523 @@
+//! The `mica` command line: parses the arguments (`commands.zig`) and runs
+//! the command in an `Env`. `main.zig` is a thin wrapper that makes the
+//! `Env` for the process and exits with the status `run` returns.
+const std = @import("std");
+const assert = std.debug.assert;
+pub const Env = @import("Env.zig");
+pub const Output = @import("Output.zig");
+pub const commands = @import("commands.zig");
+const build = @import("build.zig");
+const Flags = @import("../Flags.zig");
+const Artifact = @import("../Artifact.zig");
+const ProjectConfig = @import("../ProjectConfig.zig");
+const file_modules = @import("../language/file_modules.zig");
+const format = @import("../language/format.zig");
+const progress = @import("../diagnostics/progress.zig");
+const query = @import("../query.zig");
+const snaptest = @import("../testing/snaptest.zig");
+
+/// The documentation shipped in the binary, for `mica skill` and
+/// `mica docs`.
+pub const docs = struct {
+    pub const skill = @embedFile("mica_skill");
+    pub const full = @embedFile("mica_docs");
+    pub const cheatsheet = @embedFile("mica_cheatsheet");
+};
+
+/// Runs the command `args` (without the program name) names. Returns the
+/// exit status: 0 on success, 1 when the command failed, 2 for invalid
+/// arguments or settings.
+pub fn run(env: *const Env, args: []const []const u8) !u8 {
+    const a = env.arena;
+    const out = env.out;
+    const err = env.err;
+    var flags: Flags = .{ .arena = a, .args = args, .diagnostics = err };
+    const command = flags.parse(commands.Command) catch |e| switch (e) {
+        error.Help => {
+            try out.writeAll(flags.help);
+            return 0;
+        },
+        error.InvalidArguments => {
+            // A bare `mica` gets the command list; anything else a pointer
+            // to the help of the command it names.
+            if (args.len == 0) try err.writeAll(flags.help) else {
+                const named = try std.mem.join(a, " ", args[0..flags.command_len]);
+                try err.print("Run 'mica {s}{s}--help' for usage.\n", .{ named, if (named.len == 0) "" else " " });
+            }
+            return 2;
+        },
+        else => return e,
+    };
+    switch (command) {
+        .init => {
+            const folder = std.fs.path.basename(env.cwd_path);
+            const name = if (folder.len == 0) "model" else folder;
+            ProjectConfig.initialize(a, env.io, env.cwd, name, out) catch |e| {
+                try err.print("Could not initialize project: {s}\n", .{@errorName(e)});
+                return 1;
+            };
+            try out.writeAll("\nNext: mica build run\n");
+            return 0;
+        },
+        .skill => {
+            try out.writeAll(docs.skill);
+            return 0;
+        },
+        .docs => |options| {
+            try out.writeAll(if (options.full) docs.full else docs.cheatsheet);
+            return 0;
+        },
+        .clean => |options| {
+            var project = try Project.open(env);
+            defer project.close(env.io);
+            const deleted = try Artifact.clean(a, env.io, project.dir, .{ .failed = options.failed, .keep = options.keep });
+            try out.print("Deleted {d} run{s} in .mica/runs.\n", .{ deleted, if (deleted == 1) "" else "s" });
+            return 0;
+        },
+        .config => |options| {
+            var project = try Project.open(env);
+            defer project.close(env.io);
+            const config = (try project.loadConfig(env, options.profile)) orelse return 2;
+            try out.print("{s: <16}{s}\n", .{ "config", project.location.config orelse "none (defaults; mica init creates mica.zon)" });
+            if (options.profile) |profile| try out.print("{s: <16}{s}\n", .{ "profile", profile });
+            try config.render(env.io, project.dir, out);
+            return 0;
+        },
+        .runs => |options| {
+            var project = try Project.open(env);
+            defer project.close(env.io);
+            if (options.id) |id| {
+                if (options.status != null or options.profile != null) {
+                    try err.writeAll("--status and --profile filter the list; they do not apply to one run.\n");
+                    return 2;
+                }
+                Artifact.show(a, env.io, project.dir, out, id, options.jsonl) catch |e| switch (e) {
+                    error.UnknownRun, error.NoSavedRuns => {
+                        try err.print("{s}: no such run in .mica/runs; mica runs lists them.\n", .{id});
+                        return 1;
+                    },
+                    else => return e,
+                };
+                return 0;
+            }
+            try Artifact.list(a, env.io, project.dir, out, options.jsonl, .{ .status = options.status, .profile = options.profile });
+            return 0;
+        },
+        .query => |options| {
+            var project = try Project.open(env);
+            defer project.close(env.io);
+            return queryCommand(env, &project, options);
+        },
+        .build => |step| {
+            var project = try Project.open(env);
+            defer project.close(env.io);
+            return switch (step) {
+                .check => |options| {
+                    const config = (try project.loadConfig(env, options.profile)) orelse return 2;
+                    return build.run(env, project.dir, .check, .{ .config = config, .profile = options.profile, .dump = options.dump });
+                },
+                .run => |options| {
+                    const config = (try project.loadConfig(env, options.profile)) orelse return 2;
+                    return build.run(env, project.dir, .run, .{ .config = config, .profile = options.profile });
+                },
+            };
+        },
+        .run => |options| {
+            // No project: the file alone, with default settings.
+            const config: ProjectConfig = .{ .model = options.file, .objective = options.objective };
+            return build.run(env, env.cwd, .run, .{ .config = config, .in_memory = true });
+        },
+        .fmt => |options| {
+            if (options.stdin or options.paths.len != 0) return format.run(env.gpa, env.io, env.cwd, options, out, err);
+            // Without files, format the project's model and its file modules.
+            var project = try Project.open(env);
+            defer project.close(env.io);
+            const config = (try project.loadConfig(env, null)) orelse return 2;
+            const roots = try a.alloc([]const u8, 1 + config.include.len);
+            roots[0] = config.model;
+            @memcpy(roots[1..], config.include);
+            var diagnostic: file_modules.Diagnostic = .{};
+            const files = file_modules.load(a, env.io, project.dir, roots, &diagnostic) catch |e| {
+                if (e != error.LoadFailed) return e;
+                try diagnostic.render(err, false);
+                return 1;
+            };
+            var project_options = options;
+            const paths = try a.alloc([]const u8, files.len);
+            for (paths, files) |*path, file| path.* = file.path;
+            project_options.paths = paths;
+            return format.run(env.gpa, env.io, project.dir, project_options, out, err);
+        },
+    }
+}
+
+/// The project the command runs in: the nearest directory upward from
+/// `Env.cwd` with a `mica.zon` (see `ProjectConfig.locate`), or `Env.cwd`
+/// itself. Paths in the project's settings and runs are relative to `dir`.
+const Project = struct {
+    location: ProjectConfig.Location,
+    /// The project directory; closed by `close`.
+    dir: std.Io.Dir,
+
+    fn open(env: *const Env) !Project {
+        const location = try ProjectConfig.locate(env.arena, env.io, env.cwd_path);
+        const dir = if (location.subdirectory.len == 0) env.cwd else try env.cwd.openDir(env.io, location.root, .{});
+        return .{ .location = location, .dir = dir };
+    }
+
+    fn close(self: *Project, io: std.Io) void {
+        // `Env.cwd` belongs to the caller.
+        if (self.location.subdirectory.len != 0) self.dir.close(io);
+        self.* = undefined;
+    }
+
+    /// The project settings with `profile` applied; null after reporting an
+    /// invalid configuration (exit status 2).
+    fn loadConfig(self: *const Project, env: *const Env, profile: ?[]const u8) !?ProjectConfig {
+        const config = ProjectConfig.load(env.gpa, env.arena, env.io, self.dir, env.err) catch |e| {
+            if (e == error.InvalidConfig) return null;
+            return e;
+        };
+        const name = profile orelse return config;
+        return config.select(env.arena, name, env.err) catch |e| {
+            if (e == error.InvalidConfig) return null;
+            return e;
+        };
+    }
+
+    /// `path` relative to the project directory when it is inside it, as
+    /// the project's files are shown.
+    fn shown(self: *const Project, path: []const u8) []const u8 {
+        const root = self.location.root;
+        const inside = std.mem.startsWith(u8, path, root) and path.len > root.len and std.fs.path.isSep(path[root.len]);
+        return if (inside) path[root.len + 1 ..] else path;
+    }
+};
+
+fn queryCommand(env: *const Env, project: *const Project, options: commands.Command.Query) !u8 {
+    const a = env.arena;
+    const io = env.io;
+    const err = env.err;
+    const modes = @as(u8, @intFromBool(options.expr != null)) + @intFromBool(options.file != null) + @intFromBool(options.list) + @intFromBool(options.describe);
+    const named = options.names.len != 0;
+    const valid = modes <= 1 and !(options.jsonl and options.csv) and
+        !((options.expr != null or options.file != null) and named) and
+        !(options.describe and options.names.len != 1) and
+        !((options.list or options.describe or (modes == 0 and !named)) and options.csv) and
+        !(options.csv and options.names.len > 1) and
+        !(modes == 0 and !named and options.jsonl);
+    if (!valid) {
+        try err.writeAll("Give relation names, --list [prefixes], --describe <relation>, --expr, or --file (at most one); at most one of --jsonl and --csv. --csv needs a single table, and the overview is text only.\nRun 'mica query --help' for usage.\n");
+        return 2;
+    }
+    const mode: query.Mode = if (options.list)
+        .{ .list = options.names }
+    else if (options.describe)
+        .{ .describe = options.names[0] }
+    else if (options.expr != null or options.file != null)
+        .query
+    else if (named)
+        .{ .show = options.names }
+    else
+        .overview;
+    // Run IDs name runs of the project; results database paths are the
+    // user's, relative to where the command runs.
+    const results = (if (options.run) |requested| resolveRun(env, project, requested) else Artifact.latest(a, io, project.dir)) catch |e| {
+        if (e == error.NoSavedRuns) {
+            try err.writeAll("No saved results found in .mica/runs. Run a model first or pass a results database path.\n");
+        } else try err.print("{s}: {s}\n", .{ options.run orelse "latest run", @errorName(e) });
+        return 1;
+    };
+    const baseline = if (options.baseline) |requested| resolveRun(env, project, requested) catch |e| {
+        try err.print("{s}: {s}\n", .{ requested, @errorName(e) });
+        return 1;
+    } else null;
+    // A run directory holds the model source and the input database path.
+    const directory = std.fs.path.dirname(results) orelse ".";
+    const model_path = try std.fs.path.join(a, &.{ directory, "model.mica" });
+    const model = std.Io.Dir.cwd().readFileAllocOptions(io, model_path, a, .unlimited, .of(u8), 0) catch |e| {
+        try err.print("{s}: {s}; query needs the run directory's saved model.\n", .{ project.shown(model_path), @errorName(e) });
+        return 1;
+    };
+    const query_path = options.file orelse "--expr";
+    const text: []const u8 = blk: {
+        if (options.expr) |expr| break :blk expr;
+        const file = options.file orelse break :blk "";
+        break :blk env.cwd.readFileAlloc(io, file, a, .unlimited) catch |e| {
+            try err.print("{s}: {s}\n", .{ query_path, @errorName(e) });
+            return 1;
+        };
+    };
+    // An invalid mica.zon must not stop evaluating saved runs; it only
+    // leaves live progress off.
+    var ignored: std.Io.Writer.Discarding = .init(&.{});
+    const config = ProjectConfig.load(env.gpa, a, io, project.dir, &ignored.writer) catch |e| switch (e) {
+        error.InvalidConfig => ProjectConfig{},
+        else => return e,
+    };
+    const live = env.startProgress(config.progress);
+    defer Env.stopProgress(live);
+    var spans: progress.Spans = .init(env.gpa, io);
+    defer spans.deinit();
+    progress.spans = &spans;
+    defer progress.spans = null;
+    const spans_path = try std.fs.path.join(a, &.{ directory, "query_spans.jsonl" });
+    spans.attach(.cwd(), spans_path) catch |e| try err.print("{s}: {s}; continuing without progress spans.\n", .{ project.shown(spans_path), @errorName(e) });
+    const ok = try query.run(env.gpa, io, .{ .results = results, .baseline = baseline }, .{
+        .model = model,
+        .model_path = project.shown(model_path),
+        .query = text,
+        .query_path = query_path,
+        .format = if (options.jsonl) .jsonl else if (options.csv) .csv else .table,
+        .color = env.color,
+        .mode = mode,
+    }, env.out, err);
+    return if (ok) 0 else 1;
+}
+
+/// The absolute path of the results database a `--run` or `--baseline`
+/// value names.
+fn resolveRun(env: *const Env, project: *const Project, value: []const u8) ![]const u8 {
+    if (Artifact.isPath(value)) return env.userPath(value);
+    return Artifact.resolve(env.arena, env.io, project.dir, value);
+}
+
+/// Runs `mica <args>` in `dir`, as a test; writes standard output, then
+/// standard error, then the exit status to `log`.
+fn runForTest(dir: std.Io.Dir, args: []const []const u8, log: *std.Io.Writer) !void {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const env: Env = .{
+        .gpa = gpa,
+        .arena = arena.allocator(),
+        .io = std.testing.io,
+        .cwd = dir,
+        .cwd_path = try dir.realPathFileAlloc(std.testing.io, ".", arena.allocator()),
+        .out = &out.writer,
+        .err = &err.writer,
+        .live_progress = false,
+    };
+    const status = try run(&env, args);
+    try log.writeAll("$ mica");
+    for (args) |arg| try log.print(" {s}", .{arg});
+    try log.print("\n{s}", .{out.written()});
+    if (err.written().len != 0) try log.print("--- stderr\n{s}", .{err.written()});
+    try log.print("--- status {d}\n", .{status});
+}
+
+test "invalid arguments point to the help of the command they name" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer log.deinit();
+    try runForTest(tmp.dir, &.{"solve"}, &log.writer);
+    try runForTest(tmp.dir, &.{ "build", "run", "--bogus" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "query", "--list", "--describe", "x" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "runs", "1-0", "--status", "optimal" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "fmt", "--stdin", "model.mica" }, &log.writer);
+    try snaptest.snap(@src(),
+        \\$ mica solve
+        \\--- stderr
+        \\Unknown command: solve
+        \\Run 'mica --help' for usage.
+        \\--- status 2
+        \\$ mica build run --bogus
+        \\--- stderr
+        \\Unknown option: --bogus
+        \\Run 'mica build run --help' for usage.
+        \\--- status 2
+        \\$ mica query --list --describe x
+        \\--- stderr
+        \\Give relation names, --list [prefixes], --describe <relation>, --expr, or --file (at most one); at most one of --jsonl and --csv. --csv needs a single table, and the overview is text only.
+        \\Run 'mica query --help' for usage.
+        \\--- status 2
+        \\$ mica runs 1-0 --status optimal
+        \\--- stderr
+        \\--status and --profile filter the list; they do not apply to one run.
+        \\--- status 2
+        \\$ mica fmt --stdin model.mica
+        \\--- stderr
+        \\--stdin formats standard input; give no files with it.
+        \\Run 'mica fmt --help' for usage.
+        \\--- status 2
+        \\
+    ).diff(log.written());
+}
+
+test "a project is initialized, checked, run, listed, queried and cleaned" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "work");
+    var work = try tmp.dir.openDir(io, "work", .{});
+    defer work.close(io);
+    var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer log.deinit();
+    try runForTest(work, &.{"init"}, &log.writer);
+    try runForTest(work, &.{"build"}, &log.writer);
+    try runForTest(work, &.{ "build", "run" }, &log.writer);
+    // From a subdirectory, the project is found upward.
+    try work.createDirPath(io, "notes");
+    var notes = try work.openDir(io, "notes", .{});
+    defer notes.close(io);
+    try runForTest(notes, &.{ "build", "run" }, &log.writer);
+    try runForTest(notes, &.{ "query", "plan::make" }, &log.writer);
+    try runForTest(notes, &.{ "query", "--run", "0-0" }, &log.writer);
+    try runForTest(notes, &.{ "clean", "--keep", "1" }, &log.writer);
+    try runForTest(notes, &.{"clean"}, &log.writer);
+    try runForTest(notes, &.{ "query", "plan::make" }, &log.writer);
+    try snaptest.snap(@src(),
+        \\$ mica init
+        \\Created src/model.mica
+        \\Created mica.zon
+        \\
+        \\Next: mica build run
+        \\--- status 0
+        \\$ mica build
+        \\Model: src/model.mica
+        \\Declarations: 1 decision, 1 requirement, 0 expectations, 1 objective, 6 definitions, 1 output
+        \\Objective: plan::profit (maximize)
+        \\Ready: mica build run
+        \\--- status 0
+        \\$ mica build run
+        \\plan::production:
+        \\p      | units
+        \\-------+------
+        \\gizmo  | 0
+        \\widget | 20
+        \\(2 rows)
+        \\--- stderr
+        \\Project: work
+        \\Run: <snap:ignore>
+        \\Results: .mica/runs/<snap:ignore>/results.db
+        \\Status: optimal (HiGHS 7)
+        \\Solution: optimal
+        \\Objective: plan::profit (maximize)
+        \\Objective value: 60
+        \\Best bound: 60
+        \\MIP gap: 0%
+        \\
+        \\--- status 0
+        \\$ mica build run
+        \\plan::production:
+        \\p      | units
+        \\-------+------
+        \\gizmo  | 0
+        \\widget | 20
+        \\(2 rows)
+        \\--- stderr
+        \\Project: work
+        \\Run: <snap:ignore>
+        \\Results: .mica/runs/<snap:ignore>/results.db
+        \\Status: optimal (HiGHS 7)
+        \\Solution: optimal
+        \\Objective: plan::profit (maximize)
+        \\Objective value: 60
+        \\Best bound: 60
+        \\MIP gap: 0%
+        \\
+        \\--- status 0
+        \\$ mica query plan::make
+        \\model::plan::make:
+        \\p      | units
+        \\-------+------
+        \\gizmo  | 0
+        \\widget | 20
+        \\(2 rows)
+        \\--- status 0
+        \\$ mica query --run 0-0
+        \\--- stderr
+        \\0-0: FileNotFound
+        \\--- status 1
+        \\$ mica clean --keep 1
+        \\Deleted 1 run in .mica/runs.
+        \\--- status 0
+        \\$ mica clean
+        \\Deleted 1 run in .mica/runs.
+        \\--- status 0
+        \\$ mica query plan::make
+        \\--- stderr
+        \\No saved results found in .mica/runs. Run a model first or pass a results database path.
+        \\--- status 1
+        \\
+    ).diff(log.written());
+}
+
+test "a file runs on its own, in memory" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data =
+        \\var x -> (v: continuous) { v >= 1.0 and v <= 4.0 }
+        \\minimize low { x }
+        \\maximize high { x }
+        \\
+    });
+    var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer log.deinit();
+    try runForTest(tmp.dir, &.{ "run", "model.mica" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "run", "--objective", "high", "model.mica" }, &log.writer);
+    try runForTest(tmp.dir, &.{"runs"}, &log.writer);
+    try snaptest.snap(@src(),
+        \\$ mica run model.mica
+        \\--- stderr
+        \\Multiple objectives; select one with --objective.
+        \\Available objectives:
+        \\  low (minimize)
+        \\  high (maximize)
+        \\--- status 2
+        \\$ mica run --objective high model.mica
+        \\--- stderr
+        \\Status: optimal (HiGHS 7)
+        \\Solution: optimal
+        \\Objective: high (maximize)
+        \\Objective value: 4
+        \\Best bound: 4
+        \\--- status 0
+        \\$ mica runs
+        \\No saved runs in .mica/runs.
+        \\--- status 0
+        \\
+    ).diff(log.written());
+}
+
+test "fmt formats the project's files, or the files given" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "mica.zon", .data = ".{ .model = \"src/model.mica\" }\n" });
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/model.mica", .data = "def p(x: i64){x=1}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other.mica", .data = "def q(x: i64){x=2}\n" });
+    var src = try tmp.dir.openDir(io, "src", .{});
+    defer src.close(io);
+    var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer log.deinit();
+    try runForTest(src, &.{ "fmt", "--check" }, &log.writer);
+    try runForTest(src, &.{"fmt"}, &log.writer);
+    try runForTest(tmp.dir, &.{ "fmt", "other.mica" }, &log.writer);
+    const formatted = try tmp.dir.readFileAlloc(io, "src/model.mica", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(formatted);
+    try log.writer.print("src/model.mica:\n{s}", .{formatted});
+    try snaptest.snap(@src(),
+        \\$ mica fmt --check
+        \\src/model.mica
+        \\--- status 1
+        \\$ mica fmt
+        \\src/model.mica
+        \\--- status 0
+        \\$ mica fmt other.mica
+        \\other.mica
+        \\--- status 0
+        \\src/model.mica:
+        \\def p(x: i64) {
+        \\    x = 1
+        \\}
+        \\
+    ).diff(log.written());
+}

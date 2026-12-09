@@ -882,7 +882,7 @@ test "fuzz mica syntax corpus: the parser and mica.ebnf agree on the docs and ex
     defer arena.deinit();
     const a = arena.allocator();
     var sources: std.ArrayList([:0]const u8) = .empty;
-    for ([_][]const u8{ @embedFile("mica_docs"), @embedFile("mica_cheatsheet"), @embedFile("mica_skill") }) |doc| {
+    for ([_][]const u8{ mica.cli.docs.full, mica.cli.docs.cheatsheet, mica.cli.docs.skill }) |doc| {
         var fence: ?usize = null;
         var offset: usize = 0;
         var lines = std.mem.splitScalar(u8, doc, '\n');

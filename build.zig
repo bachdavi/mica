@@ -33,6 +33,8 @@ pub fn build(b: *std.Build) void {
     });
     bindings.addIncludePath(highs.getEmittedIncludeTree());
     mod.addImport("c", bindings.createModule());
+    // The documentation `mica skill` and `mica docs` print (`cli/cli.zig`).
+    addDocs(mod, b);
     const exe = b.addExecutable(.{
         .name = "mica",
         .root_module = b.createModule(.{
@@ -42,9 +44,6 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "mica", .module = mod }},
         }),
     });
-    exe.root_module.addAnonymousImport("mica_skill", .{ .root_source_file = b.path(".agents/skills/mica/SKILL.md") });
-    exe.root_module.addAnonymousImport("mica_docs", .{ .root_source_file = b.path("src/language/mica.md") });
-    exe.root_module.addAnonymousImport("mica_cheatsheet", .{ .root_source_file = b.path("src/language/mica_cheatsheet.md") });
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
@@ -60,6 +59,7 @@ pub fn build(b: *std.Build) void {
     unit_test_module.addOptions("test_options", unit_test_options);
     unit_test_module.addImport("c", bindings.createModule());
     unit_test_module.linkLibrary(highs);
+    addDocs(unit_test_module, b);
     unit_test_module.addAnonymousImport("staffing_example", .{ .root_source_file = b.path("examples/staffing/src/model.mica") });
     const unit_tests = b.addTest(.{ .root_module = unit_test_module, .filters = filters });
     b.step("test", "Run the in-file unit tests of every source file").dependOn(&b.addRunArtifact(unit_tests).step);
@@ -91,21 +91,10 @@ pub fn build(b: *std.Build) void {
         module.addImport("test_options", test_options_module);
         module.addAnonymousImport("staffing_example", .{ .root_source_file = b.path("examples/staffing/src/model.mica") });
         switch (entry.suite) {
-            .docs => {
-                module.addOptions("mica_binary", binary);
-                module.addAnonymousImport("mica_skill", .{ .root_source_file = b.path(".agents/skills/mica/SKILL.md") });
-                module.addAnonymousImport("mica_docs", .{ .root_source_file = b.path("src/language/mica.md") });
-                module.addAnonymousImport("mica_cheatsheet", .{ .root_source_file = b.path("src/language/mica_cheatsheet.md") });
-            },
-            .examples => module.addOptions("mica_binary", binary),
+            .docs, .examples => module.addOptions("mica_binary", binary),
             // `syntax_fuzz.zig` generates from the grammar file, and checks
-            // it against the docs' snippets.
-            .fuzz => {
-                module.addAnonymousImport("mica_ebnf", .{ .root_source_file = b.path("src/language/mica.ebnf") });
-                module.addAnonymousImport("mica_skill", .{ .root_source_file = b.path(".agents/skills/mica/SKILL.md") });
-                module.addAnonymousImport("mica_docs", .{ .root_source_file = b.path("src/language/mica.md") });
-                module.addAnonymousImport("mica_cheatsheet", .{ .root_source_file = b.path("src/language/mica_cheatsheet.md") });
-            },
+            // it against the docs' snippets (`mica.cli.docs`).
+            .fuzz => module.addAnonymousImport("mica_ebnf", .{ .root_source_file = b.path("src/language/mica.ebnf") }),
             else => {},
         }
         const tests = b.addTest(.{ .root_module = module, .filters = if (filters.len == 0) entry.filters else filters });
@@ -117,3 +106,11 @@ pub fn build(b: *std.Build) void {
 }
 
 const Suite = enum { fuzz, differential_fuzz, engine_fuzz, integration, docs, examples, benchmark };
+
+/// The documentation shipped in the binary, as `mica_skill`, `mica_docs`
+/// and `mica_cheatsheet`.
+fn addDocs(module: *std.Build.Module, b: *std.Build) void {
+    module.addAnonymousImport("mica_skill", .{ .root_source_file = b.path(".agents/skills/mica/SKILL.md") });
+    module.addAnonymousImport("mica_docs", .{ .root_source_file = b.path("src/language/mica.md") });
+    module.addAnonymousImport("mica_cheatsheet", .{ .root_source_file = b.path("src/language/mica_cheatsheet.md") });
+}

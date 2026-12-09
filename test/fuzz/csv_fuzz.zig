@@ -544,7 +544,7 @@ fn endToEnd(gpa: Allocator, a: Allocator, d: Draw, text: []const u8, source: ext
     // The header reads only a prefix of the file.
     var header_diagnostic: external.Diagnostic = .{};
     const want_header = try expectHeader(a, text);
-    if (csv.header(a, io, csv_path, &header_diagnostic)) |header| {
+    if (csv.header(a, io, .cwd(), csv_path, &header_diagnostic)) |header| {
         const expected = want_header orelse {
             std.debug.print("header read {d} names where the reference reads none\n", .{header.len});
             return error.CsvMismatch;

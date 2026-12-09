@@ -307,13 +307,6 @@ pub const Location = struct {
     subdirectory: []const u8,
     /// Absolute path of `mica.zon`, when there is one.
     config: ?[]const u8,
-
-    /// A path the user gave relative to the starting directory, relative to
-    /// `root` instead; absolute paths are unchanged.
-    pub fn rebase(self: Location, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
-        if (self.subdirectory.len == 0 or path.len == 0 or std.fs.path.isAbsolute(path)) return path;
-        return std.fs.path.resolveAlloc(arena, &.{ self.subdirectory, path });
-    }
 };
 
 /// Searches `start` (absolute, without symlinks) and its parents for
@@ -500,11 +493,12 @@ test "project config parses defaults, databases, and backend overrides" {
         \\same=time_limit=60,mip_rel_gap=0.01,time_limit=2
         \\other=TimeLimit=2
     ).diff_fmt("model={s} solver={s}\ndatabases={s}:{s},{s}:{s}\nfiles: model={s} solution={}\nsame={s},{s},{s}\nother={s}", .{
-        config.model,                   @tagName(config.solver),
-        config.external.duckdb[0].name, config.external.duckdb[0].path,        config.external.duckdb[1].name,
-        config.external.duckdb[1].path, @tagName(config.solver_files.model.?), config.solver_files.solution,
-        same[0],                        same[1],                               same[2],
-        other[0],
+        config.model,                          @tagName(config.solver),
+        config.external.duckdb[0].name,        config.external.duckdb[0].path,
+        config.external.duckdb[1].name,        config.external.duckdb[1].path,
+        @tagName(config.solver_files.model.?), config.solver_files.solution,
+        same[0],                               same[1],
+        same[2],                               other[0],
     });
     var generated: std.Io.Writer.Allocating = .init(arena.allocator());
     try writeTemplate(&generated.writer, "my \"plan\"");
@@ -579,9 +573,9 @@ test "project profiles layer over base settings" {
         \\mica.zon: profile names must be nonempty.
         \\
     ).diff_fmt("quick: options={s},{s},{s} database={s}\ngurobi: model={s} solver={s} options={s} files={s},{} databases={s},{s}\n{s}", .{
-        quick.solver_options[0],        quick.solver_options[1],        quick.solver_options[2],  quick.external.duckdb[0].path,
-        gurobi.model,                   @tagName(gurobi.solver),        gurobi.solver_options[0], @tagName(gurobi.solver_files.model.?), gurobi.solver_files.solution,
-        gurobi.external.duckdb[0].path, gurobi.external.duckdb[1].path, err.written(),
+        quick.solver_options[0],      quick.solver_options[1],        quick.solver_options[2],        quick.external.duckdb[0].path,
+        gurobi.model,                 @tagName(gurobi.solver),        gurobi.solver_options[0],       @tagName(gurobi.solver_files.model.?),
+        gurobi.solver_files.solution, gurobi.external.duckdb[0].path, gurobi.external.duckdb[1].path, err.written(),
     });
     try std.testing.expectEqual(1, gurobi.solver_options.len);
     try std.testing.expectEqualStrings("demand.csv", gurobi.external.csv[0].path);
@@ -630,19 +624,14 @@ test "the project is the nearest directory with mica.zon" {
     const outside = try locate(a, io, base);
     try snaptest.snap(@src(),
         \\nested: root=<base>/project subdirectory=src/data config=<base>/project/mica.zon
-        \\rebased: src/what_if.mica src/data/x.mica /abs/model.mica
-        \\root: subdirectory= rebased=what_if.mica
+        \\root: subdirectory=
         \\outside: root=<base> config=null
         \\
-    ).diff_fmt("nested: root=<base>{s} subdirectory={s} config=<base>{s}\nrebased: {s} {s} {s}\nroot: subdirectory={s} rebased={s}\noutside: root=<base>{s} config={?s}\n", .{
+    ).diff_fmt("nested: root=<base>{s} subdirectory={s} config=<base>{s}\nroot: subdirectory={s}\noutside: root=<base>{s} config={?s}\n", .{
         nested.root[base.len..],
         nested.subdirectory,
         nested.config.?[base.len..],
-        try nested.rebase(a, "../what_if.mica"),
-        try nested.rebase(a, "./x.mica"),
-        try nested.rebase(a, "/abs/model.mica"),
         root.subdirectory,
-        try root.rebase(a, "what_if.mica"),
         outside.root[base.len..],
         outside.config,
     });
