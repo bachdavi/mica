@@ -1,6 +1,9 @@
 # <img src="assets/mica-icon-black.png#gh-light-mode-only" alt="" width="40" align="absmiddle"><img src="assets/mica-icon-white.png#gh-dark-mode-only" alt="" width="40" align="absmiddle"> mica
 Mica is a declarative language for decision problems. 
 
+> **Status:** Mica is at version 0.1.0 and under active development. Expect bugs and
+> rough edges. You are more than welcome to try it out.
+
 ## Installation
 
 Mica is implemented in Zig and requires Zig 0.17. Clone this repository and
