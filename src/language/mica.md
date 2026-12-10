@@ -1902,7 +1902,7 @@ parameters.
 | `solution::status(status)` | Solver status, e.g. `"optimal"`, `"infeasible"`. |
 | `solution::objective(value)` | Saved value of the selected objective; no row if none. |
 | `solution::round(round)` | Number of solves of the run: 1, or more when lazy requirements added instances between them. |
-| `solution::metric(name, value)` | Recorded solver metrics: `best_bound`, `mip_gap`, `solve_seconds`, `simplex_iterations`, `ipm_iterations`, `crossover_iterations`, `pdlp_iterations`, `mip_nodes`; the final check `verification_violations` (rows, bounds and integrality violated beyond the assignment-check tolerances) and, for LPs, `verification_dual_violations` (only those available). |
+| `solution::metric(name, value)` | Recorded solver metrics: `best_bound`, `mip_gap`, `solve_seconds`, `grounding_seconds` (wall time to ground the model, summed over the solves of lazy requirements), `simplex_iterations`, `ipm_iterations`, `crossover_iterations`, `pdlp_iterations`, `mip_nodes`; the final check `verification_violations` (rows, bounds and integrality violated beyond the assignment-check tolerances) and, for LPs, `verification_dual_violations` (only those available). |
 | `solution::<requirement>::status(keys..., status)` | `"violated"`, `"binding"`, or `"slack"` per instance, with the assignment-check tolerances (absolute 1e-6, relative 1e-9); violated wins over binding. |
 | `solution::<requirement>::slack(keys..., slack)` | Tightest normalized slack over the instance's comparisons; negative when violated, about 0 for satisfied equalities. |
 | `solution::<requirement>::comparison(keys..., index, activity, bound, limit)` | Each grounded comparison of the instance (`index` from 0): its activity and one row per finite bound (`bound` is `"lower"` or `"upper"`), in normalized units. |
@@ -2105,8 +2105,8 @@ comparisons is binding; violations take precedence.
 `solution::status` is the solver status; a feasible incumbent after a limit is
 distinguished from solver-reported optimality within tolerances.
 `solution::metric` has the best bound, relative MIP gap (a fraction), solver
-time (excluding compilation, grounding, and saving), and iteration and node
-counts, only those available. Optimal continuous-LP runs also save shadow prices
+time (excluding compilation, grounding, and saving), grounding time, and
+iteration and node counts, only those available. Optimal continuous-LP runs also save shadow prices
 per comparison and reduced costs per decision, with HiGHS's minimize/maximize
 sign convention. Shadow prices refer to normalized row bounds, not arbitrary
 source-data changes; they are local sensitivities, and allowable ranges are not

@@ -2279,7 +2279,7 @@ test "query lists model and solution relations with typed columns" {
         \\      1  solution::status(status: string)  solver status, e.g. "optimal"
         \\      1  solution::round(round: i64)  number of solves of the run
         \\      1  solution::objective(value: f64)  saved value of the selected objective
-        \\      5  solution::metric(name: string, value: f64)  solver metrics: best_bound, mip_gap, solve_seconds, iterations, mip_nodes
+        \\      5  solution::metric(name: string, value: f64)  solver metrics: best_bound, mip_gap, solve_seconds, grounding_seconds, iterations, mip_nodes
         \\      0  solution::certificate(name: string, keys: string, bound: string, limit: f64, multiplier: f64)  LP infeasibility proof: comparison bounds whose weighted sum is contradictory (empty: feasible run)
         \\      5  solution::source(name: string, kind: string, line: i64, text: string)  first source line of every declaration in the saved model
         \\      -  solution::disconnected(name: string, keys: string, column: i64)  decision columns the solve cannot depend on: no constraint path to the selected objective, or in no comparison when there is none (computed when queried)

@@ -401,6 +401,7 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\Objective value: 60
         \\Best bound: 60
         \\MIP gap: 0%
+        \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
         \\
         \\--- status 0
@@ -421,6 +422,7 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\Objective value: 60
         \\Best bound: 60
         \\MIP gap: 0%
+        \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
         \\
         \\--- status 0
@@ -480,6 +482,7 @@ test "a file runs on its own, in memory" {
         \\Objective: high (maximize)
         \\Objective value: 4
         \\Best bound: 4
+        \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
         \\--- status 0
         \\$ mica runs
@@ -514,6 +517,7 @@ test "a file's outputs print as JSON lines" {
         \\Objective: high (maximize)
         \\Objective value: 4
         \\Best bound: 4
+        \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
         \\
         \\--- status 0

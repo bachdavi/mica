@@ -49,7 +49,9 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
     const report = compilation.reporter(err);
     var rounds: Rounds = .{};
     defer rounds.deinit(gpa);
-    var model = (try ground(gpa, io, compilation, artifact, err, &rounds)) orelse return 1;
+    // Wall time of grounding, summed over the rounds of lazy requirements.
+    var grounding_seconds: f64 = 0;
+    var model = (try ground(gpa, io, compilation, artifact, err, &rounds, &grounding_seconds)) orelse return 1;
     defer model.deinit();
     // Only lazy requirements need the evaluation again.
     if (!rounds.active()) rounds.deinit(gpa);
@@ -115,7 +117,9 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
         // Without a solution nothing is selected: the run ends as solved.
         if (!rounds.active() or !solved.result.has_primal) break solved;
         artifact.metadata.stage = "grounding";
+        const regrounding: std.Io.Timestamp = .now(io, .awake);
         const added = (try nextRound(gpa, compilation, &rounds, &model, values, solved.result, solves, artifact, err)) orelse return 1;
+        grounding_seconds += secondsSince(io, regrounding);
         if (added == 0) break solved;
         try err.print("Solve {d}: lazy requirements add {d} constraint row{s}\n", .{ solves, added, plural(added) });
         if (solves >= config.max_rounds) {
@@ -124,12 +128,14 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
             return 1;
         }
         var failed: ?Plan.RelationId = null;
+        const rebuilding: std.Io.Timestamp = .now(io, .awake);
         const next = model_builder.build(gpa, plan, &rounds.state.?, &rounds.grounding.?, .{ .failed = &failed, .lazy = &rounds.lazy.? }) catch |e| {
             if (e == error.OutOfMemory) return e;
             try artifact.failure(@errorName(e));
             try report.groundingFailure(e, failed, &.{});
             return 1;
         };
+        grounding_seconds += secondsSince(io, rebuilding);
         model.deinit();
         model = next;
         // Roots are numbered again: the objective is found by its name.
@@ -156,6 +162,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
         if (outcome.verification.dual_violations) |count| try metrics.append(gpa, .{ .name = "verification_dual_violations", .value = @floatFromInt(count) });
     }
     if (rounds.active()) try metrics.append(gpa, .{ .name = "rounds", .value = @floatFromInt(solves) });
+    try metrics.append(gpa, .{ .name = "grounding_seconds", .value = grounding_seconds });
     if (config.solver_files.solution and result.has_primal) try artifact.solverSolution(solver);
     // An infeasible run saves its diagnosis, so queries never recompute it.
     var conflict: ?Conflict = null;
@@ -221,6 +228,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
     }
     if (result.best_bound) |bound| try err.print("Best bound: {d}\n", .{bound});
     if (result.mip_gap) |gap| try err.print("MIP gap: {d}%\n", .{gap * 100});
+    try err.print("Grounding time: {f}\n", .{Seconds{ .value = grounding_seconds }});
     if (solve_seconds) |seconds| try err.print("Solve time: {f}\n", .{Seconds{ .value = seconds }});
     if (artifact.results == null) if (conflict) |found| {
         try err.writeByte('\n');
@@ -370,7 +378,8 @@ fn nextRound(gpa: std.mem.Allocator, compilation: *const Compilation, rounds: *R
 /// Snapshot the external sources the plan reads (and those only outputs
 /// read) into `inputs.db` (connectors are used only for that), then ground.
 /// Null after reporting a failure, which is recorded in the artifact.
-fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, artifact: *Artifact, err: *std.Io.Writer, rounds: *Rounds) !?SolverModel {
+/// Sets `seconds` to the wall time of grounding, without the snapshot.
+fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, artifact: *Artifact, err: *std.Io.Writer, rounds: *Rounds, seconds: *f64) !?SolverModel {
     const plan = &compilation.plan.?;
     const air = &compilation.air.?;
     const report = compilation.reporter(err);
@@ -400,6 +409,8 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
         rounds.snapshot = try DatabaseFile.open(gpa, io, inputs_path);
     } else assert(sources.len == 0);
     artifact.metadata.stage = "grounding";
+    const started: std.Io.Timestamp = .now(io, .awake);
+    defer seconds.* = secondsSince(io, started);
     rounds.state = Database.init(gpa, plan) catch |e| {
         if (e == error.OutOfMemory) return e;
         try artifact.failure(@errorName(e));
@@ -487,6 +498,11 @@ fn dupeDrops(a: std.mem.Allocator, drops: []const SolverModel.Drop) ![]const Sol
     return copy;
 }
 
+fn secondsSince(io: std.Io, started: std.Io.Timestamp) f64 {
+    const ns = @max(0, started.untilNow(io, .awake).toNanoseconds());
+    return @as(f64, @floatFromInt(ns)) / std.time.ns_per_s;
+}
+
 /// Formats a duration in seconds as milliseconds below one second, as
 /// seconds below a minute, and as minutes and seconds above.
 const Seconds = struct {
@@ -560,6 +576,7 @@ test "a run solves, prints its summary and outputs, and reports failed expectati
         \\Objective: cost (minimize)
         \\Objective value: 7
         \\Best bound: 7
+        \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
         \\
         \\model.mica:7:37: error: expectation small fails for 1 instance
@@ -596,6 +613,7 @@ test "a run reports infeasible requirements and data errors at the source" {
         \\Solution: no feasible solution found.
         \\Objective: feasibility
         \\Conflict: 1 requirement instance (bound propagation).
+        \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
         \\
         \\Conflicting requirements and decision bounds:
@@ -677,6 +695,7 @@ test "a lazy requirement is solved again until a solve adds no row" {
         \\Objective: total (minimize)
         \\Objective value: 4
         \\Best bound: 4
+        \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
         \\
         \\--- status 0

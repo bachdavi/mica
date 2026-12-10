@@ -479,7 +479,7 @@ const Builder = struct {
             .{ .name = "solution::status", .description = "solver status, e.g. \"optimal\"" },
             .{ .name = "solution::round", .description = "number of solves of the run" },
             .{ .name = "solution::objective", .description = "saved value of the selected objective", .needs = .assignment },
-            .{ .name = "solution::metric", .description = "solver metrics: best_bound, mip_gap, solve_seconds, iterations, mip_nodes" },
+            .{ .name = "solution::metric", .description = "solver metrics: best_bound, mip_gap, solve_seconds, grounding_seconds, iterations, mip_nodes" },
         });
 
         // The certificate is small: a few rows of an infeasible run.
