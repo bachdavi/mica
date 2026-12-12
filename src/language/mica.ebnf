@@ -52,12 +52,12 @@ decision      = "var", relation-name, [ "(", typed-parameters, ")" ], "->", "(",
                    var makespan -> (time: continuous); *)
 decision-binding = identifier, ":", identifier ;
 parameters    = parameter, { ",", parameter }, [ "," ] ;
-parameter     = [ "key" ], identifier, [ ":", identifier ] ;
+parameter     = [ "key" ], identifier, [ ":", qualified-name ] ;
                 (* analysis requires the type except in heads of output
                    and of the definitions of an entity: def Plant(id,
                    region) {...} *)
 typed-parameters = typed-parameter, { ",", typed-parameter }, [ "," ] ;
-typed-parameter = [ "key" ], identifier, ":", identifier ;
+typed-parameter = [ "key" ], identifier, ":", qualified-name ;
 change-parameters = change-parameter, { ",", change-parameter }, [ "," ] ;
 change-parameter = parameter | rest ;
                 (* analysis rejects rest in the head of an insert *)
@@ -114,12 +114,12 @@ filter-product = filter-primary, { ("*" | "/" | "%"), filter-primary } ;
 filter-primary = "-", filter-primary
               | read, "else", filter-primary
               | filter-operand
-              | ( filter-operand | tuple, "as", identifier ),
-                { field | "as", identifier }, field, [ "else", filter-primary ] ;
+              | ( filter-operand | tuple, "as", qualified-name ),
+                { field | "as", qualified-name }, field, [ "else", filter-primary ] ;
 filter-operand = identifier | unsigned-literal | read | "(", term, ")" ;
-filter-cast   = ( filter-operand | tuple, "as", identifier ),
-                { field | "as", identifier }, "as", identifier
-              | tuple, "as", identifier ;
+filter-cast   = ( filter-operand | tuple, "as", qualified-name ),
+                { field | "as", qualified-name }, "as", qualified-name
+              | tuple, "as", qualified-name ;
                 (* a predicate without an aggregate outside parentheses,
                    brackets or braces: in the `where` of a forall or an
                    exists, `name {` would start the body, so an aggregate
@@ -134,14 +134,14 @@ product       = scalar-primary, { ("*" | "/" | "%"), scalar-primary } ;
 scalar-primary = "-", scalar-primary
               | ( read | aggregate ), "else", scalar-primary
               | operand
-              | ( operand | tuple, "as", identifier ),
-                { field | "as", identifier }, field,
+              | ( operand | tuple, "as", qualified-name ),
+                { field | "as", qualified-name }, field,
                 [ "else", scalar-primary ] ;
 operand       = identifier | unsigned-literal | aggregate | read
               | "(", term, ")" ;
-cast          = ( operand | tuple, "as", identifier ),
-                { field | "as", identifier }, "as", identifier
-              | tuple, "as", identifier ;
+cast          = ( operand | tuple, "as", qualified-name ),
+                { field | "as", qualified-name }, "as", qualified-name
+              | tuple, "as", qualified-name ;
                 (* `x as f64`. A cast is a whole term: as an operand of an
                    operator, of `-` or of `else` it is parenthesized,
                    `(c as f64) * x`. A tuple only before `as`: the key

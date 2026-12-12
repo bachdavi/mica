@@ -191,11 +191,18 @@ pub const Error = struct {
     expected_tag: ?Token.Tag = null,
     /// `reducer_for`: the reducer's name.
     reducer: ?TokenIndex = null,
+    /// `term_as_condition`: the term's last token; `token` is its first.
+    term_end: ?TokenIndex = null,
+    /// `term_as_condition`: the term is a name, a field or a read, which
+    /// may hold a bool.
+    may_be_bool: bool = false,
     pub const Tag = enum {
         expected_token,
         expected_literal,
         expected_term,
         expected_comparison,
+        /// `p(x) and n.icu`: a term where a condition belongs.
+        term_as_condition,
         invalid_token,
         /// A definition with parameters whose body is literal rows.
         rows_need_headless,
@@ -544,6 +551,17 @@ pub fn renderError(tree: *const Ast, diagnostic: Error, writer: *std.Io.Writer) 
             return writer.print("expected 'for', found {s}: '{s} {{' starts an aggregate, {s} {{ value for x where ... }}", .{ tokenSymbol(tree.tokenTag(diagnostic.token)), name, name });
         },
         .empty_decision_keys => return writer.writeAll("a decision without keys has no parentheses: var makespan -> (time: continuous)"),
+        .term_as_condition => {
+            const start = tree.tokenStart(diagnostic.token);
+            const end = diagnostic.term_end.?;
+            const term = tree.source[start .. tree.tokenStart(end) + tree.tokenSlice(end).len];
+            const shown = term.len <= 40 and std.mem.indexOfAny(u8, term, "\r\n") == null;
+            if (shown) try writer.print("expected a condition, found the value `{s}`", .{term}) else try writer.writeAll("expected a condition, found a value");
+            try writer.writeAll(": a condition compares terms (`a = b`, `a < b`) or calls a relation");
+            if (!diagnostic.may_be_bool) return;
+            if (shown) return writer.print("; for a bool, write `{s} = true`", .{term});
+            return writer.writeAll("; for a bool, compare it with `true`");
+        },
         .cast_parentheses => return writer.writeAll("a cast inside arithmetic, `-` or `else` needs parentheses, so it is clear what it converts: `(c as f64) * x`, `(a + b) as f64`, `-(x as f64)`"),
         .aggregate_in_filter => {
             const name = tree.tokenSlice(diagnostic.token);
@@ -556,7 +574,7 @@ pub fn renderError(tree: *const Ast, diagnostic: Error, writer: *std.Io.Writer) 
         .expected_literal => "literal",
         .expected_term => "identifier or literal",
         .expected_comparison => "comparison operator",
-        .invalid_token, .file_module_qualified, .rows_need_headless, .objective_head, .objective_formula, .instances_head, .tuple_parentheses, .forall_domain, .binder_term, .reducer_default_inside, .reducer_for, .empty_decision_keys, .aggregate_in_filter, .empty_rows, .missing_parameter_type, .typed_external_column, .cast_parentheses => unreachable,
+        .invalid_token, .term_as_condition, .file_module_qualified, .rows_need_headless, .objective_head, .objective_formula, .instances_head, .tuple_parentheses, .forall_domain, .binder_term, .reducer_default_inside, .reducer_for, .empty_decision_keys, .aggregate_in_filter, .empty_rows, .missing_parameter_type, .typed_external_column, .cast_parentheses => unreachable,
     };
     const found = tree.tokenTag(diagnostic.token);
     try writer.print("expected {s}, found {s}", .{ expected, tokenSymbol(found) });

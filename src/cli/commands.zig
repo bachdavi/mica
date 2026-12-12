@@ -167,7 +167,9 @@ pub const Command = union(enum) {
             \\DESCRIPTION
             \\    List runs in .mica/runs, oldest first: run ID, UTC start
             \\    time, profile, status, objective, elapsed time, and model files.
-            \\    The latest run, used by query by default, is last.
+            \\    The latest run, used by query by default, is last. A run whose
+            \\    process ended without finishing it (killed, or a crash) is
+            \\    stopped; one still in progress is running.
             \\
             \\    With a run ID, show that run: settings, solver options that
             \\    differ from the defaults, outcome, model files, databases, CSV
@@ -176,7 +178,7 @@ pub const Command = union(enum) {
             \\OPTIONS
             \\    --status <status>
             \\        List only runs with this status, e.g. optimal, infeasible,
-            \\        or failed.
+            \\        failed, running, or stopped.
             \\
             \\    --profile <name>
             \\        List only runs made with this profile.

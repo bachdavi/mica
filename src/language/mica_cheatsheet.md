@@ -246,7 +246,8 @@ shared capacity, rather than for individual variable bounds.
    them narrows the selection); a requirement has one such chain, and with
    none exactly one instance. To validate data, use an expectation, a formula
    that must be true: `expect name { forall k in data { data[k] > 0.0 } }`. The
-   quantified variables name the rows a run reports as failing. An
+   quantified variables name the rows a run reports as failing. A model of
+   only data, expectations and outputs runs too, with no `var`. An
    expectation that reads decisions or `solution::` relations is checked
    after solving, at solved values: `expect solved { solution::status("optimal") }`
    (in a file with `use solution;`: the run's results are no part of the model),

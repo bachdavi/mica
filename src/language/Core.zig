@@ -156,7 +156,7 @@ pub fn elaborate(gpa: Allocator, air: *const Air) Allocator.Error!Core {
             continue;
         }
         var e: Elaborator = .{ .a = a, .air = air, .projecting = projecting };
-        try e.domains.appendSlice(a, d.domains);
+        for (d.domain_columns) |column| try e.domains.append(a, d.parameters[column]);
         if (relation.kind == .variable) {
             e.bounds = d.bounds;
             e.columns = d.parameters[@min(relation.key_count, d.parameters.len)..];

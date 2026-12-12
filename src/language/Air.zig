@@ -223,10 +223,12 @@ pub const Definition = struct {
     start: Ref,
     end: Ref,
     body: Ref,
-    /// The head parameters typed by an entity (`p: Plant`), which range
-    /// over its keys: a domain for the groups of the body's aggregates
-    /// (`Core.Reduce.undomained`).
-    domains: []const Ref = &.{},
+    /// The positions in `parameters` of the head parameters typed by an
+    /// entity (`p: Plant`), which range over its keys: a domain for the
+    /// groups of the body's aggregates (`Core.Reduce.undomained`).
+    /// Positions, not refs, so passes that renumber instructions
+    /// (`optimize`) copy them unchanged.
+    domain_columns: []const u32 = &.{},
 };
 pub const Value = types.Value;
 /// The columns of an external source one scan reads: of `width` source
@@ -2898,7 +2900,8 @@ const Analyzer = struct {
 
     fn typeMask(a: *Analyzer, type_node: Ast.Node.Index, comptime expected: []const u8) Error!Mask {
         const token = a.tree.nodeMainToken(type_node);
-        const name = a.tree.tokenSlice(token);
+        const name = a.typeText(type_node);
+        if (a.tree.nodeTag(type_node) == .relation_name) return a.fail(.invalid_declaration, token, "'{s}' names no entity; a path in a type names an entity of another module, e.g. `data::Customer`", .{name});
         const ty = std.meta.stringToEnum(Type, name) orelse .unknown;
         if (ty == .unknown) return a.fail(.invalid_declaration, token, "unknown type '{s}'; expected {s}", .{ name, expected });
         return bit(ty);
@@ -3042,7 +3045,20 @@ const Analyzer = struct {
         if (!clash) return;
         var left_name: [maskNameCapacity]u8 = undefined;
         var right_name: [maskNameCapacity]u8 = undefined;
-        return a.fail(.type_mismatch, token, "incompatible types: {s} and {s}", .{ a.typeName(&left_name, left), a.typeName(&right_name, right) });
+        const failure = a.fail(.type_mismatch, token, "incompatible types: {s} and {s}", .{ a.typeName(&left_name, left), a.typeName(&right_name, right) });
+        if (failure != error.AnalysisFailed) return failure;
+        if (left.entity != no_entity and right.entity == no_entity) try a.helpKeyType(left.entity, right.mask);
+        if (right.entity != no_entity and left.entity == no_entity) try a.helpKeyType(right.entity, left.mask);
+        return failure;
+    }
+
+    /// Helps the last diagnostic, a clash of a key of `entity` with a value
+    /// of a stated scalar type (`mask`): how the two meet.
+    fn helpKeyType(a: *Analyzer, entity: u32, mask: Mask) Allocator.Error!void {
+        const name = a.entities.items[entity].name;
+        var buffer: [maskNameCapacity]u8 = undefined;
+        const scalar = maskName(&buffer, mask);
+        a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "A {s} column never holds keys of '{s}', even with the same text. State '{s}' as the column's type where it is declared, e.g. `n: {s}` in a head, also for data read from a file (a run reports values that are no key); or convert where the two meet: `s as {s}`, or `n as {s}`.", .{ scalar, name, name, name, name, scalar });
     }
 
     fn typeName(a: *const Analyzer, buffer: *[maskNameCapacity]u8, cell: Cell) []const u8 {
@@ -3056,7 +3072,7 @@ const Analyzer = struct {
     /// this is, whose definitions may state the key's scalar type.
     fn annotate(a: *Analyzer, ty: TypeVar, type_node: Ast.Node.Index, own_key: ?u32) Error!void {
         const token = a.tree.nodeMainToken(type_node);
-        const text = a.tree.tokenSlice(token);
+        const text = a.typeText(type_node);
         if (a.findEntity(text)) |entity| {
             const key = a.entities.items[entity];
             return a.unify(ty, a.columns.items[key.relation][key.key], token);
@@ -3070,7 +3086,9 @@ const Analyzer = struct {
         const r = a.root(ty);
         if (a.cells.items[r].entity != no_entity) {
             var name: [maskNameCapacity]u8 = undefined;
-            return a.fail(.type_mismatch, token, "incompatible types: {s} and {s}", .{ a.entities.items[a.cells.items[r].entity].name, maskName(&name, a.cells.items[r].mask) });
+            const failure = a.fail(.type_mismatch, token, "incompatible types: {s} and {s}", .{ a.entities.items[a.cells.items[r].entity].name, maskName(&name, a.cells.items[r].mask) });
+            if (failure == error.AnalysisFailed) try a.helpKeyType(a.cells.items[r].entity, a.cells.items[r].mask);
+            return failure;
         }
         a.cells.items[r].plain = true;
     }
@@ -3082,15 +3100,34 @@ const Analyzer = struct {
     }
 
     /// The entity named `text` from the current scope: declared in its
-    /// module or brought in by a `use` of its file.
+    /// module or brought in by a `use` of its file. A path (`data::Customer`)
+    /// resolves as a relation's does (`resolveText`): from `super::`, the
+    /// current module, a `use` of its first segment, or the root.
     fn findEntity(a: *const Analyzer, text: []const u8) ?u32 {
         const module = moduleOf(a.scope);
+        const first = text[0 .. std.mem.indexOf(u8, text, "::") orelse text.len];
+        if (first.len != text.len and std.mem.eql(u8, first, "super")) {
+            var base = module.path;
+            var rest = text;
+            while (std.mem.startsWith(u8, rest, "super::")) : (rest = rest["super::".len..]) {
+                if (base.len == module.root.len) return null;
+                base = base[0 .. std.mem.lastIndexOf(u8, base, "::") orelse 0];
+            }
+            return a.entityNamed(base, rest);
+        }
         var current: ?*Scope = a.scope;
         while (current) |scope| : (current = fileParent(module, scope)) {
             if (scope == a.scope or scope == module) if (a.entityNamed(scope.path, text)) |entity| return entity;
             if (scope.aliases.get(text)) |target| if (a.entityNamed("", target)) |entity| return entity;
+            if (first.len != text.len) if (scope.aliases.get(first)) |target| if (a.entityNamed(target, text[first.len + 2 ..])) |entity| return entity;
         }
+        if (first.len != text.len) return a.entityNamed(module.root, text);
         return null;
+    }
+
+    /// The text of a type name: `T`, or a path `a::b::T` (`Parse.expectTypeName`).
+    fn typeText(a: *const Analyzer, type_node: Ast.Node.Index) []const u8 {
+        return a.tree.getNodeSource(type_node);
     }
 
     /// The entity whose qualified name is `prefix::text` (`text` without a
@@ -3110,7 +3147,7 @@ const Analyzer = struct {
 
     /// The entity with a composite key that `type_node` names, if any.
     fn compositeType(a: *const Analyzer, type_node: Ast.Node.Index) ?u32 {
-        const entity = a.findEntity(a.tree.tokenSlice(a.tree.nodeMainToken(type_node))) orelse return null;
+        const entity = a.findEntity(a.typeText(type_node)) orelse return null;
         return if (a.entities.items[entity].composite()) entity else null;
     }
 
@@ -3961,8 +3998,7 @@ const Analyzer = struct {
     /// neither, nor has one in a definition of the entity's own rows,
     /// which makes its keys.
     fn declareCastSite(a: *Analyzer, node: Ast.Node.Index, type_node: Ast.Node.Index, holder: Declaration) Error!void {
-        const token = a.tree.nodeMainToken(type_node);
-        const entity = a.findEntity(a.tree.tokenSlice(token)) orelse return;
+        const entity = a.findEntity(a.typeText(type_node)) orelse return;
         const e = a.entities.items[entity];
         const definition = a.tree.fullDefinition(holder.node).?;
         if (a.names.get(try a.headName(definition.name))) |defined| if (defined == e.relation) return;
@@ -4336,13 +4372,13 @@ const Analyzer = struct {
         }
     }
 
-    fn appendDefinition(a: *Analyzer, id: RelationId, params: []const Ref, domains: []const Ref, start: Ref, edges_start: usize, body: Ref) Error!void {
+    fn appendDefinition(a: *Analyzer, id: RelationId, params: []const Ref, domain_columns: []const u32, start: Ref, edges_start: usize, body: Ref) Error!void {
         if (a.pending.items.len != 0) return a.fail(.invalid_aggregate, a.pending.items[0].token, "an aggregate is a value: read it in a formula, e.g. `total = sum {{ ... }}`; it cannot stand in a row or range", .{});
         for (a.instructions.items[start..]) |inst| if (inst.data == .reduce) {
             for (a.edges.items[edges_start..]) |*edge| edge.negative = true;
             break;
         };
-        try a.definitions.append(a.gpa, .{ .relation = id, .parameters = params, .bounds = try a.gpa.dupe(Definition.Bound, a.decision_bounds.items), .start = start, .end = @intCast(a.instructions.items.len), .body = body, .domains = domains });
+        try a.definitions.append(a.gpa, .{ .relation = id, .parameters = params, .bounds = try a.gpa.dupe(Definition.Bound, a.decision_bounds.items), .start = start, .end = @intCast(a.instructions.items.len), .body = body, .domain_columns = domain_columns });
     }
 
     /// `minimize name { term }`: the relation `name(value)` with body
@@ -4457,7 +4493,7 @@ const Analyzer = struct {
             const variable = if (a.tree.nodeTag(param) == .typed_binding) blk: {
                 const binding = a.tree.nodeData(param).binding;
                 try a.annotate(ty, binding.value, a.entityKey(named, column));
-                if (a.findEntity(a.tree.tokenSlice(a.tree.nodeMainToken(binding.value)))) |entity| if (!a.entities.items[entity].composite())
+                if (a.findEntity(a.typeText(binding.value))) |entity| if (!a.entities.items[entity].composite())
                     try ranged.append(a.scratch, .{ .entity = entity, .column = @intCast(column), .token = a.tree.nodeMainToken(binding.name) });
                 break :blk binding.name;
             } else untyped: {
@@ -4524,9 +4560,9 @@ const Analyzer = struct {
             }
             break :blk try a.emit(a.tree.nodeMainToken(body), .{ .facts = refs }, null);
         } else try a.emit(token, if (def.kind == .var_decl) .unit else .empty, null);
-        var domains: std.ArrayList(Ref) = .empty;
-        for (ranged.items) |param| try domains.appendSlice(a.gpa, params[param.column..][0..a.entities.items[param.entity].width]);
-        try a.appendDefinition(id, params, domains.items, start, edges_start, body);
+        var domain_columns: std.ArrayList(u32) = .empty;
+        for (ranged.items) |param| for (0..a.entities.items[param.entity].width) |offset| try domain_columns.append(a.gpa, param.column + @as(u32, @intCast(offset)));
+        try a.appendDefinition(id, params, domain_columns.items, start, edges_start, body);
     }
 
     const RangedParam = struct { entity: u32, column: u32, token: Ast.TokenIndex };
@@ -4971,7 +5007,7 @@ const Analyzer = struct {
             if (a.tree.nodeTag(param) != .typed_binding or column.entity != no_entity) continue;
             const type_node = a.tree.nodeData(param).binding.value;
             const token = a.tree.nodeMainToken(type_node);
-            const entity = a.findEntity(a.tree.tokenSlice(token)) orelse continue;
+            const entity = a.findEntity(a.typeText(type_node)) orelse continue;
             const key = a.entities.items[entity];
             try a.unify(a.columns.items[id][column.column], a.columns.items[key.relation][key.key], token);
         }
@@ -6062,12 +6098,61 @@ const Analyzer = struct {
                 var name: [maskNameCapacity]u8 = undefined;
                 return a.fail(.entity, token, "a dot reads a field of an entity's key, but this value is a {s}; state its entity type, or convert it with `as`", .{maskName(&name, cell.mask)});
             }
-            return a.fail(.entity, token, "a dot reads a field of an entity's key, and this value is not known to be one here; state its entity, e.g. `d: Depot` in its head or `d in Depot` before the dot", .{});
+            return a.unknownEntity(token, n.data.node_and_node[0], field);
         }
         const e = a.entities.items[entity];
         const column = a.fieldIndex(entity, field) orelse return a.noField(token, entity, field);
         try a.unify(a.columns.items[e.relation][e.key], a.inst_types.items[operand].?, token);
         return a.entityField(token, entity, &.{operand}, column, default);
+    }
+
+    /// Reports a dot at `token` on `operand`, whose entity is not known
+    /// there. Names the variable, an entity that declares `field`, and a
+    /// read of the body that passes the variable (`x[n, s]`): a read gives
+    /// its value and binds nothing, a call (`x(n, s, _)`) binds and types it.
+    fn unknownEntity(a: *Analyzer, token: Ast.TokenIndex, operand: Ast.Node.Index, field: []const u8) Error {
+        const variable = a.variableName(operand) orelse
+            return a.fail(.entity, token, "a dot reads a field of an entity's key, and this value is not known to be one here; state its entity, e.g. `d: Depot` in its head or `d in Depot` before the dot", .{});
+        const entity = for (a.entities.items, 0..) |e, i| {
+            if (a.fieldIndex(@intCast(i), field) != null) break e.name;
+        } else "Depot";
+        const tags = a.tree.nodes.items(.tag);
+        const read: ?Ast.Node.Index = search: for (a.nodesBetween(a.body_tokens[0], a.body_tokens[1])) |index| {
+            if (tags[index] != .read) continue;
+            for (a.tree.fullRead(index).?.arguments) |argument| {
+                if (std.mem.eql(u8, a.variableName(argument) orelse continue, variable)) break :search index;
+            }
+        } else null;
+        const node = read orelse return a.fail(.entity, token, "'{s}' is not known to be a key of an entity at this dot; state its entity, e.g. `{s}: {s}` in its head or `{s} in {s}` before the dot", .{ variable, variable, entity, variable, entity });
+        const call = try a.callForm(node);
+        return a.fail(.entity, token, "'{s}' is not known to be a key of an entity at this dot: the read `{s}` gives a value and binds none of its keys; bind '{s}' before the dot, e.g. with `{s} in {s}`{s}{s}{s}", .{
+            variable,
+            a.tree.getNodeSource(node),
+            variable,
+            variable,
+            entity,
+            if (call.len == 0) "" else " or `",
+            call,
+            if (call.len == 0) "" else "`",
+        });
+    }
+
+    /// The call that binds the keys and values of read `index`, `x(n, s, _)`
+    /// for `x[n, s]`, when its keys lead the relation's columns; else empty.
+    /// Scratch-owned.
+    fn callForm(a: *Analyzer, index: Ast.Node.Index) Error![]const u8 {
+        const read = a.tree.fullRead(index).?;
+        const id = a.names.get(try a.resolveName(read.name)) orelse return "";
+        for (read.arguments) |argument| if (a.compositeOf(argument) != null) return "";
+        const keys = (try a.readColumns(id, read.arguments.len)) orelse return "";
+        for (keys, 0..) |key, i| if (key != i) return "";
+        var text: std.Io.Writer.Allocating = .init(a.scratch);
+        const w = &text.writer;
+        w.print("{s}(", .{a.tree.getNodeSource(read.name)}) catch return error.OutOfMemory;
+        for (read.arguments, 0..) |argument, i| w.print("{s}{s}", .{ if (i == 0) "" else ", ", a.tree.getNodeSource(argument) }) catch return error.OutOfMemory;
+        for (keys.len..a.columns.items[id].len) |_| w.writeAll(", _") catch return error.OutOfMemory;
+        w.writeAll(")") catch return error.OutOfMemory;
+        return text.written();
     }
 
     /// Reports that `entity` has no field `field`, pointing at the relation
@@ -6290,7 +6375,7 @@ const Analyzer = struct {
     /// The scalar type a cast's `type_node` names, unless an entity of
     /// that name is in scope.
     fn scalarTarget(a: *const Analyzer, type_node: Ast.Node.Index) ?Type {
-        const text = a.tree.tokenSlice(a.tree.nodeMainToken(type_node));
+        const text = a.typeText(type_node);
         if (a.findEntity(text) != null) return null;
         const ty = std.meta.stringToEnum(Type, text) orelse return null;
         return if (ty == .unknown) null else ty;
@@ -7258,7 +7343,7 @@ const Analyzer = struct {
                 .start = start,
                 .end = @intCast(a.instructions.items.len),
                 .body = body,
-                .domains = try expansion.refs(definition.domains, &mapping),
+                .domain_columns = definition.domain_columns,
             });
         }
         // A standalone unsafe definition still has no caller supplying a domain.
@@ -9116,9 +9201,10 @@ test "field access and casts: diagnostics" {
     try snaptest.snapOwned(@src(),
         \\1: entity: 1:79: 'E' has no field 'price'; its fields are cost
         \\2: entity: 1:45: a dot reads a field of an entity's key, but this value is a string; state its entity type, or convert it with `as`
-        \\3: entity: 1:204: a dot reads a field of an entity's key, and this value is not known to be one here; state its entity, e.g. `d: Depot` in its head or `d in Depot` before the dot
+        \\3: entity: 1:204: 'z' is not known to be a key of an entity at this dot; state its entity, e.g. `z: E` in its head or `z in E` before the dot
         \\4: type_mismatch: 1:67: incompatible scalar types: string and i64
         \\5: type_mismatch: 1:97: `as` does not turn a key of E into a key of F; convert through its scalar type: `x as string as F`
+        \\6: entity: 1:203: 'n' is not known to be a key of an entity at this dot: the read `x[n, s]` gives a value and binds none of its keys; bind 'n' before the dot, e.g. with `n in N` or `x(n, s, _)`
         \\
     , diagnosticsFor(&.{
         "entity E { key id: string, cost: f64 } def r(e: E, c: f64) { E(e, _) and c = e.price }",
@@ -9126,6 +9212,27 @@ test "field access and casts: diagnostics" {
         "entity E { key id: string, cost: f64 } entity F { key id: string, cost: f64 } def r(c: f64) { exists x { E(x, _) and c = x.cost } or exists y { F(y, _) and c = y.cost } } def s(c: f64) { exists z { c = z.cost and E(z, _) } }",
         "entity E { key id: string } def r(n: i64, e: E) { n = 1 and e = n as E }",
         "entity E { key id: string } entity F { key id: string } def r(f: F) { exists e { E(e) and f = e as F } }",
+        // A read binds none of its keys: the dot names the variable and a call that binds it.
+        "use std::sum; entity N { key id: string, avoid: string } def shift(s: string) { s = \"a\" } var x(n: N, s: string) -> (on: binary) { shift(s) } minimize c { sum { x[n, s] for n, s where shift(s) and s = n.avoid } }",
+    }));
+}
+
+test "a type names an entity of another module by its path" {
+    for ([_][:0]const u8{
+        "module data { entity C { key n: string, r: string } def C { (\"a\", \"x\") } entity O { key i: i64, c: C } def O { (1, \"a\") } } module plan { def p(c: data::C) { c.r = \"x\" } def q(o: data::O) { o.c.r = \"x\" } def s(t: string, c: data::C) { t = \"a\" and c = t as data::C } def u(c: super::data::C) { c.r = \"x\" } }",
+        "module m { module data { entity C { key n: string } def C { \"a\" } } } module plan { use m::data; def p(c: data::C) { c = \"a\" } } def q(c: m::data::C) { c = \"a\" }",
+    }) |source| {
+        var air = try analyzeSource(std.testing.allocator, source);
+        defer air.deinit();
+        try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
+    }
+    try snaptest.snapOwned(@src(),
+        \\1: invalid_declaration: 1:67: 'data::D' names no entity; a path in a type names an entity of another module, e.g. `data::Customer`
+        \\2: type_mismatch: 1:109: incompatible types: string and data::C
+        \\
+    , diagnosticsFor(&.{
+        "module data { entity C { key n: string } def C { \"a\" } } def p(c: data::D) { c = \"a\" }",
+        "module data { entity C { key n: string } def C { \"a\" } } def p(c: string) { c = \"a\" } def q(c: data::C) { p(c) }",
     }));
 }
 
@@ -10033,6 +10140,7 @@ test "a group ranges over a domain, not over a projection of data" {
         \\6: ok
         \\7: invalid_aggregate: 1:142: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k: Entity`), a relation's keys (`k in relation`), or a call of every column
         \\8: ok
+        \\9: ok
         \\
     , outcomesFor(&.{
         "use std::{sum}; def e { (1, 2); (1, 3); (2, 4) } def keys(k: i64) { k = 1 or k = 2 or k = 3 } def every(k: i64, s: i64) { keys(k) and s = sum { v for v where e(k, v) } }",
@@ -10043,6 +10151,9 @@ test "a group ranges over a domain, not over a projection of data" {
         "use std::{sum}; entity Item { key id: i64 } def Item { 1; 2 } def e(k: Item, v: i64) { (1, 2) } def typed(k: Item, s: i64) { e(k, _) and s = sum { v for v where e(k, v) } }",
         "use std::{sum}; def e { (1, 2); (2, 3) } def keys { 1; 2 } var x(k: i64) -> (v: continuous) { keys(k) } require r { forall k where e(k, _) { sum { x[j] for j where e(j, k) } <= 1.0 } }",
         "use std::{sum}; def e { (1, 2); (2, 3) } def keys { 1; 2 } var x(k: i64) -> (v: continuous) { keys(k) } require r { forall k in keys where e(k, _) { sum { x[j] for j where e(j, k) } <= 1.0 } }",
+        // An expectation checked after solving keeps the domains of the
+        // definitions it reaches (`optimize.retain`).
+        "use std::{sum}; entity Item { key id: i64 } def Item { 1; 2 } def e(k: Item, v: i64) { (1, 2) } def typed(k: Item, s: i64) { e(k, _) and s = sum { v for v where e(k, v) } } var x(k: Item, s: i64) -> (on: binary) { typed(k, s) } expect known { forall (k, s) in x { typed(k, s) } }",
     }));
 }
 

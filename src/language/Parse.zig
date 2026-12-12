@@ -552,7 +552,7 @@ fn expectParameters(p: *Parse, close: Token.Tag) Error!Node.Index {
     return p.addNode(.{ .tag = .variables, .main_token = main, .data = .{ .extra_range = try p.listToSpan(p.scratch.items[top..]) } });
 }
 
-/// Parameter <- 'key'? identifier (':' identifier)? / '..'
+/// Parameter <- 'key'? identifier (':' TypeName)? / '..'
 fn expectParameter(p: *Parse) Error!Node.Index {
     if (p.allow_rest) if (try p.eatRest()) |rest| return rest;
     if (p.eatToken(.keyword_key) != null) {
@@ -562,7 +562,7 @@ fn expectParameter(p: *Parse) Error!Node.Index {
     return p.expectNamedParameter();
 }
 
-/// identifier (':' identifier)?
+/// identifier (':' TypeName)?
 fn expectNamedParameter(p: *Parse) Error!Node.Index {
     const variable = try p.expectIdentifier();
     if (p.eatToken(.colon) == null) {
@@ -570,8 +570,16 @@ fn expectNamedParameter(p: *Parse) Error!Node.Index {
         if (p.require_parameter_types) return p.fail(.missing_parameter_type);
         return variable;
     }
-    const type_node = try p.expectIdentifier();
+    const type_node = try p.expectTypeName();
     return p.addNode(.{ .tag = .typed_binding, .main_token = p.nodes.items(.main_token)[variable], .data = .{ .binding = .{ .name = variable, .value = type_node } } });
+}
+
+/// TypeName <- identifier ('::' identifier)*
+/// A scalar type or an entity, which a path names from another module:
+/// an identifier, or a relation_name for a path.
+fn expectTypeName(p: *Parse) Error!Node.Index {
+    if (p.tokenTag(p.tok_i + 1) == .double_colon) return p.expectRelationName();
+    return p.expectIdentifier();
 }
 
 /// Variables <- identifier (',' identifier)*
@@ -667,7 +675,7 @@ fn postfix(p: *Parse, operand: Node.Index) Error!Node.Index {
             }
         } else if (p.tokenTag(p.tok_i) == .keyword_as) {
             const main = p.nextToken();
-            const ty = try p.expectIdentifier();
+            const ty = try p.expectTypeName();
             node = try p.addNode(.{ .tag = .cast, .main_token = main, .data = .{ .node_and_node = .{ node, ty } } });
         } else return node;
     }
@@ -855,13 +863,16 @@ fn boundBy(p: *const Parse, variables: Node.Index) Node.Index {
 fn expectExpr(p: *Parse, min_prec: u8) Error!Node.Index {
     const block = profile.beginBlock("parse.expression");
     defer profile.endBlock(block);
+    const start = p.tok_i;
     var lhs = try p.expectUnary();
     while (true) {
         // `a implies b`: binds loosest, and nests to the right.
         if (min_prec == 0 and p.tokenTag(p.tok_i) == .keyword_implies) {
+            try p.expectCondition(lhs, start);
             const main = p.nextToken();
+            const rhs_start = p.tok_i;
             const rhs = try p.expectExpr(0);
-            if (!p.isPredicate(lhs) or !p.isPredicate(rhs)) return p.fail(.expected_comparison);
+            try p.expectCondition(rhs, rhs_start);
             lhs = try p.addNode(.{ .tag = .implies, .main_token = main, .data = .{ .node_and_node = .{ lhs, rhs } } });
             continue;
         }
@@ -892,10 +903,12 @@ fn expectExpr(p: *Parse, min_prec: u8) Error!Node.Index {
             else => break,
         };
         if (prec < min_prec) break;
+        if (prec <= 2) try p.expectCondition(lhs, start);
         const main = p.nextToken();
+        const rhs_start = p.tok_i;
         const rhs = try p.expectExpr(prec + 1);
         if (prec <= 2) {
-            if (!p.isPredicate(lhs) or !p.isPredicate(rhs)) return p.fail(.expected_comparison);
+            try p.expectCondition(rhs, rhs_start);
         } else if (p.isPredicate(lhs) or p.isPredicate(rhs)) return p.fail(.expected_term);
         if (prec >= 4) {
             try p.rejectCast(lhs);
@@ -908,8 +921,9 @@ fn expectExpr(p: *Parse, min_prec: u8) Error!Node.Index {
 
 fn expectUnary(p: *Parse) Error!Node.Index {
     if (p.eatToken(.keyword_not)) |main| {
+        const start = p.tok_i;
         const operand = try p.expectExpr(3);
-        if (!p.isPredicate(operand)) return p.fail(.expected_comparison);
+        try p.expectCondition(operand, start);
         return p.addNode(.{ .tag = .logical_not, .main_token = main, .data = .{ .node = operand } });
     }
     return p.expectAtom();
@@ -924,9 +938,27 @@ fn isPredicate(p: *Parse, index: Node.Index) bool {
     };
 }
 fn expectPredicate(p: *Parse) Error!Node.Index {
+    const start = p.tok_i;
     const node = try p.expectExpr(0);
-    if (!p.isPredicate(node)) return p.fail(.expected_comparison);
+    try p.expectCondition(node, start);
     return node;
+}
+
+/// Fails unless `node`, parsed from token `start` to the token before the
+/// current one, is a condition (`isPredicate`).
+fn expectCondition(p: *Parse, node: Node.Index, start: TokenIndex) Error!void {
+    if (p.isPredicate(node)) return;
+    assert(start < p.tok_i);
+    // `where sum { v for ... } > 0`: the name is the term, and `failMsg`
+    // explains the braces after it.
+    if (!p.aggregates and p.tokenTag(p.tok_i) == .brace_open and p.bracesHoldFor(p.tok_i)) return p.fail(.expected_comparison);
+    var term = node;
+    while (p.nodes.items(.tag)[term] == .grouped) term = p.nodes.items(.data)[term].node;
+    const may_be_bool = switch (p.nodes.items(.tag)[term]) {
+        .identifier, .field, .read => true,
+        else => false,
+    };
+    return p.failMsg(.{ .tag = .term_as_condition, .token = start, .term_end = p.tok_i - 1, .may_be_bool = may_be_bool });
 }
 
 fn expectAtom(p: *Parse) Error!Node.Index {
@@ -1167,6 +1199,10 @@ test "a name before a brace in a term is an aggregate, except in a quantifier's 
         "expect c { forall x where p(x) and x > sum { v for v where q(x, v) } { r(x) } }",
         // After the parentheses the filter goes on: `s {` starts the body.
         "expect c { forall k in p where not (k, k) as E . f else t >= (k).x else s { q(k) } }",
+        // A term where a condition belongs; a name, field or read may be a bool.
+        "def p(w: string, n: N) { w = \"general\" or n.icu }",
+        "def p(x: i64) { (x + 1) and q(x) }",
+        "expect e { not flag }",
     }) |source| {
         var bad = try Ast.parse(gpa, source);
         defer bad.deinit(gpa);
@@ -1183,6 +1219,9 @@ test "a name before a brace in a term is an aggregate, except in a quantifier's 
         \\1: an aggregate in the filter of a `forall` or `exists` needs parentheses, (sum { ... }): there `{` starts the body
         \\1: an aggregate in the filter of a `forall` or `exists` needs parentheses, (sum { ... }): there `{` starts the body
         \\0
+        \\1: expected a condition, found the value `n.icu`: a condition compares terms (`a = b`, `a < b`) or calls a relation; for a bool, write `n.icu = true`
+        \\1: expected a condition, found the value `(x + 1)`: a condition compares terms (`a = b`, `a < b`) or calls a relation
+        \\1: expected a condition, found the value `flag`: a condition compares terms (`a = b`, `a < b`) or calls a relation; for a bool, write `flag = true`
         \\
     ).diff(err.written());
 }
@@ -1494,8 +1533,8 @@ test "headless definitions hold literal rows" {
         .{ .source = "def p { (1, }", .tag = .expected_literal },
         .{ .source = "def p { (1, 2) (3, 4) }", .tag = .expected_token },
         // Rows are the body of a definition or a change only.
-        .{ .source = "output o(x) { 1 }", .tag = .expected_comparison },
-        .{ .source = "require r { 1; 2 }", .tag = .expected_comparison },
+        .{ .source = "output o(x) { 1 }", .tag = .term_as_condition },
+        .{ .source = "require r { 1; 2 }", .tag = .term_as_condition },
         .{ .source = "expect e { (1, 2) }", .tag = .expected_token },
         // `key` once, before a name.
         .{ .source = "def p(key key x: i64) { x = 1 }", .tag = .expected_token },

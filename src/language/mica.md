@@ -45,8 +45,10 @@ solving; `--profile <name>` applies a profile as `build run` would.
 status, objective, elapsed time, model files), oldest first, so the latest is
 last; `--status` and `--profile` filter it, and `mica runs <id|latest>`
 shows one run's settings, outcome, and files; `--jsonl` prints one JSON
-object (the saved metadata) per run. `mica clean` deletes all
-runs, `--failed` the failed ones, and `--keep <n>` all but the newest n.
+object (the saved metadata) per run. A run in progress is `running`; one
+whose process ended without finishing it (killed or crashed) is `stopped`.
+`mica clean` deletes all runs, `--failed` the failed and stopped ones, and
+`--keep <n>` all but the newest n.
 `mica query` explores the latest run without solving again (see "Querying
 a saved run"); `--run <id|path>` selects another run or results database. Its assignment checks validate a saved
 assignment and its diagnosis explains infeasibility; neither proves optimality.
@@ -483,7 +485,8 @@ module source {
 - The type is checked and then erased: plant keys are strings at run time,
   in outputs and in saved runs.
 - An entity type is named like a relation from the current module: in the
-  entity's module, or brought into scope with `use source::Plant;`.
+  entity's module, brought into scope with `use source::Plant;`, or by its
+  path, `p: source::Plant` or `s as source::Plant`.
 
 An entity may state expectations of its rows after its fields, with the
 fields in scope as variables:
@@ -1099,6 +1102,10 @@ expect anyMachine { exists m { m in machine } }
 
 An expectation of each row of an entity can also stand in the entity, with
 its fields as variables (*Entities*).
+
+A model needs no decisions: one of only data, expectations and outputs runs
+as any other, checks its expectations and prints its outputs, so checking
+data takes no stand-in `var`. Only a `require` needs decisions to constrain.
 
 A requirement states its instances with the same `forall`; its body
 constrains decisions, while an expectation constrains nothing: it holds or

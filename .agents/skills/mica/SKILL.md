@@ -243,7 +243,9 @@ for one as CSV, `mica query --csv <output>`). Exit status: 0 for an
 optimal solution or a feasible one at a solver limit, 1 for no feasible
 solution or another failure (infeasible runs are still saved and can be
 evaluated), 2 for invalid arguments or configuration. Models with parse or
-analysis errors are not saved.
+analysis errors are not saved. A model without decisions (only data,
+expectations and outputs) runs too: it checks the data and prints the
+outputs, so add no placeholder `var`.
 
 Settings in `mica.zon` (`mica config` shows the effective ones,
 `mica config --help` describes each):
@@ -265,7 +267,8 @@ Settings in `mica.zon` (`mica config` shows the effective ones,
 Runs live in `.mica/runs/<run-id>/`. `mica runs` lists them (ID, UTC
 start, profile, status, objective, time, model files; `--status`, `--profile`
 filter, `--jsonl` prints the saved metadata as JSON lines), `mica runs <id|latest>` shows one (settings, files),
-`mica clean [--failed] [--keep <n>]` deletes them. Do not edit run
+`mica clean [--failed] [--keep <n>]` deletes them (`--failed` includes
+`stopped` runs, whose process was killed before finishing). Do not edit run
 directories; everything in them is read with `mica query`.
 
 ## Outputs

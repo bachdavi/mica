@@ -25,6 +25,12 @@ results: ?[]const u8,
 allocator: std.mem.Allocator,
 io: std.Io,
 metadata: Metadata,
+/// `lock_file` in the run directory, locked exclusively from before the
+/// metadata is first saved until `finish` saves the outcome. The operating
+/// system releases the lock when the process ends in any way, so a run
+/// whose status is still `running` but whose lock is free was stopped
+/// (`collect`). Null for a run kept in memory, or where locks fail.
+lock: ?std.Io.File = null,
 
 const Metadata = struct {
     format_version: u32 = 1,
@@ -136,6 +142,9 @@ pub fn create(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, source_paths: [
                 .objective = settings.objective,
             },
         };
+        // Locked before the metadata says `running`, so a listing never sees
+        // a running run without its lock.
+        artifact.lock = dir.createFile(io, try std.fmt.allocPrint(a, "{s}/" ++ lock_file, .{directory}), .{ .lock = .exclusive, .lock_nonblocking = true }) catch null;
         try artifact.write("model.mica", source);
         try artifact.save();
         return artifact;
@@ -236,6 +245,12 @@ pub fn finish(self: *Artifact, status: []const u8) !void {
     self.metadata.completed_unix_ms = now(self.io);
     self.metadata.elapsed_ms = self.metadata.completed_unix_ms.? - self.metadata.created_unix_ms;
     try self.save();
+    // After the outcome is saved: a listing in between sees it, or a held lock.
+    if (self.lock) |file| {
+        file.close(self.io);
+        self.lock = null;
+        std.Io.Dir.cwd().deleteFile(self.io, try self.filePath(lock_file)) catch {};
+    }
 }
 
 pub fn failure(self: *Artifact, message: []const u8) !void {
@@ -261,6 +276,23 @@ pub fn resolve(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, value: []const
 }
 
 const runs_directory = ".mica/runs";
+/// Held by the process of a run until it finishes (`Artifact.lock`).
+const lock_file = "running.lock";
+
+/// Whether the run in `directory` (of `runs`), whose metadata says
+/// `running`, has no process left: its lock is free, or it has none (a run
+/// from before locks, or a process that could not create one). A lock that
+/// cannot be tested counts as held.
+fn stopped(io: std.Io, runs: std.Io.Dir, directory: []const u8) bool {
+    var buffer: [256]u8 = undefined;
+    const path = std.fmt.bufPrint(&buffer, "{s}/" ++ lock_file, .{directory}) catch return false;
+    const file = runs.openFile(io, path, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| return switch (err) {
+        error.FileNotFound => true,
+        else => false,
+    };
+    file.close(io);
+    return true;
+}
 
 /// Fields of `metadata.json` that `runs` shows; others are ignored so older
 /// runs still list.
@@ -304,6 +336,7 @@ fn collect(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]Listed {
         const path = try std.fmt.allocPrint(a, "{s}/metadata.json", .{entry.name});
         const text = runs.readFileAlloc(io, path, a, .unlimited) catch continue;
         var summary = std.json.parseFromSliceLeaky(Summary, a, text, .{ .ignore_unknown_fields = true }) catch continue;
+        if (std.mem.eql(u8, summary.status, "running") and stopped(io, runs, entry.name)) summary.status = "stopped";
         const name = try a.dupe(u8, entry.name);
         if (summary.run_id.len == 0) summary.run_id = name;
         try listed.append(a, .{ .name = name, .timestamp = timestamp, .sequence = sequence, .summary = summary });
@@ -353,7 +386,7 @@ pub fn list(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writ
         row[0] = summary.run_id;
         row[1] = try startTime(a, summary.created_unix_ms);
         row[2] = summary.profile orelse "-";
-        row[3] = if (std.mem.eql(u8, summary.status, "failed")) try std.fmt.allocPrint(a, "failed ({s})", .{summary.stage}) else summary.status;
+        row[3] = if (endedEarly(summary)) try std.fmt.allocPrint(a, "{s} ({s})", .{ summary.status, summary.stage }) else summary.status;
         row[4] = if (summary.objective_value) |value|
             (if (summary.objective) |name| try std.fmt.allocPrint(a, "{s} = {d}", .{ name, value }) else try std.fmt.allocPrint(a, "{d}", .{value}))
         else if (summary.objective) |name| name else "-";
@@ -365,6 +398,11 @@ pub fn list(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writ
     }
     try writeRow(out, &header, &widths);
     for (rows) |*row| try writeRow(out, row, &widths);
+}
+
+/// Whether the run failed or was stopped, at `summary.stage`.
+fn endedEarly(summary: Summary) bool {
+    return std.mem.eql(u8, summary.status, "failed") or std.mem.eql(u8, summary.status, "stopped");
 }
 
 /// Paths inside the project directory, relative to it.
@@ -399,7 +437,7 @@ pub fn show(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writ
         try out.writeByte('\n');
     }
     try out.print(label ++ "{s}", .{ "status", summary.status });
-    if (std.mem.eql(u8, summary.status, "failed")) try out.print(" at {s}", .{summary.stage});
+    if (endedEarly(summary)) try out.print(" at {s}", .{summary.stage});
     try out.writeByte('\n');
     if (summary.failure) |message| try out.print(label ++ "{s}\n", .{ "failure", message });
     try out.print(label ++ "{s} UTC", .{ "started", try startTime(a, summary.created_unix_ms) });
@@ -474,7 +512,7 @@ fn duration(a: std.mem.Allocator, ms: i64) ![]const u8 {
 
 /// Which runs `clean` deletes. With neither field set, every run.
 pub const Cleanup = struct {
-    /// Delete failed runs.
+    /// Delete failed and stopped runs.
     failed: bool = false,
     /// Keep only the newest this many runs (after deleting failed runs).
     keep: ?u32 = null,
@@ -491,7 +529,7 @@ pub fn clean(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, cleanup: Cleanup
     const delete = try a.alloc(bool, runs.len);
     var remaining: usize = 0;
     for (runs, delete) |run, *flag| {
-        flag.* = cleanup.failed and std.mem.eql(u8, run.summary.status, "failed");
+        flag.* = cleanup.failed and endedEarly(run.summary);
         remaining += @intFromBool(!flag.*);
     }
     if (cleanup.keep) |keep| {
@@ -629,6 +667,34 @@ test "runs list, filter, show, and clean" {
         \\3000-0  1970-01-01 00:00:03  -        optimal  -          -
         \\deleted all: 1
         \\No saved runs in .mica/runs.
+        \\
+    ).diff(out.written());
+}
+
+test "a running run whose process ended lists as stopped" {
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const running = "{\"status\":\"running\",\"stage\":\"solve\"}";
+    // 1000-0 holds its lock, 2000-0 left its lock free, 3000-0 has none.
+    for ([_][]const u8{ "1000-0", "2000-0", "3000-0" }) |name| try writeRun(io, tmp.dir, name, running);
+    const held = try tmp.dir.createFile(io, runs_directory ++ "/1000-0/" ++ lock_file, .{ .lock = .exclusive });
+    defer held.close(io);
+    const free = try tmp.dir.createFile(io, runs_directory ++ "/2000-0/" ++ lock_file, .{});
+    free.close(io);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try list(a, io, tmp.dir, &out.writer, false, .{});
+    try out.writer.print("deleted failed: {d}\n", .{try clean(a, io, tmp.dir, .{ .failed = true })});
+    try snaptest.snap(@src(),
+        \\run     started (UTC)        profile  status           objective  time  model
+        \\1000-0  1970-01-01 00:00:00  -        running          -          -
+        \\2000-0  1970-01-01 00:00:00  -        stopped (solve)  -          -
+        \\3000-0  1970-01-01 00:00:00  -        stopped (solve)  -          -
+        \\deleted failed: 2
         \\
     ).diff(out.written());
 }

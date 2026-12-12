@@ -289,7 +289,7 @@ const Inliner = struct {
         for (parameters, source.parameters) |*dest, ref| dest.* = try inliner.copy(&root, ref);
         const body = try inliner.copy(&root, source.body);
         // Spliced bodies leave their `exists` and `and` unreferenced.
-        const window: Window = .{ .insts = inliner.out.items, .parameters = parameters, .bounds = &.{}, .body = body };
+        const window: Window = .{ .insts = inliner.out.items, .parameters = parameters, .bounds = &.{}, .body = body, .domain_columns = source.domain_columns };
         return window.compact(local);
     }
 
@@ -493,6 +493,7 @@ pub fn retain(air: *Air, keep: []const bool) Allocator.Error![]Inst {
             .start = next_instruction,
             .end = next_instruction + @as(Ref, @intCast(window.len)),
             .body = try shift.map(definition.body),
+            .domain_columns = try owned.dupe(u32, definition.domain_columns),
         };
         next_instruction += @intCast(window.len);
         next_definition += 1;
@@ -509,6 +510,9 @@ const Window = struct {
     parameters: []Ref,
     bounds: []Air.Definition.Bound,
     body: Ref,
+    /// `Air.Definition.domain_columns`: positions in `parameters`, which
+    /// every rewrite keeps.
+    domain_columns: []const u32,
 
     fn extract(local: Allocator, instructions: []const Inst, definition: Air.Definition) Allocator.Error!Window {
         assert(definition.start <= definition.end and definition.end <= instructions.len);
@@ -522,7 +526,7 @@ const Window = struct {
         for (parameters, definition.parameters) |*dest, ref| dest.* = try shift.map(ref);
         const bounds = try local.dupe(Air.Definition.Bound, definition.bounds);
         for (bounds) |*bound| bound.value = try shift.map(bound.value);
-        return .{ .insts = insts, .parameters = parameters, .bounds = bounds, .body = try shift.map(definition.body) };
+        return .{ .insts = insts, .parameters = parameters, .bounds = bounds, .body = try shift.map(definition.body), .domain_columns = definition.domain_columns };
     }
 
     /// Whether the body is a formula (not literal rows, an empty or a unit
@@ -555,6 +559,7 @@ const Window = struct {
             .start = start,
             .end = @intCast(list.items.len),
             .body = try shift.map(window.body),
+            .domain_columns = try owned.dupe(u32, window.domain_columns),
         };
     }
 
@@ -600,7 +605,7 @@ const Window = struct {
         }
         for (window.parameters) |*ref| ref.* = index[ref.*];
         for (window.bounds) |*bound| bound.value = index[bound.value];
-        return .{ .insts = insts, .parameters = window.parameters, .bounds = window.bounds, .body = index[window.body] };
+        return .{ .insts = insts, .parameters = window.parameters, .bounds = window.bounds, .body = index[window.body], .domain_columns = window.domain_columns };
     }
 };
 
@@ -850,7 +855,7 @@ const Rewriter = struct {
             },
             .never => try r.emit(.{ .result_kind = .relation, .location = location, .data = .empty }),
         };
-        return .{ .insts = r.out.items, .parameters = parameters, .bounds = &.{}, .body = body };
+        return .{ .insts = r.out.items, .parameters = parameters, .bounds = &.{}, .body = body, .domain_columns = window.domain_columns };
     }
 
     fn emit(r: *Rewriter, inst: Inst) Allocator.Error!Ref {
@@ -1497,7 +1502,7 @@ const Merger = struct {
         const bounds = try m.local.dupe(Air.Definition.Bound, window.bounds);
         for (bounds) |*bound| bound.value = try m.map(bound.value);
         const body = try m.map(window.body);
-        return .{ .insts = m.out.items, .parameters = parameters, .bounds = bounds, .body = body };
+        return .{ .insts = m.out.items, .parameters = parameters, .bounds = bounds, .body = body, .domain_columns = window.domain_columns };
     }
 
     /// The output of input `ref`: its copy with the plan applied, every
