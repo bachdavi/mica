@@ -167,6 +167,7 @@ pub fn addEmptyKey(groups: *Groups, gpa: Allocator) Allocator.Error!void {
 /// The IDs in key order. Caller owns the slice.
 pub fn sorted(groups: *const Groups, gpa: Allocator) Allocator.Error![]u32 {
     const order = try gpa.alloc(u32, groups.count());
+    errdefer gpa.free(order);
     for (order, 0..) |*id, i| id.* = @intCast(i);
     const views = try gpa.alloc(Relation.ColumnSlice, groups.columns.len);
     defer gpa.free(views);
