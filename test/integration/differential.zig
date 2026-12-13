@@ -5,7 +5,7 @@
 //! `compare` evaluates a Mica program (optionally over DuckDB tables created
 //! by `setup`) natively and requires the oracle to agree on every concrete
 //! relation: one without decision-valued columns or guards, declared by
-//! `def`. The native engine reads external tables only through a snapshot
+//! `define`. The native engine reads external tables only through a snapshot
 //! file, as `run` does; the oracle gets their rows as facts. Native
 //! evaluation runs once, at the engine's batch size.
 //!
@@ -23,7 +23,7 @@
 //! Every program is compiled twice: unoptimized, checked as above, and
 //! optimized (`Air.Options.optimize`), checked only where optimization must preserve
 //! meaning. Intermediate relations are internal to an optimized program: the
-//! rows of `def` relations are not compared (passes may inline, restrict or
+//! rows of `define` relations are not compared (passes may inline, restrict or
 //! drop them). What is compared: the declarations reported as reaching an
 //! undefined operation, restricted to the observable closure
 //! (`Air.observable`), requirement instances, the solver model restricted to
@@ -67,6 +67,14 @@ const render_options: text_table.Options = .{ .significant_digits = significant_
 
 pub const Options = struct {
     setup: [:0]const u8 = "",
+    /// A model correspondence test must exercise the symbolic oracle.
+    require_model: bool = false,
+    /// As in a saved query, evaluate outputs and deferred checks with
+    /// concrete values supplied between the model and the query.
+    saved: ?struct { prelude_start: usize, query_start: usize, after_solve: []const []const u8 } = null,
+    /// Reordering alternatives renumbers big-M indicators. Compare the
+    /// alternatives themselves when rendering metamorphic variants.
+    render_alternatives: bool = false,
     /// Kill oracle runs that take longer (the program is skipped).
     oracle_timeout_ms: ?u64 = null,
 };
@@ -118,7 +126,12 @@ pub fn compare(gpa: std.mem.Allocator, source: [:0]const u8, options: Options) !
     defer tree.deinit(gpa);
     if (tree.errors.items.len != 0) return .{ .skipped = "syntax" };
     var adapter = DuckDbCatalog.init(connection);
-    var air = try Air.analyzeWithCatalog(gpa, &tree, adapter.catalog());
+    var air = if (options.saved) |saved| try Air.analyzeWithOptions(gpa, &tree, .{
+        .catalog = adapter.catalog(),
+        .prelude_start = saved.prelude_start,
+        .query_start = saved.query_start,
+        .after_solve = saved.after_solve,
+    }) else try Air.analyzeWithCatalog(gpa, &tree, adapter.catalog());
     defer air.deinit();
     if (air.diagnostics.len != 0) return .{ .skipped = "analysis" };
     var plan = Plan.init(gpa, &air) catch |err| switch (err) {
@@ -142,15 +155,20 @@ pub fn compare(gpa: std.mem.Allocator, source: [:0]const u8, options: Options) !
         .matched => |r| r,
         .skipped => |reason| return .{ .skipped = reason },
     };
+    if (options.require_model) {
+        const a = oracle_arena.allocator();
+        const model = try parseModel(a, &plan, expected.model) orelse return report(source, error.MissingOracleModel);
+        if (try oracleModelLines(a, &plan, model, null) == null) return report(source, error.UnsupportedOracleRows);
+    }
     // Table headings of each relation, in `oracle_arena`.
     const columns = try oracle_arena.allocator().alloc([]const []const u8, air.relations.len);
     for (columns, 0..) |*names, id| names.* = try air.columnNames(oracle_arena.allocator(), @intCast(id));
-    const text = switch (try evaluate(gpa, connection, &plan, columns, expected, source, null)) {
+    const text = switch (try evaluate(gpa, connection, &plan, columns, expected, source, null, options.render_alternatives, &.{})) {
         .matched => |text| text,
         else => |outcome| return outcome,
     };
     errdefer gpa.free(text);
-    try checkOptimized(gpa, connection, &tree, &air, columns, expected, source);
+    if (options.saved == null) try checkOptimized(gpa, connection, &tree, &air, columns, expected, source);
     return .{ .matched = text };
 }
 
@@ -182,7 +200,7 @@ fn checkOptimized(gpa: std.mem.Allocator, connection: DuckDbLibrary.Connection, 
     if (plan.affine.ineligible != null) return report(source, error.OptimizedModelIneligible);
     const visible = try air.observable(gpa);
     defer gpa.free(visible);
-    switch (try evaluate(gpa, connection, &plan, columns, expected, source, visible)) {
+    switch (try evaluate(gpa, connection, &plan, columns, expected, source, visible, false, optimized.integrity_checks)) {
         .matched => |text| gpa.free(text),
         else => |outcome| {
             std.debug.print("the unoptimized program matched, the optimized one is {t}\n", .{outcome});
@@ -203,7 +221,7 @@ fn observed(visible: ?[]const bool, id: usize) bool {
 /// names the columns of each relation of the unoptimized program, whose IDs
 /// the optimized one keeps. `.matched` holds the rendering, owned by the
 /// caller; other outcomes are documented rejections.
-fn evaluate(gpa: std.mem.Allocator, connection: DuckDbLibrary.Connection, plan: *const Plan, columns: []const []const []const u8, expected: oracle_check.Report, source: [:0]const u8, visible: ?[]const bool) !Outcome {
+fn evaluate(gpa: std.mem.Allocator, connection: DuckDbLibrary.Connection, plan: *const Plan, columns: []const []const []const u8, expected: oracle_check.Report, source: [:0]const u8, visible: ?[]const bool, render_alternatives: bool, checks: []const Air.IntegrityCheck) !Outcome {
     const io = std.testing.io;
     var compared: std.ArrayList(Plan.RelationId) = .empty;
     defer compared.deinit(gpa);
@@ -261,18 +279,21 @@ fn evaluate(gpa: std.mem.Allocator, connection: DuckDbLibrary.Connection, plan: 
         var disjunctions: std.ArrayList(native_model.Options.Disjunction) = .empty;
         var model = native_model.build(gpa, plan, &state, &grounding, .{ .record = .{ .arena = recorded_arena.allocator(), .list = &disjunctions } }) catch |e| return failed(source, e);
         defer model.deinit();
-        try renderModel(gpa, &model, &text.writer);
-        try checkReport(gpa, plan, counts, &model, .{ .grounding = &grounding, .disjunctions = disjunctions.items }, expected, source, visible);
+        const recorded: Recorded = .{ .grounding = &grounding, .disjunctions = disjunctions.items };
+        if (visible == null) try renderModel(gpa, &model, &text.writer, if (render_alternatives) recorded else null);
+        try checkReport(gpa, plan, counts, &model, recorded, expected, source, visible);
         try checkInstances(gpa, plan, &model, expected, source, visible);
         try checkSolution(gpa, plan, &model, expected, source, visible);
     }
-    if (visible == null) try checkRelations(gpa, plan, &state, columns, expected, source);
+    // Cast failures and missing contributions are observable even when
+    // the optimizer can discard other intermediate tables.
+    if (visible == null or checks.len != 0) try checkRelations(gpa, plan, &state, columns, expected, source, if (visible == null) null else checks);
     if (!has_model) try checkReport(gpa, plan, counts, null, null, expected, source, visible);
     return .{ .matched = try text.toOwnedSlice() };
 }
 
 /// Every concrete relation the oracle evaluated must equal native's.
-fn checkRelations(gpa: std.mem.Allocator, plan: *const Plan, state: *const NativeDatabase, columns: []const []const []const u8, expected: oracle_check.Report, source: []const u8) !void {
+fn checkRelations(gpa: std.mem.Allocator, plan: *const Plan, state: *const NativeDatabase, columns: []const []const []const u8, expected: oracle_check.Report, source: []const u8, reports_only: ?[]const Air.IntegrityCheck) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -280,6 +301,11 @@ fn checkRelations(gpa: std.mem.Allocator, plan: *const Plan, state: *const Nativ
     var got: std.Io.Writer.Allocating = .init(a);
     for (plan.relations[0..expected.relations.len], expected.relations, 0..) |definition, rows, id| {
         const tuples = rows orelse continue;
+        if (reports_only) |checks| {
+            for (checks) |check| {
+                if (check.report == id) break;
+            } else continue;
+        }
         if (definition.kind != .relation or definition.guarded or std.mem.indexOfScalar(bool, definition.symbolic, true) != null) continue;
         var relation = try Relation.init(gpa, definition.columns);
         defer relation.deinit(gpa);
@@ -310,7 +336,9 @@ fn checkReport(gpa: std.mem.Allocator, plan: *const Plan, counts: []const u64, m
     for (try undefined_rows.sites(a, plan, counts)) |site| native[site.relation] = considered[site.relation];
     const oracle = try a.alloc(bool, plan.relations.len);
     @memset(oracle, false);
-    for (expected.undefined) |id| oracle[id] = observed(visible, id);
+    // As in undefined_rows.ignoreSides, an absent diagnostic operand is
+    // not another model error. Still compare the expectation and side rows.
+    for (expected.undefined) |id| oracle[id] = observed(visible, id) and !plan.relations[id].side;
     for (plan.relations, native, oracle) |relation, n, o| {
         if (n == o) continue;
         std.debug.print("{s} {s} an undefined operation natively but {s} in the Lean semantics\n", .{ relation.name, if (n) "reaches" else "does not reach", if (o) "does" else "does not" });
@@ -519,7 +547,7 @@ pub fn nativeModelLines(a: std.mem.Allocator, model: *const SolverModel, recorde
     for (model.variables, labels) |variable, *label| {
         label.* = try variableLabel(a, variable);
         if (!observed(visible, variable.declaration) or (recorded != null and variable.origin == .indicator)) continue;
-        try lines.append(a, try std.fmt.allocPrint(a, "var {s} {t} [{s}, {s}]", .{ label.*, variable.kind, try number(a, variable.lower), try number(a, variable.upper) }));
+        try lines.append(a, try std.fmt.allocPrint(a, "choose {s} {t} [{s}, {s}]", .{ label.*, variable.kind, try number(a, variable.lower), try number(a, variable.upper) }));
     }
     const m = model.matrix;
     for (model.roots, 0..) |root, id| {
@@ -551,10 +579,23 @@ pub fn nativeModelLines(a: std.mem.Allocator, model: *const SolverModel, recorde
         for (m.objectives) |objective| if (objective.root == id) {
             try rows.append(a, try std.fmt.allocPrint(a, "{s} + {s}", .{ try number(a, objective.offset), try terms(a, labels, m.objective_columns[objective.start..objective.end], m.objective_values[objective.start..objective.end]) }));
         };
-        try lines.append(a, try rootLine(a, try std.fmt.allocPrint(a, "{t} {s}{f}", .{ root.kind, root.name, Keys{ .values = root.keys } }), rows.items));
+        const head = try std.fmt.allocPrint(a, "{t} {s}{f}", .{ root.kind, root.name, Keys{ .values = root.keys } });
+        if (recorded != null) {
+            try lines.append(a, try rootLine(a, head, rows.items));
+        } else {
+            // Matrix snapshots retain even the constant rows.
+            std.mem.sort([]const u8, rows.items, {}, lessThan);
+            try lines.append(a, try std.fmt.allocPrint(a, "{s}: {s}", .{ head, try std.mem.join(a, "; ", rows.items) }));
+        }
     }
     std.mem.sort([]const u8, lines.items, {}, lessThan);
     return lines.items;
+}
+
+/// An entity choice owns both its candidate bits and its exactly-one
+/// requirement. Only their display names coincide; keep the core IDs.
+fn modelName(plan: *const Plan, id: Plan.RelationId) []const u8 {
+    return plan.relations[plan.relations[id].choice_view orelse id].name;
 }
 
 /// Label of a decision the oracle printed, as `nativeModelLines` labels it.
@@ -564,7 +605,7 @@ fn oracleLabel(a: std.mem.Allocator, plan: *const Plan, term: std.json.Value) ![
     const values = try a.alloc(types.Value, keys.len);
     for (values, keys) |*v, k| v.* = try oracle_check.oracleValue(k);
     const id = try oracle_check.relationId(object.get("rel").?.string);
-    return std.fmt.allocPrint(a, "{s}{f}#{d}", .{ plan.relations[id].name, Keys{ .values = values }, object.get("col").?.integer });
+    return std.fmt.allocPrint(a, "{s}{f}#{d}", .{ modelName(plan, id), Keys{ .values = values }, object.get("col").?.integer });
 }
 
 /// Labels, coefficients and constant of an oracle affine form.
@@ -588,11 +629,11 @@ fn oracleModelLines(a: std.mem.Allocator, plan: *const Plan, model: OracleModel,
     for (model.decisions) |decision| {
         try kinds.put(a, decision.label, decision.kind);
         if (!observed(visible, decision.declaration)) continue;
-        try lines.append(a, try std.fmt.allocPrint(a, "var {s} {t} [{s}, {s}]", .{ decision.label, decision.kind, try number(a, decision.lower), try number(a, decision.upper) }));
+        try lines.append(a, try std.fmt.allocPrint(a, "choose {s} {t} [{s}, {s}]", .{ decision.label, decision.kind, try number(a, decision.lower), try number(a, decision.upper) }));
     }
     for (model.instances) |instance| {
         if (!observed(visible, instance.declaration)) continue;
-        const head = try std.fmt.allocPrint(a, "requirement {s}{f}", .{ plan.relations[instance.declaration].name, Keys{ .values = instance.keys } });
+        const head = try std.fmt.allocPrint(a, "requirement {s}{f}", .{ modelName(plan, instance.declaration), Keys{ .values = instance.keys } });
         const alternatives = (try closedAlternatives(a, instance.alternatives, kinds)) orelse return null;
         try lines.append(a, switch (alternatives.len) {
             0 => try rootLine(a, head, &.{"false"}),
@@ -718,7 +759,7 @@ fn closedAlternatives(a: std.mem.Allocator, alternatives: []const []const Oracle
 }
 
 /// Requirement roots must be exactly the instances the oracle finds, for
-/// every requirement it reads (`Program.dom`, with `var` calls binding keys
+/// every requirement it reads (`Program.dom`, with `choose` calls binding keys
 /// data calls leave unbound).
 fn checkInstances(gpa: std.mem.Allocator, plan: *const Plan, model: *const SolverModel, expected: oracle_check.Report, source: []const u8, visible: ?[]const bool) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1088,34 +1129,18 @@ pub fn snap(comptime location: std.builtin.SourceLocation, comptime expected: []
 }
 
 /// Canonical text of a solver model, independent of variable/root/row IDs.
-fn renderModel(gpa: std.mem.Allocator, model: *const SolverModel, writer: *std.Io.Writer) !void {
+fn renderModel(gpa: std.mem.Allocator, model: *const SolverModel, writer: *std.Io.Writer, recorded: ?Recorded) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const labels = try a.alloc([]const u8, model.variables.len);
     var lines: std.ArrayList([]const u8) = .empty;
-    for (model.variables, labels) |variable, *label| {
-        label.* = try std.fmt.allocPrint(a, "{s}{f}#{d}", .{ variable.name, Keys{ .values = variable.keys }, variable.column });
-        try lines.append(a, try std.fmt.allocPrint(a, "var {s} {t} [{s}, {s}]", .{ label.*, variable.kind, try number(a, variable.lower), try number(a, variable.upper) }));
-    }
+    try lines.appendSlice(a, try nativeModelLines(a, model, recorded, null));
     // By the name a run reports: which conjunct is `{name}${i}` depends on
     // the order the conjuncts are written in.
     for (model.expect_failures) |failure| {
         var keys: std.Io.Writer.Allocating = .init(a);
         for (failure.samples, 0..) |sample, i| try keys.writer.print("{s}{f}", .{ if (i == 0) "" else " ", Keys{ .values = sample } });
         try lines.append(a, try std.fmt.allocPrint(a, "expectation {s} fails: {d} {s}", .{ Air.displayName(failure.expectation), failure.count, keys.written() }));
-    }
-    const m = model.matrix;
-    for (model.roots, 0..) |root, id| {
-        var rows: std.ArrayList([]const u8) = .empty;
-        for (m.roots, 0..) |owner, row| if (owner == id) {
-            try rows.append(a, try comparisonRow(a, labels, m.columns[m.starts[row]..m.starts[row + 1]], m.values[m.starts[row]..m.starts[row + 1]], m.lower[row], m.upper[row]));
-        };
-        for (m.objectives) |objective| if (objective.root == id) {
-            try rows.append(a, try std.fmt.allocPrint(a, "{s} + {s}", .{ try number(a, objective.offset), try terms(a, labels, m.objective_columns[objective.start..objective.end], m.objective_values[objective.start..objective.end]) }));
-        };
-        std.mem.sort([]const u8, rows.items, {}, lessThan);
-        try lines.append(a, try std.fmt.allocPrint(a, "{t} {s}{f}: {s}", .{ root.kind, root.name, Keys{ .values = root.keys }, try std.mem.join(a, "; ", rows.items) }));
     }
     std.mem.sort([]const u8, lines.items, {}, lessThan);
     try writer.writeAll("\nmodel\n");
@@ -1203,9 +1228,9 @@ test "differential: joins, projection, literals, and recursion" {
         \\(6 rows)
         \\
     , run(
-        \\def edge { (1, 2); (2, 3); (3, 4) }
-        \\def reachable(x: i64, y: i64) { edge(x, y) }
-        \\def reachable(x: i64, z: i64) { exists y { reachable(x, y) and reachable(y, z) } }
+        \\define edge { (1, 2); (2, 3); (3, 4) }
+        \\define reachable(x: i64, y: i64) { edge(x, y) }
+        \\define reachable(x: i64, z: i64) { exists y { reachable(x, y) and reachable(y, z) } }
     , .{}));
 }
 
@@ -1266,11 +1291,11 @@ test "differential: changes apply after the fixed point of the relation they cha
         \\(6 rows)
         \\
     , run(
-        \\def edge { (1, 2); (2, 3); (3, 4) }
-        \\def reach(a: i64, b: i64) { edge(a, b) or exists m { reach(a, m) and edge(m, b) } }
+        \\define edge { (1, 2); (2, 3); (3, 4) }
+        \\define reach(a: i64, b: i64) { edge(a, b) or exists m { reach(a, m) and edge(m, b) } }
         \\remove reach(a, b) { a = 1 and b = 3 }
         \\insert reach { (9, 1) }
-        \\def twice(a: i64, b: i64) { exists m { reach(a, m) and reach(m, b) } }
+        \\define twice(a: i64, b: i64) { exists m { reach(a, m) and reach(m, b) } }
     , .{}));
 }
 
@@ -1334,16 +1359,16 @@ test "differential: updates replace rows by key, keeping `_` columns" {
         \\
     , run(
         \\use std::{sum};
-        \\def cost(key item: i64, kind: string, value: f64) { (1, "a", 1.0); (2, "b", 1.5); (3, "c", 2.0) }
-        \\def limit(key item: i64, key site: i64, cap: i64) { (1, 1, 10); (1, 2, 20) }
+        \\define cost(item: i64) -> (kind: string, value: f64) { (1, "a", 1.0); (2, "b", 1.5); (3, "c", 2.0) }
+        \\define limit(item: i64, site: i64) -> (cap: i64) { (1, 1, 10); (1, 2, 20) }
         \\update cost(i, _, v) { exists old { cost(i, _, old) and old >= 1.5 and v = 3.0 * old } }
         \\update cost(i, _, v) { i = 9 and v = 0.0 }
         \\update limit(i, s, c) { i = 1 and s = 2 and c = 5 }
-        \\def total(t: f64) { t = sum { v for i, v where cost(i, _, v) } }
+        \\define total -> (t: f64) { t = sum { v for i, v where cost(i, _, v) } }
     , .{}));
 }
 
-test "differential: `..` stands for the columns the other arguments leave over" {
+test "differential: wildcards preserve update values and match removed rows" {
     try snap(@src(),
         \\route:
         \\w | s | cost | cap
@@ -1399,21 +1424,19 @@ test "differential: `..` stands for the columns the other arguments leave over" 
         \\(3 rows)
         \\
     , run(
-        \\def route(key w: i64, key s: i64, cost: f64, cap: f64) { (1, 1, 2.0, 10.0); (1, 2, 3.0, 20.0); (2, 1, 4.0, 30.0) }
-        \\remove route(w, s, ..) { w = 2 and s = 1 }
-        \\update route(w, s, .., c) { w = 1 and s = 2 and c = 25.0 }
-        \\def warehouse(w: i64) { route(w, ..) }
-        \\def capacity(w: i64, s: i64, c: f64) { route(w, s, .., c) }
-        \\def every(w: i64, s: i64, x: f64, c: f64) { route(w, s, x, c, ..) }
-        \\def lonely(w: i64) { warehouse(w) and not route(.., 20.0) }
+        \\define route(w: i64, s: i64) -> (cost: f64, cap: f64) { (1, 1, 2.0, 10.0); (1, 2, 3.0, 20.0); (2, 1, 4.0, 30.0) }
+        \\remove route(w, s, _, _) { w = 2 and s = 1 }
+        \\update route(w, s, _, c) { w = 1 and s = 2 and c = 25.0 }
+        \\define warehouse(w: i64) { route(w, _, _, _) }
+        \\define capacity(w: i64, s: i64, c: f64) { route(w, s, _, c) }
+        \\define every(w: i64, s: i64, x: f64, c: f64) { route(w, s, x, c) }
+        \\define lonely(w: i64) { warehouse(w) and not route(_, _, _, 20.0) }
     , .{}));
 }
 
-test "differential: field access reads the entity row; casts change only the key type" {
-    // `w.cap` joins `Site`, so a site without a row (`"z"`) has no capacity:
-    // it is not `over`, and `under` holds for it, as `not` holds where the
-    // row is missing. `else` is not involved. `as` turns raw strings into
-    // site keys.
+test "differential: field access reads the entity row; casts check key membership" {
+    // The cast outside `not` excludes "z" from both results. The integrity
+    // report retains the missing key even though `under` has no such row.
     try snap(@src(),
         \\Site:
         \\id | region | cap
@@ -1474,12 +1497,12 @@ test "differential: field access reads the entity row; casts change only the key
         \\(1 row)
         \\
     , run(
-        \\entity Site { key id: string, region: string, cap: f64 }
-        \\def Site { ("a", "n", 2.0); ("b", "s", 5.0) }
-        \\def ask(key s: string, amount: f64) { ("a", 1.0); ("b", 7.0); ("z", 1.0) }
-        \\def over(s: Site, amount: f64) { exists raw { ask(raw, amount) and s = raw as Site and amount > s.cap } }
-        \\def under(s: Site) { exists raw, amount { ask(raw, amount) and s = raw as Site and not (amount > s.cap) } }
-        \\def north(s: Site) { Site(s, _, _) and s.region = "n" }
+        \\entity Site(id: string) { region: string, cap: f64 }
+        \\define Site { ("a", "n", 2.0); ("b", "s", 5.0) }
+        \\define ask(s: string) -> (amount: f64) { ("a", 1.0); ("b", 7.0); ("z", 1.0) }
+        \\define over(s: Site, amount: f64) { exists raw { ask(raw, amount) and s = raw as Site and amount > s.cap } }
+        \\define under(s: Site) { exists raw, amount { ask(raw, amount) and s = raw as Site and not (amount > s.cap) } }
+        \\define north(s: Site) { Site(s, _, _) and s.region = "n" }
     , .{}));
 }
 
@@ -1554,14 +1577,14 @@ test "differential: a read under `not` is scoped inside it, so `not` is classica
         \\model
         \\
     , run(
-        \\def machine(key m: string, hours: f64) { ("a", 4.0); ("b", 0.0); ("c", 0.0) }
-        \\def cap(key m: string, c: f64) { ("a", 1.0); ("b", 1.0) }
-        \\def implied(m: string) { m in machine and (cap[m] > 0.0 implies machine[m] > 0.0) }
-        \\def disjunct(m: string) { m in machine and (not (cap[m] > 0.0) or machine[m] > 0.0) }
-        \\def notBoth(m: string) { m in machine and not (cap[m] > 0.0 and machine[m] > 0.0) }
-        \\def eitherNot(m: string) { m in machine and (not (cap[m] > 0.0) or not (machine[m] > 0.0)) }
-        \\def notEither(m: string) { m in machine and not (cap[m] > 0.0 or machine[m] > 0.0) }
-        \\def neither(m: string) { m in machine and not (cap[m] > 0.0) and not (machine[m] > 0.0) }
+        \\define machine(m: string) -> (hours: f64) { ("a", 4.0); ("b", 0.0); ("c", 0.0) }
+        \\define cap(m: string) -> (c: f64) { ("a", 1.0); ("b", 1.0) }
+        \\define implied(m: string) { m in machine and (cap[m] > 0.0 implies machine[m] > 0.0) }
+        \\define disjunct(m: string) { m in machine and (not (cap[m] > 0.0) or machine[m] > 0.0) }
+        \\define notBoth(m: string) { m in machine and not (cap[m] > 0.0 and machine[m] > 0.0) }
+        \\define eitherNot(m: string) { m in machine and (not (cap[m] > 0.0) or not (machine[m] > 0.0)) }
+        \\define notEither(m: string) { m in machine and not (cap[m] > 0.0 or machine[m] > 0.0) }
+        \\define neither(m: string) { m in machine and not (cap[m] > 0.0) and not (machine[m] > 0.0) }
         \\expect bounded { forall m in machine { not cap[m] > 9.0 } }
     , .{}));
 }
@@ -1594,18 +1617,18 @@ test "differential: a negated decision read holds for a key without the decision
         \\(3 rows)
         \\
         \\model
+        \\choose n(1)#0 integer [0, 10]
+        \\choose n(2)#0 integer [0, 10]
         \\minimize total(): 0 + 1*n(1)#0 + 1*n(2)#0
         \\requirement above(1): 5 <= 1*n(1)#0 <= inf
         \\requirement above(2): 5 <= 1*n(2)#0 <= inf
         \\requirement above(3): 
-        \\var n(1)#0 integer [0, 10]
-        \\var n(2)#0 integer [0, 10]
         \\
     , run(
         \\use std::{sum};
-        \\def item { 1; 2; 3 }
-        \\def has { 1; 2 }
-        \\var n(k: i64) -> (v: integer) { has(k) and v >= 0 and v <= 10 }
+        \\define item { 1; 2; 3 }
+        \\define has { 1; 2 }
+        \\choose n(k: i64) -> (v: integer) { has(k) and v >= 0 and v <= 10 }
         \\require above { forall k in item { not (n[k] <= 4) } }
         \\minimize total { sum { n[k] for k } }
     , .{}));
@@ -1669,6 +1692,9 @@ test "differential: data comparisons in a selecting part select requirement inst
         \\(3 rows)
         \\
         \\model
+        \\choose x("a")#0 continuous [0, inf]
+        \\choose x("b")#0 continuous [0, inf]
+        \\choose x("c")#0 continuous [0, inf]
         \\expectation openSites fails: 1 ("c")
         \\expectation positive fails: 1 ("b")
         \\minimize cost(): 0 + 1*x("a")#0 + 1*x("b")#0 + 1*x("c")#0
@@ -1677,14 +1703,11 @@ test "differential: data comparisons in a selecting part select requirement inst
         \\requirement either("c"): 1 <= 1*x("c")#0 <= inf
         \\requirement small("a"): -inf <= 1*x("a")#0 <= 3
         \\requirement small("b"): -inf <= 1*x("b")#0 <= 3
-        \\var x("a")#0 continuous [0, inf]
-        \\var x("b")#0 continuous [0, inf]
-        \\var x("c")#0 continuous [0, inf]
         \\
     , run(
         \\use std::{sum};
-        \\def site(key s: string, open: bool, cap: f64) { ("a", true, 4.0); ("b", true, 0.0); ("c", false, 9.0) }
-        \\var x(s: string) -> (v: continuous) { site(s, _, _) and v >= 0.0 }
+        \\define site(s: string) -> (open: bool, cap: f64) { ("a", true, 4.0); ("b", true, 0.0); ("c", false, 9.0) }
+        \\choose x(s: string) -> (v: continuous) { site(s, _, _) and v >= 0.0 }
         \\require cap { forall s where exists o, c { site(s, o, c) and o = true and c > 0.0 } { exists c, v { site(s, _, c) and x(s, v) and v <= c } } }
         \\require either { forall s where exists c { site(s, _, c) and (c = 0.0 or c > 5.0) } { exists v { x(s, v) and v >= 1.0 } } }
         \\require small { forall s where exists c { site(s, _, c) and not (c > 5.0) } { exists v { x(s, v) and v <= 3.0 } } }
@@ -1694,7 +1717,7 @@ test "differential: data comparisons in a selecting part select requirement inst
     , .{}));
 }
 
-test "differential: an or of data calls in a selecting part gives a requirement's instances, as in a def" {
+test "differential: an or of data calls in a selecting part gives a requirement's instances, as in a definition" {
     try snap(@src(),
         \\a:
         \\k0
@@ -1718,15 +1741,15 @@ test "differential: an or of data calls in a selecting part gives a requirement'
         \\(3 rows)
         \\
         \\model
+        \\choose x()#0 continuous [-inf, inf]
         \\requirement cap(1): -inf <= 1*x()#0 <= 1
         \\requirement cap(2): -inf <= 1*x()#0 <= 1
         \\requirement cap(3): -inf <= 1*x()#0 <= 1
-        \\var x()#0 continuous [-inf, inf]
         \\
     , run(
-        \\def a { 1; 2 }
-        \\def b { 3 }
-        \\var x -> (v: continuous);
+        \\define a { 1; 2 }
+        \\define b { 3 }
+        \\choose x -> (v: continuous);
         \\require cap { forall i where a(i) or b(i) { exists v { x(v) and v <= 1.0 } } }
     , .{}));
 }
@@ -1894,32 +1917,32 @@ test "differential: a conjunction of many negations opens each input once" {
         \\(1 row)
         \\
     , run(
-        \\def a { 1; 2; 30 }
-        \\def b1 { 1 }
-        \\def b2 { 2 }
-        \\def b3 { 3 }
-        \\def b4 { 4 }
-        \\def b5 { 5 }
-        \\def b6 { 6 }
-        \\def b7 { 7 }
-        \\def b8 { 8 }
-        \\def b9 { 9 }
-        \\def b10 { 10 }
-        \\def b11 { 11 }
-        \\def b12 { 12 }
-        \\def b13 { 13 }
-        \\def b14 { 14 }
-        \\def b15 { 15 }
-        \\def b16 { 16 }
-        \\def b17 { 17 }
-        \\def b18 { 18 }
-        \\def b19 { 19 }
-        \\def b20 { 20 }
-        \\def b21 { 21 }
-        \\def b22 { 22 }
-        \\def b23 { 23 }
-        \\def b24 { 24 }
-        \\def out(x: i64) { a(x) and not b1(x) and not b2(x) and not b3(x) and not b4(x) and not b5(x) and not b6(x) and not b7(x) and not b8(x) and not b9(x) and not b10(x) and not b11(x) and not b12(x) and not b13(x) and not b14(x) and not b15(x) and not b16(x) and not b17(x) and not b18(x) and not b19(x) and not b20(x) and not b21(x) and not b22(x) and not b23(x) and not b24(x) }
+        \\define a { 1; 2; 30 }
+        \\define b1 { 1 }
+        \\define b2 { 2 }
+        \\define b3 { 3 }
+        \\define b4 { 4 }
+        \\define b5 { 5 }
+        \\define b6 { 6 }
+        \\define b7 { 7 }
+        \\define b8 { 8 }
+        \\define b9 { 9 }
+        \\define b10 { 10 }
+        \\define b11 { 11 }
+        \\define b12 { 12 }
+        \\define b13 { 13 }
+        \\define b14 { 14 }
+        \\define b15 { 15 }
+        \\define b16 { 16 }
+        \\define b17 { 17 }
+        \\define b18 { 18 }
+        \\define b19 { 19 }
+        \\define b20 { 20 }
+        \\define b21 { 21 }
+        \\define b22 { 22 }
+        \\define b23 { 23 }
+        \\define b24 { 24 }
+        \\define out(x: i64) { a(x) and not b1(x) and not b2(x) and not b3(x) and not b4(x) and not b5(x) and not b6(x) and not b7(x) and not b8(x) and not b9(x) and not b10(x) and not b11(x) and not b12(x) and not b13(x) and not b14(x) and not b15(x) and not b16(x) and not b17(x) and not b18(x) and not b19(x) and not b20(x) and not b21(x) and not b22(x) and not b23(x) and not b24(x) }
     , .{}));
 }
 
@@ -1947,9 +1970,9 @@ test "differential: external tables with constants, repeated variables, and stri
         \\(2 rows)
         \\
     , run(
-        \\def same(i: i64) { @"duckdb://pairs"(i, i) }
-        \\def ones(b: i64) { @"duckdb://pairs"(1, b) }
-        \\def labelled(i: i64, l: string) { exists n { @"duckdb://pairs"(i, _) and @"duckdb://labels"(i, n) and @"duckdb://names"(n, l) } }
+        \\define same(i: i64) { @"duckdb://pairs"(i, i) }
+        \\define ones(b: i64) { @"duckdb://pairs"(1, b) }
+        \\define labelled(i: i64, l: string) { exists n { @"duckdb://pairs"(i, _) and @"duckdb://labels"(i, n) and @"duckdb://names"(n, l) } }
     , .{ .setup =
         \\CREATE TABLE pairs (a BIGINT, b BIGINT);
         \\INSERT INTO pairs VALUES (1, 1), (1, 2), (2, 2), (3, 1);
@@ -2046,17 +2069,17 @@ test "differential: aggregates with groups, set semantics, and empty inputs" {
         \\
     , run(
         \\use std::{sum, count, min, max, avg};
-        \\def cost { ("a", 1, 5.0); ("a", 2, 5.0); ("b", 1, 8.0) }
-        \\def item { "a"; "b"; "c" }
-        \\def total(k: string, t: f64) { item(k) and t = sum { c for i, c where cost(k, i, c) } }
-        \\def distinctTotal(k: string, t: f64) { item(k) and t = sum { c for c where cost(k, _, c) } }
-        \\def anchored(k: string, t: f64) { item(k) and t = sum { c for i, c where cost(k, i, c) } }
-        \\def counted(k: string, n: u64) { item(k) and n = count { for i, c where cost(k, i, c) } }
-        \\def smallest(k: string, m: f64) { item(k) and m = min { c for i, c where cost(k, i, c) } else -1.0 }
-        \\def largest(m: f64) { m = max { c for k, i, c where cost(k, i, c) } else 0.0 }
-        \\def mean(k: string, m: f64) { item(k) and m = avg { c for i, c where cost(k, i, c) } else 0.0 }
-        \\def nothing(t: f64) { t = sum { c for k, i, c where cost(k, i, c) and c > 100.0 } }
-        \\def noneMin(t: f64) { t = min { c for k, i, c where cost(k, i, c) and c > 100.0 } else -1.0 }
+        \\define cost { ("a", 1, 5.0); ("a", 2, 5.0); ("b", 1, 8.0) }
+        \\define item { "a"; "b"; "c" }
+        \\define total(k: string, t: f64) { item(k) and t = sum { c for i, c where cost(k, i, c) } }
+        \\define distinctTotal(k: string, t: f64) { item(k) and t = sum { c for c where cost(k, _, c) } }
+        \\define anchored(k: string, t: f64) { item(k) and t = sum { c for i, c where cost(k, i, c) } }
+        \\define counted(k: string, n: u64) { item(k) and n = count { for i, c where cost(k, i, c) } }
+        \\define smallest(k: string, m: f64) { item(k) and m = min { c for i, c where cost(k, i, c) } orelse -1.0 }
+        \\define largest(m: f64) { m = max { c for k, i, c where cost(k, i, c) } orelse 0.0 }
+        \\define mean(k: string, m: f64) { item(k) and m = avg { c for i, c where cost(k, i, c) } orelse 0.0 }
+        \\define nothing(t: f64) { t = sum { c for k, i, c where cost(k, i, c) and c > 100.0 } }
+        \\define noneMin(t: f64) { t = min { c for k, i, c where cost(k, i, c) and c > 100.0 } orelse -1.0 }
     , .{}));
 }
 
@@ -2169,27 +2192,12 @@ test "differential: binders range by reads, `in` and `where` alike" {
         \\2
         \\(2 rows)
         \\
-        \\rate$read0:
-        \\$key
-        \\----
-        \\1
-        \\2
-        \\(2 rows)
-        \\
-        \\rate$read0$missing:
+        \\late$contribution17:
         \\$value
         \\------
         \\(0 rows)
         \\
-        \\pair$read1:
-        \\$key | $key
-        \\-----+-----
-        \\1    | 1
-        \\2    | 1
-        \\2    | 2
-        \\(3 rows)
-        \\
-        \\pair$read1$missing:
+        \\keys$contribution18:
         \\$value | $value
         \\-------+-------
         \\(0 rows)
@@ -2205,24 +2213,24 @@ test "differential: binders range by reads, `in` and `where` alike" {
         \\
     , run(
         \\use std::{sum, count, min};
-        \\def rate(key k: i64, v: f64) { (1, 2.0); (2, 3.0) }
-        \\def pair(key a: i64, key b: i64, v: f64) { (1, 1, 2.0); (2, 1, 3.0); (2, 2, 4.0) }
-        \\def item { 1; 2; 3 }
+        \\define rate(k: i64) -> (v: f64) { (1, 2.0); (2, 3.0) }
+        \\define pair(a: i64, b: i64) -> (v: f64) { (1, 1, 2.0); (2, 1, 3.0); (2, 2, 4.0) }
+        \\define item { 1; 2; 3 }
         \\// The reads of the value range the `for` variables.
-        \\def total(t: f64) { t = sum { rate[k] for k } }
-        \\def joined(t: f64) { t = sum { rate[a] * pair[a, b] for a, b } }
-        \\def perItem(k: i64, t: f64) { k in item and t = sum { pair[k, b] for b } }
-        \\def least(k: i64, m: f64) { k in item and m = min { pair[k, b] for b } else -1.0 }
-        \\def filtered(t: f64) { t = sum { pair[a, b] for a, b where a != b } }
+        \\define total -> (t: f64) { t = sum { rate[k] for k } }
+        \\define joined(t: f64) { t = sum { rate[a] * pair[a, b] for a, b } }
+        \\define perItem(k: i64, t: f64) { k in item and t = sum { pair[k, b] for b } }
+        \\define least(k: i64, m: f64) { k in item and m = min { pair[k, b] for b } orelse -1.0 }
+        \\define filtered(t: f64) { t = sum { pair[a, b] for a, b where a != b } }
         \\// `in` gives a domain, also to a read with a default; `where` filters.
-        \\def anchored(t: f64) { t = sum { rate[k] else 10.0 for k in item } }
-        \\def late(t: f64) { t = sum { rate[k] for k in item where k > 1 and k < 3 } }
-        \\def keys(t: f64) { t = sum { pair[a, b] for (a, b) in pair where a > 1 } }
-        \\def items(n: u64) { n = count { for k in item } }
+        \\define anchored(t: f64) { t = sum { rate[k] orelse 10.0 for k in item } }
+        \\define late(t: f64) { t = sum { rate[k] for k in item where k > 1 and k < 3 } }
+        \\define keys(t: f64) { t = sum { pair[a, b] for (a, b) in pair where a > 1 } }
+        \\define items(n: u64) { n = count { for k in item } }
         \\// Quantifiers take the same binder.
-        \\def some(k: i64) { k in item and exists (a, b) in pair where a = k { pair[a, b] > 2.5 } }
-        \\def every(k: i64) { k in item and forall (a, b) in pair where a = k { pair[a, b] > 2.5 } }
-        \\def rated(n: u64) { n = count { for k in item where exists j in rate where j = k { rate[j] > 0.0 } } }
+        \\define some(k: i64) { k in item and exists (a, b) in pair where a = k { pair[a, b] > 2.5 } }
+        \\define every(k: i64) { k in item and forall (a, b) in pair where a = k { pair[a, b] > 2.5 } }
+        \\define rated(n: u64) { n = count { for k in item where exists j in rate where j = k { rate[j] > 0.0 } } }
         \\expect low { forall k in item where k < 3 { rate[k] > 1.0 } }
     , .{}));
 }
@@ -2318,35 +2326,35 @@ test "differential: sibling forms of reads, `in` and defaults agree" {
         \\(3 rows)
         \\
         \\model
+        \\choose x(1)#0 continuous [0, 1]
+        \\choose x(2)#0 continuous [0, 1]
         \\requirement bounds(1): -inf <= 4*x(1)#0 <= 2; 2 <= 4*x(1)#0 <= inf
         \\requirement bounds(2): -inf <= 4*x(2)#0 <= 3; 3 <= 4*x(2)#0 <= inf
         \\requirement bounds(3): true; true
         \\requirement equation(1): 2 <= 4*x(1)#0 <= 2
         \\requirement equation(2): 3 <= 4*x(2)#0 <= 3
         \\requirement equation(3): true
-        \\var x(1)#0 continuous [0, 1]
-        \\var x(2)#0 continuous [0, 1]
         \\
     , run(
         \\use std::{min};
-        \\entity Site { key id: string, cap: f64 }
-        \\def Site { ("a", 1.0); ("b", 2.0) }
-        \\def rate(key k: i64, v: f64) { (1, 2.0); (2, 3.0) }
-        \\def pair(key a: i64, key b: i64, v: f64) { (1, 1, 2.0); (2, 1, 3.0) }
-        \\def link(a: i64, b: i64) { (1, 2); (2, 3) }
-        \\def item { 1; 2; 3 }
-        \\def site(key k: i64, s: Site) { (1, "a"); (2, "b") }
+        \\entity Site(id: string) { cap: f64 }
+        \\define Site { ("a", 1.0); ("b", 2.0) }
+        \\define rate(k: i64) -> (v: f64) { (1, 2.0); (2, 3.0) }
+        \\define pair(a: i64, b: i64) -> (v: f64) { (1, 1, 2.0); (2, 1, 3.0) }
+        \\define link(a: i64, b: i64) { (1, 2); (2, 3) }
+        \\define item { 1; 2; 3 }
+        \\define site(k: i64) -> (s: Site) { (1, "a"); (2, "b") }
         \\// A read whose value is a key of an entity has its fields.
-        \\def field(k: i64, c: f64) { c = site[k].cap }
+        \\define field(k: i64, c: f64) { c = site[k].cap }
         \\// `in` takes terms, as a call does.
-        \\def member(k: i64) { k in item and k + 1 in item and (k, k + 1) in link and 1 in rate and (k) in item }
-        \\def outside(k: i64) { k in item and not k + 1 in rate }
+        \\define member(k: i64) { k in item and k + 1 in item and (k, k + 1) in link and 1 in rate and (k) in item }
+        \\define outside(k: i64) { k in item and not k + 1 in rate }
         \\// A reducer's default follows its braces.
-        \\def after(a: i64, t: f64) { a in item and t = min { pair[a, b] for b } else 0.0 }
+        \\define after(a: i64, t: f64) { a in item and t = min { pair[a, b] for b } orelse 0.0 }
         \\// An equation with defaulted reads, as two inequalities.
-        \\var x(k: i64) -> (u: continuous) { k in rate and u >= 0.0 and u <= 1.0 }
-        \\require equation { forall k in item { (x[k] else 0.0) * 4.0 = rate[k] else 0.0 } }
-        \\require bounds { forall k in item { (x[k] else 0.0) * 4.0 <= rate[k] else 0.0 and (x[k] else 0.0) * 4.0 >= rate[k] else 0.0 } }
+        \\choose x(k: i64) -> (u: continuous) { k in rate and u >= 0.0 and u <= 1.0 }
+        \\require equation { forall k in item { (x[k] orelse 0.0) * 4.0 = rate[k] orelse 0.0 } }
+        \\require bounds { forall k in item { (x[k] orelse 0.0) * 4.0 <= rate[k] orelse 0.0 and (x[k] orelse 0.0) * 4.0 >= rate[k] orelse 0.0 } }
     , .{}));
 }
 
@@ -2407,14 +2415,14 @@ test "differential: negation, forall, disjunction, and ranges" {
         \\(0 rows)
         \\
     , run(
-        \\def node { 0..6 }
-        \\def edge { (0, 1); (1, 2); (2, 0); (4, 5) }
-        \\def source(x: i64) { node(x) and not edge(_, x) }
-        \\def sink(x: i64) { node(x) and not edge(x, _) }
-        \\def small(x: i64) { node(x) and forall y in node { y >= 0 } and x < 2 }
-        \\def either(x: i64) { node(x) and (x = 1 or x = 5) }
-        \\def unit() { edge(4, 5) }
-        \\def never() { edge(5, 4) }
+        \\define node { 0..6 }
+        \\define edge { (0, 1); (1, 2); (2, 0); (4, 5) }
+        \\define source(x: i64) { node(x) and not edge(_, x) }
+        \\define sink(x: i64) { node(x) and not edge(x, _) }
+        \\define small(x: i64) { node(x) and forall y in node { y >= 0 } and x < 2 }
+        \\define either(x: i64) { node(x) and (x = 1 or x = 5) }
+        \\define unit() { edge(4, 5) }
+        \\define never() { edge(5, 4) }
     , .{}));
 }
 
@@ -2487,15 +2495,15 @@ test "differential: arithmetic, conversions, math, and strings" {
         \\(3 rows)
         \\
     , run(
-        \\def n { (7, 2); (-7, 2); (9, 3) }
-        \\def ops(a: i64, b: i64, s: i64, d: i64, p: i64, q: i64) { n(a, b) and s = a + b and d = a - b and p = a * b and q = a / b }
-        \\def halves(a: i64, f: f64, h: f64) { n(a, _) and f = a as f64 and h = f / 2.0 }
-        \\def rounded(f: f64, r: f64, i: i64) { exists a { n(a, _) and f = a as f64 and std::math::floor(f / 2.0, r) and i = r as i64 } }
-        \\def roots(x: f64, r: f64) { x = 16.0 and std::math::sqrt(x, r) }
-        \\def word { "apple"; "banana"; "cherry" }
-        \\def hasAn(w: string) { word(w) and std::string::contains(w, "an") }
-        \\def startsC(w: string) { word(w) and std::string::startsWith(w, "c") }
-        \\def flags(w: string, b: bool) { word(w) and (b = true and w = "apple" or b = false and w != "apple") }
+        \\define n { (7, 2); (-7, 2); (9, 3) }
+        \\define ops(a: i64, b: i64, s: i64, d: i64, p: i64, q: i64) { n(a, b) and s = a + b and d = a - b and p = a * b and q = a / b }
+        \\define halves(a: i64, f: f64, h: f64) { n(a, _) and f = a as f64 and h = f / 2.0 }
+        \\define rounded(f: f64, r: f64, i: i64) { exists a { n(a, _) and f = a as f64 and std::math::floor(f / 2.0, r) and i = r as i64 } }
+        \\define roots(x: f64, r: f64) { x = 16.0 and std::math::sqrt(x, r) }
+        \\define word { "apple"; "banana"; "cherry" }
+        \\define hasAn(w: string) { word(w) and std::string::contains(w, "an") }
+        \\define startsC(w: string) { word(w) and std::string::startsWith(w, "c") }
+        \\define flags(w: string, b: bool) { word(w) and (b = true and w = "apple" or b = false and w != "apple") }
     , .{}));
 }
 
@@ -2539,29 +2547,29 @@ test "differential: decisions, requirements, and an objective" {
         \\(2 rows)
         \\
         \\model
+        \\choose plan::shipment(1,101)#0 integer [1, 30]
+        \\choose plan::shipment(1,102)#0 integer [1, 20]
+        \\choose plan::shipment(2,101)#0 integer [1, 30]
+        \\choose plan::shipment(2,102)#0 integer [1, 20]
         \\minimize plan::shippingCost(): 0 + 1*plan::shipment(2,102)#0 + 2*plan::shipment(1,101)#0 + 3*plan::shipment(2,101)#0 + 4*plan::shipment(1,102)#0
         \\requirement plan::demandMet(101): 45 <= 1*plan::shipment(1,101)#0 + 1*plan::shipment(2,101)#0 <= 45; true
         \\requirement plan::demandMet(102): 20 <= 1*plan::shipment(1,102)#0 + 1*plan::shipment(2,102)#0 <= 20; true
         \\requirement plan::supplyLimit(1): -inf <= 1*plan::shipment(1,101)#0 + 1*plan::shipment(1,102)#0 <= 35
         \\requirement plan::supplyLimit(2): -inf <= 1*plan::shipment(2,101)#0 + 1*plan::shipment(2,102)#0 <= 50
-        \\var plan::shipment(1,101)#0 integer [1, 30]
-        \\var plan::shipment(1,102)#0 integer [1, 20]
-        \\var plan::shipment(2,101)#0 integer [1, 30]
-        \\var plan::shipment(2,102)#0 integer [1, 20]
         \\
     , run(
         \\use std::{sum};
         \\module source {
-        \\    def warehouse(key w: i64, supply: f64) { (1, 35.0); (2, 50.0) }
-        \\    def store(key s: i64, demand: f64) { (101, 45.0); (102, 20.0) }
-        \\    def route { (1, 101, 2.0, 30.0); (1, 102, 4.0, 20.0); (2, 101, 3.0, 30.0); (2, 102, 1.0, 20.0) }
+        \\    define warehouse(w: i64) -> (supply: f64) { (1, 35.0); (2, 50.0) }
+        \\    define store(s: i64) -> (demand: f64) { (101, 45.0); (102, 20.0) }
+        \\    define route { (1, 101, 2.0, 30.0); (1, 102, 4.0, 20.0); (2, 101, 3.0, 30.0); (2, 102, 1.0, 20.0) }
         \\}
         \\module plan {
         \\    use source::{warehouse, store, route};
-        \\    var shipment(w: i64, s: i64) -> (pallets: integer) {
+        \\    choose shipment(w: i64, s: i64) -> (pallets: integer) {
         \\        exists cost, capacity { route(w, s, cost, capacity) and pallets >= 1 and pallets <= capacity }
         \\    }
-        \\    def sent(w: i64, total: f64) {
+        \\    define sent(w: i64, total: f64) {
         \\        exists supply { warehouse(w, supply) } and
         \\        total = sum { pallets for s, pallets where shipment(w, s, pallets) }
         \\    }
@@ -2615,25 +2623,311 @@ test "differential: a decision sum equals a value a call or `in` binds" {
         \\(2 rows)
         \\
         \\model
+        \\choose make(1,1)#0 continuous [0, 10]
+        \\choose make(1,2)#0 continuous [0, 10]
+        \\choose make(2,1)#0 continuous [0, 10]
+        \\choose make(2,2)#0 continuous [0, 10]
         \\minimize cost(): 0 + 1*make(1,1)#0 + 1*make(1,2)#0 + 1*make(2,1)#0 + 1*make(2,2)#0
         \\requirement byCall(1,5): 5 <= 1*make(1,1)#0 + 1*make(2,1)#0 <= 5
         \\requirement byCall(2,7): 7 <= 1*make(1,2)#0 + 1*make(2,2)#0 <= 7
         \\requirement byIn(1,5): 5 <= 1*make(1,1)#0 + 1*make(2,1)#0 <= 5
         \\requirement byIn(2,7): 7 <= 1*make(1,2)#0 + 1*make(2,2)#0 <= 7
-        \\var make(1,1)#0 continuous [0, 10]
-        \\var make(1,2)#0 continuous [0, 10]
-        \\var make(2,1)#0 continuous [0, 10]
-        \\var make(2,2)#0 continuous [0, 10]
         \\
     , run(
         \\use std::{sum};
-        \\def stock(key s: i64, key m: i64) { (1, 1); (1, 2); (2, 1); (2, 2) }
-        \\def demand(key m: i64, d: f64) { (1, 5.0); (2, 7.0) }
-        \\var make(s: i64, m: i64) -> (x: continuous) { stock(s, m) and x >= 0.0 and x <= 10.0 }
+        \\define stock(s: i64, m: i64) { (1, 1); (1, 2); (2, 1); (2, 2) }
+        \\define demand(m: i64) -> (d: f64) { (1, 5.0); (2, 7.0) }
+        \\choose make(s: i64, m: i64) -> (x: continuous) { stock(s, m) and x >= 0.0 and x <= 10.0 }
         \\require byCall { forall m, d where demand(m, d) { sum { x for s, x where make(s, m, x) } = d } }
         \\require byIn { forall (m, d) in demand { sum { x for s, x where make(s, m, x) } = d } }
         \\minimize cost { sum { x for s, m, x where make(s, m, x) } }
     , .{}));
+}
+
+/// Compare two surface programs independently against Lean, then compare
+/// their rendered results, including generated checks.
+fn equivalent(left: [:0]const u8, right: [:0]const u8) !void {
+    const a = std.testing.allocator;
+    const lhs = try run(left, .{});
+    defer a.free(lhs);
+    const rhs = try run(right, .{});
+    defer a.free(rhs);
+    try std.testing.expect(!std.mem.eql(u8, lhs, "unsupported\n"));
+    try std.testing.expectEqualStrings(lhs, rhs);
+}
+
+test "differential: surface Boolean conditions, guarded locals and missing branches" {
+    const data =
+        \\define item { 0; 1; 2; 3 }
+        \\define active(i: i64) -> bool { (0, false); (1, true); (3, true) }
+        \\define price(i: i64) -> i64 { (1, 12) }
+        \\define backup(i: i64) -> i64 { (0, 2); (2, 4); (3, 6) }
+        \\
+    ;
+    try equivalent(data ++
+        \\define excluded(i: i64) { i in item and not active[i] }
+        \\define disabled(i: i64) { i in item and active[i] = false }
+        \\define guarded(i: i64) -> (v: i64) {
+        \\    let unused = price[99];
+        \\    let per = 12 / i;
+        \\    i in item and v = if i = 0 { 0 } else { per }
+        \\}
+        \\define chosen(i: i64) -> (v: i64) {
+        \\    let regular = price[i];
+        \\    let other = backup[i];
+        \\    i in item and v = if active[i] { regular } else { other }
+        \\}
+        \\define filled(i: i64) -> (v: i64) { i in item and v = price[i] orelse backup[i] }
+    , data ++
+        \\define excluded(i: i64) { 0; 2 }
+        \\define disabled(i: i64) { 0 }
+        \\define guarded(i: i64) -> (v: i64) { (0, 0); (1, 12); (2, 6); (3, 4) }
+        \\define chosen(i: i64) -> (v: i64) { (0, 2); (1, 12); (2, 4) }
+        \\define filled(i: i64) -> (v: i64) { (0, 2); (1, 12); (2, 4); (3, 6) }
+    );
+}
+
+test "differential: surface comprehension projection, formula aliases and nested groups" {
+    const data =
+        \\define items { 1..5 }
+        \\define calendar { 1..4 }
+        \\define price(p: i64) -> i64 { (1, 5); (2, 5); (3, 2) }
+        \\define edge { (1, 2); (2, 3); (4, 5) }
+        \\
+    ;
+    try equivalent(data ++
+        \\define path(x: i64, z: i64) {
+        \\    exists y { let first = edge(x, y); let second = edge(y, z); first and second }
+        \\}
+        \\define distinctPrices -> u64 {
+        \\    let prices = { price[p] for p in items };
+        \\    std::count { for n in prices }
+        \\}
+        \\define expensive -> i64 {
+        \\    let rows = { let c = price[p]; let high = c > 3; p, c for p where high };
+        \\    std::sum { n for (p, n) in rows }
+        \\}
+        \\define remaining -> i64 {
+        \\    let days = calendar;
+        \\    let work = { d for d in days where d > 1 };
+        \\    std::sum { std::sum { j for j in work where j > i } for i in work }
+        \\}
+    , data ++
+        \\define path(x: i64, z: i64) { (1, 3) }
+        \\define distinctPrices -> u64 { 2 }
+        \\define expensive -> i64 { 10 }
+        \\define remaining -> i64 { 3 }
+    );
+}
+
+test "differential: surface coverage checks whole contributions per outer binding" {
+    const rendered = try run(
+        \\define item { 1; 2; 3 }
+        \\define groups { "a"; "b" }
+        \\define price(i: i64) -> i64 { (1, 5) }
+        \\define units(i: i64) -> i64 { (1, 2) }
+        \\define total(g: string) -> (v: i64) {
+        \\    g in groups and v = std::sum { if i = 3 { 1 } else { price[i] * units[i] } for i in item where g != "c" }
+        \\}
+        \\define inferred -> i64 { std::sum { price[i] * units[i] for i } }
+        \\expect results { inferred = 10 and forall g in groups { total[g] = 11 } }
+    , .{});
+    defer std.testing.allocator.free(rendered);
+    const report_rows = std.mem.cut(u8, rendered, "total$contribution") orelse return error.MissingCoverage;
+    const section = std.mem.cut(u8, report_rows[1], "\n\n") orelse return error.MissingCoverage;
+    try std.testing.expectEqualStrings(
+        \\$value | $value
+        \\-------+-------
+        \\a      | 2
+        \\b      | 2
+        \\(2 rows)
+    , std.mem.cut(u8, section[0], ":\n").?[1]);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, " fails:") == null);
+}
+
+test "differential: surface saved outputs and deferred checks use concrete decision values" {
+    const model =
+        \\define item { 1; 2 }
+        \\choose x(i in item) -> continuous;
+        \\define square(i: i64) -> f64 { x[i] * x[i] }
+        \\expect small { forall i in item { square[i] < 8.0 } }
+        \\output report { for i in item { let v = x[i]; i, squared: v * v } }
+    ;
+    const wrapped = "module model {\n" ++ model ++ "\n}\n";
+    const saved = wrapped ++ "define model::x(i: i64, v: f64) { (1, 2.0); (2, 3.0) }\n";
+    const a = std.testing.allocator;
+    var tree = try Ast.parse(a, model);
+    defer tree.deinit(a);
+    var air = try Air.analyze(a, &tree);
+    defer air.deinit();
+    try std.testing.expectEqual(0, air.diagnostics.len);
+    try std.testing.expectEqual(1, air.after_solve.len);
+    try std.testing.expectEqualStrings("small", air.after_solve[0]);
+    const rendered = try run(saved ++ "output large { for i in model::item where model::square[i] > 8.0 { i } }", .{
+        .saved = .{ .prelude_start = wrapped.len, .query_start = saved.len, .after_solve = air.after_solve },
+    });
+    defer a.free(rendered);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "model::report:\ni | squared\n--+--------\n1 | 4\n2 | 9\n(2 rows)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "model::small:\ni\n-\n1\n(1 row)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "model::small$domain:\ni\n-\n1\n2\n(2 rows)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "large:\ni\n-\n2\n(1 row)") != null);
+}
+
+test "differential: joining a decision preserves distinct projected contributions" {
+    const text = try run(
+        \\define offers { (false, -2.5, 1); (false, -2.5, 2); (true, 3.0, 1) }
+        \\choose x(k: bool) -> (v: binary) { offers(k, _, _) }
+        \\minimize cost { std::sum { w * v + 0.5 for k, v, w where x(k, v) and offers(k, w, _) } }
+    , .{ .require_model = true });
+    defer std.testing.allocator.free(text);
+}
+
+test "differential: disconnected binary bounds can make the model infeasible" {
+    const text = try run(
+        \\choose disconnected -> (v: binary) { v >= 1.5 }
+        \\choose x -> binary;
+        \\minimize cost { x[] }
+    , .{ .require_model = true });
+    defer std.testing.allocator.free(text);
+}
+
+test "differential: surface changes use original values and exact domains check the result" {
+    const rendered = try run(
+        \\define keys { 1; 2 }
+        \\define stock(k in keys) -> (cost: i64, units: i64) { (1, 5, 10); (2, 3, 20) }
+        \\remove stock(k, _, _) { k = 2 }
+        \\update stock(k, _, units) { let old = stock[k].units; k = 1 and units = old + 2 }
+        \\insert stock { (3, 4, 30) }
+        \\expect changed { stock(1, 5, 12) and not stock(2, _, _) and stock(3, 4, 30) }
+    , .{});
+    defer std.testing.allocator.free(rendered);
+    try std.testing.expectEqual(2, std.mem.count(u8, rendered, " fails:"));
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "stock::complete fails: 1 (2)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "stock::withinDomain fails: 1 (3)") != null);
+}
+
+test "differential: record projection and local bindings read the same keyed row" {
+    const routes =
+        \\define route(w: string, s: string) -> (cost: f64, cap: f64) {
+        \\    ("A", "X", 2.0, 3.0); ("A", "Y", 4.0, 5.0); ("B", "X", 3.0, 7.0)
+        \\}
+        \\
+    ;
+    const explicit = try run(routes ++
+        \\define charge(w: string, s: string) -> (v: f64) {
+        \\    exists c, n { route(w, s, c, n) and v = c * n + 1.0 }
+        \\}
+    , .{});
+    defer std.testing.allocator.free(explicit);
+    for ([_][:0]const u8{
+        routes ++ "define charge(w: string, s: string) -> (v: f64) { let r = route[w, s]; let total = r.cost * r.cap; v = total + 1.0 }",
+        routes ++ "define charge(w: string, s: string) -> (v: f64) { let (c, n) = route[w, s]; v = c * n + 1.0 }",
+        routes ++ "define charge(w: string, s: string) -> (v: f64) { v = route[w, s].cost * route[w, s].cap + 1.0 }",
+    }) |source| {
+        const actual = try run(source, .{});
+        defer std.testing.allocator.free(actual);
+        try std.testing.expectEqualStrings(explicit, actual);
+    }
+}
+
+/// Compare the public choice against a separately modeled binary family.
+/// The generated relations differ; the solver matrix and objective must agree.
+fn compareChoice(choice: [:0]const u8, binary: [:0]const u8) !void {
+    const a = std.testing.allocator;
+    const rendered = try run(choice, .{ .require_model = true });
+    defer a.free(rendered);
+    const explicit = try run(binary, .{ .require_model = true });
+    defer a.free(explicit);
+    const expected = try std.mem.replaceOwned(u8, a, explicit, "requirement one(", "requirement plan(");
+    defer a.free(expected);
+    const want = std.mem.cut(u8, expected, "\nmodel\n") orelse return error.MissingModel;
+    const got = std.mem.cut(u8, rendered, "\nmodel\n") orelse return error.MissingModel;
+    try std.testing.expectEqualStrings(want[1], got[1]);
+}
+
+test "differential: entity choices with sparse joint candidates" {
+    const data =
+        \\entity Job(id: string);
+        \\define Job { "A"; "B" }
+        \\entity Slot(day: i64, hour: i64) { cost: f64 }
+        \\define Slot { (1, 1, 5.0); (2, 1, 2.0) }
+        \\entity Machine(id: string);
+        \\define Machine { "M1"; "M2" }
+        \\
+    ;
+    try compareChoice(data ++
+        \\choose plan(j in Job) -> (m: Machine, s: Slot) {
+        \\    j = "B" and ((m = "M1" and s.day = 1) or (m = "M2" and s.day = 2))
+        \\}
+        \\minimize cost { std::sum { plan[j].s.cost for j in plan } }
+    , data ++
+        \\define allowed(j: Job, m: Machine, day: i64, hour: i64) -> f64 {
+        \\    ("B", "M1", 1, 1, 5.0); ("B", "M2", 2, 1, 2.0)
+        \\}
+        \\choose plan((j, m, d, h) in allowed) -> binary;
+        \\require one { forall j in Job { std::sum { plan[j, m, d, h] for m, d, h } = 1 } }
+        \\minimize cost { std::sum { plan[j, m, d, h] * allowed[j, m, d, h] for j, m, d, h } }
+    );
+}
+
+test "differential: entity choices infer surviving keys and weight selected fields" {
+    const data =
+        \\entity Job(id: string);
+        \\define Job { "A"; "B" }
+        \\entity Machine(id: string) { rate: f64 }
+        \\define Machine { ("M1", 5.0); ("M2", 2.0) }
+        \\
+    ;
+    try compareChoice(data ++
+        \\choose plan(j: Job) -> Machine { j = "B" }
+        \\minimize cost { std::sum { plan[j].rate for j in plan } }
+    , data ++
+        \\define active(j: Job) { j = "B" }
+        \\choose plan(j in active, m in Machine) -> binary;
+        \\require one { forall j in active { std::sum { plan[j, m] for m in Machine } = 1 } }
+        \\minimize cost { std::sum { plan[j, m] * m.rate for j in active, m in Machine } }
+    );
+    try compareChoice(data ++
+        \\choose plan -> Machine;
+        \\minimize cost { plan[].rate }
+    , data ++
+        \\choose plan(m in Machine) -> binary;
+        \\require one { std::sum { plan[m] for m in Machine } = 1 }
+        \\minimize cost { std::sum { plan[m] * m.rate for m in Machine } }
+    );
+}
+
+test "differential: exact decision domains compare keys once across decision columns" {
+    const rendered = try run(
+        \\define promised { 1; 2 }
+        \\define actual { 1; 3 }
+        \\choose make(k in promised) -> (x: continuous, y: binary) { k in actual }
+    , .{});
+    defer std.testing.allocator.free(rendered);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "expectation make::complete fails: 1 (2)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "expectation make::withinDomain fails: 1 (3)") != null);
+}
+
+test "differential: domain provenance preserves missing keys and contribution reports" {
+    const rendered = try run(
+        \\define site { 1; 2 }
+        \\choose ship(i in site) -> binary { i in site and i < 2 }
+        \\maximize volume { std::sum { ship[i] for i in site } }
+    , .{});
+    defer std.testing.allocator.free(rendered);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "ship::complete fails: 1 (2)") != null);
+}
+
+test "differential: exact domains over sparse tuples, fields and forward references" {
+    const rendered = try run(
+        \\define route { ("A", 1); ("B", 2) }
+        \\entity Day(id: i64) { price: f64 }
+        \\define Day { (1, 4.0); (2, 5.0) }
+        \\choose ship((w, s, d) in rate) -> binary;
+        \\define rate((w, s) in route, d in Day) -> f64 { d.price }
+    , .{});
+    defer std.testing.allocator.free(rendered);
+    try std.testing.expectEqual(4, std.mem.count(u8, rendered, "choose ship("));
 }
 
 test "differential: bundled examples" {
@@ -2659,8 +2953,8 @@ test "differential: bundled examples" {
 test "differential: identity extension preserves a guard" {
     const gpa = std.testing.allocator;
     const rendered = try run(
-        \\def node { 0..3 }
-        \\var q(k: i64) -> (v: binary) { node(k) and k < 2 }
+        \\define node { 0..3 }
+        \\choose q(k: i64) -> (v: binary) { node(k) and k < 2 }
         \\require copy { forall k, j where node(k) and j = k { exists v, i { q(k, v) and v <= 0 and i = k and node(i) } } }
     , .{});
     defer gpa.free(rendered);
@@ -2671,23 +2965,23 @@ test "differential: a duplicate key is found by native and the oracle alike" {
     // an entity, and relations read by value with two rows; the last
     // programs' keys are unique.
     for ([_][:0]const u8{
-        "def price(key item: i64, amount: f64) { (1, 2.0); (1, 3.0); (2, 4.0) }",
-        "def edge { (1, 5); (2, 5); (3, 6) } def owner(key to: i64, from: i64) { edge(from, to) }",
-        "entity Job { key id: string, cpu: f64 } def Job(id, cpu) { (\"a\", 1.0); (\"a\", 2.0) } def big(j: Job) { j.cpu > 1.5 }",
+        "define price(item: i64) -> (amount: f64) { (1, 2.0); (1, 3.0); (2, 4.0) }",
+        "define edge { (1, 5); (2, 5); (3, 6) } define owner(to: i64) -> (from: i64) { edge(from, to) }",
+        "entity Job(id: string) { cpu: f64 } define Job(id, cpu) { (\"a\", 1.0); (\"a\", 2.0) } define big(j: Job) { j.cpu > 1.5 }",
         // A keyed relation read once stays materialized, so its key is checked.
-        "def raw { (1, 1.0); (1, 2.0) } def c(key k: i64, v: f64) { raw(k, v) and v > 0.0 } def d(k: i64, t: f64) { k = 1 and t = c[k] * 2.0 }",
+        "define raw { (1, 1.0); (1, 2.0) } define c(k: i64) -> (v: f64) { raw(k, v) and v > 0.0 } define d(k: i64, t: f64) { k = 1 and t = c[k] * 2.0 }",
         // Read by value, a relation has a key of no columns: one row at most.
-        "def x { 1.0; 2.0 } def y { 10.0; 20.0 } def s(t: f64) { t = x[] + y[] }",
-        "def raw { 1.0; 2.0 } def fee(f: f64) { raw(f) and f > 0.0 } def doubled(t: f64) { t = fee * 2.0 }",
-        // Read by a prefix, a relation has a key of the shortest prefix read.
-        "def price(item: i64, cost: f64) { (1, 2.0); (1, 3.0); (2, 4.0) } def d(k: i64, t: f64) { k = 2 and t = price[k] }",
+        "define x -> (v: f64) { 1.0; 2.0 } define y -> (v: f64) { 10.0; 20.0 } define s(t: f64) { t = x[] + y[] }",
+        "define raw { 1.0; 2.0 } define fee -> (f: f64) { raw(f) and f > 0.0 } define doubled(t: f64) { t = fee * 2.0 }",
+        // The arrow checks the whole domain, even keys not read here.
+        "define price(item: i64) -> f64 { (1, 2.0); (1, 3.0); (2, 4.0) } define d(k: i64, t: f64) { k = 2 and t = price[k] }",
     }) |source| try std.testing.expectEqual(Outcome{ .rejected = "DuplicateKey" }, try compare(std.testing.allocator, source, .{}));
-    const rendered = try run("def edge { (1, 5); (2, 5); (3, 6) } def owner(key from: i64, to: i64) { edge(from, to) }", .{});
+    const rendered = try run("define edge { (1, 5); (2, 5); (3, 6) } define owner(from: i64) -> (to: i64) { edge(from, to) }", .{});
     std.testing.allocator.free(rendered);
-    const single = try run("def fee { 1.5 } def doubled(t: f64) { t = fee * 2.0 }", .{});
+    const single = try run("define fee -> f64 { 1.5 } define doubled(t: f64) { t = fee * 2.0 }", .{});
     std.testing.allocator.free(single);
-    const prefix = try run("def route { (1, 5, 2.0); (1, 6, 3.0) } def d(t: f64) { t = route[1, 5] + route[1, 6] }", .{});
-    std.testing.allocator.free(prefix);
+    const keyed = try run("define route(i: i64, j: i64) -> f64 { (1, 5, 2.0); (1, 6, 3.0) } define d -> f64 { route[1, 5] + route[1, 6] }", .{});
+    std.testing.allocator.free(keyed);
 }
 
 test "differential: edge-case models" {
@@ -2747,10 +3041,10 @@ test "differential: expectation failures and undefined operations match the Lean
         \\
     , run(
         \\use std::{sum};
-        \\def k { 1; 2; 3 }
-        \\def a { (1, 4); (2, 0) }
-        \\def total(i: i64, s: i64) { k(i) and s = sum { y for y where a(i, y) } }
-        \\def ratio(i: i64, q: i64) { exists y { a(i, y) and q = 8 / y } }
+        \\define k { 1; 2; 3 }
+        \\define a { (1, 4); (2, 0) }
+        \\define total(i: i64, s: i64) { k(i) and s = sum { y for y where a(i, y) } }
+        \\define ratio(i: i64, q: i64) { exists y { a(i, y) and q = 8 / y } }
         \\expect covered { forall i in k { exists s { total(i, s) and s > 1 } } }
         \\
     , .{}));
@@ -2795,24 +3089,24 @@ test "differential: DuckDB inputs feeding an infeasible model" {
         \\(2 rows)
         \\
         \\model
+        \\choose plan::make("gizmo","A")#0 continuous [0, inf]
+        \\choose plan::make("widget","A")#0 continuous [0, inf]
+        \\choose plan::make("widget","B")#0 continuous [0, inf]
         \\requirement plan::capacity("A"): -inf <= 2*plan::make("widget","A")#0 + 5*plan::make("gizmo","A")#0 <= 40
         \\requirement plan::capacity("B"): -inf <= 3*plan::make("widget","B")#0 <= 20
         \\requirement plan::meetDemand("gizmo"): 400 <= 1*plan::make("gizmo","A")#0 <= inf
         \\requirement plan::meetDemand("widget"): 1500 <= 1*plan::make("widget","A")#0 + 1*plan::make("widget","B")#0 <= inf
-        \\var plan::make("gizmo","A")#0 continuous [0, inf]
-        \\var plan::make("widget","A")#0 continuous [0, inf]
-        \\var plan::make("widget","B")#0 continuous [0, inf]
         \\
     , run(
         \\use std::{sum};
         \\module source {
-        \\    def machine(m: string, h: f64) { @"duckdb://machines"(m, h) }
-        \\    def recipe(p: string, m: string, r: f64) { @"duckdb://recipes"(p, m, r) }
-        \\    def demand(p: string, n: f64) { @"duckdb://demand"(p, n) }
+        \\    define machine(m: string, h: f64) { @"duckdb://machines"(m, h) }
+        \\    define recipe(p: string, m: string, r: f64) { @"duckdb://recipes"(p, m, r) }
+        \\    define demand(p: string, n: f64) { @"duckdb://demand"(p, n) }
         \\}
         \\module plan {
         \\    use source::{machine, recipe, demand};
-        \\    var make(p: string, m: string) -> (units: continuous) { recipe(p, m, _) and units >= 0.0 }
+        \\    choose make(p: string, m: string) -> (units: continuous) { recipe(p, m, _) and units >= 0.0 }
         \\    require capacity { forall m where
         \\        machine(m, _) { exists cap, used {
         \\            machine(m, cap) and
@@ -2831,7 +3125,7 @@ test "differential: DuckDB inputs feeding an infeasible model" {
     }));
 }
 
-test "differential: constant comparisons in a selecting part select requirement instances, as in a def" {
+test "differential: constant comparisons in a selecting part select requirement instances, as in a definition" {
     try snap(@src(),
         \\node:
         \\k0
@@ -2854,15 +3148,15 @@ test "differential: constant comparisons in a selecting part select requirement 
         \\(2 rows)
         \\
         \\model
+        \\choose x(0)#0 continuous [-inf, inf]
+        \\choose x(1)#0 continuous [-inf, inf]
+        \\choose x(2)#0 continuous [-inf, inf]
         \\requirement narrowed(1): -inf <= 1*x(1)#0 <= 1
         \\requirement narrowed(2): -inf <= 1*x(2)#0 <= 1
-        \\var x(0)#0 continuous [-inf, inf]
-        \\var x(1)#0 continuous [-inf, inf]
-        \\var x(2)#0 continuous [-inf, inf]
         \\
     , run(
-        \\def node { 0..3 }
-        \\var x(k: i64) -> (v: continuous) { node(k) }
+        \\define node { 0..3 }
+        \\choose x(k: i64) -> (v: continuous) { node(k) }
         \\require keyed { forall k where node(k) and 1 = 2 { exists v { x(k, v) and v >= 0.0 } } }
         \\require narrowed { forall k where node(k) and k >= 1 { exists v { x(k, v) and v <= 1.0 } } }
     , .{}));
@@ -2894,17 +3188,17 @@ test "differential: an instance whose sum of decisions is empty stays, as a fals
         \\(3 rows)
         \\
         \\model
+        \\choose ship(1,1)#0 continuous [0, 5]
+        \\choose ship(2,2)#0 continuous [0, 5]
         \\requirement demand(1): 1 <= 1*ship(1,1)#0 <= inf
         \\requirement demand(2): 1 <= 1*ship(2,2)#0 <= inf
         \\requirement demand(3): false
-        \\var ship(1,1)#0 continuous [0, 5]
-        \\var ship(2,2)#0 continuous [0, 5]
         \\
     , run(
         \\use std::{sum};
-        \\def store { 1; 2; 3 }
-        \\def route { (1, 1); (2, 2) }
-        \\var ship(w: i64, s: i64) -> (n: continuous) { route(w, s) and n >= 0.0 and n <= 5.0 }
+        \\define store { 1; 2; 3 }
+        \\define route { (1, 1); (2, 2) }
+        \\choose ship(w: i64, s: i64) -> (n: continuous) { route(w, s) and n >= 0.0 and n <= 5.0 }
         \\require demand { forall s where
         \\    store(s) { exists t {
         \\        t = sum { n for w, n where route(w, s) and ship(w, s, n) } and
@@ -2947,19 +3241,19 @@ test "differential: decision guards in a requirement's body do not depend on con
         \\(2 rows)
         \\
         \\model
+        \\choose ship(1,1)#0 continuous [0, 5]
+        \\choose ship(2,2)#0 continuous [0, 5]
         \\requirement demand(1): 1 <= 1*ship(1,1)#0 <= inf
         \\requirement demand(2): 1 <= 1*ship(2,2)#0 <= inf
         \\requirement demand(3): false
         \\requirement fixed(1,1): 2 <= 1*ship(1,1)#0 <= 2
         \\requirement fixed(2,2): 2 <= 1*ship(2,2)#0 <= 2
-        \\var ship(1,1)#0 continuous [0, 5]
-        \\var ship(2,2)#0 continuous [0, 5]
         \\
     , run(
         \\use std::{sum};
-        \\def store { 1; 2; 3 }
-        \\def route { (1, 1); (2, 2) }
-        \\var ship(w: i64, s: i64) -> (n: continuous) { route(w, s) and n >= 0.0 and n <= 5.0 }
+        \\define store { 1; 2; 3 }
+        \\define route { (1, 1); (2, 2) }
+        \\choose ship(w: i64, s: i64) -> (n: continuous) { route(w, s) and n >= 0.0 and n <= 5.0 }
         \\require demand { forall s where
         \\    store(s) { exists t {
         \\        1.0 <= t and
@@ -2997,21 +3291,21 @@ test "differential: decision clauses run after data clauses, whatever their orde
         \\(2 rows)
         \\
         \\model
+        \\choose q()#0 continuous [0, inf]
         \\requirement early(): -inf <= 1*q()#0 <= 1
         \\requirement keyed(0): -inf <= 1*q()#0 <= 1.5
         \\requirement late(): -inf <= 1*q()#0 <= 1
         \\requirement mixed(0): -inf <= 1*q()#0 <= 2.5
         \\requirement mixed(1): -inf <= 1*q()#0 <= 2.5
-        \\var q()#0 continuous [0, inf]
         \\
     , run(
         \\use std::{sum, min};
-        \\def r0 { 0; 1 }
-        \\var q -> (v: continuous) { v >= 0.0 }
+        \\define r0 { 0; 1 }
+        \\choose q -> (v: continuous) { v >= 0.0 }
         \\require early { exists v, x { v <= 1.0 and q(v) and (r0(x) or r0(x)) } }
         \\require late { exists v, x { (r0(x) or r0(x)) and q(v) and v <= 1.0 } }
-        \\require keyed { forall k where k = (min { y for y where r0(y) } else 0) { exists t { t = sum { v for v where q(v) } and t <= 1.5 } } }
-        \\require mixed { forall k where r0(k) { exists t, m { t = sum { v for v where q(v) } and t <= 2.5 and m = min { y for y where r0(y) } else 0 and m <= k } } }
+        \\require keyed { forall k where k = (min { y for y where r0(y) } orelse 0) { exists t { t = sum { v for v where q(v) } and t <= 1.5 } } }
+        \\require mixed { forall k where r0(k) { exists t, m { t = sum { v for v where q(v) } and t <= 2.5 and m = min { y for y where r0(y) } orelse 0 and m <= k } } }
     , .{}));
 }
 
@@ -3049,18 +3343,18 @@ test "differential: a requirement's data assertion does not guard a later aggreg
         \\(2 rows)
         \\
         \\model
+        \\choose q0()#0 continuous [-inf, inf]
         \\requirement early("a"): 1 <= 1*q0()#0 <= inf
         \\requirement early("b"): 1 <= 1*q0()#0 <= inf
         \\requirement late("a"): 1 <= 1*q0()#0 <= inf
         \\requirement late("b"): 1 <= 1*q0()#0 <= inf
         \\requirement nested("a"): 1 <= 1*q0()#0 <= inf
         \\requirement nested("b"): 1 <= 1*q0()#0 <= inf
-        \\var q0()#0 continuous [-inf, inf]
         \\
     , run(
         \\use std::{count};
-        \\def r1(key k: string, n: i64) { ("a", 1); ("b", 2) }
-        \\var q0 -> (v: continuous);
+        \\define r1(k: string) -> (n: i64) { ("a", 1); ("b", 2) }
+        \\choose q0 -> (v: continuous);
         \\require early { forall k where r1(k, _) { exists t, w, j { w >= 1.0 and q0(w) and k != j and t = count { for y where std::string::like(k, "") and r1(y, 2) } and r1(j, _) and r1(k, _) } } }
         \\require late { forall k where r1(k, _) { exists t, w, j { r1(k, _) and r1(j, _) and t = count { for y where r1(y, 2) and std::string::like(k, "") } and k != j and q0(w) and w >= 1.0 } } }
         \\require nested { forall k where r1(k, _) { exists t, w, n { w >= 1.0 and q0(w) and (exists j { r1(j, n) and n > 1 }) and t = count { for y where std::string::like(k, "") and r1(y, 2) } and r1(k, _) } } }
@@ -3093,31 +3387,31 @@ test "differential: a comparison on a key does not guard an aggregate of decisio
         \\(2 rows)
         \\
         \\model
+        \\choose q(1)#0 continuous [0, inf]
+        \\choose q(8)#0 continuous [0, inf]
         \\requirement asserted(1): false
         \\requirement asserted(8): -inf <= 1*q(1)#0 + 1*q(8)#0 <= 1.5
         \\requirement selected(8): -inf <= 1*q(1)#0 + 1*q(8)#0 <= 1.5
-        \\var q(1)#0 continuous [0, inf]
-        \\var q(8)#0 continuous [0, inf]
         \\
     , run(
         \\use std::{sum};
-        \\def r0 { 1; 8 }
-        \\var q(i: i64) -> (v: continuous) { r0(i) and v >= 0.0 }
+        \\define r0 { 1; 8 }
+        \\choose q(i: i64) -> (v: continuous) { r0(i) and v >= 0.0 }
         \\require selected { forall k where r0(k) and k = 8 { exists t { t = sum { v for i, v where q(i, v) } and t <= 1.5 } } }
         \\require asserted { forall k where r0(k) { k = 8 and (exists t { t = sum { v for i, v where q(i, v) } and t <= 1.5 }) } }
     , .{}));
 }
 
 test "differential: a clause that binds its aggregate's groups itself is not postponed behind decisions" {
-    // The second clause of the body binds `k` by its own call `r1(j, k)`;
+    // The second clause of the body binds `k` by its own call `r1(k, j)`;
     // waiting for the decision clause (which also binds `k`) put its
     // aggregate on a stream guarded by `1.0 <= t`.
     try snap(@src(),
         \\r1:
-        \\i | k
+        \\k | i
         \\--+--
-        \\1 | a
-        \\2 | b
+        \\a | 1
+        \\b | 2
         \\(2 rows)
         \\
         \\c$domain:
@@ -3128,21 +3422,21 @@ test "differential: a clause that binds its aggregate's groups itself is not pos
         \\(2 rows)
         \\
         \\model
+        \\choose q("a")#0 continuous [0, inf]
+        \\choose q("b")#0 continuous [0, inf]
         \\requirement c("a"): 1 <= 1*q("a")#0 <= inf
         \\requirement c("b"): 1 <= 1*q("b")#0 <= inf
-        \\var q("a")#0 continuous [0, inf]
-        \\var q("b")#0 continuous [0, inf]
         \\
     , run(
         \\use std::{sum};
-        \\def r1(i: i64, key k: string) { (1, "a"); (2, "b") }
-        \\var q(k: string) -> (v: continuous) { r1(_, k) and v >= 0.0 }
-        \\require c { forall k where r1(_, k) { (exists t { 1.0 <= t and t = sum { v for v where q(k, v) } }) and (exists s, j { s = sum { 10 / i for i where r1(i, k) } and r1(j, k) }) } }
+        \\define r1(k: string) -> (i: i64) { ("a", 1); ("b", 2) }
+        \\choose q(k: string) -> (v: continuous) { r1(k, _) and v >= 0.0 }
+        \\require c { forall k where r1(k, _) { (exists t { 1.0 <= t and t = sum { v for v where q(k, v) } }) and (exists s, j { s = sum { 10 / i for i where r1(k, i) } and r1(k, j) }) } }
     , .{}));
 }
 
 test "differential: comparisons of values computed from keys in a selecting part narrow the instances" {
-    // `(k * k) = k` and `contains(s, "a")` select instances as in a `def`
+    // `(k * k) = k` and `contains(s, "a")` select instances as in a `define`
     // (no false instances for k = 2 or s = "").
     try snap(@src(),
         \\r0:
@@ -3174,15 +3468,15 @@ test "differential: comparisons of values computed from keys in a selecting part
         \\(1 row)
         \\
         \\model
+        \\choose q()#0 continuous [-inf, inf]
         \\requirement square(0): 1 <= 1*q()#0 <= inf
         \\requirement square(1): 1 <= 1*q()#0 <= inf
         \\requirement text("ab"): 1 <= 1*q()#0 <= inf
-        \\var q()#0 continuous [-inf, inf]
         \\
     , run(
-        \\def r0 { ("", 0); ("ab", 1) }
-        \\def r2 { 0; 1; 2 }
-        \\var q -> (v: continuous);
+        \\define r0 { ("", 0); ("ab", 1) }
+        \\define r2 { 0; 1; 2 }
+        \\choose q -> (v: continuous);
         \\require square { forall k where r2(k) and (k * k) = k { exists v { q(v) and v >= 1.0 } } }
         \\require text { forall s where exists n { r0(s, n) and std::string::contains(s, "a") } { exists v { q(v) and v >= 1.0 } } }
     , .{}));
@@ -3208,15 +3502,15 @@ test "differential: an aggregate that reads nothing outside it ignores earlier a
         \\(2 rows)
         \\
         \\model
+        \\choose q(7)#0 continuous [0, inf]
+        \\choose q(9)#0 continuous [0, inf]
         \\requirement c(7): -inf <= 1*q(7)#0 + 1*q(9)#0 <= 8
         \\requirement c(9): false
-        \\var q(7)#0 continuous [0, inf]
-        \\var q(9)#0 continuous [0, inf]
         \\
     , run(
         \\use std::{sum};
-        \\def r2 { (7, 2); (9, 0) }
-        \\var q(i: i64) -> (v: continuous) { r2(i, _) and v >= 0.0 }
+        \\define r2 { (7, 2); (9, 0) }
+        \\choose q(i: i64) -> (v: continuous) { r2(i, _) and v >= 0.0 }
         \\require c { forall k where r2(k, _) { (exists j { r2(k, j) and j = 2 }) and (exists t { t = sum { v for i, v where q(i, v) } and t <= 8.0 }) } }
     , .{}));
 }
@@ -3276,14 +3570,14 @@ test "differential: an empty conjunct guards a partial operation computed on its
         \\
     , run(
         \\use std::{max};
-        \\def r3 { 5; 3 }
-        \\def r4(x: i64) { r3(x) and x = 0 }
-        \\def r5 { (1, 5); (2, 3) }
-        \\def r6 { 1; 2 }
-        \\def guarded() { exists t, y { t = max { b for a, b where r3(a) and std::math::sqrt((1 - a), b) } else 0.0 and r4(y) } }
-        \\def grouped(y: i64, g: i64, t: f64) { r4(y) and r6(g) and t = max { b for a, b where r5(g, a) and std::math::sqrt((1 - a), b) } else 0.0 }
-        \\def reached(y: i64, g: i64, t: f64) { r3(y) and r6(g) and t = max { b for a, b where r5(g, a) and std::math::sqrt((1 - a), b) } else 0.0 }
-        \\def extended() { exists a, y { r3(a) and (exists b { std::math::sqrt((1 - a), b) }) and r4(y) } }
+        \\define r3 { 5; 3 }
+        \\define r4(x: i64) { r3(x) and x = 0 }
+        \\define r5 { (1, 5); (2, 3) }
+        \\define r6 { 1; 2 }
+        \\define guarded() { exists t, y { t = max { b for a, b where r3(a) and std::math::sqrt((1 - a), b) } orelse 0.0 and r4(y) } }
+        \\define grouped(y: i64, g: i64, t: f64) { r4(y) and r6(g) and t = max { b for a, b where r5(g, a) and std::math::sqrt((1 - a), b) } orelse 0.0 }
+        \\define reached(y: i64, g: i64, t: f64) { r3(y) and r6(g) and t = max { b for a, b where r5(g, a) and std::math::sqrt((1 - a), b) } orelse 0.0 }
+        \\define extended() { exists a, y { r3(a) and (exists b { std::math::sqrt((1 - a), b) }) and r4(y) } }
     , .{}));
 }
 
@@ -3320,11 +3614,22 @@ test "differential: a total out of range written first is guarded by later empty
         \\
     , run(
         \\use std::{sum};
-        \\def raw { (255, 0); (1, 5) }
-        \\def t(c0: u8, c1: u8) { raw(c0, c1) }
-        \\def guarded(t: u8) { t = sum { v for k, v where t(v, k) } and t(255, 255) and t(9, 9) }
-        \\def reached(t: u8) { t = sum { v for k, v where t(v, k) } and t(255, 0) and t(1, 5) }
+        \\define raw { (255, 0); (1, 5) }
+        \\define t(c0: u8, c1: u8) { raw(c0, c1) }
+        \\define guarded(t: u8) { t = sum { v for k, v where t(v, k) } and t(255, 255) and t(9, 9) }
+        \\define reached(t: u8) { t = sum { v for k, v where t(v, k) } and t(255, 0) and t(1, 5) }
     , .{}));
+}
+
+test "differential: disjunction candidates guard a partial definition before negation" {
+    const text = try run(
+        \\define data { (9, 8); (3, 5) }
+        \\define other { (0, 2) }
+        \\define absent() { other(1, 2) }
+        \\define guarded(x: i64) { exists k, v { (data(k, v) or data(k, v)) and x = v % 0 and ((exists j { data(j, v) and other(1, 2) }) or absent() and not other(x, k) and not data(8, 2)) } }
+        \\define reached(x: i64) { exists k, v { data(k, v) and x = v % 0 and (absent() or other(0, 2) and not other(x, k)) } }
+    , .{});
+    defer std.testing.allocator.free(text);
 }
 
 test "differential: a definition is reached unless a guard that does not read it is false" {
@@ -3358,10 +3663,10 @@ test "differential: a definition is reached unless a guard that does not read it
         \\(0 rows)
         \\
     , run(
-        \\def r0 { (5, 0.0); (2, 0.2) }
-        \\def r2 { (5, "ba", 0.5) }
-        \\def reached(x6: i64) { exists x8 { r2(x6, _, _) and x8 = 0.5 as i64 and (r2(x6, "ab", 3.0) or r0(x8, 0.0)) } }
-        \\def guarded(x6: i64) { exists x8 { r2(x6, _, _) and x6 = 1 and x8 = 0.5 as i64 and (r2(x6, "ab", 3.0) or r0(x8, 0.0)) } }
+        \\define r0 { (5, 0.0); (2, 0.2) }
+        \\define r2 { (5, "ba", 0.5) }
+        \\define reached(x6: i64) { exists x8 { r2(x6, _, _) and x8 = 0.5 as i64 and (r2(x6, "ab", 3.0) or r0(x8, 0.0)) } }
+        \\define guarded(x6: i64) { exists x8 { r2(x6, _, _) and x6 = 1 and x8 = 0.5 as i64 and (r2(x6, "ab", 3.0) or r0(x8, 0.0)) } }
     , .{}));
 }
 
@@ -3390,16 +3695,16 @@ test "differential: an aggregate of data without groups in a requirement's body 
         \\(2 rows)
         \\
         \\model
+        \\choose q0()#0 continuous [0, inf]
         \\requirement c0(0): 3 <= 1*q0()#0 <= inf
         \\requirement c0(3): 3 <= 1*q0()#0 <= inf
-        \\var q0()#0 continuous [0, inf]
         \\
     , run(
         \\use std::{avg};
-        \\def r1 { 0; 3 }
-        \\def r2 { (7, 9) }
-        \\var q0 -> (v: continuous) { v >= 0.0 }
-        \\require c0 { forall k where r1(k) { exists a, b, t, v { r2(b, a) and t = avg { b for x where x = 1 } else 0.0 and q0(v) and v >= 3.0 } } }
+        \\define r1 { 0; 3 }
+        \\define r2 { (7, 9) }
+        \\choose q0 -> (v: continuous) { v >= 0.0 }
+        \\require c0 { forall k where r1(k) { exists a, b, t, v { r2(b, a) and t = avg { b for x where x = 1 } orelse 0.0 and q0(v) and v >= 3.0 } } }
     , .{}));
 }
 
@@ -3423,22 +3728,22 @@ test "differential: a correlated aggregate of decisions after a data assertion" 
         \\(2 rows)
         \\
         \\model
+        \\choose q(7)#0 continuous [0, inf]
+        \\choose q(9)#0 continuous [0, inf]
         \\requirement c(7): -inf <= 1*q(7)#0 <= 8
         \\requirement c(9): false
-        \\var q(7)#0 continuous [0, inf]
-        \\var q(9)#0 continuous [0, inf]
         \\
     , run(
         \\use std::{sum};
-        \\def r2(key i: i64, j: i64) { (7, 7); (9, 3) }
-        \\var q(i: i64) -> (v: continuous) { r2(i, _) and v >= 0.0 }
+        \\define r2(i: i64) -> (j: i64) { (7, 7); (9, 3) }
+        \\choose q(i: i64) -> (v: continuous) { r2(i, _) and v >= 0.0 }
         \\require c { forall k where r2(k, _) { (exists j { r2(k, j) and k = j }) and (exists t { t = sum { v for v where q(k, v) } and t <= 8.0 }) } }
     , .{}));
 }
 
-test "differential: a data test on a non-key in a var body is an assertion" {
+test "differential: a data test on a non-key in a choose body is an assertion" {
     // `c > 0.0` tests a non-key value: `x(2)` still exists, with bounds no
-    // value satisfies, so the model is infeasible (filter in a `def` first to
+    // value satisfies, so the model is infeasible (filter in a `define` first to
     // restrict the decisions).
     try snap(@src(),
         \\cap:
@@ -3462,24 +3767,24 @@ test "differential: a data test on a non-key in a var body is an assertion" {
         \\(2 rows)
         \\
         \\model
+        \\choose x(1)#0 continuous [-inf, 5]
+        \\choose y(1)#0 continuous [-inf, 2]
+        \\choose y(2)#0 continuous [inf, -inf]
         \\requirement rx(1): 1 <= 1*x(1)#0 <= inf
         \\requirement ry(1): 1 <= 1*y(1)#0 <= inf
         \\requirement ry(2): 1 <= 1*y(2)#0 <= inf
-        \\var x(1)#0 continuous [-inf, 5]
-        \\var y(1)#0 continuous [-inf, 2]
-        \\var y(2)#0 continuous [inf, -inf]
         \\
     , run(
-        \\def cap { (1, 5.0); (2, 0.0) }
-        \\var x(k: i64) -> (v: continuous) { exists c { cap(k, c) and c > 0.0 and v <= c } }
-        \\var y(k: i64) -> (v: continuous) { exists c { cap(k, c) and v <= 10.0 / c } }
+        \\define cap { (1, 5.0); (2, 0.0) }
+        \\choose x(k: i64) -> (v: continuous) { exists c { cap(k, c) and c > 0.0 and v <= c } }
+        \\choose y(k: i64) -> (v: continuous) { exists c { cap(k, c) and v <= 10.0 / c } }
         \\require rx { forall k where x(k, _) { exists v { x(k, v) and v >= 1.0 } } }
         \\require ry { forall k where y(k, _) { exists v { y(k, v) and v >= 1.0 } } }
     , .{}));
 }
 
-test "differential: a call that binds no key in a selecting part selects requirement instances, as in a def" {
-    // `r1(1)` and `e(x)` share no variable with the keys: as in a def, they
+test "differential: a call that binds no key in a selecting part selects requirement instances, as in a definition" {
+    // `r1(1)` and `e(x)` share no variable with the keys: as in a definition, they
     // select, so a requirement whose such call fails has no instances, with
     // or without keys. A call joined to a key through another call (`r3(j)`)
     // selects too.
@@ -3532,16 +3837,16 @@ test "differential: a call that binds no key in a selecting part selects require
         \\(1 row)
         \\
         \\model
+        \\choose q()#0 continuous [0, inf]
         \\requirement chained(1): 1 <= 1*q()#0 <= inf
-        \\var q()#0 continuous [0, inf]
         \\
     , run(
-        \\def r1 { 2 }
-        \\def e(x: i64) { r1(x) and x = 0 }
-        \\def node { 1; 2 }
-        \\def r2 { (1, 5) }
-        \\def r3 { 5 }
-        \\var q -> (v: continuous) { v >= 0.0 }
+        \\define r1 { 2 }
+        \\define e(x: i64) { r1(x) and x = 0 }
+        \\define node { 1; 2 }
+        \\define r2 { (1, 5) }
+        \\define r3 { 5 }
+        \\choose q -> (v: continuous) { v >= 0.0 }
         \\require d0 { r1(1) implies exists v { q(v) and v >= 1.0 } }
         \\require d1 { exists x { e(x) } implies exists v { q(v) and v >= 1.0 } }
         \\require c { forall k where node(k) and r1(1) { exists v { q(v) and v >= 1.0 } } }
@@ -3551,7 +3856,7 @@ test "differential: a call that binds no key in a selecting part selects require
 
 test "differential: definitions in a selecting part select transitively, under exists and through aggregates of data" {
     // `n = 3` is defined inside `exists`, the aggregate of data reads it, and
-    // its result `m` is compared: all of it selects, as in a def, so `low` and
+    // its result `m` is compared: all of it selects, as in a definition, so `low` and
     // `chained` have no instance.
     try snap(@src(),
         \\r1:
@@ -3571,13 +3876,13 @@ test "differential: definitions in a selecting part select transitively, under e
         \\(0 rows)
         \\
         \\model
+        \\choose q()#0 continuous [0, inf]
         \\requirement high(): 1 <= 1*q()#0 <= inf
-        \\var q()#0 continuous [0, inf]
         \\
     , run(
         \\use std::{sum};
-        \\def r1 { 2; 3 }
-        \\var q -> (v: continuous) { v >= 0.0 }
+        \\define r1 { 2; 3 }
+        \\choose q -> (v: continuous) { v >= 0.0 }
         \\require low { (exists n, m { n = 3 and m = sum { x for x where r1(x) and x >= n } and m >= 4 }) implies exists v { q(v) and v >= 1.0 } }
         \\require high { (exists n, m { n = 2 and m = sum { x for x where r1(x) and x >= n } and m >= 5 }) implies exists v { q(v) and v >= 1.0 } }
         \\require chained { (exists j, i { j = 1 and i = j + 1 and i = 3 }) implies exists v { q(v) and v >= 2.0 } }
@@ -3594,14 +3899,14 @@ test "differential: a data comparison inside a requirement's aggregate filters c
         \\(2 rows)
         \\
         \\model
+        \\choose q(5)#0 continuous [-inf, 0.5]
+        \\choose q(8)#0 continuous [-inf, 0.5]
         \\requirement cap(): -inf <= 1*q(8)#0 <= 0.5
-        \\var q(5)#0 continuous [-inf, 0.5]
-        \\var q(8)#0 continuous [-inf, 0.5]
         \\
     , run(
         \\use std::{sum};
-        \\def r1 { 5; 8 }
-        \\var q(k: i64) -> (v: continuous) { r1(k) and v <= 0.5 }
+        \\define r1 { 5; 8 }
+        \\choose q(k: i64) -> (v: continuous) { r1(k) and v <= 0.5 }
         \\require cap { exists t { t = sum { v for y, v where r1(y) and y > 6 and q(y, v) } and t <= 0.5 } }
     , .{}));
 }
@@ -3637,17 +3942,17 @@ test "differential: keys from decision calls stay instances when the constraint 
         \\(2 rows)
         \\
         \\model
+        \\choose q(5)#0 continuous [0, inf]
+        \\choose q(7)#0 continuous [0, inf]
         \\requirement nothing(5): false
         \\requirement nothing(7): false
         \\requirement ratio(5): false
         \\requirement ratio(7): -inf <= 0.5*q(7)#0 <= 1
-        \\var q(5)#0 continuous [0, inf]
-        \\var q(7)#0 continuous [0, inf]
         \\
     , run(
-        \\def r0 { 5; 7 }
-        \\def w { (5, 0.0); (7, 2.0) }
-        \\var q(k: i64) -> (v: continuous) { r0(k) and v >= 0.0 }
+        \\define r0 { 5; 7 }
+        \\define w { (5, 0.0); (7, 2.0) }
+        \\choose q(k: i64) -> (v: continuous) { r0(k) and v >= 0.0 }
         \\require ratio { forall k where q(k, _) { exists v, c { q(k, v) and w(k, c) and v / c <= 1.0 } } }
         \\require nothing { forall k where q(k, _) { exists v { q(k, v) and v >= 0.5 / 0.0 } } }
     , .{}));
@@ -3680,14 +3985,14 @@ test "differential: a key equal to a constant narrows instances wherever the sel
         \\(0 rows)
         \\
         \\model
+        \\choose q(1)#0 continuous [0, inf]
+        \\choose q(2)#0 continuous [0, inf]
         \\requirement after(2): -inf <= 1*q(2)#0 <= 1
         \\requirement before(2): -inf <= 1*q(2)#0 <= 1
-        \\var q(1)#0 continuous [0, inf]
-        \\var q(2)#0 continuous [0, inf]
         \\
     , run(
-        \\def r0 { 1; 2 }
-        \\var q(k: i64) -> (v: continuous) { r0(k) and v >= 0.0 }
+        \\define r0 { 1; 2 }
+        \\choose q(k: i64) -> (v: continuous) { r0(k) and v >= 0.0 }
         \\require before { forall k where k = 2 and r0(k) { exists v { q(k, v) and v <= 1.0 } } }
         \\require after { forall k where r0(k) and k = 2 { exists v { q(k, v) and v <= 1.0 } } }
         \\require none { forall k where k = 9 and r0(k) { exists v { q(k, v) and v <= 1.0 } } }
@@ -3716,7 +4021,7 @@ test "differential: a false assertion in an expectation guards a partial operati
         \\expectation d0 fails: 2 (-1) (8)
         \\
     , run(
-        \\def r2 { -1; 8 }
+        \\define r2 { -1; 8 }
         \\expect d0 { forall k where r2(k) { exists r { std::math::asin(k, r) and 1 >= 9 } } }
     , .{}));
 }
@@ -3748,14 +4053,14 @@ test "differential: data comparisons under negation in an expectation select wit
         \\expectation covered fails: 1 (1)
         \\
     , run(
-        \\def r1 { 7; 5 }
-        \\def r2 { 1; 5 }
+        \\define r1 { 7; 5 }
+        \\define r2 { 1; 5 }
         \\expect absent { not (exists x { r1(x) and 1 = x }) }
         \\expect covered { forall x in r2 { exists y { r1(y) and y = x } } }
     , .{}));
 }
 
-test "differential: a negated data call in a selecting part selects requirement instances, as in a def" {
+test "differential: a negated data call in a selecting part selects requirement instances, as in a definition" {
     try snap(@src(),
         \\r1:
         \\k0
@@ -3798,17 +4103,17 @@ test "differential: a negated data call in a selecting part selects requirement 
         \\(2 rows)
         \\
         \\model
+        \\choose q(1)#0 continuous [-inf, 5]
+        \\choose q(2)#0 continuous [-inf, 5]
         \\expectation d fails: 1 (2,2)
         \\expectation e fails: 1 (2)
         \\expectation e fails: 2 (1) (2)
         \\requirement c(1): 1 <= 1*q(1)#0 <= inf
-        \\var q(1)#0 continuous [-inf, 5]
-        \\var q(2)#0 continuous [-inf, 5]
         \\
     , run(
-        \\def r1 { 1; 2 }
-        \\def r2 { 2 }
-        \\var q(k: i64) -> (v: continuous) { r1(k) and v <= 5.0 }
+        \\define r1 { 1; 2 }
+        \\define r2 { 2 }
+        \\choose q(k: i64) -> (v: continuous) { r1(k) and v <= 5.0 }
         \\require c { forall k where r1(k) and not r2(k) { exists v { q(k, v) and v >= 1.0 } } }
         \\expect d { forall k where r1(k) { forall x in r2 { x != k } } }
         \\expect e { forall k where r1(k) { 1 > 2 and not r2(k) } }
@@ -3877,11 +4182,11 @@ test "differential: an inlined helper keeps the rows its consumer's requirement 
         \\model
         \\
     , run(
-        \\def edge { (1, 2); (2, 0); (2, 3); (3, 1) }
-        \\def hop(x: i64, z: i64) { exists y { edge(x, y) and edge(y, z) } }
-        \\def far(x: i64, z: i64) { hop(x, z) and x < 3 }
-        \\def ratio(x: i64, r: i64) { exists y { edge(x, y) and r = x / y } }
-        \\def small(x: i64, r: i64) { ratio(x, r) and x = 1 }
+        \\define edge { (1, 2); (2, 0); (2, 3); (3, 1) }
+        \\define hop(x: i64, z: i64) { exists y { edge(x, y) and edge(y, z) } }
+        \\define far(x: i64, z: i64) { hop(x, z) and x < 3 }
+        \\define ratio(x: i64, r: i64) { exists y { edge(x, y) and r = x / y } }
+        \\define small(x: i64, r: i64) { ratio(x, r) and x = 1 }
         \\expect seen { forall x, z where far(x, z) { 1 = 1 } }
         \\expect kept { forall x, r where small(x, r) { 1 = 1 } }
     , .{}));
@@ -3922,9 +4227,9 @@ test "differential: two head variables equated by a comparison join on it" {
         \\model
         \\
     , run(
-        \\def left { (1, 10); (2, 20); (3, 30) }
-        \\def right { (10, "a"); (30, "b"); (40, "c") }
-        \\def pair(i: i64, s: string, a: i64, b: i64) { left(i, a) and right(b, s) and a = b }
+        \\define left { (1, 10); (2, 20); (3, 30) }
+        \\define right { (10, "a"); (30, "b"); (40, "c") }
+        \\define pair(i: i64, s: string, a: i64, b: i64) { left(i, a) and right(b, s) and a = b }
         \\expect seen { forall i, s, a, b where pair(i, s, a, b) { 1 = 1 } }
     , .{}));
 }
@@ -3968,8 +4273,8 @@ test "differential: a multi-way join with filters across and within its leaves" 
         \\model
         \\
     , run(
-        \\def e { (1, 2); (2, 3); (3, 4); (4, 1); (2, 2) }
-        \\def path(x: i64, w: i64) { exists y, z { e(x, y) and e(y, z) and e(z, w) and x != w and y > 1 and z = z } }
+        \\define e { (1, 2); (2, 3); (3, 4); (4, 1); (2, 2) }
+        \\define path(x: i64, w: i64) { exists y, z { e(x, y) and e(y, z) and e(z, w) and x != w and y > 1 and z = z } }
         \\expect seen { forall x, w where path(x, w) { 1 = 1 } }
     , .{}));
 }
@@ -4021,24 +4326,24 @@ test "differential: a defaulted call argument reads the default where the call h
         \\(3 rows)
         \\
         \\model
+        \\choose open("a")#0 continuous [0, 1]
+        \\choose open("b")#0 continuous [0, 1]
+        \\choose open("c")#0 continuous [0, 1]
         \\minimize total(): 1 + 12*open("a")#0 + 2*open("b")#0 + 3*open("c")#0
         \\requirement need("a"): 2 <= 12*open("a")#0 <= inf
         \\requirement need("b"): 2 <= 2*open("b")#0 <= inf
         \\requirement need("c"): 1 <= 3*open("c")#0 <= inf
-        \\var open("a")#0 continuous [0, 1]
-        \\var open("b")#0 continuous [0, 1]
-        \\var open("c")#0 continuous [0, 1]
         \\
     , run(
         \\use std::{sum};
-        \\def loc { "a"; "b"; "c" }
-        \\def raw { ("a", 10.0); ("c", 3.0) }
-        \\def fixed(l: string, c: f64) { loc(l) and raw(l, c else 0.0) }
-        \\def special { "a"; "b" }
-        \\var open(l: string) -> (y: continuous) { loc(l) and y >= 0.0 and y <= 1.0 }
-        \\def extra(l: string, t: f64) { special(l) and exists y { open(l, y) and t = 2.0 * y } }
-        \\def cost(l: string, t: f64) { exists c, e, y { fixed(l, c) and open(l, y) and extra(l, e else 1.0) and t = c * y + e } }
-        \\def unfixed(l: string) { exists c { loc(l) and raw(l, c else 0.0) and c = 0.0 } }
+        \\define loc { "a"; "b"; "c" }
+        \\define raw { ("a", 10.0); ("c", 3.0) }
+        \\define fixed(l: string, c: f64) { loc(l) and raw(l, c orelse 0.0) }
+        \\define special { "a"; "b" }
+        \\choose open(l: string) -> (y: continuous) { loc(l) and y >= 0.0 and y <= 1.0 }
+        \\define extra(l: string, t: f64) { special(l) and exists y { open(l, y) and t = 2.0 * y } }
+        \\define cost(l: string, t: f64) { exists c, e, y { fixed(l, c) and open(l, y) and extra(l, e orelse 1.0) and t = c * y + e } }
+        \\define unfixed(l: string) { exists c { loc(l) and raw(l, c orelse 0.0) and c = 0.0 } }
         \\require need { forall l where cost(l, _) { exists t { cost(l, t) and t >= 2.0 } } }
         \\minimize total { sum { c for l, c where cost(l, c) } }
     , .{}));
@@ -4077,19 +4382,19 @@ test "differential: a requirement's stated domain gives its instances; body data
         \\(2 rows)
         \\
         \\model
+        \\choose x("a")#0 continuous [0, inf]
+        \\choose x("b")#0 continuous [0, inf]
         \\minimize cost(): 0 + 1*x("a")#0 + 1*x("b")#0
         \\requirement cap("a",4): -inf <= 1*x("a")#0 <= 4
         \\requirement limited("a"): -inf <= 1*x("a")#0 <= 2
         \\requirement limited("b"): false
         \\requirement total(): -inf <= 1*x("a")#0 + 1*x("b")#0 <= 10
-        \\var x("a")#0 continuous [0, inf]
-        \\var x("b")#0 continuous [0, inf]
         \\
     , run(
         \\use std::{sum};
-        \\def site(key s: string, open: bool, cap: f64) { ("a", true, 4.0); ("b", true, 0.0); ("c", false, 9.0) }
-        \\def limit(key s: string, l: f64) { ("a", 2.0) }
-        \\var x(s: string) -> (v: continuous) { site(s, true, _) and v >= 0.0 }
+        \\define site(s: string) -> (open: bool, cap: f64) { ("a", true, 4.0); ("b", true, 0.0); ("c", false, 9.0) }
+        \\define limit(s: string) -> (l: f64) { ("a", 2.0) }
+        \\choose x(s: string) -> (v: continuous) { site(s, true, _) and v >= 0.0 }
         \\require cap { forall s, c where site(s, true, c) and c > 0.0 { exists v { x(s, v) and v <= c } } }
         \\require limited { forall s where x(s, _) { exists l, v { limit(s, l) and x(s, v) and v <= l } } }
         \\require total { exists t { t = sum { v for s, v where x(s, v) } and t <= 10.0 } }
@@ -4134,19 +4439,19 @@ test "differential: a selecting part with a negation and an aggregate of data" {
         \\(2 rows)
         \\
         \\model
+        \\choose x("a")#0 continuous [0, inf]
+        \\choose x("b")#0 continuous [0, inf]
+        \\choose x("c")#0 continuous [0, inf]
+        \\choose x("d")#0 continuous [0, inf]
         \\requirement heavy("a"): 1 <= 1*x("a")#0 <= inf
         \\requirement heavy("b"): 1 <= 1*x("b")#0 <= inf
-        \\var x("a")#0 continuous [0, inf]
-        \\var x("b")#0 continuous [0, inf]
-        \\var x("c")#0 continuous [0, inf]
-        \\var x("d")#0 continuous [0, inf]
         \\
     , run(
         \\use std::{sum};
-        \\def item { ("a", 1.0); ("a", 2.0); ("b", 5.0); ("c", 4.0); ("d", 1.0) }
-        \\def banned { "c" }
-        \\def name { "a"; "b"; "c"; "d" }
-        \\var x(s: string) -> (v: continuous) { item(s, _) and v >= 0.0 }
+        \\define item { ("a", 1.0); ("a", 2.0); ("b", 5.0); ("c", 4.0); ("d", 1.0) }
+        \\define banned { "c" }
+        \\define name { "a"; "b"; "c"; "d" }
+        \\choose x(s: string) -> (v: continuous) { item(s, _) and v >= 0.0 }
         \\require heavy { forall s where exists t { name(s) and not banned(s) and t = sum { w for w where item(s, w) } and t >= 3.0 } { exists v { x(s, v) and v >= 1.0 } } }
     , .{}));
 }
@@ -4178,16 +4483,16 @@ test "differential: a nested chain's keys are the head's, then the forall's" {
         \\(2 rows)
         \\
         \\model
+        \\choose usage("m1",1)#0 continuous [0, inf]
+        \\choose usage("m1",2)#0 continuous [0, inf]
+        \\choose usage("m2",1)#0 continuous [0, inf]
         \\requirement cap("m1",1): -inf <= 1*usage("m1",1)#0 <= 4
         \\requirement cap("m1",2): -inf <= 1*usage("m1",2)#0 <= 4
-        \\var usage("m1",1)#0 continuous [0, inf]
-        \\var usage("m1",2)#0 continuous [0, inf]
-        \\var usage("m2",1)#0 continuous [0, inf]
         \\
     , run(
-        \\def machine { ("m1", 8.0); ("m2", 0.0) }
-        \\def shift { ("m1", 1); ("m1", 2); ("m2", 1) }
-        \\var usage(m: string, h: i64) -> (u: continuous) { shift(m, h) and u >= 0.0 }
+        \\define machine { ("m1", 8.0); ("m2", 0.0) }
+        \\define shift { ("m1", 1); ("m1", 2); ("m2", 1) }
+        \\choose usage(m: string, h: i64) -> (u: continuous) { shift(m, h) and u >= 0.0 }
         \\require cap { forall m where exists c { machine(m, c) and c > 0.0 } { forall h where shift(m, h) { exists c, u { machine(m, c) and usage(m, h, u) and u <= c / 2.0 } } } }
     , .{}));
 }
@@ -4221,19 +4526,19 @@ test "differential: a selecting part ranges over a derived relation, its symboli
         \\(3 rows)
         \\
         \\model
+        \\choose usage("m1",1)#0 continuous [0, inf]
+        \\choose usage("m1",2)#0 continuous [0, inf]
+        \\choose usage("m2",1)#0 continuous [0, inf]
         \\requirement busy("m1"): 1 <= 1*usage("m1",1)#0 + 1*usage("m1",2)#0 <= inf
         \\requirement busy("m2"): 1 <= 1*usage("m2",1)#0 <= inf
         \\requirement busy("m3"): false
-        \\var usage("m1",1)#0 continuous [0, inf]
-        \\var usage("m1",2)#0 continuous [0, inf]
-        \\var usage("m2",1)#0 continuous [0, inf]
         \\
     , run(
         \\use std::{sum};
-        \\def machine { "m1"; "m2"; "m3" }
-        \\def shift { ("m1", 1); ("m1", 2); ("m2", 1) }
-        \\var usage(m: string, h: i64) -> (u: continuous) { shift(m, h) and u >= 0.0 }
-        \\def load(m: string, t: f64) { machine(m) and t = sum { u for h, u where usage(m, h, u) } }
+        \\define machine { "m1"; "m2"; "m3" }
+        \\define shift { ("m1", 1); ("m1", 2); ("m2", 1) }
+        \\choose usage(m: string, h: i64) -> (u: continuous) { shift(m, h) and u >= 0.0 }
+        \\define load(m: string, t: f64) { machine(m) and t = sum { u for h, u where usage(m, h, u) } }
         \\require busy { forall m where load(m, _) { exists t { load(m, t) and t >= 1.0 } } }
     , .{}));
 }

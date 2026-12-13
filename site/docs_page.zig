@@ -1,4 +1,4 @@
-//! `docs_page <reference.md> <docs.smd>`: the language reference
+//! Generate the playground's introductory models and the language reference
 //! (`src/language/mica.md`) as the site's documentation page, a SuperMD file
 //! for Zine. The Markdown stays as it is but for a frontmatter and an anchor
 //! per heading (`## [Title]($heading.id("title"))`), which the page's table
@@ -19,14 +19,28 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
-    if (args.len != 3) {
-        std.debug.print("usage: docs_page <reference.md> <docs.smd>\n", .{});
+    if (args.len != 7) {
+        std.debug.print("usage: docs_page <reference.md> <quick.md> <docs.smd> <first> <production> <assignment>\n", .{});
         std.process.exit(2);
     }
     const markdown = try std.Io.Dir.cwd().readFileAlloc(io, args[1], a, .unlimited);
     var out: std.Io.Writer.Allocating = .init(a);
     try convert(a, markdown, &out.writer);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[2], .data = out.written() });
+    const quick = try std.Io.Dir.cwd().readFileAlloc(io, args[2], a, .unlimited);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[3], .data = out.written() });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[4], .data = try example(markdown, "### A complete first model") });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[5], .data = try example(quick, "## A complete model") });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[6], .data = try example(markdown, "### Choosing an entity") });
+}
+
+/// Borrow the first runnable block in the named section, as tested by test-docs.
+fn example(markdown: []const u8, heading: []const u8) ![]const u8 {
+    const start = std.mem.find(u8, markdown, heading) orelse return error.MissingHeading;
+    const rest = markdown[start + heading.len ..];
+    const section = rest[0 .. std.mem.find(u8, rest, "\n#") orelse rest.len];
+    const fence = "```mica\n";
+    const body = section[(std.mem.find(u8, section, fence) orelse return error.MissingModel) + fence.len ..];
+    return body[0 .. (std.mem.find(u8, body, "\n```") orelse return error.UnclosedModel) + 1];
 }
 
 /// Writes `markdown` as SuperMD: the frontmatter, then each line, headings

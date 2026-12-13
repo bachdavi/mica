@@ -3,9 +3,9 @@
 //! refer to these by ID in physical `u64` columns.
 //!
 //! - A form is `offset + sum(coefficient * variable)` with terms sorted by
-//!   variable and no zero coefficients. Forms are interned, so equal
-//!   expressions have equal IDs and set operations compare them like values.
-//!   Each variable has a leaf form `0 + 1 * variable`.
+//!   variable and no zero coefficients. A leaf `0 + 1 * variable` encodes
+//!   its variable directly; other forms are interned. Equal expressions
+//!   have equal IDs so set operations compare them like values.
 //! - A row is one constraint `lower <= terms <= upper` (sense `closed`),
 //!   `lower < terms < upper` (`strict`, one bound infinite) or `terms !=
 //!   lower` (`not_equal`, `lower == upper`), interned by content and built
@@ -64,6 +64,20 @@ pub const FormId = u64;
 pub const RowId = u32;
 pub const SetId = u64;
 pub const VariableId = u32;
+
+// Stored forms have u32 indices. The high bit distinguishes a bare
+// variable even when its index coincides with a stored form's.
+const variable_tag: FormId = 1 << 63;
+
+pub inline fn variableForm(id: VariableId) FormId {
+    return variable_tag | id;
+}
+
+pub inline fn asVariable(form: FormId) ?VariableId {
+    if (form & variable_tag == 0) return null;
+    return @intCast(form ^ variable_tag);
+}
+
 /// The most alternatives one requirement instance (or tuple) may hold
 /// under; each becomes an indicator binary of the solver model.
 pub const max_alternatives = 1024;
@@ -91,8 +105,9 @@ pub const Variable = struct {
 gpa: Allocator,
 arena: std.heap.ArenaAllocator,
 variables: std.ArrayList(Variable) = .empty,
-/// Leaf form of each variable.
-leaves: std.ArrayList(FormId) = .empty,
+/// Unused tail of the current arena block. Earlier blocks stay live for
+/// the variable records that reference their keys.
+key_space: []types.Value = &.{},
 
 form_offset: std.ArrayList(f64) = .empty,
 /// Terms of form i are `term_*[form_start[i]..form_start[i + 1]]`.
@@ -172,7 +187,6 @@ pub fn init(gpa: Allocator) Error!Grounding {
 pub fn deinit(self: *Grounding) void {
     const gpa = self.gpa;
     self.variables.deinit(gpa);
-    self.leaves.deinit(gpa);
     self.form_offset.deinit(gpa);
     self.form_start.deinit(gpa);
     self.term_variable.deinit(gpa);
@@ -206,6 +220,24 @@ pub fn deinit(self: *Grounding) void {
     self.* = undefined;
 }
 
+/// Reserve one key tuple per row and one variable per decision column.
+/// Successive declarations share the variable arrays, so keep geometric
+/// growth for many small declarations without oversizing a large first one.
+pub fn reserveDecisions(self: *Grounding, rows: usize, keys: usize, columns: usize) Error!void {
+    const additional = std.math.mul(usize, rows, columns) catch return error.TooManyAffineValues;
+    const total = std.math.add(usize, self.variables.items.len, additional) catch return error.TooManyAffineValues;
+    if (total != 0 and total - 1 > std.math.maxInt(VariableId)) return error.TooManyAffineValues;
+    const capacity = self.variables.capacity;
+    if (total > capacity) {
+        const target = @max(total, capacity +| capacity / 2);
+        try self.variables.ensureTotalCapacityPrecise(self.gpa, target);
+        try self.dense.ensureTotalCapacityPrecise(self.gpa, target);
+        try self.marked.ensureTotalCapacityPrecise(self.gpa, target);
+    }
+    const cells = std.math.mul(usize, rows, keys) catch return error.OutOfMemory;
+    if (cells > self.key_space.len) self.key_space = try self.arena.allocator().alloc(types.Value, cells);
+}
+
 /// Adds a variable and returns its leaf form. Keys are copied.
 pub fn addVariable(self: *Grounding, variable: Variable) Error!FormId {
     var owned = variable;
@@ -217,7 +249,12 @@ pub fn addVariable(self: *Grounding, variable: Variable) Error!FormId {
 /// decision columns of one key share one copy.
 pub fn ownKeys(self: *Grounding, keys: []const types.Value) Allocator.Error![]const types.Value {
     const a = self.arena.allocator();
-    const owned = try a.dupe(types.Value, keys);
+    const owned = if (keys.len <= self.key_space.len) blk: {
+        const dest = self.key_space[0..keys.len];
+        self.key_space = self.key_space[keys.len..];
+        @memcpy(dest, keys);
+        break :blk dest;
+    } else try a.dupe(types.Value, keys);
     for (owned) |*key| if (key.* == .string) {
         key.string = try a.dupe(u8, key.string);
     };
@@ -226,16 +263,11 @@ pub fn ownKeys(self: *Grounding, keys: []const types.Value) Allocator.Error![]co
 
 /// `addVariable` of a variable whose keys `ownKeys` returned.
 pub fn addVariableOwned(self: *Grounding, variable: Variable) Error!FormId {
-    const copy = variable;
     const id: VariableId = std.math.cast(VariableId, self.variables.items.len) orelse return error.TooManyAffineValues;
-    try self.variables.append(self.gpa, copy);
+    try self.variables.append(self.gpa, variable);
     try self.dense.append(self.gpa, 0);
     try self.marked.append(self.gpa, false);
-    self.begin();
-    try self.addTerm(id, 1);
-    const leaf = try self.finish();
-    try self.leaves.append(self.gpa, leaf);
-    return leaf;
+    return variableForm(id);
 }
 
 pub fn constant(self: *Grounding, value: f64) Error!FormId {
@@ -245,6 +277,7 @@ pub fn constant(self: *Grounding, value: f64) Error!FormId {
 }
 
 pub fn offsetOf(self: *const Grounding, form: FormId) Number {
+    if (asVariable(form) != null) return 0;
     return self.form_offset.items[@intCast(form)];
 }
 
@@ -264,8 +297,9 @@ pub fn appendRounded(self: *const Grounding, gpa: Allocator, output: *std.ArrayL
     for (numbers) |x| output.appendAssumeCapacity(self.rounded(x));
 }
 
-/// Exact coefficients are `Number`s: decode them with `rounded`.
+/// Stored forms only: handle `asVariable` first. Decode coefficients with `rounded`.
 pub fn termsOf(self: *const Grounding, form: FormId) struct { variables: []const VariableId, coefficients: []const Number } {
+    assert(asVariable(form) == null);
     const start = self.form_start.items[@intCast(form)];
     const end = self.form_start.items[@intCast(form + 1)];
     return .{ .variables = self.term_variable.items[start..end], .coefficients = self.term_coefficient.items[start..end] };
@@ -300,6 +334,7 @@ inline fn touch(self: *Grounding, variable: VariableId) Error!void {
 /// Add `coefficient * form`, exactly.
 pub fn addForm(self: *Grounding, form: FormId, coefficient: Number) Error!void {
     assert(self.accumulating);
+    if (asVariable(form)) |id| return self.addTerm(id, coefficient);
     try self.accumulate(&self.offset, coefficient, self.offsetOf(form));
     const terms = self.termsOf(form);
     for (terms.variables, terms.coefficients) |variable, value| {
@@ -479,19 +514,30 @@ fn clearTouched(self: *Grounding) void {
     self.slots_used = 0;
 }
 
-/// Intern the accumulated form. Zero coefficients are dropped.
+/// Canonicalize the accumulated form, interning only non-leaves.
 pub fn finish(self: *Grounding) Error!FormId {
     assert(self.accumulating);
     self.accumulating = false;
     defer self.clearTouched();
     const offset = try self.settle(self.offset);
     if (!std.math.isFinite(self.rounded(offset))) return error.NonFiniteAffineValue;
+    if (offset == 0 and self.touched.items.len == 1) {
+        const id = self.touched.items[0];
+        if (self.dense.items[id] == 1) return variableForm(id);
+    }
     const start = self.term_variable.items.len;
     // Stage the candidate as the next form, then keep it only if it is new.
     const candidate: u32 = std.math.cast(u32, self.form_offset.items.len) orelse return error.TooManyAffineValues;
     try self.form_offset.ensureUnusedCapacity(self.gpa, 1);
     try self.form_start.ensureUnusedCapacity(self.gpa, 1);
     const end = try self.appendTerms(&self.term_variable, &self.term_coefficient);
+    // Exact arithmetic and cancellation can also leave a bare variable.
+    if (offset == 0 and end == start + 1 and self.term_coefficient.items[start] == 1) {
+        const id = self.term_variable.items[start];
+        self.term_variable.shrinkRetainingCapacity(start);
+        self.term_coefficient.shrinkRetainingCapacity(start);
+        return variableForm(id);
+    }
     self.form_offset.appendAssumeCapacity(offset);
     self.form_start.appendAssumeCapacity(end);
     const context: FormContext = .{ .store = self };
@@ -918,6 +964,15 @@ test "forms intern by value and sets by members" {
     try g.addForm(y, 1);
     try std.testing.expectEqual(first, try g.finish());
     try std.testing.expectEqualSlices(VariableId, &.{ 0, 1 }, g.termsOf(first).variables);
+    // (2y + x + 3) - 2y - 3 must compare equal to x in a symbolic relation.
+    g.begin();
+    try g.addForm(first, 1);
+    try g.addForm(y, -2);
+    try g.addOffset(-3);
+    try std.testing.expectEqual(x, try g.finish());
+    try std.testing.expectEqual(0, g.offsetOf(x));
+    try std.testing.expectEqual(@as(?VariableId, 0), asVariable(x));
+    try std.testing.expectEqual(@as(?VariableId, 1), asVariable(y));
     // x - x cancels to the zero constant.
     g.begin();
     try g.addForm(x, 1);

@@ -10,11 +10,13 @@
 //! per kept definition (every ref a definition uses lies in its window, as
 //! `Plan` requires); refs are renumbered.
 //!
-//! Only definitions of ordinary relations that do not depend on decisions
-//! (`rewritableRelations`) are rewritten. Requirement bodies assert their
+//! Domain proofs (`domains.zig`) can discharge generated checks and remove
+//! redundant aggregate binders even in objectives. General simplification
+//! is limited to ordinary relations independent of decisions
+//! (`rewritableRelations`). Requirement bodies assert their
 //! data comparisons (a false one is a false instance, not a missing one),
 //! comparisons on decisions are constraints rather than filters or bindings,
-//! and `var` bodies carry bound refs; all of those keep the AIR analysis
+//! and `choose` bodies carry bound refs; all of those keep the AIR analysis
 //! produced.
 //!
 //! Rewrites never change where an undefined operation is reached
@@ -43,6 +45,7 @@ const Air = @import("Air.zig");
 const Ast = @import("Ast.zig");
 const types = @import("../types.zig");
 const constant_fold = @import("constant_fold.zig");
+const domains = @import("domains.zig");
 const conversion = @import("../evaluation/conversion.zig");
 const math = @import("../evaluation/math.zig");
 const strings = @import("../evaluation/strings.zig");
@@ -67,18 +70,19 @@ pub fn run(gpa: Allocator, air: *Air) Allocator.Error!void {
     var scratch_state = std.heap.ArenaAllocator.init(gpa);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
-    air.unoptimized_sources = try externalSources(air.arena.allocator(), air);
+    if (air.unoptimized_sources.len == 0) air.unoptimized_sources = try externalSources(air.arena.allocator(), air);
     const keep = try air.observable(scratch);
+    const redundant = try domains.analyze(scratch, air, keep);
     const rewritable = try rewritableRelations(scratch, air);
     const inlined: Inlined = try .find(scratch, air, keep, rewritable);
-    try transform(gpa, air, keep, rewritable, inlined);
+    try transform(gpa, air, keep, rewritable, inlined, redundant);
 }
 
 /// Keeps the definitions of the relations in `keep`, replaces the calls of
 /// `inlined` relations by their bodies, and rewrites each kept definition:
 /// constant folding, equality propagation and formula simplification
 /// (where `rewritable`), then keyed call merging.
-fn transform(gpa: Allocator, air: *Air, keep: []const bool, rewritable: []const bool, inlined: ?Inlined) Allocator.Error!void {
+fn transform(gpa: Allocator, air: *Air, keep: []const bool, rewritable: []const bool, inlined: ?Inlined, redundant: ?[]const bool) Allocator.Error!void {
     assert(keep.len == air.relations.len and rewritable.len == air.relations.len);
     const owned = air.arena.allocator();
     var instructions: std.ArrayList(Inst) = try .initCapacity(owned, air.instructions.len);
@@ -95,6 +99,19 @@ fn transform(gpa: Allocator, air: *Air, keep: []const bool, rewritable: []const 
             try Inliner.definition(local, air, set, definition)
         else
             try Window.extract(local, air.instructions, definition)) else try Window.extract(local, air.instructions, definition);
+        if (redundant) |elide| {
+            var changed = false;
+            for (window.insts) |*inst| {
+                if (inst.data != .reduce) continue;
+                const reduce = &inst.data.reduce;
+                const site = reduce.coverage orelse continue;
+                if (!elide[site.report]) continue;
+                reduce.input = window.insts[reduce.input.?].data.logical_and.rhs;
+                reduce.coverage = null;
+                changed = true;
+            }
+            if (changed) window = try window.compact(local);
+        }
         if (rewritable[definition.relation] and window.formula()) window = try optimizeWindow(local, window);
         if (window.formula()) window = try mergeKeyedCalls(local, window, air.relations);
         definitions.appendAssumeCapacity(try window.commit(owned, &instructions, definition.relation));
@@ -128,7 +145,7 @@ const Inlined = struct {
     /// operation of the body is reached by fewer rows), and called exactly
     /// once among the `keep` definitions: by a `call` (not a `forall`
     /// domain), outside any aggregate scope, in the formula of another
-    /// rewritable ordinary relation. Requirement, objective and `var` bodies
+    /// rewritable ordinary relation. Requirement, objective and `choose` bodies
     /// assert or constrain, so nothing is inlined into them.
     fn find(scratch: Allocator, air: *const Air, keep: []const bool, rewritable: []const bool) Allocator.Error!Inlined {
         const relations = air.relations.len;
@@ -637,6 +654,7 @@ pub fn mapData(a: Allocator, data: Inst.Data, ctx: anytype) Allocator.Error!Inst
                 .groups = try mapRefs(a, reduce.groups, ctx),
                 .locals = try mapRefs(a, reduce.locals, ctx),
                 .aggregates = aggregates,
+                .coverage = reduce.coverage,
             } };
         },
         inline .add, .subtract, .multiply, .divide, .remainder, .equal, .not_equal, .less, .less_equal, .greater, .greater_equal, .logical_and, .logical_or, .range => |pair, tag| @unionInit(Inst.Data, @tagName(tag), Inst.Binary{ .lhs = try ctx.map(pair.lhs), .rhs = try ctx.map(pair.rhs) }),
@@ -652,7 +670,7 @@ pub fn mapData(a: Allocator, data: Inst.Data, ctx: anytype) Allocator.Error!Inst
     };
 }
 
-fn mapRefs(a: Allocator, refs: []const Ref, ctx: anytype) Allocator.Error![]const Ref {
+pub fn mapRefs(a: Allocator, refs: []const Ref, ctx: anytype) Allocator.Error![]const Ref {
     const result = try a.alloc(Ref, refs.len);
     for (result, refs) |*dest, ref| dest.* = try ctx.map(ref);
     return result;
@@ -1280,7 +1298,7 @@ fn mergeKeyedCalls(local: Allocator, window: Window, relations: []const Air.Rela
     return merger.rewrite(compacted);
 }
 
-/// Merges calls of a relation with `key` columns (`Air.Relation.key_columns`).
+/// Merges calls of a keyed relation (`Air.Relation.key_columns`).
 /// Such a relation has at most one row per key (evaluation fails on a
 /// duplicate, and a keyed relation is always evaluated), so two calls with
 /// equal key arguments in one conjunction read the same row:
@@ -1586,23 +1604,56 @@ fn renderRewritten(source: [:0]const u8, inline_calls: bool) ![]u8 {
     @memset(keep, true);
     const rewritable = try rewritableRelations(scratch.allocator(), &air);
     const inlined: ?Inlined = if (inline_calls) try .find(scratch.allocator(), &air, keep, rewritable) else null;
-    try transform(gpa, &air, keep, rewritable, inlined);
+    try transform(gpa, &air, keep, rewritable, inlined, null);
     return air.renderAlloc(gpa);
+}
+
+test "domain provenance: total keyed bounds and contributions only scan their inputs" {
+    const gpa = std.testing.allocator;
+    var tree = try Ast.parse(gpa,
+        \\define site { 0..10 }
+        \\define price(i in site) -> f64 { 5.0 }
+        \\choose ship(i in site) -> (v: continuous) { v >= 0.0 and v <= 1.0 }
+        \\maximize volume { std::sum { ship[i] for i in site } }
+        \\maximize priced { std::sum { price[i] * ship[i] for i in site } }
+        \\choose other(i in site) -> (v: continuous) { v <= price[i] }
+    );
+    defer tree.deinit(gpa);
+    var air = try Air.analyzeWithOptions(gpa, &tree, .{ .optimize = true });
+    defer air.deinit();
+    try std.testing.expectEqual(0, air.diagnostics.len);
+    try std.testing.expectEqual(6, air.definitions.len);
+    var calls: std.Io.Writer.Allocating = .init(gpa);
+    defer calls.deinit();
+    for (air.definitions) |d| {
+        try calls.writer.print("{s}:", .{air.relations[d.relation].name});
+        for (air.calls.callees.get(d.relation)) |dep| try calls.writer.print(" {s}", .{air.relations[dep].name});
+        try calls.writer.writeByte('\n');
+    }
+    try snaptest.snap(@src(),
+        \\site:
+        \\price: site
+        \\ship: site
+        \\volume: ship
+        \\priced: price ship
+        \\other: price
+        \\
+    ).diff(calls.written());
 }
 
 test "constant folding: comparisons, conversions and truth constants, defined values only" {
     const rendered = try renderRewritten(
-        \\def p { 1; 2 }
-        \\def kept(x: i64) { p(x) and 1 < 2 }
-        \\def branch(x: i64) { p(x) and (2 < 1 or x > 1) }
-        \\def refuted(x: i64) { p(x) and not (1 = 1) }
-        \\def converted(x: i64, f: f64) { p(x) and f = 3 as f64 }
-        \\def inexact(x: i64, i: i64) { p(x) and i = 2.5 as i64 }
-        \\def twice(x: i64) { p(x) and x = 1 and x = 2 }
-        \\def undefinedKept(x: i64) { p(x) and ("ab" = "ab" or 1 / 0 = 1) }
-        \\def text(x: i64) { p(x) and std::string::startsWith("abc", "ab") }
-        \\def dated(x: i64) { p(x) and x < std::date::parseDate["1970-01-03"] }
-        \\def invalidDate(x: i64) { p(x) and x < std::date::parseDate["1970-02-30"] }
+        \\define p { 1; 2 }
+        \\define kept(x: i64) { p(x) and 1 < 2 }
+        \\define branch(x: i64) { p(x) and (2 < 1 or x > 1) }
+        \\define refuted(x: i64) { p(x) and not (1 = 1) }
+        \\define converted(x: i64, f: f64) { p(x) and f = 3 as f64 }
+        \\define inexact(x: i64, i: i64) { p(x) and i = 2.5 as i64 }
+        \\define twice(x: i64) { p(x) and x = 1 and x = 2 }
+        \\define undefinedKept(x: i64) { p(x) and ("ab" = "ab" or 1 / 0 = 1) }
+        \\define text(x: i64) { p(x) and std::string::startsWith("abc", "ab") }
+        \\define dated(x: i64) { p(x) and x < std::date::parseDate["1970-01-03"] }
+        \\define invalidDate(x: i64) { p(x) and x < std::date::parseDate["1970-02-30"] }
     , false);
     defer std.testing.allocator.free(rendered);
     try snaptest.snap(@src(),
@@ -1619,90 +1670,90 @@ test "constant folding: comparisons, conversions and truth constants, defined va
         \\relation @10 invalidDate(i64)
         \\# Begin Relation AIR: p:
         \\  %0: i64 = arg("k0") // 1:1
-        \\  %1: i64 = constant(1) // 1:9
-        \\  %2: tuple = row(%1) // 1:9
-        \\  %3: i64 = constant(2) // 1:12
-        \\  %4: tuple = row(%3) // 1:12
-        \\  %5: relation = facts(%2, %4) // 1:9
+        \\  %1: i64 = constant(1) // 1:12
+        \\  %2: tuple = row(%1) // 1:12
+        \\  %3: i64 = constant(2) // 1:15
+        \\  %4: tuple = row(%3) // 1:15
+        \\  %5: relation = facts(%2, %4) // 1:12
         \\  yield %5
         \\# End Relation AIR: p
         \\# Begin Relation AIR: kept:
-        \\  %6: i64 = arg("x") // 2:10
-        \\  %7: formula = call(@0, %6) // 2:20
+        \\  %6: i64 = arg("x") // 2:13
+        \\  %7: formula = call(@0, %6) // 2:23
         \\  yield %7
         \\# End Relation AIR: kept
         \\# Begin Relation AIR: branch:
-        \\  %8: i64 = arg("x") // 3:12
-        \\  %9: formula = call(@0, %8) // 3:22
-        \\  %10: i64 = constant(1) // 3:45
-        \\  %11: formula = greater(%8, %10) // 3:43
-        \\  %12: formula = logical_and(%9, %11) // 3:38
+        \\  %8: i64 = arg("x") // 3:15
+        \\  %9: formula = call(@0, %8) // 3:25
+        \\  %10: i64 = constant(1) // 3:48
+        \\  %11: formula = greater(%8, %10) // 3:46
+        \\  %12: formula = logical_and(%9, %11) // 3:41
         \\  yield %12
         \\# End Relation AIR: branch
         \\# Begin Relation AIR: refuted:
-        \\  %13: i64 = arg("x") // 4:13
-        \\  %14: relation = empty() // 4:28
+        \\  %13: i64 = arg("x") // 4:16
+        \\  %14: relation = empty() // 4:31
         \\  yield %14
         \\# End Relation AIR: refuted
         \\# Begin Relation AIR: converted:
-        \\  %15: i64 = arg("x") // 5:15
-        \\  %16: f64 = arg("f") // 5:23
-        \\  %17: formula = call(@0, %15) // 5:33
-        \\  %18: f64 = constant(3) // 5:48
-        \\  %19: formula = equal(%16, %18) // 5:44
-        \\  %20: formula = logical_and(%17, %19) // 5:44
+        \\  %15: i64 = arg("x") // 5:18
+        \\  %16: f64 = arg("f") // 5:26
+        \\  %17: formula = call(@0, %15) // 5:36
+        \\  %18: f64 = constant(3) // 5:51
+        \\  %19: formula = equal(%16, %18) // 5:47
+        \\  %20: formula = logical_and(%17, %19) // 5:47
         \\  yield %20
         \\# End Relation AIR: converted
         \\# Begin Relation AIR: inexact:
-        \\  %21: i64 = arg("x") // 6:13
-        \\  %22: i64 = arg("i") // 6:21
-        \\  %23: formula = call(@0, %21) // 6:31
-        \\  %24: f64 = constant(2.5) // 6:44
-        \\  %25: i64 = convert(%24 as i64) // 6:48
-        \\  %26: formula = equal(%22, %25) // 6:42
-        \\  %27: formula = logical_and(%23, %26) // 6:36
+        \\  %21: i64 = arg("x") // 6:16
+        \\  %22: i64 = arg("i") // 6:24
+        \\  %23: formula = call(@0, %21) // 6:34
+        \\  %24: f64 = constant(2.5) // 6:47
+        \\  %25: i64 = convert(%24 as i64) // 6:51
+        \\  %26: formula = equal(%22, %25) // 6:45
+        \\  %27: formula = logical_and(%23, %26) // 6:39
         \\  yield %27
         \\# End Relation AIR: inexact
         \\# Begin Relation AIR: twice:
-        \\  %28: i64 = arg("x") // 7:11
-        \\  %29: relation = empty() // 7:36
+        \\  %28: i64 = arg("x") // 7:14
+        \\  %29: relation = empty() // 7:39
         \\  yield %29
         \\# End Relation AIR: twice
         \\# Begin Relation AIR: undefinedKept:
-        \\  %30: i64 = arg("x") // 8:19
-        \\  %31: formula = call(@0, %30) // 8:29
-        \\  %32: string = constant("ab") // 8:39
-        \\  %33: string = constant("ab") // 8:46
-        \\  %34: i64 = constant(1) // 8:54
-        \\  %35: i64 = constant(0) // 8:58
-        \\  %36: i64 = divide(%34, %35) // 8:56
-        \\  %37: i64 = constant(1) // 8:62
-        \\  %38: formula = equal(%36, %37) // 8:60
-        \\  %39: formula = equal(%32, %33) // 8:44
-        \\  %40: formula = logical_or(%39, %38) // 8:51
-        \\  %41: formula = logical_and(%31, %40) // 8:51
+        \\  %30: i64 = arg("x") // 8:22
+        \\  %31: formula = call(@0, %30) // 8:32
+        \\  %32: string = constant("ab") // 8:42
+        \\  %33: string = constant("ab") // 8:49
+        \\  %34: i64 = constant(1) // 8:57
+        \\  %35: i64 = constant(0) // 8:61
+        \\  %36: i64 = divide(%34, %35) // 8:59
+        \\  %37: i64 = constant(1) // 8:65
+        \\  %38: formula = equal(%36, %37) // 8:63
+        \\  %39: formula = equal(%32, %33) // 8:47
+        \\  %40: formula = logical_or(%39, %38) // 8:54
+        \\  %41: formula = logical_and(%31, %40) // 8:54
         \\  yield %41
         \\# End Relation AIR: undefinedKept
         \\# Begin Relation AIR: text:
-        \\  %42: i64 = arg("x") // 9:10
-        \\  %43: formula = call(@0, %42) // 9:20
+        \\  %42: i64 = arg("x") // 9:13
+        \\  %43: formula = call(@0, %42) // 9:23
         \\  yield %43
         \\# End Relation AIR: text
         \\# Begin Relation AIR: dated:
-        \\  %44: i64 = arg("x") // 10:11
-        \\  %45: formula = call(@0, %44) // 10:21
-        \\  %46: i64 = constant(2) // 10:34
-        \\  %47: formula = less(%44, %46) // 10:32
-        \\  %48: formula = logical_and(%45, %47) // 10:32
+        \\  %44: i64 = arg("x") // 10:14
+        \\  %45: formula = call(@0, %44) // 10:24
+        \\  %46: i64 = constant(2) // 10:37
+        \\  %47: formula = less(%44, %46) // 10:35
+        \\  %48: formula = logical_and(%45, %47) // 10:35
         \\  yield %48
         \\# End Relation AIR: dated
         \\# Begin Relation AIR: invalidDate:
-        \\  %49: i64 = arg("x") // 11:17
-        \\  %50: formula = call(@0, %49) // 11:27
-        \\  %51: string = constant("1970-02-30") // 11:61
-        \\  %52: i64 = builtin(std::date::parseDate, %51) // 11:40
-        \\  %53: formula = less(%49, %52) // 11:38
-        \\  %54: formula = logical_and(%50, %53) // 11:32
+        \\  %49: i64 = arg("x") // 11:20
+        \\  %50: formula = call(@0, %49) // 11:30
+        \\  %51: string = constant("1970-02-30") // 11:64
+        \\  %52: i64 = builtin(std::date::parseDate, %51) // 11:43
+        \\  %53: formula = less(%49, %52) // 11:41
+        \\  %54: formula = logical_and(%50, %53) // 11:35
         \\  yield %54
         \\# End Relation AIR: invalidDate
         \\
@@ -1711,12 +1762,12 @@ test "constant folding: comparisons, conversions and truth constants, defined va
 
 test "equality propagation: constant scan arguments, eliminated locals, partial values left alone" {
     const rendered = try renderRewritten(
-        \\def p { (1, 2); (2, 3); (3, 3) }
-        \\def local(y: i64) { exists x { p(x, y) and x = 1 } }
-        \\def head(x: i64, y: i64) { p(x, y) and x = 1 }
-        \\def joined(x: i64, z: i64) { exists y { p(x, y) and y = z and p(z, z) } }
-        \\def partial(x: i64, v: i64) { exists y { p(x, y) and v = y + 1 and v = 3 } }
-        \\def nested(x: i64) { exists y { p(x, y) and y = 3 and not p(y, x) } }
+        \\define p { (1, 2); (2, 3); (3, 3) }
+        \\define local(y: i64) { exists x { p(x, y) and x = 1 } }
+        \\define head(x: i64, y: i64) { p(x, y) and x = 1 }
+        \\define joined(x: i64, z: i64) { exists y { p(x, y) and y = z and p(z, z) } }
+        \\define partial(x: i64, v: i64) { exists y { p(x, y) and v = y + 1 and v = 3 } }
+        \\define nested(x: i64) { exists y { p(x, y) and y = 3 and not p(y, x) } }
     , false);
     defer std.testing.allocator.free(rendered);
     try snaptest.snap(@src(),
@@ -1729,63 +1780,63 @@ test "equality propagation: constant scan arguments, eliminated locals, partial 
         \\# Begin Relation AIR: p:
         \\  %0: i64 = arg("k0") // 1:1
         \\  %1: i64 = arg("k1") // 1:1
-        \\  %2: i64 = constant(1) // 1:10
-        \\  %3: i64 = constant(2) // 1:13
-        \\  %4: tuple = row(%2, %3) // 1:9
-        \\  %5: i64 = constant(2) // 1:18
-        \\  %6: i64 = constant(3) // 1:21
-        \\  %7: tuple = row(%5, %6) // 1:17
-        \\  %8: i64 = constant(3) // 1:26
-        \\  %9: i64 = constant(3) // 1:29
-        \\  %10: tuple = row(%8, %9) // 1:25
-        \\  %11: relation = facts(%4, %7, %10) // 1:9
+        \\  %2: i64 = constant(1) // 1:13
+        \\  %3: i64 = constant(2) // 1:16
+        \\  %4: tuple = row(%2, %3) // 1:12
+        \\  %5: i64 = constant(2) // 1:21
+        \\  %6: i64 = constant(3) // 1:24
+        \\  %7: tuple = row(%5, %6) // 1:20
+        \\  %8: i64 = constant(3) // 1:29
+        \\  %9: i64 = constant(3) // 1:32
+        \\  %10: tuple = row(%8, %9) // 1:28
+        \\  %11: relation = facts(%4, %7, %10) // 1:12
         \\  yield %11
         \\# End Relation AIR: p
         \\# Begin Relation AIR: local:
-        \\  %12: i64 = arg("y") // 2:11
-        \\  %13: i64 = constant(1) // 2:48
-        \\  %14: formula = call(@0, %13, %12) // 2:32
+        \\  %12: i64 = arg("y") // 2:14
+        \\  %13: i64 = constant(1) // 2:51
+        \\  %14: formula = call(@0, %13, %12) // 2:35
         \\  yield %14
         \\# End Relation AIR: local
         \\# Begin Relation AIR: head:
-        \\  %15: i64 = arg("x") // 3:10
-        \\  %16: i64 = arg("y") // 3:18
-        \\  %17: i64 = constant(1) // 3:44
-        \\  %18: formula = call(@0, %17, %16) // 3:28
-        \\  %19: formula = equal(%15, %17) // 3:42
-        \\  %20: formula = logical_and(%18, %19) // 3:42
+        \\  %15: i64 = arg("x") // 3:13
+        \\  %16: i64 = arg("y") // 3:21
+        \\  %17: i64 = constant(1) // 3:47
+        \\  %18: formula = call(@0, %17, %16) // 3:31
+        \\  %19: formula = equal(%15, %17) // 3:45
+        \\  %20: formula = logical_and(%18, %19) // 3:45
         \\  yield %20
         \\# End Relation AIR: head
         \\# Begin Relation AIR: joined:
-        \\  %21: i64 = arg("x") // 4:12
-        \\  %22: i64 = arg("z") // 4:20
-        \\  %23: formula = call(@0, %21, %22) // 4:41
-        \\  %24: formula = call(@0, %22, %22) // 4:63
-        \\  %25: formula = logical_and(%23, %24) // 4:63
+        \\  %21: i64 = arg("x") // 4:15
+        \\  %22: i64 = arg("z") // 4:23
+        \\  %23: formula = call(@0, %21, %22) // 4:44
+        \\  %24: formula = call(@0, %22, %22) // 4:66
+        \\  %25: formula = logical_and(%23, %24) // 4:66
         \\  yield %25
         \\# End Relation AIR: joined
         \\# Begin Relation AIR: partial:
-        \\  %26: i64 = arg("x") // 5:13
-        \\  %27: i64 = arg("v") // 5:21
-        \\  %28: i64 = variable("y") // 5:38
-        \\  %29: formula = call(@0, %26, %28) // 5:42
-        \\  %30: i64 = constant(1) // 5:62
-        \\  %31: i64 = add(%28, %30) // 5:60
-        \\  %32: formula = equal(%27, %31) // 5:56
-        \\  %33: formula = logical_and(%29, %32) // 5:50
-        \\  %34: i64 = constant(3) // 5:72
-        \\  %35: formula = equal(%27, %34) // 5:70
-        \\  %36: formula = logical_and(%33, %35) // 5:64
-        \\  %37: formula = exists(%28; %36) // 5:31
+        \\  %26: i64 = arg("x") // 5:16
+        \\  %27: i64 = arg("v") // 5:24
+        \\  %28: i64 = variable("y") // 5:41
+        \\  %29: formula = call(@0, %26, %28) // 5:45
+        \\  %30: i64 = constant(1) // 5:65
+        \\  %31: i64 = add(%28, %30) // 5:63
+        \\  %32: formula = equal(%27, %31) // 5:59
+        \\  %33: formula = logical_and(%29, %32) // 5:53
+        \\  %34: i64 = constant(3) // 5:75
+        \\  %35: formula = equal(%27, %34) // 5:73
+        \\  %36: formula = logical_and(%33, %35) // 5:67
+        \\  %37: formula = exists(%28; %36) // 5:34
         \\  yield %37
         \\# End Relation AIR: partial
         \\# Begin Relation AIR: nested:
-        \\  %38: i64 = arg("x") // 6:12
-        \\  %39: i64 = constant(3) // 6:49
-        \\  %40: formula = call(@0, %38, %39) // 6:33
-        \\  %41: formula = call(@0, %39, %38) // 6:59
-        \\  %42: formula = logical_not(%41) // 6:55
-        \\  %43: formula = logical_and(%40, %42) // 6:55
+        \\  %38: i64 = arg("x") // 6:15
+        \\  %39: i64 = constant(3) // 6:52
+        \\  %40: formula = call(@0, %38, %39) // 6:36
+        \\  %41: formula = call(@0, %39, %38) // 6:62
+        \\  %42: formula = logical_not(%41) // 6:58
+        \\  %43: formula = logical_and(%40, %42) // 6:58
         \\  yield %43
         \\# End Relation AIR: nested
         \\
@@ -1795,11 +1846,11 @@ test "equality propagation: constant scan arguments, eliminated locals, partial 
 test "propagation and folding: chains through arithmetic and contradictions" {
     const rendered = try renderRewritten(
         \\use std::{sum};
-        \\def p { (1, 2); (2, 3) }
-        \\def chain(y: i64, z: i64) { exists x { x = 2 and y = x + 1 and p(y, z) } }
-        \\def refuted(x: i64) { exists y { p(x, y) and y = 2 and y = 3 } }
-        \\def zero(x: i64, v: i64) { exists y { p(x, _) and y = 0 and v = x / y } }
-        \\def total(k: i64, t: i64) { k = 1 and t = sum { y for y where p(k, y) } }
+        \\define p { (1, 2); (2, 3) }
+        \\define chain(y: i64, z: i64) { exists x { x = 2 and y = x + 1 and p(y, z) } }
+        \\define refuted(x: i64) { exists y { p(x, y) and y = 2 and y = 3 } }
+        \\define zero(x: i64, v: i64) { exists y { p(x, _) and y = 0 and v = x / y } }
+        \\define total(k: i64, t: i64) { k = 1 and t = sum { y for y where p(k, y) } }
     , false);
     defer std.testing.allocator.free(rendered);
     try snaptest.snap(@src(),
@@ -1811,50 +1862,50 @@ test "propagation and folding: chains through arithmetic and contradictions" {
         \\# Begin Relation AIR: p:
         \\  %0: i64 = arg("k0") // 2:1
         \\  %1: i64 = arg("k1") // 2:1
-        \\  %2: i64 = constant(1) // 2:10
-        \\  %3: i64 = constant(2) // 2:13
-        \\  %4: tuple = row(%2, %3) // 2:9
-        \\  %5: i64 = constant(2) // 2:18
-        \\  %6: i64 = constant(3) // 2:21
-        \\  %7: tuple = row(%5, %6) // 2:17
-        \\  %8: relation = facts(%4, %7) // 2:9
+        \\  %2: i64 = constant(1) // 2:13
+        \\  %3: i64 = constant(2) // 2:16
+        \\  %4: tuple = row(%2, %3) // 2:12
+        \\  %5: i64 = constant(2) // 2:21
+        \\  %6: i64 = constant(3) // 2:24
+        \\  %7: tuple = row(%5, %6) // 2:20
+        \\  %8: relation = facts(%4, %7) // 2:12
         \\  yield %8
         \\# End Relation AIR: p
         \\# Begin Relation AIR: chain:
-        \\  %9: i64 = arg("y") // 3:11
-        \\  %10: i64 = arg("z") // 3:19
-        \\  %11: i64 = constant(3) // 3:56
-        \\  %12: formula = call(@0, %11, %10) // 3:64
-        \\  %13: formula = equal(%9, %11) // 3:52
-        \\  %14: formula = logical_and(%13, %12) // 3:64
+        \\  %9: i64 = arg("y") // 3:14
+        \\  %10: i64 = arg("z") // 3:22
+        \\  %11: i64 = constant(3) // 3:59
+        \\  %12: formula = call(@0, %11, %10) // 3:67
+        \\  %13: formula = equal(%9, %11) // 3:55
+        \\  %14: formula = logical_and(%13, %12) // 3:67
         \\  yield %14
         \\# End Relation AIR: chain
         \\# Begin Relation AIR: refuted:
-        \\  %15: i64 = arg("x") // 4:13
-        \\  %16: relation = empty() // 4:23
+        \\  %15: i64 = arg("x") // 4:16
+        \\  %16: relation = empty() // 4:26
         \\  yield %16
         \\# End Relation AIR: refuted
         \\# Begin Relation AIR: zero:
-        \\  %17: i64 = arg("x") // 5:10
-        \\  %18: i64 = arg("v") // 5:18
-        \\  %19: i64 = variable("_") // 5:44
-        \\  %20: formula = call(@0, %17, %19) // 5:39
-        \\  %21: formula = exists(%19; %20) // 5:39
-        \\  %22: i64 = constant(0) // 5:55
-        \\  %23: i64 = divide(%17, %22) // 5:67
-        \\  %24: formula = equal(%18, %23) // 5:63
-        \\  %25: formula = logical_and(%21, %24) // 5:63
+        \\  %17: i64 = arg("x") // 5:13
+        \\  %18: i64 = arg("v") // 5:21
+        \\  %19: i64 = variable("_") // 5:47
+        \\  %20: formula = call(@0, %17, %19) // 5:42
+        \\  %21: formula = exists(%19; %20) // 5:42
+        \\  %22: i64 = constant(0) // 5:58
+        \\  %23: i64 = divide(%17, %22) // 5:70
+        \\  %24: formula = equal(%18, %23) // 5:66
+        \\  %25: formula = logical_and(%21, %24) // 5:66
         \\  yield %25
         \\# End Relation AIR: zero
         \\# Begin Relation AIR: total:
-        \\  %26: i64 = arg("k") // 6:11
-        \\  %27: i64 = arg("t") // 6:19
-        \\  %28: i64 = constant(1) // 6:33
-        \\  %29: formula = equal(%26, %28) // 6:31
-        \\  %30: i64 = variable("y") // 6:55
-        \\  %31: formula = call(@0, %26, %30) // 6:63
-        \\  %32: formula = reduce(groups=%26; input=%31; @sum -> %27) // 6:43
-        \\  %33: formula = logical_and(%29, %32) // 6:35
+        \\  %26: i64 = arg("k") // 6:14
+        \\  %27: i64 = arg("t") // 6:22
+        \\  %28: i64 = constant(1) // 6:36
+        \\  %29: formula = equal(%26, %28) // 6:34
+        \\  %30: i64 = variable("y") // 6:58
+        \\  %31: formula = call(@0, %26, %30) // 6:66
+        \\  %32: formula = reduce(groups=%26; input=%31; @sum -> %27) // 6:46
+        \\  %33: formula = logical_and(%29, %32) // 6:38
         \\  yield %33
         \\# End Relation AIR: total
         \\
@@ -1863,11 +1914,11 @@ test "propagation and folding: chains through arithmetic and contradictions" {
 
 test "formula simplification: duplicate conjuncts and comparisons of a variable with itself" {
     const rendered = try renderRewritten(
-        \\def p { (1, 2); (2, 3) }
-        \\def twice(x: i64, y: i64) { p(x, y) and x < y and p(x, y) and x < y }
-        \\def same(x: i64) { exists y { p(x, y) and x = x and y <= y } }
-        \\def never(x: i64) { p(x, _) and x != x }
-        \\def partial(x: i64, v: i64) { p(x, _) and v = x / 0 and v = v }
+        \\define p { (1, 2); (2, 3) }
+        \\define twice(x: i64, y: i64) { p(x, y) and x < y and p(x, y) and x < y }
+        \\define same(x: i64) { exists y { p(x, y) and x = x and y <= y } }
+        \\define never(x: i64) { p(x, _) and x != x }
+        \\define partial(x: i64, v: i64) { p(x, _) and v = x / 0 and v = v }
     , false);
     defer std.testing.allocator.free(rendered);
     try snaptest.snap(@src(),
@@ -1879,47 +1930,47 @@ test "formula simplification: duplicate conjuncts and comparisons of a variable 
         \\# Begin Relation AIR: p:
         \\  %0: i64 = arg("k0") // 1:1
         \\  %1: i64 = arg("k1") // 1:1
-        \\  %2: i64 = constant(1) // 1:10
-        \\  %3: i64 = constant(2) // 1:13
-        \\  %4: tuple = row(%2, %3) // 1:9
-        \\  %5: i64 = constant(2) // 1:18
-        \\  %6: i64 = constant(3) // 1:21
-        \\  %7: tuple = row(%5, %6) // 1:17
-        \\  %8: relation = facts(%4, %7) // 1:9
+        \\  %2: i64 = constant(1) // 1:13
+        \\  %3: i64 = constant(2) // 1:16
+        \\  %4: tuple = row(%2, %3) // 1:12
+        \\  %5: i64 = constant(2) // 1:21
+        \\  %6: i64 = constant(3) // 1:24
+        \\  %7: tuple = row(%5, %6) // 1:20
+        \\  %8: relation = facts(%4, %7) // 1:12
         \\  yield %8
         \\# End Relation AIR: p
         \\# Begin Relation AIR: twice:
-        \\  %9: i64 = arg("x") // 2:11
-        \\  %10: i64 = arg("y") // 2:19
-        \\  %11: formula = call(@0, %9, %10) // 2:29
-        \\  %12: formula = less(%9, %10) // 2:43
-        \\  %13: formula = logical_and(%11, %12) // 2:43
+        \\  %9: i64 = arg("x") // 2:14
+        \\  %10: i64 = arg("y") // 2:22
+        \\  %11: formula = call(@0, %9, %10) // 2:32
+        \\  %12: formula = less(%9, %10) // 2:46
+        \\  %13: formula = logical_and(%11, %12) // 2:46
         \\  yield %13
         \\# End Relation AIR: twice
         \\# Begin Relation AIR: same:
-        \\  %14: i64 = arg("x") // 3:10
-        \\  %15: i64 = variable("y") // 3:27
-        \\  %16: formula = call(@0, %14, %15) // 3:31
-        \\  %17: formula = exists(%15; %16) // 3:20
+        \\  %14: i64 = arg("x") // 3:13
+        \\  %15: i64 = variable("y") // 3:30
+        \\  %16: formula = call(@0, %14, %15) // 3:34
+        \\  %17: formula = exists(%15; %16) // 3:23
         \\  yield %17
         \\# End Relation AIR: same
         \\# Begin Relation AIR: never:
-        \\  %18: i64 = arg("x") // 4:11
-        \\  %19: relation = empty() // 4:29
+        \\  %18: i64 = arg("x") // 4:14
+        \\  %19: relation = empty() // 4:32
         \\  yield %19
         \\# End Relation AIR: never
         \\# Begin Relation AIR: partial:
-        \\  %20: i64 = arg("x") // 5:13
-        \\  %21: i64 = arg("v") // 5:21
-        \\  %22: i64 = variable("_") // 5:36
-        \\  %23: formula = call(@0, %20, %22) // 5:31
-        \\  %24: formula = exists(%22; %23) // 5:31
-        \\  %25: i64 = constant(0) // 5:51
-        \\  %26: i64 = divide(%20, %25) // 5:49
-        \\  %27: formula = equal(%21, %26) // 5:45
-        \\  %28: formula = logical_and(%24, %27) // 5:39
-        \\  %29: formula = equal(%21, %21) // 5:59
-        \\  %30: formula = logical_and(%28, %29) // 5:53
+        \\  %20: i64 = arg("x") // 5:16
+        \\  %21: i64 = arg("v") // 5:24
+        \\  %22: i64 = variable("_") // 5:39
+        \\  %23: formula = call(@0, %20, %22) // 5:34
+        \\  %24: formula = exists(%22; %23) // 5:34
+        \\  %25: i64 = constant(0) // 5:54
+        \\  %26: i64 = divide(%20, %25) // 5:52
+        \\  %27: formula = equal(%21, %26) // 5:48
+        \\  %28: formula = logical_and(%24, %27) // 5:42
+        \\  %29: formula = equal(%21, %21) // 5:62
+        \\  %30: formula = logical_and(%28, %29) // 5:56
         \\  yield %30
         \\# End Relation AIR: partial
         \\
@@ -1930,11 +1981,11 @@ test "retainReachable keeps only what the roots call, unchanged" {
     const gpa = std.testing.allocator;
     var tree = try Ast.parse(gpa,
         \\use std::{count};
-        \\def node { 0..4 }
-        \\def edge(x: i64, y: i64) { node(x) and node(y) and y = x + 1 }
-        \\def path(x: i64, y: i64) { edge(x, y) or exists z { path(x, z) and edge(z, y) } }
-        \\def heavy(x: i64, n: u64) { node(x) and n = count { for y where path(x, y) } }
-        \\def out(x: i64) { edge(x, 2) }
+        \\define node { 0..4 }
+        \\define edge(x: i64, y: i64) { node(x) and node(y) and y = x + 1 }
+        \\define path(x: i64, y: i64) { edge(x, y) or exists z { path(x, z) and edge(z, y) } }
+        \\define heavy(x: i64, n: u64) { node(x) and n = count { for y where path(x, y) } }
+        \\define out(x: i64) { edge(x, 2) }
     );
     defer tree.deinit(gpa);
     var air = try Air.analyze(gpa, &tree);
@@ -1954,28 +2005,28 @@ test "retainReachable keeps only what the roots call, unchanged" {
         \\relation @4 out(i64)
         \\# Begin Relation AIR: node:
         \\  %0: i64 = arg("k0") // 2:1
-        \\  %1: i64 = constant(0) // 2:12
-        \\  %2: i64 = constant(4) // 2:15
-        \\  %3: relation = range(%1, %2) // 2:13
-        \\  %4: relation = facts(%3) // 2:12
+        \\  %1: i64 = constant(0) // 2:15
+        \\  %2: i64 = constant(4) // 2:18
+        \\  %3: relation = range(%1, %2) // 2:16
+        \\  %4: relation = facts(%3) // 2:15
         \\  yield %4
         \\# End Relation AIR: node
         \\# Begin Relation AIR: edge:
-        \\  %5: i64 = arg("x") // 3:10
-        \\  %6: i64 = arg("y") // 3:18
-        \\  %7: formula = call(@0, %5) // 3:28
-        \\  %8: formula = call(@0, %6) // 3:40
-        \\  %9: formula = logical_and(%7, %8) // 3:36
-        \\  %10: i64 = constant(1) // 3:60
-        \\  %11: i64 = add(%5, %10) // 3:58
-        \\  %12: formula = equal(%6, %11) // 3:54
-        \\  %13: formula = logical_and(%9, %12) // 3:48
+        \\  %5: i64 = arg("x") // 3:13
+        \\  %6: i64 = arg("y") // 3:21
+        \\  %7: formula = call(@0, %5) // 3:31
+        \\  %8: formula = call(@0, %6) // 3:43
+        \\  %9: formula = logical_and(%7, %8) // 3:39
+        \\  %10: i64 = constant(1) // 3:63
+        \\  %11: i64 = add(%5, %10) // 3:61
+        \\  %12: formula = equal(%6, %11) // 3:57
+        \\  %13: formula = logical_and(%9, %12) // 3:51
         \\  yield %13
         \\# End Relation AIR: edge
         \\# Begin Relation AIR: out:
-        \\  %14: i64 = arg("x") // 6:9
-        \\  %15: i64 = constant(2) // 6:27
-        \\  %16: formula = call(@1, %14, %15) // 6:19
+        \\  %14: i64 = arg("x") // 6:12
+        \\  %15: i64 = constant(2) // 6:30
+        \\  %16: formula = call(@1, %14, %15) // 6:22
         \\  yield %16
         \\# End Relation AIR: out
         \\
@@ -1985,10 +2036,10 @@ test "retainReachable keeps only what the roots call, unchanged" {
 test "dead definitions are dropped; relations keep their IDs and external sources stay listed" {
     const gpa = std.testing.allocator;
     var tree = try Ast.parse(gpa,
-        \\def node { 0..4 }
-        \\def live(x: i64) { node(x) and x > 1 }
-        \\def dead(x: i64) { @"duckdb://t"(x) and node(x) }
-        \\var pick(x: i64) -> (v: binary) { live(x) }
+        \\define node { 0..4 }
+        \\define live(x: i64) { node(x) and x > 1 }
+        \\define dead(x: i64) { @"duckdb://t"(x) and node(x) }
+        \\choose pick(x: i64) -> (v: binary) { live(x) }
         \\require used { forall x where live(x) { exists v { pick(x, v) and v >= 1 } } }
     );
     defer tree.deinit(gpa);
@@ -2014,24 +2065,24 @@ test "dead definitions are dropped; relations keep their IDs and external source
         \\relation @5 used$domain(i64)
         \\# Begin Relation AIR: node:
         \\  %0: i64 = arg("k0") // 1:1
-        \\  %1: i64 = constant(0) // 1:12
-        \\  %2: i64 = constant(4) // 1:15
-        \\  %3: relation = range(%1, %2) // 1:13
-        \\  %4: relation = facts(%3) // 1:12
+        \\  %1: i64 = constant(0) // 1:15
+        \\  %2: i64 = constant(4) // 1:18
+        \\  %3: relation = range(%1, %2) // 1:16
+        \\  %4: relation = facts(%3) // 1:15
         \\  yield %4
         \\# End Relation AIR: node
         \\# Begin Relation AIR: live:
-        \\  %5: i64 = arg("x") // 2:10
-        \\  %6: formula = call(@0, %5) // 2:20
-        \\  %7: i64 = constant(1) // 2:36
-        \\  %8: formula = greater(%5, %7) // 2:34
-        \\  %9: formula = logical_and(%6, %8) // 2:28
+        \\  %5: i64 = arg("x") // 2:13
+        \\  %6: formula = call(@0, %5) // 2:23
+        \\  %7: i64 = constant(1) // 2:39
+        \\  %8: formula = greater(%5, %7) // 2:37
+        \\  %9: formula = logical_and(%6, %8) // 2:31
         \\  yield %9
         \\# End Relation AIR: live
         \\# Begin Relation AIR: pick:
-        \\  %10: i64 = arg("x") // 4:10
-        \\  %11: f64 = arg("v") // 4:22
-        \\  %12: formula = call(@1, %10) // 4:35
+        \\  %10: i64 = arg("x") // 4:13
+        \\  %11: f64 = arg("v") // 4:25
+        \\  %12: formula = call(@1, %10) // 4:38
         \\  yield %12
         \\# End Relation AIR: pick
         \\# Begin Relation AIR: used$domain:
@@ -2059,21 +2110,21 @@ test "dead definitions are dropped; relations keep their IDs and external source
 test "inlining: single-use bodies without partial operations replace their call" {
     const rendered = try renderRewritten(
         \\use std::{count};
-        \\def edge { (1, 2); (2, 3) }
-        \\def hop(x: i64, z: i64) { exists y { edge(x, y) and edge(y, z) } }
-        \\def far(x: i64, z: i64) { exists w { hop(x, w) and edge(w, z) } and x < 2 }
-        \\def twice(x: i64) { exists z { edge(x, z) } }
-        \\def a(x: i64) { twice(x) }
-        \\def b(x: i64) { twice(x) }
-        \\def ratio(x: i64, r: i64) { edge(x, r) and r / x > 1 }
-        \\def scaled(x: i64) { exists r { ratio(x, r) } }
-        \\def node { 1; 2; 3 }
-        \\def counted(x: i64, n: u64) { node(x) and n = count { for z where edge(x, z) } }
-        \\def total(n: u64) { exists x { counted(x, n) } }
-        \\def reach(x: i64, y: i64) { edge(x, y) or exists z { reach(x, z) and edge(z, y) } }
-        \\def fromOne(y: i64) { reach(1, y) }
-        \\def step(x: i64, y: i64) { edge(x, y) and x != y }
-        \\def constantStep(y: i64) { step(1, y) or not edge(y, 1) and edge(y, y) }
+        \\define edge { (1, 2); (2, 3) }
+        \\define hop(x: i64, z: i64) { exists y { edge(x, y) and edge(y, z) } }
+        \\define far(x: i64, z: i64) { exists w { hop(x, w) and edge(w, z) } and x < 2 }
+        \\define twice(x: i64) { exists z { edge(x, z) } }
+        \\define a(x: i64) { twice(x) }
+        \\define b(x: i64) { twice(x) }
+        \\define ratio(x: i64, r: i64) { edge(x, r) and r / x > 1 }
+        \\define scaled(x: i64) { exists r { ratio(x, r) } }
+        \\define node { 1; 2; 3 }
+        \\define counted(x: i64, n: u64) { node(x) and n = count { for z where edge(x, z) } }
+        \\define total(n: u64) { exists x { counted(x, n) } }
+        \\define reach(x: i64, y: i64) { edge(x, y) or exists z { reach(x, z) and edge(z, y) } }
+        \\define fromOne(y: i64) { reach(1, y) }
+        \\define step(x: i64, y: i64) { edge(x, y) and x != y }
+        \\define constantStep(y: i64) { step(1, y) or not edge(y, 1) and edge(y, y) }
     , true);
     defer std.testing.allocator.free(rendered);
     try snaptest.snap(@src(),
@@ -2095,123 +2146,123 @@ test "inlining: single-use bodies without partial operations replace their call"
         \\# Begin Relation AIR: edge:
         \\  %0: i64 = arg("k0") // 2:1
         \\  %1: i64 = arg("k1") // 2:1
-        \\  %2: i64 = constant(1) // 2:13
-        \\  %3: i64 = constant(2) // 2:16
-        \\  %4: tuple = row(%2, %3) // 2:12
-        \\  %5: i64 = constant(2) // 2:21
-        \\  %6: i64 = constant(3) // 2:24
-        \\  %7: tuple = row(%5, %6) // 2:20
-        \\  %8: relation = facts(%4, %7) // 2:12
+        \\  %2: i64 = constant(1) // 2:16
+        \\  %3: i64 = constant(2) // 2:19
+        \\  %4: tuple = row(%2, %3) // 2:15
+        \\  %5: i64 = constant(2) // 2:24
+        \\  %6: i64 = constant(3) // 2:27
+        \\  %7: tuple = row(%5, %6) // 2:23
+        \\  %8: relation = facts(%4, %7) // 2:15
         \\  yield %8
         \\# End Relation AIR: edge
         \\# Begin Relation AIR: far:
-        \\  %9: i64 = arg("x") // 4:9
-        \\  %10: i64 = arg("z") // 4:17
-        \\  %11: i64 = variable("w") // 4:34
-        \\  %12: i64 = variable("y") // 3:34
-        \\  %13: formula = call(@0, %9, %12) // 3:38
-        \\  %14: formula = call(@0, %12, %11) // 3:53
-        \\  %15: formula = call(@0, %11, %10) // 4:52
-        \\  %16: formula = logical_and(%13, %14) // 3:53
-        \\  %17: formula = logical_and(%16, %15) // 4:52
-        \\  %18: formula = exists(%11, %12; %17) // 4:27
-        \\  %19: i64 = constant(2) // 4:73
-        \\  %20: formula = less(%9, %19) // 4:71
-        \\  %21: formula = logical_and(%18, %20) // 4:71
+        \\  %9: i64 = arg("x") // 4:12
+        \\  %10: i64 = arg("z") // 4:20
+        \\  %11: i64 = variable("w") // 4:37
+        \\  %12: i64 = variable("y") // 3:37
+        \\  %13: formula = call(@0, %9, %12) // 3:41
+        \\  %14: formula = call(@0, %12, %11) // 3:56
+        \\  %15: formula = call(@0, %11, %10) // 4:55
+        \\  %16: formula = logical_and(%13, %14) // 3:56
+        \\  %17: formula = logical_and(%16, %15) // 4:55
+        \\  %18: formula = exists(%11, %12; %17) // 4:30
+        \\  %19: i64 = constant(2) // 4:76
+        \\  %20: formula = less(%9, %19) // 4:74
+        \\  %21: formula = logical_and(%18, %20) // 4:74
         \\  yield %21
         \\# End Relation AIR: far
         \\# Begin Relation AIR: twice:
-        \\  %22: i64 = arg("x") // 5:11
-        \\  %23: i64 = variable("z") // 5:28
-        \\  %24: formula = call(@0, %22, %23) // 5:32
-        \\  %25: formula = exists(%23; %24) // 5:21
+        \\  %22: i64 = arg("x") // 5:14
+        \\  %23: i64 = variable("z") // 5:31
+        \\  %24: formula = call(@0, %22, %23) // 5:35
+        \\  %25: formula = exists(%23; %24) // 5:24
         \\  yield %25
         \\# End Relation AIR: twice
         \\# Begin Relation AIR: a:
-        \\  %26: i64 = arg("x") // 6:7
-        \\  %27: formula = call(@3, %26) // 6:17
+        \\  %26: i64 = arg("x") // 6:10
+        \\  %27: formula = call(@3, %26) // 6:20
         \\  yield %27
         \\# End Relation AIR: a
         \\# Begin Relation AIR: b:
-        \\  %28: i64 = arg("x") // 7:7
-        \\  %29: formula = call(@3, %28) // 7:17
+        \\  %28: i64 = arg("x") // 7:10
+        \\  %29: formula = call(@3, %28) // 7:20
         \\  yield %29
         \\# End Relation AIR: b
         \\# Begin Relation AIR: ratio:
-        \\  %30: i64 = arg("x") // 8:11
-        \\  %31: i64 = arg("r") // 8:19
-        \\  %32: formula = call(@0, %30, %31) // 8:29
-        \\  %33: i64 = divide(%31, %30) // 8:46
-        \\  %34: i64 = constant(1) // 8:52
-        \\  %35: formula = greater(%33, %34) // 8:50
-        \\  %36: formula = logical_and(%32, %35) // 8:40
+        \\  %30: i64 = arg("x") // 8:14
+        \\  %31: i64 = arg("r") // 8:22
+        \\  %32: formula = call(@0, %30, %31) // 8:32
+        \\  %33: i64 = divide(%31, %30) // 8:49
+        \\  %34: i64 = constant(1) // 8:55
+        \\  %35: formula = greater(%33, %34) // 8:53
+        \\  %36: formula = logical_and(%32, %35) // 8:43
         \\  yield %36
         \\# End Relation AIR: ratio
         \\# Begin Relation AIR: scaled:
-        \\  %37: i64 = arg("x") // 9:12
-        \\  %38: i64 = variable("r") // 9:29
-        \\  %39: formula = call(@6, %37, %38) // 9:33
-        \\  %40: formula = exists(%38; %39) // 9:22
+        \\  %37: i64 = arg("x") // 9:15
+        \\  %38: i64 = variable("r") // 9:32
+        \\  %39: formula = call(@6, %37, %38) // 9:36
+        \\  %40: formula = exists(%38; %39) // 9:25
         \\  yield %40
         \\# End Relation AIR: scaled
         \\# Begin Relation AIR: node:
         \\  %41: i64 = arg("k0") // 10:1
-        \\  %42: i64 = constant(1) // 10:12
-        \\  %43: tuple = row(%42) // 10:12
-        \\  %44: i64 = constant(2) // 10:15
-        \\  %45: tuple = row(%44) // 10:15
-        \\  %46: i64 = constant(3) // 10:18
-        \\  %47: tuple = row(%46) // 10:18
-        \\  %48: relation = facts(%43, %45, %47) // 10:12
+        \\  %42: i64 = constant(1) // 10:15
+        \\  %43: tuple = row(%42) // 10:15
+        \\  %44: i64 = constant(2) // 10:18
+        \\  %45: tuple = row(%44) // 10:18
+        \\  %46: i64 = constant(3) // 10:21
+        \\  %47: tuple = row(%46) // 10:21
+        \\  %48: relation = facts(%43, %45, %47) // 10:15
         \\  yield %48
         \\# End Relation AIR: node
         \\# Begin Relation AIR: counted:
-        \\  %49: i64 = arg("x") // 11:13
-        \\  %50: u64 = arg("n") // 11:21
-        \\  %51: formula = call(@8, %49) // 11:31
-        \\  %52: i64 = variable("z") // 11:59
-        \\  %53: formula = call(@0, %49, %52) // 11:67
-        \\  %54: formula = reduce(groups=%49; input=%53; @count -> %50) // 11:47
-        \\  %55: formula = logical_and(%51, %54) // 11:39
+        \\  %49: i64 = arg("x") // 11:16
+        \\  %50: u64 = arg("n") // 11:24
+        \\  %51: formula = call(@8, %49) // 11:34
+        \\  %52: i64 = variable("z") // 11:62
+        \\  %53: formula = call(@0, %49, %52) // 11:70
+        \\  %54: formula = reduce(groups=%49; input=%53; @count -> %50) // 11:50
+        \\  %55: formula = logical_and(%51, %54) // 11:42
         \\  yield %55
         \\# End Relation AIR: counted
         \\# Begin Relation AIR: total:
-        \\  %56: u64 = arg("n") // 12:11
-        \\  %57: i64 = variable("x") // 12:28
-        \\  %58: formula = call(@9, %57, %56) // 12:32
-        \\  %59: formula = exists(%57; %58) // 12:21
+        \\  %56: u64 = arg("n") // 12:14
+        \\  %57: i64 = variable("x") // 12:31
+        \\  %58: formula = call(@9, %57, %56) // 12:35
+        \\  %59: formula = exists(%57; %58) // 12:24
         \\  yield %59
         \\# End Relation AIR: total
         \\# Begin Relation AIR: reach:
-        \\  %60: i64 = arg("x") // 13:11
-        \\  %61: i64 = arg("y") // 13:19
-        \\  %62: formula = call(@0, %60, %61) // 13:29
-        \\  %63: i64 = variable("z") // 13:50
-        \\  %64: formula = call(@11, %60, %63) // 13:54
-        \\  %65: formula = call(@0, %63, %61) // 13:70
-        \\  %66: formula = logical_and(%64, %65) // 13:66
-        \\  %67: formula = exists(%63; %66) // 13:43
-        \\  %68: formula = logical_or(%62, %67) // 13:40
+        \\  %60: i64 = arg("x") // 13:14
+        \\  %61: i64 = arg("y") // 13:22
+        \\  %62: formula = call(@0, %60, %61) // 13:32
+        \\  %63: i64 = variable("z") // 13:53
+        \\  %64: formula = call(@11, %60, %63) // 13:57
+        \\  %65: formula = call(@0, %63, %61) // 13:73
+        \\  %66: formula = logical_and(%64, %65) // 13:69
+        \\  %67: formula = exists(%63; %66) // 13:46
+        \\  %68: formula = logical_or(%62, %67) // 13:43
         \\  yield %68
         \\# End Relation AIR: reach
         \\# Begin Relation AIR: fromOne:
-        \\  %69: i64 = arg("y") // 14:13
-        \\  %70: i64 = constant(1) // 14:29
-        \\  %71: formula = call(@11, %70, %69) // 14:23
+        \\  %69: i64 = arg("y") // 14:16
+        \\  %70: i64 = constant(1) // 14:32
+        \\  %71: formula = call(@11, %70, %69) // 14:26
         \\  yield %71
         \\# End Relation AIR: fromOne
         \\# Begin Relation AIR: constantStep:
-        \\  %72: i64 = arg("y") // 16:18
-        \\  %73: i64 = constant(1) // 16:33
-        \\  %74: formula = call(@0, %73, %72) // 15:28
-        \\  %75: formula = not_equal(%73, %72) // 15:45
-        \\  %76: formula = logical_and(%74, %75) // 15:45
-        \\  %77: i64 = constant(1) // 16:54
-        \\  %78: formula = call(@0, %72, %77) // 16:46
-        \\  %79: formula = logical_not(%78) // 16:42
-        \\  %80: formula = call(@0, %72, %72) // 16:61
-        \\  %81: formula = logical_and(%79, %80) // 16:61
-        \\  %82: formula = logical_or(%76, %81) // 16:39
+        \\  %72: i64 = arg("y") // 16:21
+        \\  %73: i64 = constant(1) // 16:36
+        \\  %74: formula = call(@0, %73, %72) // 15:31
+        \\  %75: formula = not_equal(%73, %72) // 15:48
+        \\  %76: formula = logical_and(%74, %75) // 15:48
+        \\  %77: i64 = constant(1) // 16:57
+        \\  %78: formula = call(@0, %72, %77) // 16:49
+        \\  %79: formula = logical_not(%78) // 16:45
+        \\  %80: formula = call(@0, %72, %72) // 16:64
+        \\  %81: formula = logical_and(%79, %80) // 16:64
+        \\  %82: formula = logical_or(%76, %81) // 16:42
         \\  yield %82
         \\# End Relation AIR: constantStep
         \\
@@ -2221,20 +2272,20 @@ test "inlining: single-use bodies without partial operations replace their call"
 test "keyed call merging: calls of one conjunction with equal keys read one row" {
     const rendered = try renderRewritten(
         \\use std::{sum};
-        \\entity Plant { key id: string, region: string, capacity: f64, cost: f64 }
-        \\def Plant { ("a", "north", 10.0, 2.0) }
-        \\def price(key p: Plant, key week: i64, amount: f64, tax: f64) { ("a", 1, 5.0, 0.5) }
-        \\def edge(x: i64, y: i64) { (1, 2) }
-        \\def fields(p: Plant, r: string, c: f64) { Plant(p, ..) and r = p.region and c = p.capacity and p.cost > 1.0 }
-        \\def repeated(p: Plant) { Plant(p, ..) and p.cost > 1.0 and p.cost < p.capacity }
-        \\def written(p: Plant, r: string, c: f64) { Plant(p, r, ..) and Plant(p, _, c, _) }
-        \\def heads(p: Plant, c: f64, d: f64) { Plant(p, _, c, _) and Plant(p, _, d, _) }
-        \\def constants(p: Plant) { Plant(p, "north", ..) and Plant(p, "north", 10.0, _) and Plant(p, "south", ..) }
-        \\def compound(p: Plant, w: i64, a: f64, t: f64) { price(p, w, a, _) and price(p, w, _, t) and price(p, 1, _, _) }
-        \\def apart(p: Plant, c: f64) { Plant(p, ..) and (c = p.capacity or not Plant(p, "north", ..) and c = p.cost) }
-        \\def unkeyed(x: i64) { edge(x, _) and edge(x, 2) }
-        \\def summed(p: Plant, t: f64) { Plant(p, ..) and t = sum { a * p.cost * p.capacity for w, a where price(p, w, a, _) } }
-        \\var make(p: Plant) -> (q: continuous) { Plant(p, ..) and q >= 0.0 }
+        \\entity Plant(id: string) { region: string, capacity: f64, cost: f64 }
+        \\define Plant { ("a", "north", 10.0, 2.0) }
+        \\define price(p: Plant, week: i64) -> (amount: f64, tax: f64) { ("a", 1, 5.0, 0.5) }
+        \\define edge(x: i64, y: i64) { (1, 2) }
+        \\define fields(p: Plant, r: string, c: f64) { Plant(p, _, _, _) and r = p.region and c = p.capacity and p.cost > 1.0 }
+        \\define repeated(p: Plant) { Plant(p, _, _, _) and p.cost > 1.0 and p.cost < p.capacity }
+        \\define written(p: Plant, r: string, c: f64) { Plant(p, r, _, _) and Plant(p, _, c, _) }
+        \\define heads(p: Plant, c: f64, d: f64) { Plant(p, _, c, _) and Plant(p, _, d, _) }
+        \\define constants(p: Plant) { Plant(p, "north", _, _) and Plant(p, "north", 10.0, _) and Plant(p, "south", _, _) }
+        \\define compound(p: Plant, w: i64, a: f64, t: f64) { price(p, w, a, _) and price(p, w, _, t) and price(p, 1, _, _) }
+        \\define apart(p: Plant, c: f64) { Plant(p, _, _, _) and (c = p.capacity or not Plant(p, "north", _, _) and c = p.cost) }
+        \\define unkeyed(x: i64) { edge(x, _) and edge(x, 2) }
+        \\define summed(p: Plant, t: f64) { Plant(p, _, _, _) and t = sum { a * p.cost * p.capacity for w, a where price(p, w, a, _) } }
+        \\choose make(p: Plant) -> (q: continuous) { Plant(p, _, _, _) and q >= 0.0 }
         \\require limit { forall p in Plant { exists q { make(p, q) and q <= p.capacity and q * p.cost <= 100.0 } } }
         \\maximize total { sum { q * p.cost * p.capacity for p, q where make(p, q) } }
     , false);
@@ -2258,10 +2309,10 @@ test "keyed call merging: calls of one conjunction with equal keys read one row"
         \\maximize @15 total(f64)
         \\relation @16 Plant$keys(string)
         \\# Begin Relation AIR: Plant:
-        \\  %0: string = arg("id") // 2:20
-        \\  %1: string = arg("region") // 2:32
-        \\  %2: f64 = arg("capacity") // 2:48
-        \\  %3: f64 = arg("cost") // 2:63
+        \\  %0: string = arg("id") // 2:14
+        \\  %1: string = arg("region") // 2:28
+        \\  %2: f64 = arg("capacity") // 2:44
+        \\  %3: f64 = arg("cost") // 2:59
         \\  %4: relation = empty() // 2:1
         \\  yield %4
         \\# End Relation AIR: Plant
@@ -2270,190 +2321,190 @@ test "keyed call merging: calls of one conjunction with equal keys read one row"
         \\  %6: string = arg("k1") // 3:1
         \\  %7: f64 = arg("k2") // 3:1
         \\  %8: f64 = arg("k3") // 3:1
-        \\  %9: string = constant("a") // 3:14
-        \\  %10: string = constant("north") // 3:19
-        \\  %11: f64 = constant(10) // 3:28
-        \\  %12: f64 = constant(2) // 3:34
-        \\  %13: tuple = row(%9, %10, %11, %12) // 3:13
-        \\  %14: relation = facts(%13) // 3:13
+        \\  %9: string = constant("a") // 3:17
+        \\  %10: string = constant("north") // 3:22
+        \\  %11: f64 = constant(10) // 3:31
+        \\  %12: f64 = constant(2) // 3:37
+        \\  %13: tuple = row(%9, %10, %11, %12) // 3:16
+        \\  %14: relation = facts(%13) // 3:16
         \\  yield %14
         \\# End Relation AIR: Plant
         \\# Begin Relation AIR: price:
-        \\  %15: string = arg("p") // 4:15
-        \\  %16: i64 = arg("week") // 4:29
-        \\  %17: f64 = arg("amount") // 4:40
-        \\  %18: f64 = arg("tax") // 4:53
-        \\  %19: string = constant("a") // 4:66
-        \\  %20: i64 = constant(1) // 4:71
-        \\  %21: f64 = constant(5) // 4:74
-        \\  %22: f64 = constant(0.5) // 4:79
-        \\  %23: tuple = row(%19, %20, %21, %22) // 4:65
-        \\  %24: relation = facts(%23) // 4:65
+        \\  %15: string = arg("p") // 4:14
+        \\  %16: i64 = arg("week") // 4:24
+        \\  %17: f64 = arg("amount") // 4:39
+        \\  %18: f64 = arg("tax") // 4:52
+        \\  %19: string = constant("a") // 4:65
+        \\  %20: i64 = constant(1) // 4:70
+        \\  %21: f64 = constant(5) // 4:73
+        \\  %22: f64 = constant(0.5) // 4:78
+        \\  %23: tuple = row(%19, %20, %21, %22) // 4:64
+        \\  %24: relation = facts(%23) // 4:64
         \\  yield %24
         \\# End Relation AIR: price
         \\# Begin Relation AIR: edge:
-        \\  %25: i64 = arg("x") // 5:10
-        \\  %26: i64 = arg("y") // 5:18
-        \\  %27: i64 = constant(1) // 5:29
-        \\  %28: i64 = constant(2) // 5:32
-        \\  %29: tuple = row(%27, %28) // 5:28
-        \\  %30: relation = facts(%29) // 5:28
+        \\  %25: i64 = arg("x") // 5:13
+        \\  %26: i64 = arg("y") // 5:21
+        \\  %27: i64 = constant(1) // 5:32
+        \\  %28: i64 = constant(2) // 5:35
+        \\  %29: tuple = row(%27, %28) // 5:31
+        \\  %30: relation = facts(%29) // 5:31
         \\  yield %30
         \\# End Relation AIR: edge
         \\# Begin Relation AIR: fields:
-        \\  %31: string = arg("p") // 6:12
-        \\  %32: string = arg("r") // 6:22
-        \\  %33: f64 = arg("c") // 6:33
-        \\  %34: f64 = variable("$field") // 6:97
-        \\  %35: formula = call(@0, %31, %32, %33, %34) // 6:65
-        \\  %36: f64 = constant(1) // 6:105
-        \\  %37: formula = greater(%34, %36) // 6:103
-        \\  %38: formula = logical_and(%35, %37) // 6:103
-        \\  %39: formula = exists(%34; %38) // 6:65
+        \\  %31: string = arg("p") // 6:15
+        \\  %32: string = arg("r") // 6:25
+        \\  %33: f64 = arg("c") // 6:36
+        \\  %34: f64 = variable("$field") // 6:105
+        \\  %35: formula = call(@0, %31, %32, %33, %34) // 6:73
+        \\  %36: f64 = constant(1) // 6:113
+        \\  %37: formula = greater(%34, %36) // 6:111
+        \\  %38: formula = logical_and(%35, %37) // 6:111
+        \\  %39: formula = exists(%34; %38) // 6:73
         \\  yield %39
         \\# End Relation AIR: fields
         \\# Begin Relation AIR: repeated:
-        \\  %40: string = arg("p") // 7:14
-        \\  %41: f64 = variable("$field") // 7:44
-        \\  %42: f64 = variable("$field") // 7:70
-        \\  %43: string = variable("_") // 7:44
-        \\  %44: formula = call(@0, %40, %43, %42, %41) // 7:44
-        \\  %45: formula = exists(%43; %44) // 7:44
-        \\  %46: f64 = constant(1) // 7:52
-        \\  %47: formula = greater(%41, %46) // 7:50
-        \\  %48: formula = logical_and(%45, %47) // 7:50
-        \\  %49: formula = less(%41, %42) // 7:67
-        \\  %50: formula = logical_and(%48, %49) // 7:67
-        \\  %51: formula = exists(%41, %42; %50) // 7:44
+        \\  %40: string = arg("p") // 7:17
+        \\  %41: f64 = variable("$field") // 7:52
+        \\  %42: f64 = variable("$field") // 7:78
+        \\  %43: string = variable("_") // 7:52
+        \\  %44: formula = call(@0, %40, %43, %42, %41) // 7:52
+        \\  %45: formula = exists(%43; %44) // 7:52
+        \\  %46: f64 = constant(1) // 7:60
+        \\  %47: formula = greater(%41, %46) // 7:58
+        \\  %48: formula = logical_and(%45, %47) // 7:58
+        \\  %49: formula = less(%41, %42) // 7:75
+        \\  %50: formula = logical_and(%48, %49) // 7:75
+        \\  %51: formula = exists(%41, %42; %50) // 7:52
         \\  yield %51
         \\# End Relation AIR: repeated
         \\# Begin Relation AIR: written:
-        \\  %52: string = arg("p") // 8:13
-        \\  %53: string = arg("r") // 8:23
-        \\  %54: f64 = arg("c") // 8:34
-        \\  %55: f64 = variable("_") // 8:56
-        \\  %56: formula = call(@0, %52, %53, %54, %55) // 8:44
-        \\  %57: formula = exists(%55; %56) // 8:44
+        \\  %52: string = arg("p") // 8:16
+        \\  %53: string = arg("r") // 8:26
+        \\  %54: f64 = arg("c") // 8:37
+        \\  %55: f64 = variable("_") // 8:62
+        \\  %56: formula = call(@0, %52, %53, %54, %55) // 8:47
+        \\  %57: formula = exists(%55; %56) // 8:47
         \\  yield %57
         \\# End Relation AIR: written
         \\# Begin Relation AIR: heads:
-        \\  %58: string = arg("p") // 9:11
-        \\  %59: f64 = arg("c") // 9:21
-        \\  %60: f64 = arg("d") // 9:29
-        \\  %61: string = variable("_") // 9:48
-        \\  %62: f64 = variable("_") // 9:54
-        \\  %63: formula = call(@0, %58, %61, %59, %62) // 9:39
-        \\  %64: formula = exists(%61, %62; %63) // 9:39
-        \\  %65: string = variable("_") // 9:70
-        \\  %66: f64 = variable("_") // 9:76
-        \\  %67: formula = call(@0, %58, %65, %60, %66) // 9:61
-        \\  %68: formula = exists(%65, %66; %67) // 9:61
-        \\  %69: formula = logical_and(%64, %68) // 9:57
+        \\  %58: string = arg("p") // 9:14
+        \\  %59: f64 = arg("c") // 9:24
+        \\  %60: f64 = arg("d") // 9:32
+        \\  %61: string = variable("_") // 9:51
+        \\  %62: f64 = variable("_") // 9:57
+        \\  %63: formula = call(@0, %58, %61, %59, %62) // 9:42
+        \\  %64: formula = exists(%61, %62; %63) // 9:42
+        \\  %65: string = variable("_") // 9:73
+        \\  %66: f64 = variable("_") // 9:79
+        \\  %67: formula = call(@0, %58, %65, %60, %66) // 9:64
+        \\  %68: formula = exists(%65, %66; %67) // 9:64
+        \\  %69: formula = logical_and(%64, %68) // 9:60
         \\  yield %69
         \\# End Relation AIR: heads
         \\# Begin Relation AIR: constants:
-        \\  %70: string = arg("p") // 10:15
-        \\  %71: f64 = variable("_") // 10:45
-        \\  %72: string = constant("north") // 10:36
-        \\  %73: f64 = constant(10) // 10:71
-        \\  %74: formula = call(@0, %70, %72, %73, %71) // 10:27
-        \\  %75: formula = exists(%71; %74) // 10:27
-        \\  %76: f64 = variable("_") // 10:102
-        \\  %77: f64 = variable("_") // 10:102
-        \\  %78: string = constant("south") // 10:93
-        \\  %79: formula = call(@0, %70, %78, %76, %77) // 10:84
-        \\  %80: formula = exists(%76, %77; %79) // 10:84
-        \\  %81: formula = logical_and(%75, %80) // 10:84
+        \\  %70: string = arg("p") // 10:18
+        \\  %71: f64 = variable("_") // 10:51
+        \\  %72: string = constant("north") // 10:39
+        \\  %73: f64 = constant(10) // 10:76
+        \\  %74: formula = call(@0, %70, %72, %73, %71) // 10:30
+        \\  %75: formula = exists(%71; %74) // 10:30
+        \\  %76: f64 = variable("_") // 10:107
+        \\  %77: f64 = variable("_") // 10:110
+        \\  %78: string = constant("south") // 10:98
+        \\  %79: formula = call(@0, %70, %78, %76, %77) // 10:89
+        \\  %80: formula = exists(%76, %77; %79) // 10:89
+        \\  %81: formula = logical_and(%75, %80) // 10:89
         \\  yield %81
         \\# End Relation AIR: constants
         \\# Begin Relation AIR: compound:
-        \\  %82: string = arg("p") // 11:14
-        \\  %83: i64 = arg("w") // 11:24
-        \\  %84: f64 = arg("a") // 11:32
-        \\  %85: f64 = arg("t") // 11:40
-        \\  %86: formula = call(@1, %82, %83, %84, %85) // 11:50
-        \\  %87: f64 = variable("_") // 11:106
-        \\  %88: f64 = variable("_") // 11:109
-        \\  %89: i64 = constant(1) // 11:103
-        \\  %90: formula = call(@1, %82, %89, %87, %88) // 11:94
-        \\  %91: formula = exists(%87, %88; %90) // 11:94
-        \\  %92: formula = logical_and(%86, %91) // 11:94
+        \\  %82: string = arg("p") // 11:17
+        \\  %83: i64 = arg("w") // 11:27
+        \\  %84: f64 = arg("a") // 11:35
+        \\  %85: f64 = arg("t") // 11:43
+        \\  %86: formula = call(@1, %82, %83, %84, %85) // 11:53
+        \\  %87: f64 = variable("_") // 11:109
+        \\  %88: f64 = variable("_") // 11:112
+        \\  %89: i64 = constant(1) // 11:106
+        \\  %90: formula = call(@1, %82, %89, %87, %88) // 11:97
+        \\  %91: formula = exists(%87, %88; %90) // 11:97
+        \\  %92: formula = logical_and(%86, %91) // 11:97
         \\  yield %92
         \\# End Relation AIR: compound
         \\# Begin Relation AIR: apart:
-        \\  %93: string = arg("p") // 12:11
-        \\  %94: f64 = arg("c") // 12:21
-        \\  %95: string = variable("_") // 12:40
-        \\  %96: f64 = variable("_") // 12:40
-        \\  %97: f64 = variable("_") // 12:40
-        \\  %98: formula = call(@0, %93, %95, %96, %97) // 12:31
-        \\  %99: formula = exists(%95, %96, %97; %98) // 12:31
-        \\  %100: string = variable("_") // 12:54
-        \\  %101: f64 = variable("_") // 12:54
-        \\  %102: formula = call(@0, %93, %100, %94, %101) // 12:54
-        \\  %103: formula = exists(%100, %101; %102) // 12:54
-        \\  %104: string = variable("_") // 12:102
-        \\  %105: f64 = variable("_") // 12:102
-        \\  %106: formula = call(@0, %93, %104, %105, %94) // 12:102
-        \\  %107: formula = exists(%104, %105; %106) // 12:102
-        \\  %108: string = constant("north") // 12:80
-        \\  %109: f64 = variable("_") // 12:89
-        \\  %110: f64 = variable("_") // 12:89
-        \\  %111: formula = call(@0, %93, %108, %109, %110) // 12:71
-        \\  %112: formula = exists(%109, %110; %111) // 12:71
-        \\  %113: formula = logical_not(%112) // 12:67
-        \\  %114: formula = logical_and(%107, %113) // 12:67
-        \\  %115: formula = logical_or(%103, %114) // 12:64
-        \\  %116: formula = logical_and(%99, %115) // 12:64
+        \\  %93: string = arg("p") // 12:14
+        \\  %94: f64 = arg("c") // 12:24
+        \\  %95: string = variable("_") // 12:43
+        \\  %96: f64 = variable("_") // 12:46
+        \\  %97: f64 = variable("_") // 12:49
+        \\  %98: formula = call(@0, %93, %95, %96, %97) // 12:34
+        \\  %99: formula = exists(%95, %96, %97; %98) // 12:34
+        \\  %100: string = variable("_") // 12:62
+        \\  %101: f64 = variable("_") // 12:62
+        \\  %102: formula = call(@0, %93, %100, %94, %101) // 12:62
+        \\  %103: formula = exists(%100, %101; %102) // 12:62
+        \\  %104: string = variable("_") // 12:112
+        \\  %105: f64 = variable("_") // 12:112
+        \\  %106: formula = call(@0, %93, %104, %105, %94) // 12:112
+        \\  %107: formula = exists(%104, %105; %106) // 12:112
+        \\  %108: string = constant("north") // 12:88
+        \\  %109: f64 = variable("_") // 12:97
+        \\  %110: f64 = variable("_") // 12:100
+        \\  %111: formula = call(@0, %93, %108, %109, %110) // 12:79
+        \\  %112: formula = exists(%109, %110; %111) // 12:79
+        \\  %113: formula = logical_not(%112) // 12:75
+        \\  %114: formula = logical_and(%107, %113) // 12:75
+        \\  %115: formula = logical_or(%103, %114) // 12:72
+        \\  %116: formula = logical_and(%99, %115) // 12:72
         \\  yield %116
         \\# End Relation AIR: apart
         \\# Begin Relation AIR: unkeyed:
-        \\  %117: i64 = arg("x") // 13:13
-        \\  %118: i64 = variable("_") // 13:31
-        \\  %119: formula = call(@2, %117, %118) // 13:23
-        \\  %120: formula = exists(%118; %119) // 13:23
-        \\  %121: i64 = constant(2) // 13:46
-        \\  %122: formula = call(@2, %117, %121) // 13:38
-        \\  %123: formula = logical_and(%120, %122) // 13:34
+        \\  %117: i64 = arg("x") // 13:16
+        \\  %118: i64 = variable("_") // 13:34
+        \\  %119: formula = call(@2, %117, %118) // 13:26
+        \\  %120: formula = exists(%118; %119) // 13:26
+        \\  %121: i64 = constant(2) // 13:49
+        \\  %122: formula = call(@2, %117, %121) // 13:41
+        \\  %123: formula = logical_and(%120, %122) // 13:37
         \\  yield %123
         \\# End Relation AIR: unkeyed
         \\# Begin Relation AIR: summed:
-        \\  %124: string = arg("p") // 14:12
-        \\  %125: f64 = arg("t") // 14:22
-        \\  %126: string = variable("_") // 14:41
-        \\  %127: f64 = variable("_") // 14:41
-        \\  %128: f64 = variable("_") // 14:41
-        \\  %129: formula = call(@0, %124, %126, %127, %128) // 14:32
-        \\  %130: formula = exists(%126, %127, %128; %129) // 14:32
-        \\  %131: i64 = variable("w") // 14:87
-        \\  %132: f64 = variable("a") // 14:90
-        \\  %133: f64 = variable("$field") // 14:64
-        \\  %134: f64 = variable("$field") // 14:73
-        \\  %135: f64 = multiply(%132, %133) // 14:61
-        \\  %136: f64 = multiply(%135, %134) // 14:70
-        \\  %137: f64 = variable("_") // 14:113
-        \\  %138: formula = call(@1, %124, %131, %132, %137) // 14:98
-        \\  %139: formula = exists(%137; %138) // 14:98
-        \\  %140: string = variable("_") // 14:64
-        \\  %141: formula = call(@0, %124, %140, %134, %133) // 14:64
-        \\  %142: formula = exists(%140; %141) // 14:64
-        \\  %143: formula = logical_and(%139, %142) // 14:64
-        \\  %144: formula = reduce(groups=%124; input=%143; @sum -> %125) // 14:53
-        \\  %145: formula = logical_and(%130, %144) // 14:45
+        \\  %124: string = arg("p") // 14:15
+        \\  %125: f64 = arg("t") // 14:25
+        \\  %126: string = variable("_") // 14:44
+        \\  %127: f64 = variable("_") // 14:47
+        \\  %128: f64 = variable("_") // 14:50
+        \\  %129: formula = call(@0, %124, %126, %127, %128) // 14:35
+        \\  %130: formula = exists(%126, %127, %128; %129) // 14:35
+        \\  %131: i64 = variable("w") // 14:95
+        \\  %132: f64 = variable("a") // 14:98
+        \\  %133: f64 = variable("$field") // 14:72
+        \\  %134: f64 = multiply(%132, %133) // 14:69
+        \\  %135: f64 = variable("$field") // 14:81
+        \\  %136: f64 = multiply(%134, %135) // 14:78
+        \\  %137: f64 = variable("_") // 14:121
+        \\  %138: formula = call(@1, %124, %131, %132, %137) // 14:106
+        \\  %139: formula = exists(%137; %138) // 14:106
+        \\  %140: string = variable("_") // 14:72
+        \\  %141: formula = call(@0, %124, %140, %135, %133) // 14:72
+        \\  %142: formula = exists(%140; %141) // 14:72
+        \\  %143: formula = logical_and(%139, %142) // 14:72
+        \\  %144: formula = reduce(groups=%124; input=%143; @sum -> %125) // 14:61
+        \\  %145: formula = logical_and(%130, %144) // 14:53
         \\  yield %145
         \\# End Relation AIR: summed
         \\# Begin Relation AIR: make:
-        \\  %146: string = arg("p") // 15:10
-        \\  %147: f64 = arg("q") // 15:24
-        \\  %148: string = variable("_") // 15:50
-        \\  %149: f64 = variable("_") // 15:50
-        \\  %150: f64 = variable("_") // 15:50
-        \\  %151: formula = call(@0, %146, %148, %149, %150) // 15:41
-        \\  %152: formula = exists(%148, %149, %150; %151) // 15:41
-        \\  %153: f64 = constant(0) // 15:63
-        \\  %154: f64 = variable("$bound") // 15:60
-        \\  %155: formula = equal(%154, %153) // 15:60
-        \\  %156: formula = logical_and(%152, %155) // 15:54
+        \\  %146: string = arg("p") // 15:13
+        \\  %147: f64 = arg("q") // 15:27
+        \\  %148: string = variable("_") // 15:53
+        \\  %149: f64 = variable("_") // 15:56
+        \\  %150: f64 = variable("_") // 15:59
+        \\  %151: formula = call(@0, %146, %148, %149, %150) // 15:44
+        \\  %152: formula = exists(%148, %149, %150; %151) // 15:44
+        \\  %153: f64 = constant(0) // 15:71
+        \\  %154: f64 = variable("$bound") // 15:68
+        \\  %155: formula = equal(%154, %153) // 15:68
+        \\  %156: formula = logical_and(%152, %155) // 15:62
         \\  yield %156
         \\# End Relation AIR: make
         \\# Begin Relation AIR: limit$domain:
@@ -2486,14 +2537,14 @@ test "keyed call merging: calls of one conjunction with equal keys read one row"
         \\# Begin Relation AIR: total:
         \\  %178: f64 = arg("value") // 17:1
         \\  %179: string = variable("p") // 17:52
-        \\  %180: f64 = variable("$field") // 17:29
-        \\  %181: f64 = variable("$field") // 17:38
-        \\  %182: f64 = variable("q") // 17:55
-        \\  %183: f64 = multiply(%182, %180) // 17:26
-        \\  %184: f64 = multiply(%183, %181) // 17:35
-        \\  %185: formula = call(@12, %179, %182) // 17:63
+        \\  %180: f64 = variable("q") // 17:55
+        \\  %181: f64 = variable("$field") // 17:29
+        \\  %182: f64 = multiply(%180, %181) // 17:26
+        \\  %183: f64 = variable("$field") // 17:38
+        \\  %184: f64 = multiply(%182, %183) // 17:35
+        \\  %185: formula = call(@12, %179, %180) // 17:63
         \\  %186: string = variable("_") // 17:29
-        \\  %187: formula = call(@0, %179, %186, %181, %180) // 17:29
+        \\  %187: formula = call(@0, %179, %186, %183, %181) // 17:29
         \\  %188: formula = exists(%186; %187) // 17:29
         \\  %189: formula = logical_and(%185, %188) // 17:29
         \\  %190: formula = reduce(groups=; input=%189; @sum -> %178) // 17:18

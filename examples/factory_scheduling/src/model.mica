@@ -7,21 +7,19 @@ use std::sum;
 
 // CSV columns are unsigned integers; `as f64` converts them where they meet
 // decisions. The expectation is checked for each row before solving.
-entity FactoryMonth {
-    key id: string,
-    key month: u64,
+entity FactoryMonth(id: string, month: u64) {
     min_production: u64,
     max_production: u64,
     fixed_cost: u64,
     variable_cost: u64,
     expect ordered { min_production <= max_production }
 }
-def FactoryMonth(factory, month, min_production, max_production, fixed_cost, variable_cost) {
+define FactoryMonth(factory, month, min_production, max_production, fixed_cost, variable_cost) {
     @"csv://factories"(factory, month, min_production, max_production, fixed_cost, variable_cost)
 }
 
-entity MonthlyDemand { key month: u64, demand: u64 }
-def MonthlyDemand(month, demand) {
+entity MonthlyDemand(month: u64) { demand: u64 }
+define MonthlyDemand(month, demand) {
     @"csv://demand"(month, demand)
 }
 
@@ -34,14 +32,14 @@ expect knownMonth {
     }
 }
 
-var running(f: FactoryMonth) -> (on: binary) {
+choose running(f: FactoryMonth) -> (on: binary) {
     f in FactoryMonth
 }
-var production(f: FactoryMonth) -> (units: integer) {
+choose production(f: FactoryMonth) -> (units: integer) {
     units >= 0 and
     units <= (f.max_production as f64)
 }
-var unmet(m: MonthlyDemand) -> (units: continuous) {
+choose unmet(m: MonthlyDemand) -> (units: continuous) {
     units >= 0
 }
 
@@ -70,9 +68,11 @@ module report {
     use solution;
     use super::{FactoryMonth, production, running};
 
-    output plan(f: FactoryMonth, units) {
-        running[f] > 0.5 and
-        units = production[f]
+    output plan {
+        for f in FactoryMonth where running[f] > 0.5 {
+            f,
+            units: production[f],
+        }
     }
 
     expect optimal {

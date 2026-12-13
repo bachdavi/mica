@@ -67,8 +67,37 @@ fn hasBlankLine(text: []const u8) bool {
     return false;
 }
 
-pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostics: *std.Io.Writer) ![]u8 {
-    var tree = try Ast.parse(gpa, source);
+fn groupNegations(gpa: Allocator, tree: *const Ast) !?[:0]u8 {
+    var tokens: std.ArrayList(Ast.TokenIndex) = .empty;
+    defer tokens.deinit(gpa);
+    for (tree.nodes.items(.tag), tree.nodes.items(.data), tree.nodes.items(.main_token)) |tag, data, token| {
+        if (tag != .logical_not) continue;
+        switch (tree.nodeTag(data.node)) {
+            .equal, .not_equal, .less, .less_equal, .greater, .greater_equal, .range_binding => {
+                try tokens.append(gpa, token);
+                try tokens.append(gpa, tree.lastToken(data.node));
+            },
+            else => {},
+        }
+    }
+    if (tokens.items.len == 0) return null;
+    // Nested comparisons can occur in conditionals inside either operand.
+    std.mem.sort(Ast.TokenIndex, tokens.items, {}, std.sort.asc(Ast.TokenIndex));
+    var text = try std.ArrayList(u8).initCapacity(gpa, tree.source.len + tokens.items.len + 1);
+    defer text.deinit(gpa);
+    var start: usize = 0;
+    for (tokens.items) |index| {
+        const token = tree.tokens.items[index];
+        text.appendSliceAssumeCapacity(tree.source[start..token.loc.end]);
+        text.appendAssumeCapacity(if (token.tag == .keyword_not) '(' else ')');
+        start = token.loc.end;
+    }
+    text.appendSliceAssumeCapacity(tree.source[start..]);
+    return try text.toOwnedSliceSentinel(gpa, 0);
+}
+
+pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics: *std.Io.Writer) ![]u8 {
+    var tree = try Ast.parse(gpa, input);
     defer tree.deinit(gpa);
     if (tree.errors.items.len != 0) {
         for (tree.errors.items) |err| {
@@ -78,6 +107,17 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
             try diagnostics.writeByte('\n');
         }
         return error.InvalidSource;
+    }
+    // Insert groups before layout so indentation, comments and line breaking
+    // see the same tokens on the first and subsequent formatting passes.
+    const grouped = try groupNegations(gpa, &tree);
+    defer if (grouped) |text| gpa.free(text);
+    const source = grouped orelse input;
+    if (grouped != null) {
+        const parsed = try Ast.parse(gpa, source);
+        tree.deinit(gpa);
+        tree = parsed;
+        assert(tree.errors.items.len == 0);
     }
     var p: Printer = .{ .gpa = gpa };
     errdefer p.output.deinit(gpa);
@@ -118,19 +158,20 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
     defer gpa.free(reducer_brace);
     @memset(reducer_brace, false);
     for (tree.nodes.items(.tag), tree.nodes.items(.data), tree.nodes.items(.main_token)) |node_tag, data, main_token| {
-        if (node_tag != .reducer) continue;
-        reducer_brace[aggregateBrace(&tree, main_token)] = true;
+        if (node_tag != .reducer and node_tag != .comprehension) continue;
+        reducer_brace[if (node_tag == .comprehension) main_token else aggregateBrace(&tree, main_token)] = true;
         reducer_brace[data.reducer.end] = true;
     }
     // Marks the brackets of every read without keys, `total[]`, written
     // `total`: one form for a read of a relation without keys. Not where a
     // bare name would mean something else: a variable of that name
     // (declared anywhere in the file, which errs toward keeping them), or
-    // before `else`, which a bare identifier does not take.
+    // before `orelse`, which a bare identifier does not take.
     var variables: std.StringHashMapUnmanaged(void) = .empty;
     defer variables.deinit(gpa);
     for (tree.nodes.items(.tag), tree.nodes.items(.data)) |node_tag, data| switch (node_tag) {
         .typed_binding => try variables.put(gpa, tree.tokenSlice(tree.nodeMainToken(data.binding.name)), {}),
+        .local_binding => if (tree.nodeTag(data.binding.name) == .identifier) try variables.put(gpa, tree.tokenSlice(tree.nodeMainToken(data.binding.name)), {}),
         .variables => for (tree.extra_data.items[data.extra_range.start..data.extra_range.end]) |item| {
             if (tree.nodeTag(item) == .identifier) try variables.put(gpa, tree.tokenSlice(tree.nodeMainToken(item)), {});
         },
@@ -148,7 +189,7 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
         assert(tree.tokens.items[close - 1].tag == .bracket_open);
         const segments = tree.nodeData(data.call.name).extra_range;
         if (segments.end - segments.start == 1) {
-            if (tree.tokens.items[close + 1].tag == .keyword_else) continue;
+            if (tree.tokens.items[close + 1].tag == .keyword_orelse) continue;
             if (variables.contains(tree.tokenSlice(tree.nodeMainToken(data.call.name)))) continue;
         }
         // A comment between the brackets is kept, and so are they.
@@ -218,6 +259,7 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
         if (node_tag == .defaulted or node_tag == .field_default) argument_else[main_token] = true;
         // Its filter stays on the line of the quantifier, connectives included.
         if ((node_tag == .forall or node_tag == .exists) and data.forall.filter != 0) {
+            if (node_tag == .forall and tree.tokenTag(main_token) != .keyword_forall) continue;
             const first = tree.firstToken(data.forall.filter);
             argument_else[first - 1] = true;
             for (first..tree.lastToken(data.forall.filter) + 1) |token| switch (tree.tokens.items[token].tag) {
@@ -248,19 +290,29 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
     const lists = try multilineLists(gpa, &tree);
     defer lists.deinit(gpa);
     const multiline = lists.multiline;
+    // Only commas separating projection fields, not commas inside terms.
+    for (tree.nodes.items(.tag), tree.nodes.items(.data)) |tag, d| {
+        if (tag != .output_decl) continue;
+        const fields = tree.listItems(d.definition.variables).?;
+        for (fields) |field| {
+            if (tree.nodeData(field) != .node) continue;
+            const after = tree.lastToken(tree.nodeData(field).node) + 1;
+            if (tree.tokenTag(after) == .comma) multiline[after] = true;
+        }
+    }
     const short_checks = try shortEntityChecks(gpa, &tree, empty_read);
     defer gpa.free(short_checks);
     var i: usize = 0;
     while (i < tree.tokens.items.len) {
         const token = tree.tokens.items[i];
         const start: State = .{ .token = i, .output = p.output.items.len, .indent = p.indent, .blocks = blocks.items.len, .bracket_depth = bracket_depth, .paren_depth = paren_depth, .end = end, .using = using, .external_name = external_name, .previous = previous };
-        // These keywords start declarations, as `def` does.
+        // These keywords start declarations, as `define` does.
         const check_keyword = switch (token.tag) {
             .keyword_expect, .keyword_entity, .keyword_insert, .keyword_remove, .keyword_update => true,
             else => false,
         };
         const declaration = check_keyword or bracket_depth == 0 and switch (token.tag) {
-            .keyword_def, .keyword_var, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_output, .keyword_module, .keyword_use => true,
+            .keyword_define, .keyword_choose, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_output, .keyword_module, .keyword_use, .keyword_let => true,
             else => false,
         };
         if (empty_read[i]) {
@@ -275,7 +327,7 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
         const text = source[token.loc.start..token.loc.end];
         switch (tag) {
             .eof => break,
-            .keyword_def, .keyword_var, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_output, .keyword_module, .keyword_use => {
+            .keyword_define, .keyword_choose, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_output, .keyword_module, .keyword_use, .keyword_let => {
                 // `uses` are in token order, as the tokens are visited.
                 while (next_use < uses.items.len and uses.items[next_use].token < i) next_use += 1;
                 const canonical: ?Use = if (tag == .keyword_use and bracket_depth == 0 and next_use < uses.items.len and uses.items[next_use].token == i) uses.items[next_use] else null;
@@ -358,9 +410,7 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
                 try p.write(text);
                 bracket_depth -= 1;
             },
-            // A `..` argument (the remaining columns) keeps the space after
-            // its comma; a range's `..` joins its endpoints.
-            .range => if (previous == .comma or previous == .paren_open) try p.write(text) else {
+            .range => {
                 p.trim();
                 try p.write(text);
             },
@@ -401,7 +451,7 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
                 try p.write(text);
                 paren_depth -|= 1;
             },
-            .keyword_for, .keyword_where, .keyword_else => if (argument_else[i]) {
+            .keyword_for, .keyword_where, .keyword_else, .keyword_orelse => if (argument_else[i] or reducers.items.len == 0 or previous == .brace_close and tag == .keyword_else) {
                 try p.space();
                 try p.write(text);
                 try p.space();
@@ -471,6 +521,7 @@ pub fn format(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostic
         }
         external_name = tag == .string and previous == .at;
         previous = tag;
+        if (tag == .semicolon) entity_header = false;
         // The last item of a list laid out one item per line ends in a
         // comma, as if the source had it: a comment after the item stays on
         // its line, after the comma.
@@ -595,7 +646,7 @@ pub const Options = struct {
         \\
         \\    --add-types
         \\        Instead of formatting, add the inferred type to every head
-        \\        parameter without one, e.g. `def p(x)` becomes `def p(x: i64)`.
+        \\        parameter without one, e.g. `define p(x)` becomes `define p(x: i64)`.
         \\        Each file is analyzed on its own; parameters whose type comes
         \\        from an external table or an imported file are left as they are.
         \\
@@ -671,29 +722,30 @@ pub fn addTypes(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnost
         return error.InvalidSource;
     }
     const Insertion = struct { offset: usize, ty: []const u8 };
+    // Domain binders carry their types through membership. The generated
+    // expectations share these source locations with the head.
+    var domains: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    defer domains.deinit(gpa);
+    for (tree.nodes.items(.tag), tree.nodes.items(.data), tree.nodes.items(.main_token)) |tag, data, token| {
+        if (tag == .identifier and data == .binding)
+            try domains.put(gpa, tree.tokens.items[token].loc.start, {});
+    }
     var insertions: std.ArrayList(Insertion) = .empty;
     defer insertions.deinit(gpa);
     for (air.definitions) |definition| {
         const relation = air.relations[definition.relation];
-        // The instances of an expectation or requirement repeat its columns; its
-        // own definition annotates them.
-        if (relation.instances) continue;
+        // Instance and comparison-side relations reuse the `forall`
+        // binders of a check. None of these are typed head parameters.
+        if (relation.instances or relation.side or relation.kind == .requirement) continue;
         const columns = relation.columns;
         for (definition.parameters, columns[0..definition.parameters.len]) |ref, ty| {
             const inst = air.instructions[ref];
             // `_` in a `remove` head takes no type.
             if (inst.data != .arg or ty == .unknown or std.mem.eql(u8, inst.data.arg, "_")) continue;
             const location = inst.location;
-            // Headless rows name their columns k0, k1, ... at the `def` token.
+            if (domains.contains(location.start)) continue;
+            // Headless rows name their columns k0, k1, ... at the `define` token.
             if (!std.mem.eql(u8, source[location.start..location.end], inst.data.arg)) continue;
-            // The columns of an expectation or requirement are its head, then the
-            // variables of its `forall`s, which take no type: a head
-            // parameter follows `(`.
-            if (relation.kind == .requirement) {
-                var before = location.start;
-                while (before > 0 and (std.ascii.isAlphanumeric(source[before - 1]) or std.ascii.isWhitespace(source[before - 1]) or source[before - 1] == '_' or source[before - 1] == ',' or source[before - 1] == ':')) before -= 1;
-                if (before == 0 or source[before - 1] != '(') continue;
-            }
             var next = location.end;
             while (next < source.len and std.ascii.isWhitespace(source[next])) next += 1;
             if (next < source.len and source[next] == ':') continue;
@@ -819,7 +871,7 @@ fn multilineLists(gpa: Allocator, tree: *const Ast) Allocator.Error!Lists {
                 if (entityBrace(tokens, start)) {
                     multiline[start] = true;
                     // The fields before an entity's expectations end in a comma.
-                    comma_after[i - 1] = lacksComma(tokens[i - 1].tag);
+                    if (i - 1 != start) comma_after[i - 1] = lacksComma(tokens[i - 1].tag);
                 }
             },
             else => {},
@@ -856,17 +908,22 @@ fn nameKeyword(tokens: []const Tokenizer.Token, open: usize) ?Tokenizer.Token.Ta
 
 /// Whether the `{` or `(` at token `open` is the `{` of an entity.
 fn entityBrace(tokens: []const Tokenizer.Token, open: usize) bool {
-    return tokens[open].tag == .brace_open and nameKeyword(tokens, open) == .keyword_entity;
+    if (tokens[open].tag != .brace_open) return false;
+    var start = open;
+    if (start > 0 and tokens[start - 1].tag == .paren_close) {
+        while (start > 0 and tokens[start].tag != .paren_open) start -= 1;
+    }
+    return nameKeyword(tokens, start) == .keyword_entity;
 }
 
 /// Whether the `(` at token `open` starts the head of a declaration: the
-/// parameters after its name (`def route(`, `output plan::cost(`) or the
-/// decisions of a `var` after `->`.
+/// parameters after its name (`define route(`, `output plan::cost(`) or the
+/// decisions of a `choose` after `->`.
 fn headParen(tokens: []const Tokenizer.Token, open: usize) bool {
     assert(tokens[open].tag == .paren_open);
     if (open > 0 and tokens[open - 1].tag == .arrow) return true;
     return switch (nameKeyword(tokens, open) orelse return false) {
-        .keyword_def, .keyword_var, .keyword_output, .keyword_insert, .keyword_remove, .keyword_update => true,
+        .keyword_define, .keyword_choose, .keyword_output, .keyword_insert, .keyword_remove, .keyword_update => true,
         else => false,
     };
 }
@@ -896,16 +953,16 @@ test "formatter preserves comments and literals and is idempotent" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const formatted = try format(gpa, "use std::{sum}; // hello\nmodule app{def p(x: i64){ x = 1 or x = 2 } def out(s: i64){s = sum { x for x where x in 1..3 }}} // end\n", "test", &err.writer);
+    const formatted = try format(gpa, "use std::{sum}; // hello\nmodule app{define p(x: i64){ x = 1 or x = 2 } define out(s: i64){s = sum { x for x where x in 1..3 }}} // end\n", "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
         \\use std::sum; // hello
         \\module app {
-        \\    def p(x: i64) {
+        \\    define p(x: i64) {
         \\        x = 1 or
         \\        x = 2
         \\    }
-        \\    def out(s: i64) {
+        \\    define out(s: i64) {
         \\        s = sum { x for x where x in 1..3 }
         \\    }
         \\} // end
@@ -948,14 +1005,14 @@ test "reducers that do not fit on a line break at their clauses" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const formatted = try format(gpa, "use std::{sum, count, max}; def cost(p: i64, total: f64) { total = sum { fixed * a + opening * o for m, fixed, opening, a, o where modeCosts(m, p, fixed, opening) and modeActive(m, p, a) and (modeOpened(m, p, o) or modeClosed(m, p, o)) } else 0 and p > 1 }\n" ++
-        "def short(n: i64) { n = count { for x where q(x) and x > 1 } + max { x for x where q(x) } else 0 }\n" ++
-        "def nested(n: i64) { n = 2 * sum { x * max { y for y where r(x, y) } for x where exists z { r(x, z) and z > 0 } } + 1 }\n" ++
-        "def comment(n: i64) { n = sum { x for x where q(x) // every x\n } }\n", "test", &err.writer);
+    const formatted = try format(gpa, "use std::{sum, count, max}; define cost(p: i64, total: f64) { total = sum { fixed * a + opening * o for m, fixed, opening, a, o where modeCosts(m, p, fixed, opening) and modeActive(m, p, a) and (modeOpened(m, p, o) or modeClosed(m, p, o)) } orelse 0 and p > 1 }\n" ++
+        "define short(n: i64) { n = count { for x where q(x) and x > 1 } + max { x for x where q(x) } orelse 0 }\n" ++
+        "define nested(n: i64) { n = 2 * sum { x * max { y for y where r(x, y) } for x where exists z { r(x, z) and z > 0 } } + 1 }\n" ++
+        "define comment(n: i64) { n = sum { x for x where q(x) // every x\n } }\n", "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
         \\use std::{count, max, sum};
-        \\def cost(p: i64, total: f64) {
+        \\define cost(p: i64, total: f64) {
         \\    total = sum {
         \\        fixed * a + opening * o
         \\        for m, fixed, opening, a, o
@@ -963,13 +1020,13 @@ test "reducers that do not fit on a line break at their clauses" {
         \\            modeCosts(m, p, fixed, opening) and
         \\            modeActive(m, p, a) and
         \\            (modeOpened(m, p, o) or modeClosed(m, p, o))
-        \\    } else 0 and
+        \\    } orelse 0 and
         \\    p > 1
         \\}
-        \\def short(n: i64) {
-        \\    n = count { for x where q(x) and x > 1 } + max { x for x where q(x) } else 0
+        \\define short(n: i64) {
+        \\    n = count { for x where q(x) and x > 1 } + max { x for x where q(x) } orelse 0
         \\}
-        \\def nested(n: i64) {
+        \\define nested(n: i64) {
         \\    n = 2 * sum {
         \\        x * max { y for y where r(x, y) }
         \\        for x
@@ -980,7 +1037,7 @@ test "reducers that do not fit on a line break at their clauses" {
         \\            }
         \\    } + 1
         \\}
-        \\def comment(n: i64) {
+        \\define comment(n: i64) {
         \\    n = sum {
         \\        x
         \\        for x
@@ -1001,18 +1058,18 @@ test "binders: a domain and a filter stay with their variables" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const formatted = try format(gpa, "use std::{sum, min}; def f(t: f64) { t = sum { r[k]   for k } and t = sum { r[k] for k in d where k > 1 and k < 5 } and t = sum { p[a, b] for (a,b) in p } and t = min { r[k] for k } else 0.0 }\n" ++
+    const formatted = try format(gpa, "use std::{sum, min}; define f(t: f64) { t = sum { r[k]   for k } and t = sum { r[k] for k in d where k > 1 and k < 5 } and t = sum { p[a, b] for (a,b) in p } and t = min { r[k] for k } orelse 0.0 }\n" ++
         "expect c { exists (a, b) in p where a > 1 and b > 1 { p[a, b] > 2.5 and a > 0 } }\n" ++
         "expect d { forall k in d where k < 3 and k > 0 { r[k] > 1.0 } }\n" ++
-        "def long(total: f64) { total = sum { assigned[nurse, day, shift] * weight[nurse, day, shift] * penalty[nurse, shift] * scale[] for nurse, day, shift } and total = sum { assigned[nurse, day, shift] * weight[nurse, day, shift] * penalty[nurse, shift] for day in horizon where day > 1 and day < 4 } else 0.0 }\n", "test", &err.writer);
+        "define long(total: f64) { total = sum { assigned[nurse, day, shift] * weight[nurse, day, shift] * penalty[nurse, shift] * scale[] for nurse, day, shift } and total = sum { assigned[nurse, day, shift] * weight[nurse, day, shift] * penalty[nurse, shift] for day in horizon where day > 1 and day < 4 } orelse 0.0 }\n", "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
         \\use std::{min, sum};
-        \\def f(t: f64) {
+        \\define f(t: f64) {
         \\    t = sum { r[k] for k } and
         \\    t = sum { r[k] for k in d where k > 1 and k < 5 } and
         \\    t = sum { p[a, b] for (a, b) in p } and
-        \\    t = min { r[k] for k } else 0.0
+        \\    t = min { r[k] for k } orelse 0.0
         \\}
         \\expect c {
         \\    exists (a, b) in p where a > 1 and b > 1 {
@@ -1025,7 +1082,7 @@ test "binders: a domain and a filter stay with their variables" {
         \\        r[k] > 1.0
         \\    }
         \\}
-        \\def long(total: f64) {
+        \\define long(total: f64) {
         \\    total = sum {
         \\        assigned[nurse, day, shift] * weight[nurse, day, shift] * penalty[nurse, shift] * scale
         \\        for nurse, day, shift
@@ -1036,52 +1093,53 @@ test "binders: a domain and a filter stay with their variables" {
         \\        where
         \\            day > 1 and
         \\            day < 4
-        \\    } else 0.0
+        \\    } orelse 0.0
         \\}
         \\
     ).diff(formatted);
 }
 
-test "a call argument's else is spaced like an operator, inside and outside reducers" {
+test "a call argument's orelse is spaced like an operator, inside and outside reducers" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const formatted = try format(gpa, "use std::{sum}; def f(k: i64, c: f64) { s(k) and a(k,c   else   0.0) and c = sum { x for x where b(k, x else 1.0) } else 2.0 }\n", "test", &err.writer);
+    const formatted = try format(gpa, "use std::{sum}; define f(k: i64, c: f64) { s(k) and a(k,c   orelse   0.0) and c = sum { x for x where b(k, x orelse 1.0) } orelse 2.0 }\n", "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
         \\use std::sum;
-        \\def f(k: i64, c: f64) {
+        \\define f(k: i64, c: f64) {
         \\    s(k) and
-        \\    a(k, c else 0.0) and
-        \\    c = sum { x for x where b(k, x else 1.0) } else 2.0
+        \\    a(k, c orelse 0.0) and
+        \\    c = sum { x for x where b(k, x orelse 1.0) } orelse 2.0
         \\}
         \\
     ).diff(formatted);
 }
 
-test "terms before `in` and a reducer's else after its braces" {
+test "terms before `in` and a reducer's orelse after its braces" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const source = "use std::{sum, min}; def f(k: i64, t: f64) { 1 in d and k+1 in d and (k,1) in u and (k) in d and not k in r and t = min { r[j] for j }   else   0.0 }\n" ++
-        "def long(node: i64, total: f64) { total = sum { assigned[node, day, shift] * weight[node, day, shift] * penalty[node, shift] for day, shift } else 0.0 }\n";
+    const source = "use std::{sum, min}; define f(k: i64, t: f64) { 1 in d and k+1 in d and (k,1) in u and (k) in d and not k in r and not cost[k]>fee[] and t = min { r[j] for j }   orelse   0.0 }\n" ++
+        "define long(node: i64, total: f64) { total = sum { assigned[node, day, shift] * weight[node, day, shift] * penalty[node, shift] for day, shift } orelse 0.0 }\n";
     const formatted = try format(gpa, source, "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
         \\use std::{min, sum};
-        \\def f(k: i64, t: f64) {
+        \\define f(k: i64, t: f64) {
         \\    1 in d and
         \\    k + 1 in d and
         \\    (k, 1) in u and
         \\    (k) in d and
-        \\    not k in r and
-        \\    t = min { r[j] for j } else 0.0
+        \\    not (k in r) and
+        \\    not (cost[k] > fee) and
+        \\    t = min { r[j] for j } orelse 0.0
         \\}
-        \\def long(node: i64, total: f64) {
+        \\define long(node: i64, total: f64) {
         \\    total = sum {
         \\        assigned[node, day, shift] * weight[node, day, shift] * penalty[node, shift]
         \\        for day, shift
-        \\    } else 0.0
+        \\    } orelse 0.0
         \\}
         \\
     ).diff(formatted);
@@ -1096,22 +1154,22 @@ test "a read without keys drops its brackets only where a bare name reads the sa
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const source = "def total { 5 } def fee { 1 } def p(total: i64, x: i64) { total in 0..10 and total[] = total and x = fee[] and x = plan::cap[] and x = fee[] else 0 and x = r[sum { v for v where q(v) and v > 0 }] }\n";
+    const source = "define total { 5 } define fee { 1 } define p(total: i64, x: i64) { total in 0..10 and total[] = total and x = fee[] and x = plan::cap[] and x = fee[] orelse 0 and x = r[sum { v for v where q(v) and v > 0 }] }\n";
     const formatted = try format(gpa, source, "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
-        \\def total {
+        \\define total {
         \\    5
         \\}
-        \\def fee {
+        \\define fee {
         \\    1
         \\}
-        \\def p(total: i64, x: i64) {
+        \\define p(total: i64, x: i64) {
         \\    total in 0..10 and
         \\    total[] = total and
         \\    x = fee and
         \\    x = plan::cap and
-        \\    x = fee[] else 0 and
+        \\    x = fee[] orelse 0 and
         \\    x = r[sum { v for v where q(v) and v > 0 }]
         \\}
         \\
@@ -1122,14 +1180,14 @@ test "an integer keeps its space before a field, and an entity check's width ign
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const source = "def p(x: f64) { x = 1 .f + 1.5 .g } entity E { a: f64 expect c { aaaaaaaaaa[ ] + bbbbbbbbbb[ ] + cccccccccc[ ] + dddddddddd[ ] + eeeeeeeeee[ ] + ffffffff[ ] > a } }\n";
+    const source = "define p(x: f64) { x = 1 .f + 1.5 .g } entity E(id: i64) { a: f64 expect c { aaaaaaaaaa[ ] + bbbbbbbbbb[ ] + cccccccccc[ ] + dddddddddd[ ] + eeeeeeeeee[ ] + ffffffff[ ] > a } }\n";
     const formatted = try format(gpa, source, "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
-        \\def p(x: f64) {
+        \\define p(x: f64) {
         \\    x = 1 .f + 1.5.g
         \\}
-        \\entity E {
+        \\entity E(id: i64) {
         \\    a: f64,
         \\    expect c { aaaaaaaaaa + bbbbbbbbbb + cccccccccc + dddddddddd + eeeeeeeeee + ffffffff > a }
         \\}
@@ -1147,7 +1205,7 @@ test "a parenthesized group stays on its line, or is indented around a block" {
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
     const formatted = try format(gpa,
-        \\def f(k: i64) {
+        \\define f(k: i64) {
         \\    s(k) and (k = 1 or
         \\    (k = 2 and t(k))) and (t(k) or exists j { u(k, j) and j > 0 }) and
         \\    (exists j { u(k, j) }) and (k > 3 or // high
@@ -1157,7 +1215,7 @@ test "a parenthesized group stays on its line, or is indented around a block" {
     , "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
-        \\def f(k: i64) {
+        \\define f(k: i64) {
         \\    s(k) and
         \\    (k = 1 or (k = 2 and t(k))) and
         \\    (t(k) or
@@ -1180,32 +1238,12 @@ test "a parenthesized group stays on its line, or is indented around a block" {
     try std.testing.expectEqualStrings(formatted, again);
 }
 
-test "`..` arguments keep their comma's space; ranges stay joined" {
-    const gpa = std.testing.allocator;
-    var err: std.Io.Writer.Allocating = .init(gpa);
-    defer err.deinit();
-    const formatted = try format(gpa, "def f(k: i64) { r(k,..) and r(..,k) and r(  ..  ) and k in 1..3 }\nremove r(k ,..) { k = 1 }\n", "test", &err.writer);
-    defer gpa.free(formatted);
-    try snaptest.snap(@src(),
-        \\def f(k: i64) {
-        \\    r(k, ..) and
-        \\    r(.., k) and
-        \\    r(..) and
-        \\    k in 1..3
-        \\}
-        \\remove r(k, ..) {
-        \\    k = 1
-        \\}
-        \\
-    ).diff(formatted);
-}
-
 test "formatter handles decisions requirements objectives and external columns" {
     const gpa = std.testing.allocator;
     var diagnostics: std.Io.Writer.Allocating = .init(gpa);
     defer diagnostics.deinit();
-    const formatted = try format(gpa, "// model\nmodule app{def worker(w:string){@\"duckdb://sql.workers\"(_,w)} " ++
-        "var staffing(w:string) -> (hours:integer,active:binary){worker(w)} var finish -> (value: continuous); " ++
+    const formatted = try format(gpa, "// model\nmodule app{define worker(w:string){@\"duckdb://sql.workers\"(_,w)} " ++
+        "choose staffing(w:string) -> (hours:integer,active:binary){worker(w)} choose finish -> (value: continuous); " ++
         "require nonnegative {exists x{finish(x) and x>=0.0}} " ++
         "require staffed { forall w where worker(w) { exists h,a{staffing(w,h,a) and h>=a}} } " ++
         "require worked{forall w in worker{exists h{staffing(w,h,_) and h>=1.0}}} " ++
@@ -1214,13 +1252,13 @@ test "formatter handles decisions requirements objectives and external columns" 
     try snaptest.snap(@src(),
         \\// model
         \\module app {
-        \\    def worker(w: string) {
+        \\    define worker(w: string) {
         \\        @"duckdb://sql.workers"(_, w)
         \\    }
-        \\    var staffing(w: string) -> (hours: integer, active: binary) {
+        \\    choose staffing(w: string) -> (hours: integer, active: binary) {
         \\        worker(w)
         \\    }
-        \\    var finish -> (value: continuous);
+        \\    choose finish -> (value: continuous);
         \\    require nonnegative {
         \\        exists x {
         \\            finish(x) and
@@ -1266,7 +1304,7 @@ test "formatter handles decisions requirements objectives and external columns" 
 
 test "arithmetic formatting preserves semantics and is idempotent" {
     const gpa = std.testing.allocator;
-    const source = "def out(x: i64,y: i64,z: i64){x in -2..3 and y=-(x+1)*2/3 and z=x--1}";
+    const source = "define out(x: i64,y: i64,z: i64){x in -2..3 and y=-(x+1)*2/3 and z=x--1}";
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
     const formatted = try format(gpa, source, "test", &err.writer);
@@ -1306,17 +1344,17 @@ test "headless literal rows format one row per line" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const formatted = try format(gpa, "def prices{(1,5.0);(2,-7.5);} def week{0..7} def p(x: i64){x=-1}", "test", &err.writer);
+    const formatted = try format(gpa, "define prices{(1,5.0);(2,-7.5);} define week{0..7} define p(x: i64){x=-1}", "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
-        \\def prices {
+        \\define prices {
         \\    (1, 5.0);
         \\    (2, -7.5);
         \\}
-        \\def week {
+        \\define week {
         \\    0..7
         \\}
-        \\def p(x: i64) {
+        \\define p(x: i64) {
         \\    x = -1
         \\}
         \\
@@ -1327,22 +1365,22 @@ test "a single literal row after a head needs no semicolon" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const formatted = try format(gpa, "def one(x: i64){1} def neg(x: i64){-1} def pair(a: i64,b: i64){(1,2)} def grouped(x: i64){(1)} def trailing(a: i64,b: i64){(1,2,);(3,4)}", "test", &err.writer);
+    const formatted = try format(gpa, "define one(x: i64){1} define neg(x: i64){-1} define pair(a: i64,b: i64){(1,2)} define grouped(x: i64){(1)} define trailing(a: i64,b: i64){(1,2,);(3,4)}", "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
-        \\def one(x: i64) {
+        \\define one(x: i64) {
         \\    1
         \\}
-        \\def neg(x: i64) {
+        \\define neg(x: i64) {
         \\    -1
         \\}
-        \\def pair(a: i64, b: i64) {
+        \\define pair(a: i64, b: i64) {
         \\    (1, 2)
         \\}
-        \\def grouped(x: i64) {
+        \\define grouped(x: i64) {
         \\    (1)
         \\}
-        \\def trailing(a: i64, b: i64) {
+        \\define trailing(a: i64, b: i64) {
         \\    (
         \\        1,
         \\        2,
@@ -1357,24 +1395,24 @@ test "a trailing comma lays a list out one item per line, as in Zig" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const source = "use std::{sum}; entity Plant{key id: string,capacity: f64} entity Store{key id: string,demand: f64,} def route(key p: Plant,key s: Store,cost: f64,){(\"a\",\"b\",1.0)} def r(p: Plant){route(p,_,c,) and c > sum { v for v where q(v,) }} update route(p,s,c){p=\"a\" and c=2.0}";
+    const source = "use std::{sum}; entity Plant(id:string){capacity: f64} entity Store(id:string){demand: f64,} define route(p: Plant,s: Store,)->(cost: f64,){(\"a\",\"b\",1.0)} define r(p: Plant){route(p,_,c,) and c > sum { v for v where q(v,) }} update route(p,s,c){p=\"a\" and c=2.0}";
     const formatted = try format(gpa, source, "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
         \\use std::sum;
-        \\entity Plant { key id: string, capacity: f64 }
-        \\entity Store {
-        \\    key id: string,
+        \\entity Plant(id: string) { capacity: f64 }
+        \\entity Store(id: string) {
         \\    demand: f64,
         \\}
-        \\def route(
-        \\    key p: Plant,
-        \\    key s: Store,
+        \\define route(
+        \\    p: Plant,
+        \\    s: Store,
+        \\) -> (
         \\    cost: f64,
         \\) {
         \\    ("a", "b", 1.0)
         \\}
-        \\def r(p: Plant) {
+        \\define r(p: Plant) {
         \\    route(
         \\        p,
         \\        _,
@@ -1406,27 +1444,27 @@ test "blank lines separate declarations without detaching comments" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const result = try format(gpa, "def a(x: i64){ x = 1 }\n\n\n// Next definition.\ndef b(x: i64){x=2}\ndef c(x: i64){x=3}\n\nmodule app {\n def p(x: i64){ x = 1 }\r\n \r\n\r\n def q(x: i64){ x = 2 }\n}\n", "test", &err.writer);
+    const result = try format(gpa, "define a(x: i64){ x = 1 }\n\n\n// Next definition.\ndefine b(x: i64){x=2}\ndefine c(x: i64){x=3}\n\nmodule app {\n define p(x: i64){ x = 1 }\r\n \r\n\r\n define q(x: i64){ x = 2 }\n}\n", "test", &err.writer);
     defer gpa.free(result);
     try snaptest.snap(@src(),
-        \\def a(x: i64) {
+        \\define a(x: i64) {
         \\    x = 1
         \\}
         \\
         \\// Next definition.
-        \\def b(x: i64) {
+        \\define b(x: i64) {
         \\    x = 2
         \\}
-        \\def c(x: i64) {
+        \\define c(x: i64) {
         \\    x = 3
         \\}
         \\
         \\module app {
-        \\    def p(x: i64) {
+        \\    define p(x: i64) {
         \\        x = 1
         \\    }
         \\
-        \\    def q(x: i64) {
+        \\    define q(x: i64) {
         \\        x = 2
         \\    }
         \\}
@@ -1443,7 +1481,7 @@ test "formatter preserves string contents and rejects invalid source" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const source = "def p(s: string){s=\"quotes: \\\" // literal\" or s=\"exists x: (x = 1)\" or q(\"text :and //\",1_000,1.25,true)} // tail\n";
+    const source = "define p(s: string){s=\"quotes: \\\" // literal\" or s=\"exists x: (x = 1)\" or q(\"text :and //\",1_000,1.25,true)} // tail\n";
     const result = try format(gpa, source, "test", &err.writer);
     defer gpa.free(result);
     try std.testing.expect(std.mem.indexOf(u8, result, "\"text :and //\"") != null);
@@ -1456,8 +1494,8 @@ test "formatter preserves string contents and rejects invalid source" {
     const again = try format(gpa, again_source, "test", &err.writer);
     defer gpa.free(again);
     try std.testing.expectEqualStrings(result, again);
-    try std.testing.expectError(error.InvalidSource, format(gpa, "def p(x: i64) {", "test", &err.writer));
-    try std.testing.expectError(error.InvalidSource, format(gpa, "def p(x: i64) { x = 1__000 }", "test", &err.writer));
+    try std.testing.expectError(error.InvalidSource, format(gpa, "define p(x: i64) {", "test", &err.writer));
+    try std.testing.expectError(error.InvalidSource, format(gpa, "define p(x: i64) { x = 1__000 }", "test", &err.writer));
 }
 
 test "add-types inserts inferred head types and changes nothing else" {
@@ -1467,29 +1505,33 @@ test "add-types inserts inferred head types and changes nothing else" {
     const typed = try addTypes(gpa,
         \\// untyped heads, as written before types were required
         \\use std::{sum};
-        \\def p(x,  y: u64) { x = 1 and y = 2 }
-        \\var pick(k) -> (v: binary) { p(k, _) }
-        \\def spend(k, s) { exists v { pick(k, v) and s = 2.0 * v } }
+        \\define p(x,  y: u64) { x = 1 and y = 2 }
+        \\expect positive { forall k in 1..3 { k > 0 } }
+        \\choose pick(k) -> (v: binary) { p(k, _) }
+        \\define spend(k, s) { exists v { pick(k, v) and s = 2.0 * v } }
         \\require cap { forall k where pick(k, _) { exists s { spend(k, s) and s <= 1 } } }
         \\minimize cost { sum { v for k, v where pick(k, v) } }
-        \\def rows { (1, "a") }
-        \\def ext(id) { @"duckdb://t"(id, _) and id > 0 }
+        \\define rows { (1, "a") }
+        \\define rate((i, j) in rows, d in 1..3) -> i64 { i + d }
+        \\define ext(id) { @"duckdb://t"(id, _) and id > 0 }
     , "model", &diagnostics.writer);
     defer gpa.free(typed);
     try snaptest.snap(@src(),
         \\// untyped heads, as written before types were required
         \\use std::{sum};
-        \\def p(x: i64,  y: u64) { x = 1 and y = 2 }
-        \\var pick(k: i64) -> (v: binary) { p(k, _) }
-        \\def spend(k: i64, s: f64) { exists v { pick(k, v) and s = 2.0 * v } }
+        \\define p(x: i64,  y: u64) { x = 1 and y = 2 }
+        \\expect positive { forall k in 1..3 { k > 0 } }
+        \\choose pick(k: i64) -> (v: binary) { p(k, _) }
+        \\define spend(k: i64, s: f64) { exists v { pick(k, v) and s = 2.0 * v } }
         \\require cap { forall k where pick(k, _) { exists s { spend(k, s) and s <= 1 } } }
         \\minimize cost { sum { v for k, v where pick(k, v) } }
-        \\def rows { (1, "a") }
-        \\def ext(id: i64) { @"duckdb://t"(id, _) and id > 0 }
+        \\define rows { (1, "a") }
+        \\define rate((i, j) in rows, d in 1..3) -> i64 { i + d }
+        \\define ext(id: i64) { @"duckdb://t"(id, _) and id > 0 }
     ).diff(typed);
     try std.testing.expectEqualStrings("", diagnostics.written());
-    try std.testing.expectError(error.InvalidSource, addTypes(gpa, "def p(x) { missing(x) }", "model", &diagnostics.writer));
-    try std.testing.expectEqualStrings("model:1:12: unknown relation 'missing'\n", diagnostics.written());
+    try std.testing.expectError(error.InvalidSource, addTypes(gpa, "define p(x) { missing(x) }", "model", &diagnostics.writer));
+    try std.testing.expectEqualStrings("model:1:15: unknown relation 'missing'\n", diagnostics.written());
 }
 
 test "an entity with expectations lists its fields one per line, and an expectation of one condition stays on its line" {
@@ -1497,16 +1539,15 @@ test "an entity with expectations lists its fields one per line, and an expectat
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
     const formatted = try format(gpa,
-        \\entity Machine { key id: string, cpu: f64, memory: f64
+        \\entity Machine(id: string) { cpu: f64, memory: f64
         \\expect positiveCpu {cpu>0.0}
         \\    expect sane { memory >= cpu and cpu < 1000.0 } }
-        \\entity Op { key machine: Machine, key step: i64 }
+        \\entity Op(machine: Machine, step: i64);
         \\
     , "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
-        \\entity Machine {
-        \\    key id: string,
+        \\entity Machine(id: string) {
         \\    cpu: f64,
         \\    memory: f64,
         \\    expect positiveCpu { cpu > 0.0 }
@@ -1515,7 +1556,7 @@ test "an entity with expectations lists its fields one per line, and an expectat
         \\        cpu < 1000.0
         \\    }
         \\}
-        \\entity Op { key machine: Machine, key step: i64 }
+        \\entity Op(machine: Machine, step: i64);
         \\
     ).diff(formatted);
 }
@@ -1564,59 +1605,50 @@ test "a comment in an entity's fields lays them out one per line" {
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
     const source =
-        \\entity Nurse {
-        \\    key name: string,
+        \\entity Nurse(name: string) {
         \\    // the grade
         \\    grade: string,
         \\    // the contract
         \\    contract: string
         \\}
-        \\entity Shift { key day: i64, // of the horizon
-        \\  key slot: string, hours: f64 // paid
+        \\entity Shift(day: i64, slot: string) { // of the horizon
+        \\  hours: f64 // paid
         \\}
-        \\entity Ward { // one per floor
-        \\  // its number
-        \\  key id: i64, beds: i64
+        \\entity Ward(id: i64) { // one per floor
+        \\  // its beds
+        \\  beds: i64
         \\  // none after this
         \\}
-        \\module plan { entity Room { key id: i64 // unique
-        \\} }
-        \\entity plan::Desk { key room: Room, // where it stands
-        \\  key number: i64 }
-        \\entity Bed { key ward: Ward, key number: i64 } // no comment inside
+        \\module plan { entity Room(id: i64); // unique
+        \\}
+        \\entity plan::Desk(room: Room, // where it stands
+        \\  number: i64);
+        \\entity Bed(ward: Ward, number: i64); // no comment inside
         \\
     ;
     const formatted = try format(gpa, source, "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
-        \\entity Nurse {
-        \\    key name: string,
+        \\entity Nurse(name: string) {
         \\    // the grade
         \\    grade: string,
         \\    // the contract
         \\    contract: string,
         \\}
-        \\entity Shift {
-        \\    key day: i64, // of the horizon
-        \\    key slot: string,
+        \\entity Shift(day: i64, slot: string) { // of the horizon
         \\    hours: f64, // paid
         \\}
-        \\entity Ward { // one per floor
-        \\    // its number
-        \\    key id: i64,
+        \\entity Ward(id: i64) { // one per floor
+        \\    // its beds
         \\    beds: i64,
         \\    // none after this
         \\}
         \\module plan {
-        \\    entity Room {
-        \\        key id: i64, // unique
-        \\    }
+        \\    entity Room(id: i64); // unique
         \\}
-        \\entity plan::Desk {
-        \\    key room: Room, // where it stands
-        \\    key number: i64,
-        \\}
-        \\entity Bed { key ward: Ward, key number: i64 } // no comment inside
+        \\entity plan::Desk(room: Room, // where it stands
+        \\number: i64);
+        \\entity Bed(ward: Ward, number: i64); // no comment inside
         \\
     ).diff(formatted);
     try expectStable(gpa, source, formatted);
@@ -1627,7 +1659,7 @@ test "comments between an entity's fields and its expectations keep their lines"
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
     const source =
-        \\entity Machine { key id: string, // its name
+        \\entity Machine(id: string) { // its name
         \\  cpu: f64
         \\  // every machine has a processor
         \\  expect positiveCpu { cpu > 0.0 } // strictly
@@ -1636,15 +1668,14 @@ test "comments between an entity's fields and its expectations keep their lines"
         \\    id != "" }
         \\  // nothing else
         \\}
-        \\entity Disk { key id: string, size: f64 // in GB
+        \\entity Disk(id: string) { size: f64 // in GB
         \\  expect positiveSize { size > 0.0 } }
         \\
     ;
     const formatted = try format(gpa, source, "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
-        \\entity Machine {
-        \\    key id: string, // its name
+        \\entity Machine(id: string) { // its name
         \\    cpu: f64,
         \\    // every machine has a processor
         \\    expect positiveCpu { cpu > 0.0 } // strictly
@@ -1655,8 +1686,7 @@ test "comments between an entity's fields and its expectations keep their lines"
         \\    }
         \\    // nothing else
         \\}
-        \\entity Disk {
-        \\    key id: string,
+        \\entity Disk(id: string) {
         \\    size: f64, // in GB
         \\    expect positiveSize { size > 0.0 }
         \\}
@@ -1670,38 +1700,37 @@ test "a comment in a head lays its parameters out one per line" {
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
     const source =
-        \\def route(
-        \\    key from: string, // a plant
+        \\define route(
+        \\    from: string, // a plant
         \\    // a store
-        \\    key to: string,
-        \\    cost: f64
-        \\) { ("a", "b", 1.0) }
-        \\var ship(
+        \\    to: string,
+        \\) -> (cost: f64) { ("a", "b", 1.0) }
+        \\choose ship(
         \\    // one per route
         \\    from: string, to: string
         \\) -> (amount: continuous, // tons
         \\  used: binary) { route(from, to, _) }
-        \\output plan::shipped(from, to, // the route
+        \\output plan::shipped { for from, to, amount where ship(from, to, amount, _) {
+        \\  from, to, // the route
         \\  amount // tons
-        \\) { ship(from, to, amount, _) }
-        \\def open( // no parameters
+        \\} }
+        \\define open( // no parameters
         \\) { route(_, _, _) }
         \\update route(from, to, // the key
-        \\  ..) { from = "a" and to = "b" }
+        \\  _) { from = "a" and to = "b" }
         \\
     ;
     const formatted = try format(gpa, source, "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
-        \\def route(
-        \\    key from: string, // a plant
+        \\define route(
+        \\    from: string, // a plant
         \\    // a store
-        \\    key to: string,
-        \\    cost: f64,
-        \\) {
+        \\    to: string,
+        \\) -> (cost: f64) {
         \\    ("a", "b", 1.0)
         \\}
-        \\var ship(
+        \\choose ship(
         \\    // one per route
         \\    from: string,
         \\    to: string,
@@ -1711,21 +1740,21 @@ test "a comment in a head lays its parameters out one per line" {
         \\) {
         \\    route(from, to, _)
         \\}
-        \\output plan::shipped(
-        \\    from,
-        \\    to, // the route
-        \\    amount, // tons
-        \\) {
-        \\    ship(from, to, amount, _)
+        \\output plan::shipped {
+        \\    for from, to, amount where ship(from, to, amount, _) {
+        \\        from,
+        \\        to, // the route
+        \\        amount // tons
+        \\    }
         \\}
-        \\def open( // no parameters
+        \\define open( // no parameters
         \\) {
         \\    route(_, _, _)
         \\}
         \\update route(
         \\    from,
         \\    to, // the key
-        \\    ..,
+        \\    _,
         \\) {
         \\    from = "a" and
         \\    to = "b"

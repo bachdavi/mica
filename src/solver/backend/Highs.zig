@@ -258,7 +258,7 @@ pub fn load(self: *Highs, model: *const Model, requested: ?Model.RootIndex) Erro
         self.upper[i] = if (variable.kind == .binary) @min(1, variable.upper) else variable.upper;
         self.integrality[i] = if (variable.kind == .continuous) c.kHighsVarTypeContinuous else c.kHighsVarTypeInteger;
         if (self.lower[i] > self.upper[i]) {
-            // Bounds no value satisfies (e.g. [inf, -inf] for a `var` key
+            // Bounds no value satisfies (e.g. [inf, -inf] for a `choose` key
             // whose body is false): HiGHS rejects infinite lower bounds, so
             // pass a finite empty interval; the model is infeasible anyway.
             self.infeasible = true;

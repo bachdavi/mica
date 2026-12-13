@@ -248,11 +248,11 @@ fn expectReport(source: [:0]const u8, undefined_names: []const []const u8, faili
 
 test "oracle: a conjunct guards a division in either order; both branches of or are evaluated" {
     try expectReport(
-        \\def a { (1, 4); (2, 0) }
-        \\def guarded(i: i64, q: i64) { exists y { a(i, y) and q = 8 / y and y != 0 } }
-        \\def guardedOr(i: i64) { exists y { a(i, y) and (y = 0 or 8 / y > 1) } }
-        \\def unguarded(i: i64, q: i64) { exists y { a(i, y) and q = 8 / y } }
-        \\def negated(i: i64) { exists y { a(i, y) and not (8 / y > 1) } }
+        \\define a { (1, 4); (2, 0) }
+        \\define guarded(i: i64, q: i64) { exists y { a(i, y) and q = 8 / y and y != 0 } }
+        \\define guardedOr(i: i64) { exists y { a(i, y) and (y = 0 or 8 / y > 1) } }
+        \\define unguarded(i: i64, q: i64) { exists y { a(i, y) and q = 8 / y } }
+        \\define negated(i: i64) { exists y { a(i, y) and not (8 / y > 1) } }
         \\
     , &.{ "guardedOr", "unguarded", "negated" }, &.{});
 }
@@ -262,8 +262,8 @@ test "oracle: undefined values in negation hold under decision 1" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     switch (try check(arena.allocator(),
-        \\def a { (1, 4); (2, 0) }
-        \\def negated(i: i64) { exists y { a(i, y) and not (8 / y > 1) } }
+        \\define a { (1, 4); (2, 0) }
+        \\define negated(i: i64) { exists y { a(i, y) and not (8 / y > 1) } }
         \\
     )) {
         .matched => |report| try std.testing.expectEqual(1, report.undefined.len),
@@ -277,9 +277,9 @@ test "oracle: undefined values in negation hold under decision 1" {
 test "oracle: an empty sum makes an expectation instance fail" {
     try expectReport(
         \\use std::{sum};
-        \\def k { 1; 2; 3 }
-        \\def a { (1, 4); (2, 0) }
-        \\def total(i: i64, s: i64) { k(i) and s = sum { y for y where a(i, y) } }
+        \\define k { 1; 2; 3 }
+        \\define a { (1, 4); (2, 0) }
+        \\define total(i: i64, s: i64) { k(i) and s = sum { y for y where a(i, y) } }
         \\expect covered { forall i in k { exists s { total(i, s) and s > 1 } } }
         \\
     , &.{}, &.{ "covered(2)", "covered(3)" });
@@ -288,11 +288,11 @@ test "oracle: an empty sum makes an expectation instance fail" {
 test "oracle: overflow and inexact conversions are reported" {
     try expectReport(
         \\use std::{sum};
-        \\def big { 9223372036854775807; 1 }
-        \\def r { 0.5; 2.0 }
-        \\def wrapped(y: i64) { exists x { big(x) and y = x + 1 } }
-        \\def converted(y: i64) { exists x { r(x) and y = x as i64 } }
-        \\def total(s: i64) { s = sum { x for x where big(x) } }
+        \\define big { 9223372036854775807; 1 }
+        \\define r { 0.5; 2.0 }
+        \\define wrapped(y: i64) { exists x { big(x) and y = x + 1 } }
+        \\define converted(y: i64) { exists x { r(x) and y = x as i64 } }
+        \\define total(s: i64) { s = sum { x for x where big(x) } }
         \\
     , &.{ "wrapped", "converted", "total" }, &.{});
 }
@@ -302,12 +302,13 @@ test "oracle: decision relations without a body are decisions" {
     defer arena.deinit();
     switch (try check(arena.allocator(),
         \\use std::{sum};
-        \\def item(k: f64) { k=1 or k=2 } var x -> (v: integer); def subtotal(k: f64,t: f64) { item(k) and t = sum { k*v for v where x(v) } }
+        \\define item(k: f64) { k=1 or k=2 } choose x -> (v: integer); define subtotal(k: f64) -> (t: f64) { item(k) and t = sum { k*v for v where x(v) } }
+        \\minimize cost { subtotal[1.0] }
         \\
     )) {
         .matched => |report| {
             try std.testing.expectEqual(0, report.undefined.len);
-            try std.testing.expectEqual(2, report.skipped.len);
+            try std.testing.expectEqual(3, report.skipped.len); // x, subtotal and cost
         },
         .skipped => return error.TestUnexpectedResult,
     }

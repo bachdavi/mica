@@ -23,8 +23,11 @@ pub const Token = struct {
         integer,
         float,
         string,
-        keyword_def,
-        keyword_var,
+        keyword_define,
+        keyword_let,
+        keyword_if,
+        keyword_orelse,
+        keyword_choose,
         keyword_require,
         keyword_minimize,
         keyword_maximize,
@@ -48,7 +51,6 @@ pub const Token = struct {
         keyword_insert,
         keyword_remove,
         keyword_update,
-        keyword_key,
         keyword_as,
         brace_open,
         brace_close,
@@ -79,8 +81,11 @@ pub const Token = struct {
 };
 
 const keywords = std.StaticStringMap(Token.Tag).initComptime(.{
-    .{ "def", .keyword_def },
-    .{ "var", .keyword_var },
+    .{ "define", .keyword_define },
+    .{ "let", .keyword_let },
+    .{ "if", .keyword_if },
+    .{ "orelse", .keyword_orelse },
+    .{ "choose", .keyword_choose },
     .{ "require", .keyword_require },
     .{ "minimize", .keyword_minimize },
     .{ "maximize", .keyword_maximize },
@@ -104,7 +109,6 @@ const keywords = std.StaticStringMap(Token.Tag).initComptime(.{
     .{ "insert", .keyword_insert },
     .{ "remove", .keyword_remove },
     .{ "update", .keyword_update },
-    .{ "key", .keyword_key },
     .{ "as", .keyword_as },
 });
 
@@ -278,17 +282,17 @@ fn testTokenize(source: [:0]const u8, expected: []const Tokenizer.Token.Tag) !vo
 }
 
 test "definitions and literal rows" {
-    try testTokenize("def family[:parent](x, y) { (\"alice\", \"bob\"); (\"bob\", \"carol\") }", &.{
-        .keyword_def, .identifier,  .bracket_open, .colon,       .identifier, .bracket_close, .paren_open,
-        .identifier,  .comma,       .identifier,   .paren_close, .brace_open, .paren_open,    .string,
-        .comma,       .string,      .paren_close,  .semicolon,   .paren_open, .string,        .comma,
-        .string,      .paren_close, .brace_close,
+    try testTokenize("define family[:parent](x, y) { (\"alice\", \"bob\"); (\"bob\", \"carol\") }", &.{
+        .keyword_define, .identifier,  .bracket_open, .colon,       .identifier, .bracket_close, .paren_open,
+        .identifier,     .comma,       .identifier,   .paren_close, .brace_open, .paren_open,    .string,
+        .comma,          .string,      .paren_close,  .semicolon,   .paren_open, .string,        .comma,
+        .string,         .paren_close, .brace_close,
     });
-    try testTokenize("def p(x) { 0; 1; -2; } def empty(x) {}", &.{
-        .keyword_def, .identifier, .paren_open, .identifier,  .paren_close,
-        .brace_open,  .integer,    .semicolon,  .integer,     .semicolon,
-        .minus,       .integer,    .semicolon,  .brace_close, .keyword_def,
-        .identifier,  .paren_open, .identifier, .paren_close, .brace_open,
+    try testTokenize("define p(x) { 0; 1; -2; } define empty(x) {}", &.{
+        .keyword_define, .identifier, .paren_open, .identifier,  .paren_close,
+        .brace_open,     .integer,    .semicolon,  .integer,     .semicolon,
+        .minus,          .integer,    .semicolon,  .brace_close, .keyword_define,
+        .identifier,     .paren_open, .identifier, .paren_close, .brace_open,
         .brace_close,
     });
 }
@@ -329,10 +333,10 @@ test "numbers and ranges" {
 test "module keywords and qualified names" {
     try testTokenize("module app { use std::math::{sqrt,exp}; } std::math::sqrt(x,s) @", &.{
         .keyword_module, .identifier,   .brace_open,  .keyword_use, .identifier,   .double_colon,
-        .identifier,        .double_colon, .brace_open,  .identifier,     .comma,        .identifier,
-        .brace_close,       .semicolon,    .brace_close, .identifier,     .double_colon, .identifier,
-        .double_colon,      .identifier,   .paren_open,  .identifier,     .comma,        .identifier,
-        .paren_close,       .at,
+        .identifier,     .double_colon, .brace_open,  .identifier,  .comma,        .identifier,
+        .brace_close,    .semicolon,    .brace_close, .identifier,  .double_colon, .identifier,
+        .double_colon,   .identifier,   .paren_open,  .identifier,  .comma,        .identifier,
+        .paren_close,    .at,
     });
 }
 
@@ -350,9 +354,9 @@ test "trivia and source locations" {
     try testTokenize("", &.{});
     try testTokenize("\xEF\xBB\xBF \t\r\n// comment at EOF", &.{});
     try testTokenize("// comment\rtrue// next\nfalse// final", &.{ .keyword_true, .keyword_false });
-    const source = "\xEF\xBB\xBF // comment\n  def foo[:bar](x) { \"a\\\"b\"; -12 }";
+    const source = "\xEF\xBB\xBF // comment\n  define foo[:bar](x) { \"a\\\"b\"; -12 }";
     var tokenizer = Tokenizer.init(source);
-    const lexemes = [_][]const u8{ "def", "foo", "[", ":", "bar", "]", "(", "x", ")", "{", "\"a\\\"b\"", ";", "-", "12", "}" };
+    const lexemes = [_][]const u8{ "define", "foo", "[", ":", "bar", "]", "(", "x", ")", "{", "\"a\\\"b\"", ";", "-", "12", "}" };
     var offset: usize = 0;
     for (lexemes) |lexeme| {
         const actual = tokenizer.next();
@@ -364,22 +368,22 @@ test "trivia and source locations" {
 }
 
 test "consume helpers" {
-    var tokenizer = Tokenizer.init("def p !");
-    try tokenizer.consume("def");
+    var tokenizer = Tokenizer.init("define p !");
+    try tokenizer.consume("define");
     try tokenizer.consumeTag(.identifier);
     try std.testing.expectError(error.UnexpectedToken, tokenizer.consume("!"));
     try std.testing.expectError(error.UnexpectedToken, tokenizer.consume(""));
     try tokenizer.consumeTag(.eof);
-    tokenizer = Tokenizer.init("def p");
+    tokenizer = Tokenizer.init("define p");
     try std.testing.expectError(error.UnexpectedToken, tokenizer.consume("exists"));
     try std.testing.expectError(error.UnexpectedToken, tokenizer.consumeTag(.integer));
 }
 
 test "model declarations arrows and external references" {
-    try testTokenize("var require minimize maximize output binary integer continuous -> -1 x-1 @\"t\"", &.{
-        .keyword_var, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_output,
-        .identifier,  .identifier,      .identifier,       .arrow,            .minus,
-        .integer,     .identifier,      .minus,            .integer,          .at,
+    try testTokenize("choose require minimize maximize output binary integer continuous -> -1 x-1 @\"t\"", &.{
+        .keyword_choose, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_output,
+        .identifier,     .identifier,      .identifier,       .arrow,            .minus,
+        .integer,        .identifier,      .minus,            .integer,          .at,
         .string,
     });
     try testTokenize("variable required minimized maximized", &.{ .identifier, .identifier, .identifier, .identifier });

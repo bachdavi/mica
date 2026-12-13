@@ -31,17 +31,15 @@ module.exports = grammar({
   // Hard keywords, never identifiers (Tokenizer.zig).
   reserved: {
     global: (_) => [
-      'def', 'var', 'require', 'minimize', 'maximize', 'output', 'module', 'use',
+      'define', 'choose', 'require', 'minimize', 'maximize', 'output', 'module', 'use',
       'and', 'or', 'not', 'exists', 'forall', 'in', 'for', 'where', 'else', 'true', 'false',
-      'implies', 'entity', 'expect', 'insert', 'remove', 'update', 'key', 'as',
+      'implies', 'entity', 'expect', 'insert', 'remove', 'update', 'let', 'if', 'orelse', 'as',
     ],
   },
 
   // `forall x where p(x) and ok { ... }` and `x > sum { ... }` agree up to
-  // the `{`: both are followed, and the one that parses stays. Parse.zig
-  // reads no aggregate in a quantifier's filter outside parentheses
-  // (`forall x where (sum { ... }) > 0 { ... }`); looser here, the GLR
-  // parser accepts both. `name(...)`, `name[key]`, `a::b { ... }` and the
+  // the `{`: both are followed, and the one that parses stays.
+  // `name(...)`, `name[key]`, `a::b { ... }` and the
   // bare `a::b` agree up to after the name, as well.
   conflicts: ($) => [
     [$._expression, $.aggregate_name],
@@ -53,7 +51,19 @@ module.exports = grammar({
     source_file: ($) => repeat($._declaration),
 
     _declaration: ($) =>
-      choice($.module_declaration, $.use_declaration, $.definition, $.decision, $.entity),
+      choice($.module_declaration, $.use_declaration, $.definition, $.decision, $.entity, $.constant, $.output),
+
+    constant: ($) => seq('let', $.parameter, '=', $._expression, ';'),
+
+    local: ($) => seq('let', choice($.parameter, $.tuple), '=', choice($._expression, $.comprehension, $.range), ';'),
+    comprehension: ($) => seq('{', repeat($.local), $._expression, repeat(seq(',', $._expression)), 'for', $._binder, '}'),
+
+    output: ($) => seq('output', field('name', $.relation_name), '{',
+      choice($.projection, seq('for', $._binder, '{', $.projection, '}')), '}'),
+
+    projection: ($) => seq(repeat($.local), commaSep1($.projected_field)),
+
+    projected_field: ($) => seq(field('name', $.identifier), optional(seq(':', $._expression))),
 
     // `module data;` is the file data.mica.
     module_declaration: ($) =>
@@ -79,57 +89,43 @@ module.exports = grammar({
 
     definition: ($) =>
       seq(
-        field('kind', choice('def', 'require', 'expect', 'minimize', 'maximize', 'output', 'insert', 'remove', 'update')),
+        field('kind', choice('define', 'require', 'expect', 'minimize', 'maximize', 'insert', 'remove', 'update')),
         field('name', $.relation_name),
-        choice(
-          // `def name { (1, 2); (3, 4) }`: literal rows, no parameters.
-          $.rows,
-          // Not for `require` and `expect`, which have no head; looser than
-          // Parse.zig.
-          seq(field('parameters', $.parameters), choice($.rows, field('body', $.body))),
-          // `expect name { formula }`, `require name { formula }`: a closed
-          // formula, no head. `minimize name { value }` too: its body is
-          // a term.
-          field('body', $.body),
-        ),
+        optional(field('parameters', choice($.parameters, $.head_domain))),
+        optional(seq('->', field('result', choice($.type, $.parameters)))),
+        choice($.rows, field('body', $.body)),
       ),
 
-    // `entity Plant { key id: string, capacity: f64 }`; expectations of its rows
+    // `entity Plant(id: string) { capacity: f64 }`; expectations of its rows
     // may follow the fields: `expect positive { capacity > 0.0 }`.
     entity: ($) =>
-      seq('entity', field('name', $.module_name), '{', commaSep1($.parameter), repeat($.entity_expectation), '}'),
+      seq('entity', field('name', $.module_name), field('keys', $.parameters),
+        choice(';', seq('{', optional(commaSep1($.parameter)), repeat($.entity_expectation), '}'))),
 
     entity_expectation: ($) => seq('expect', field('name', $.relation_name), field('body', $.body)),
 
-    // `var late(j: string) -> (hours: real) { ... }`; without keys, no
-    // parentheses: `var makespan -> (time: real) { ... }`.
+    // `choose late(j: string) -> (hours: continuous) { ... }` or `choose peak -> continuous;`.
     decision: ($) =>
       seq(
-        'var',
+        'choose',
         field('name', $.relation_name),
-        optional(field('parameters', alias($._decision_keys, $.parameters))),
+        optional(field('parameters', choice($.parameters, $.head_domain))),
         '->',
-        field('decisions', $.parameters),
+        field('decisions', choice($.type, $.parameters)),
         choice(';', field('body', $.body)),
       ),
 
-    // A decision's keys: `var x() -> ...` has none, so it drops the parentheses.
-    _decision_keys: ($) => seq('(', commaSep1($.parameter), ')'),
+    head_domain: ($) => seq('(', commaSep1($.domain_binding), optional(','), ')'),
 
-    // `rest` belongs to heads of remove and update only; looser than Parse.zig.
-    parameters: ($) => seq('(', optional(commaSep1(choice($.parameter, $.rest))), ')'),
+    parameters: ($) => seq('(', optional(commaSep1($.parameter)), ')'),
 
-    // `key` marks a key column.
     parameter: ($) =>
       seq(
-        optional(field('key', $.key)),
         field('name', $.identifier),
         optional(seq(':', field('type', $.type))),
       ),
 
-    key: (_) => 'key',
-
-    type: ($) => $.identifier,
+    type: ($) => seq($.identifier, repeat(seq('::', $.identifier))),
 
     // Both a body and rows may start with literals (`{ (1, 2) as Op }`,
     // `{ (1, 2); (3, 4) }`): both are followed, and rows win where both parse.
@@ -142,13 +138,16 @@ module.exports = grammar({
         seq($._literal, optional(seq('..', $._literal))),
       ),
 
-    body: ($) => seq('{', optional($._expression), '}'),
+    body: ($) => seq('{', repeat($.local), optional($._expression), '}'),
+
+    conditional: ($) => seq('if', field('condition', $._expression), $.body, 'else', $.body),
 
     relation_name: ($) => seq($.identifier, repeat(seq('::', $.identifier))),
 
     _expression: ($) =>
       choice(
         $.binary_expression,
+        $.conditional,
         $.not_expression,
         $.negation,
         $.call,
@@ -169,11 +168,9 @@ module.exports = grammar({
     // `d.storage`: a field of the entity row with key `d`.
     field_access: ($) => prec.left(PREC.postfix, seq($._expression, '.', field('field', $.identifier))),
 
-    // `d.storage else 0.0`, `cost[k] else 0.0`: the field or read where its
-    // row exists, else the default. `min { ... } else 0.0`: an aggregate's
-    // default after its braces.
+    // `d.storage orelse 0.0`, `cost[k] orelse 0.0`, `min { ... } orelse 0.0`.
     field_default: ($) =>
-      prec.right(PREC.postfix, seq(field('value', choice($.field_access, $.read, $.aggregate)), 'else', field('default', $._expression))),
+      prec.right(PREC.postfix, seq(field('value', choice($.identifier, $.field_access, $.read, $.aggregate)), 'orelse', field('default', $._expression))),
 
     // `s as Location`; `(order, 2) as Op`, a key of an entity with a
     // composite key from its key values.
@@ -216,15 +213,13 @@ module.exports = grammar({
 
     read_keys: ($) => seq('[', optional(commaSep1($._expression)), ']'),
 
-    call_arguments: ($) => seq('(', optional(commaSep1(choice($._expression, $.default_argument, $.rest))), ')'),
+    call_arguments: ($) => seq('(', optional(commaSep1(choice($._expression, $.default_argument))), ')'),
 
-    // `route(w, ..)`: all columns the other arguments leave over.
-    rest: (_) => '..',
 
-    // `cost(l, c else 0.0)`: the call's value, or the default without a row.
-    default_argument: ($) => seq(field('value', $._expression), 'else', field('default', $._expression)),
+    // `cost(l, c orelse 0.0)`: the call's value, or the default without a row.
+    default_argument: ($) => prec.right(PREC.postfix + 1, seq(field('value', $.identifier), 'orelse', field('default', $._expression))),
 
-    arguments: ($) => seq('(', optional(commaSep1(choice($._expression, $.rest))), ')'),
+    arguments: ($) => seq('(', optional(commaSep1($._expression)), ')'),
 
     // `@"duckdb://inputs.machines"(m, hours)`
     external: ($) => seq('@', field('source', $.string), $.arguments),
@@ -237,6 +232,7 @@ module.exports = grammar({
       seq(
         field('name', $.aggregate_name),
         '{',
+        repeat($.local),
         optional(seq(field('value', $._expression), optional(seq(',', field('argument', $._expression))))),
         'for',
         $._binder,
@@ -251,9 +247,11 @@ module.exports = grammar({
     // wants a domain or a filter after `forall`.
     _binder: ($) =>
       seq(
-        choice(seq(choice($.identifier, $.tuple), 'in', $._domain), commaSep1($.identifier)),
+        choice(commaSep1($.domain_binding), commaSep1($.identifier)),
         optional(seq('where', field('condition', $._expression))),
       ),
+
+    domain_binding: ($) => seq(choice($.identifier, $.tuple), 'in', $._domain),
 
     exists: ($) => seq('exists', $._binder, $.quantifier_body),
 
@@ -268,16 +266,16 @@ module.exports = grammar({
     // `(p, m + 1)`: the terms a membership formula tests.
     term_tuple: ($) => seq('(', $._expression, ',', commaSep1($._expression), ')'),
 
-    quantifier_body: ($) => seq('{', $._expression, '}'),
+    quantifier_body: ($) => seq('{', repeat($.local), $._expression, '}'),
 
     // `k + 1 in r`, `(a, 1) in r`: terms, as a call's arguments.
     membership: ($) => prec.left(PREC.compare, seq(choice($._expression, $.term_tuple), 'in', $._domain)),
 
-    _domain: ($) => choice($.relation_name, $.range),
+    _domain: ($) => choice($.relation_name, $.range, $.comprehension),
 
     range: ($) => seq($._literal, '..', $._literal),
 
-    // `def p(x: i64) { 1 }` is a row, not a body (`rows`).
+    // `define p(x: i64) { 1 }` is a row, not a body (`rows`).
     _literal: ($) => choice(seq(optional('-'), choice($.integer, $.float)), $.string, $.boolean),
 
     _unsigned_literal: ($) => choice($.integer, $.float, $.string, $.boolean),
@@ -286,7 +284,7 @@ module.exports = grammar({
 
     integer: (_) => /\d(_?\d)*/,
 
-    float: (_) => /\d+(\.\d+([eE][+-]?\d+)?|[eE][+-]?\d+)/,
+    float: (_) => /\d(_?\d)*(\.\d(_?\d)*([eE][+-]?\d(_?\d)*)?|[eE][+-]?\d(_?\d)*)/,
 
     string: (_) =>
       token(seq('"', repeat(choice(/[^"\\\r\n]/, /\\(["\\/bfnrt]|u[0-9a-fA-F]{4})/)), '"')),

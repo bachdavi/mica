@@ -10,9 +10,9 @@
 module data {
     use std::math::abs;
 
-    entity City { key id: string, x: f64, y: f64 }
+    entity City(id: string) { x: f64, y: f64 }
 
-    def City {
+    define City {
         ("a1", 0.0, 0.0);
         ("a2", 1.0, 0.0);
         ("a3", 0.0, 2.0);
@@ -25,7 +25,7 @@ module data {
     }
 
     // Streets run along a grid.
-    def dist(key i: City, key j: City, blocks: f64) {
+    define dist(i: City, j: City) -> (blocks: f64) {
         i != j and
         blocks = abs[i.x - j.x] + abs[i.y - j.y]
     }
@@ -36,9 +36,7 @@ module tsp {
     use solution;
     use std::sum;
 
-    var go(i: City, j: City) -> (taken: binary) {
-        (i, j) in dist
-    }
+    choose go((i, j) in dist) -> binary;
 
     require leave {
         forall i in City {
@@ -56,21 +54,21 @@ module tsp {
     }
 
     // The arcs of the latest solution: no rows before the first solve.
-    def next(i: City, j: City) {
+    define next(i: City, j: City) {
         solution::tsp::go::value[i, j] > 0.5
     }
     // The cities on the cycle of `i`, itself included.
-    def linked(i: City, j: City) {
+    define linked(i: City, j: City) {
         next(i, j)
     }
-    def linked(i: City, j: City) {
+    define linked(i: City, j: City) {
         exists k {
             linked(i, k) and
             next(k, j)
         }
     }
     // A cycle is named by its least city.
-    def tour(key i: City, t: City) {
+    define tour(i: City) -> (t: City) {
         linked(i, t) and
         not exists j {
             linked(i, j) and
@@ -78,13 +76,13 @@ module tsp {
         }
     }
     // The arcs that leave cycle `t`: from a city on it to one that is not.
-    def leaves(t: City, i: City, j: City) {
+    define leaves(t: City, i: City, j: City) {
         tour(i, t) and
         (i, j) in dist and
         not tour(j, t)
     }
     // The cycles that miss a city: none once the solution is one tour.
-    def subtour(t: City) {
+    define subtour(t: City) {
         leaves(t, _, _)
     }
 
@@ -102,13 +100,20 @@ module tsp {
         not subtour(_)
     }
 
-    output route(i, j, blocks) {
-        go[i, j] > 0.5 and
-        blocks = dist[i, j]
+    output route {
+        for (i, j) in go where go[i, j] > 0.5 {
+            i,
+            j,
+            blocks: dist[i, j],
+        }
     }
     // Every row the lazy requirement added, with the arcs that leave its
     // cycle in the final tour.
-    output cuts(t, index, leaving) {
-        solution::tsp::connected::comparison(t, index, leaving, "lower", _)
+    output cuts {
+        for t, index, leaving where solution::tsp::connected::comparison(t, index, leaving, "lower", _) {
+            t,
+            index,
+            leaving,
+        }
     }
 }

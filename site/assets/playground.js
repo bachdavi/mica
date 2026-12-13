@@ -2,17 +2,6 @@
 // (`mica run --jsonl`), with each output as a table.
 import { highlight } from "./highlight.js";
 
-const first = `// A complete first model (see the documentation's first section).
-use std::sum;
-
-def item { 0..3 }
-var amount(k: i64) -> (value: integer) { item(k) and value >= 2 }
-
-minimize total { sum { amount[k] for k } }
-
-output amounts(k, value) { k in item and value = amount[k] }
-`;
-
 const $ = (id) => document.getElementById(id);
 const source = $("source");
 const highlighted = $("highlighted");
@@ -37,7 +26,6 @@ function render() {
     gutterLines = lines;
   }
   syncScroll();
-  localStorage.setItem("mica-playground-source", source.value);
 }
 
 function syncScroll() {
@@ -50,11 +38,11 @@ function syncScroll() {
 function insert(text) {
   if (!document.execCommand("insertText", false, text)) {
     source.setRangeText(text, source.selectionStart, source.selectionEnd, "end");
-    render();
+    saveEdit();
   }
 }
 
-source.addEventListener("input", render);
+source.addEventListener("input", saveEdit);
 source.addEventListener("scroll", syncScroll);
 source.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
@@ -104,6 +92,7 @@ function mica(args, { stdin = "" } = {}) {
 }
 
 function setRunning(running) {
+  exampleSelect.disabled = running;
   runButton.textContent = running ? "Stop" : "Run";
   runButton.classList.toggle("running", running);
 }
@@ -114,6 +103,7 @@ function setStatus(text, failed = false) {
 }
 
 async function run() {
+  if (source.readOnly) return;
   if (pending) return stop();
   setRunning(true);
   setStatus("Solving…");
@@ -273,21 +263,56 @@ const decoder = new TextDecoder();
 const toBase64 = (text) => btoa(String.fromCharCode(...encoder.encode(text))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 const fromBase64 = (text) => decoder.decode(Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0)));
 
-async function loadExamples() {
-  exampleSelect.append(new Option("First model", ""));
-  const names = await fetch(new URL("examples/index.json", import.meta.url)).then((r) => r.json()).catch(() => []);
-  for (const name of names) exampleSelect.append(new Option(name.replaceAll("_", " "), name));
+// Store edits separately from the selected example. Reload unedited examples
+// from the site so that a language update also updates the editor.
+const draftKey = "mica-playground-draft";
+const selectionKey = "mica-playground-example";
+const draft = new Option("Saved draft", "draft");
+const previous = localStorage.getItem("mica-playground-source");
+const shared = location.hash.match(/^#model=(.*)$/)?.[1];
+
+function saveEdit() {
+  render();
+  localStorage.setItem(draftKey, source.value);
+  if (!draft.parentNode) exampleSelect.append(draft);
+  exampleSelect.value = draft.value;
+  localStorage.setItem(selectionKey, draft.value);
 }
 
-exampleSelect.addEventListener("change", async () => {
+async function exampleFile(file) {
+  const response = await fetch(new URL(`examples/${file}`, import.meta.url), { cache: "no-cache" });
+  if (!response.ok) throw new Error(`Cannot load ${file}: ${response.status}`);
+  return response;
+}
+
+async function loadExample() {
   const name = exampleSelect.value;
-  const text = name ? await fetch(new URL(`examples/${name}.mica`, import.meta.url)).then((r) => r.text()) : first;
-  resetObjectives();
-  setSource(text);
-  outputs.replaceChildren();
-  log.textContent = "";
-  setStatus("Ready.");
-});
+  setLoading(true);
+  try {
+    let text;
+    if (name === "draft") text = localStorage.getItem(draftKey);
+    else if (name === "previous") text = previous;
+    else if (name === "shared") text = fromBase64(shared);
+    else text = await (await exampleFile(`${name}.mica`)).text();
+    resetObjectives();
+    setSource(text);
+    if (name !== "shared") localStorage.setItem(selectionKey, name);
+    outputs.replaceChildren();
+    log.textContent = "";
+    setStatus("Ready: Run or Ctrl+Enter.");
+  } catch (error) {
+    setStatus(error.message, true);
+  } finally {
+    setLoading(false);
+  }
+}
+
+function setLoading(loading) {
+  source.readOnly = loading;
+  for (const control of [exampleSelect, runButton, $("format"), $("share")]) control.disabled = loading;
+}
+
+exampleSelect.addEventListener("change", loadExample);
 
 $("share").addEventListener("click", () => {
   const url = `${location.origin}${location.pathname}#model=${toBase64(source.value)}`;
@@ -298,8 +323,22 @@ $("share").addEventListener("click", () => {
 runButton.addEventListener("click", run);
 $("format").addEventListener("click", format);
 
-const shared = location.hash.match(/^#model=(.*)$/)?.[1];
-setSource(shared ? fromBase64(shared) : localStorage.getItem("mica-playground-source") ?? first);
-loadExamples();
 startWorker();
-setStatus("Ready: Run or Ctrl+Enter.");
+setLoading(true);
+try {
+  const names = await (await exampleFile("index.json")).json();
+  for (const name of names) {
+    exampleSelect.append(new Option(name[0].toUpperCase() + name.slice(1).replaceAll("_", " "), name));
+  }
+} catch (error) {
+  setStatus(error.message, true);
+}
+// The old editor saved even untouched models. Keep that text available
+// without letting an outdated starter override the current example.
+if (previous !== null) exampleSelect.append(new Option("Previous editor contents", "previous"));
+if (localStorage.getItem(draftKey) !== null) exampleSelect.append(draft);
+if (shared) exampleSelect.append(new Option("Shared model", "shared"));
+exampleSelect.value = shared ? "shared" : localStorage.getItem(selectionKey) ?? "first_model";
+if (!exampleSelect.value) exampleSelect.selectedIndex = 0;
+if (exampleSelect.value) await loadExample();
+else setLoading(false);

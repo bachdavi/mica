@@ -20,7 +20,7 @@ pub const Variable = struct {
     kind: Air.DecisionType,
     lower: f64,
     upper: f64,
-    /// A decision of a `var` declaration, or the indicator binary of an
+    /// A decision of a `choose` declaration, or the indicator binary of an
     /// alternative of a requirement instance (`Alternative`): then
     /// `declaration`, `keys` and `name` are the requirement instance's and
     /// `column` numbers the alternative.

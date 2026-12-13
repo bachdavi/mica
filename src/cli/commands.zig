@@ -490,8 +490,8 @@ const query_usage =
     \\
     \\    --expr <mica>
     \\        Evaluate Mica declaring one or more outputs, e.g.
-    \\        output shipped(w, s, n) { ... }. Column names come from the
-    \\        output's parameters.
+    \\        output shipped { for ... { w, s, n } }. Column names come from the
+    \\        output's projection.
     \\
     \\    --file <path>
     \\        Read the Mica to evaluate from a file.
@@ -523,7 +523,7 @@ const query_usage =
     \\    mica query --list plan::
     \\    mica query --describe plan::make
     \\    mica query --run <id> --csv plan::make
-    \\    mica query --expr 'output taken(k) { model::take(k, _) }'
+    \\    mica query --expr 'output taken { for k in model::take { k } }'
     \\
     \\NOTES
     \\    Expressions may not declare into model or solution, nor

@@ -35,12 +35,12 @@ const rows = 8;
 
 /// Counts the calls and bytes a backing allocator serves. A grown or moved
 /// allocation counts as a call and by its added bytes.
-const Counting = struct {
+pub const Counting = struct {
     backing: Allocator,
     calls: u64 = 0,
     bytes: u64 = 0,
 
-    fn allocator(counting: *Counting) Allocator {
+    pub fn allocator(counting: *Counting) Allocator {
         return .{ .ptr = counting, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
 
@@ -86,22 +86,22 @@ fn program(gpa: Allocator, workload: Workload, depth: usize) !struct { source: [
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     const w = &out.writer;
-    try w.print("def node {{ 0..{d} }}\n", .{rows});
-    try w.print("def edge(a: i64, b: i64) {{ node(a) and b = (a + 1) % {d} }}\n", .{rows});
-    try w.writeAll("def gone { 0 }\n");
+    try w.print("define node {{ 0..{d} }}\n", .{rows});
+    try w.print("define edge(a: i64, b: i64) {{ node(a) and b = (a + 1) % {d} }}\n", .{rows});
+    try w.writeAll("define gone { 0 }\n");
     var expected: usize = undefined;
     switch (workload) {
         .chain => {
             // Every rule keeps the nodes that are not `gone`.
-            try w.writeAll("def r0(k: i64) { node(k) }\n");
-            for (1..depth + 1) |i| try w.print("def r{d}(k: i64) {{ r{d}(k) and edge(k, _) and not gone(k) }}\n", .{ i, i - 1 });
-            try w.print("def result(k: i64) {{ r{d}(k) }}\n", .{depth});
+            try w.writeAll("define r0(k: i64) { node(k) }\n");
+            for (1..depth + 1) |i| try w.print("define r{d}(k: i64) {{ r{d}(k) and edge(k, _) and not gone(k) }}\n", .{ i, i - 1 });
+            try w.print("define result(k: i64) {{ r{d}(k) }}\n", .{depth});
             expected = rows - 1;
         },
         .nested => {
             // `not exists a1 { edge(k, a1) and not exists a2 { ... } }`: the
             // innermost holds for every node, so the levels alternate.
-            try w.writeAll("def result(k: i64) { node(k)");
+            try w.writeAll("define result(k: i64) { node(k)");
             for (1..depth + 1) |i| {
                 try w.print(" and not exists a{d} {{ edge(", .{i});
                 if (i == 1) try w.writeAll("k") else try w.print("a{d}", .{i - 1});
@@ -112,7 +112,7 @@ fn program(gpa: Allocator, workload: Workload, depth: usize) !struct { source: [
             expected = if (depth % 2 == 0) rows else 0;
         },
         .wide => {
-            try w.writeAll("def result(k: i64) { exists ");
+            try w.writeAll("define result(k: i64) { exists ");
             for (1..depth + 1) |i| try w.print("{s}a{d}", .{ if (i == 1) "" else ", ", i });
             try w.writeAll(" { node(k)");
             for (1..depth + 1) |i| {
@@ -125,10 +125,10 @@ fn program(gpa: Allocator, workload: Workload, depth: usize) !struct { source: [
         },
         .rounds => {
             // A path, not a ring: one new distance per round.
-            try w.print("def step(a: i64, b: i64) {{ a in 0..{d} and b = a + 1 }}\n", .{depth});
-            try w.writeAll("def reach(b: i64) { b = 0 }\n");
-            try w.writeAll("def reach(b: i64) { exists a { reach(a) and step(a, b) } }\n");
-            try w.writeAll("def result(k: i64) { reach(k) }\n");
+            try w.print("define step(a: i64, b: i64) {{ a in 0..{d} and b = a + 1 }}\n", .{depth});
+            try w.writeAll("define reach(b: i64) { b = 0 }\n");
+            try w.writeAll("define reach(b: i64) { exists a { reach(a) and step(a, b) } }\n");
+            try w.writeAll("define result(k: i64) { reach(k) }\n");
             expected = depth + 1;
         },
     }

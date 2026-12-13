@@ -56,6 +56,25 @@ pub fn run(scratch: Allocator, owned: Allocator, air: *const Air) Allocator.Erro
     @memset(analysis.guards, false);
     @memset(analysis.guarded, false);
     analysis.solve(core.declarations);
+    var result: Result = .{
+        .symbolic = columns,
+        .guarded = try owned.dupe(bool, analysis.guarded),
+        .variables = analysis.variables,
+        .diagnostic = try analysis.domainError(scratch, owned, core.declarations),
+    };
+    if (result.diagnostic != null) return result;
+    // Check the lowered guard after dependency propagation so aliases,
+    // relational calls and derived predicates are covered as well as reads.
+    for (air.instructions, analysis.guards) |inst, guarded| {
+        if (inst.conditional_guard and guarded) {
+            result.diagnostic = .{
+                .tag = .invalid_declaration,
+                .location = inst.location,
+                .message = "an if condition must depend only on data before solving",
+            };
+            return result;
+        }
+    }
     // The same fixed point seeded with only the `continuous` decision columns:
     // which values depend on a continuous decision. A strict comparison of
     // such a value (written, or the complement of a negated one) has no
@@ -79,10 +98,8 @@ pub fn run(scratch: Allocator, owned: Allocator, air: *const Air) Allocator.Erro
     @memset(reals.guarded, false);
     reals.solve(core.declarations);
     analysis.reals = &reals;
-    const variables = analysis.variables;
-    if (try analysis.membershipError(scratch, owned, core.declarations)) |diagnostic| return .{ .symbolic = columns, .guarded = try owned.dupe(bool, analysis.guarded), .variables = variables, .diagnostic = diagnostic };
-    if (try analysis.modelError(owned, core.declarations)) |diagnostic| return .{ .symbolic = columns, .guarded = try owned.dupe(bool, analysis.guarded), .variables = variables, .diagnostic = diagnostic };
-    return .{ .symbolic = columns, .guarded = try owned.dupe(bool, analysis.guarded), .variables = variables, .diagnostic = null };
+    result.diagnostic = try analysis.membershipError(scratch, owned, core.declarations) orelse try analysis.modelError(owned, core.declarations);
+    return result;
 }
 
 const Analysis = struct {
@@ -284,6 +301,35 @@ const Analysis = struct {
         }
     }
 
+    /// Projecting away a decision's values leaves fixed keys. Only a
+    /// symbolic key or a test of a symbolic value changes the domain.
+    fn domainError(an: *const Analysis, scratch: Allocator, owned: Allocator, declarations: []const Core.Declaration) Allocator.Error!?Air.Diagnostic {
+        for (declarations) |decl| {
+            const def = decl.definition;
+            const relation = an.air.relations[def.relation];
+            if (relation.kind != .variable) continue;
+            const body = decl.body orelse continue;
+            const cause = if (an.guardOf(body)) an.membershipCause(body) else for (def.parameters[0..relation.key_count]) |key| {
+                if (an.term(key)) break body.ref();
+            } else continue;
+            const inst = an.air.instructions[cause];
+            const name = Air.displayName(an.air.relations[relation.choice_view orelse def.relation].name);
+            const message = if (inst.data == .call) blk: {
+                const to = an.air.relations[inst.data.call.relation];
+                const target = an.air.relations[to.choice_view orelse inst.data.call.relation];
+                break :blk try std.fmt.allocPrint(owned, "the keys of '{s}' must be data (known before solving), but this reads '{s}', {s}", .{ name, Air.displayName(target.name), if (to.kind == .variable) "a decision" else "which is decision-dependent" });
+            } else try std.fmt.allocPrint(owned, "the keys of '{s}' must be data (known before solving), but depend on decision values", .{name});
+            return .{
+                .tag = .stage,
+                .location = inst.location,
+                .message = message,
+                .notes = if (inst.data == .call) try an.air.decisionChain(owned, scratch, inst.data.call.relation) else &.{},
+                .help = "Select a decision's keys from data, and state conditions on decision values in a `require`.",
+            };
+        }
+        return null;
+    }
+
     /// The first construct (in source order) HiGHS cannot model.
     fn modelError(an: *const Analysis, owned: Allocator, declarations: []const Core.Declaration) Allocator.Error!?Air.Diagnostic {
         var found: ?Air.Diagnostic = null;
@@ -348,7 +394,10 @@ const Analysis = struct {
             .tt, .ff => {},
             .atom => |atom| for (atom.args) |arg| an.termErrors(arg, found),
             .bind => |b| an.termErrors(b.value, found),
-            .bound => |b| an.termErrors(b.endpoint, found),
+            .bound => |b| {
+                if (an.term(b.endpoint)) reportTag(found, .stage, an.air.instructions[b.endpoint].location, "decision bounds must be data; compare decision values in a `require`");
+                an.termErrors(b.endpoint, found);
+            },
             .cmp => |c| {
                 an.termErrors(c.lhs, found);
                 an.termErrors(c.rhs, found);
@@ -411,7 +460,13 @@ const Analysis = struct {
                 try an.hiddenKeys(owned, pair.rhs, r, found);
             },
             .neg => |n| try an.hiddenKeys(owned, n.inner, r, found),
-            .exists => |q| try an.hiddenKeys(owned, q.body, r, found),
+            .exists => |q| {
+                // Projecting the keys of a choice hides all candidates and
+                // the bit itself. No decision value enters the contribution.
+                if (an.air.instructions[q.ref].domain_projection and q.body.* == .atom and
+                    q.body.atom.source == .relation and an.air.relations[q.body.atom.source.relation].choice_view != null) return;
+                try an.hiddenKeys(owned, q.body, r, found);
+            },
             .forall => |q| try an.hiddenKeys(owned, q.body, r, found),
             .atom => |atom| {
                 const relation = switch (atom.source) {

@@ -10,22 +10,22 @@
 use std::sum;
 
 module source {
-    entity Machine { key name: string }
-    entity Order { key id: string, due: f64, weight: f64 }
+    entity Machine(name: string);
+    entity Order(id: string) { due: f64, weight: f64 }
     // Step `step` of order `order`.
-    entity Op { key order: Order, key step: i64, machine: Machine, hours: f64 }
+    entity Op(order: Order, step: i64) { machine: Machine, hours: f64 }
 
-    def Machine {
+    define Machine {
         "lathe";
         "mill";
         "drill"
     }
-    def Order {
+    define Order {
         ("A17", 5.0, 2.0);
         ("B04", 6.0, 1.0);
         ("C22", 7.0, 1.0)
     }
-    def Op {
+    define Op {
         ("A17", 1, "lathe", 2.0);
         ("A17", 2, "mill", 1.5);
         ("A17", 3, "drill", 1.0);
@@ -36,11 +36,11 @@ module source {
         ("C22", 3, "mill", 2.0)
     }
     // The plant calendar names machines as plain strings.
-    def maintenance(key machine: string, from: f64, to: f64) {
+    define maintenance(machine: string) -> (from: f64, to: f64) {
         ("mill", 0.0, 1.0)
     }
     // Steps a customer asked to start early, by order and step number.
-    def expedite(key order: string, key step: i64) {
+    define expedite(order: string, step: i64) {
         ("C22", 2)
     }
 }
@@ -50,30 +50,30 @@ module plan {
 
     // The step after `j` in its order. A head typed `Op` ranges over its
     // keys, so a last step has no row.
-    def next(key j: Op, n: Op) {
+    define next(j: Op) -> (n: Op) {
         n.order = j.order and
         n.step = j.step + 1
     }
     // Two steps on one machine, each pair once: `<` orders keys by order,
     // then by step.
-    def pair(i: Op, k: Op) {
+    define pair(i: Op, k: Op) {
         i.machine = k.machine and
         i < k
     }
     // `as Machine` checks each name against `Machine`: a name that is no
     // machine is reported as an error.
-    def down(key m: Machine, from: f64, to: f64) {
+    define down(m: Machine) -> (from: f64, to: f64) {
         exists name {
             maintenance(name, from, to) and
             m = name as Machine
         }
     }
 
-    var start(j: Op) -> (hour: continuous) {
+    choose start(j in Op) -> (hour: continuous) {
         hour >= 0.0 and
         hour <= 24.0
     }
-    var late(o: Order) -> (hours: continuous) {
+    choose late(o in Order) -> (hours: continuous) {
         hours >= 0.0
     }
 
@@ -116,13 +116,19 @@ module plan {
         sum { o.weight * late[o] for o in Order }
     }
 
-    output schedule(j: Op, machine, from, to) {
-        machine = j.machine and
-        from = start[j] and
-        to = from + j.hours
+    output schedule {
+        for j in Op {
+            let from = start[j];
+            j,
+            machine: j.machine,
+            from,
+            to: from + j.hours,
+        }
     }
-    output lateOrders(o: Order, hours) {
-        hours = late[o] and
-        hours > 0.001
+    output lateOrders {
+        for o in Order where late[o] > 0.001 {
+            o,
+            hours: late[o],
+        }
     }
 }

@@ -4,7 +4,7 @@
 // The page ends a long solve by terminating the worker.
 import { Wasi } from "./wasi.js";
 
-const module = WebAssembly.compileStreaming(fetch(new URL("mica.wasm", import.meta.url)));
+const module = WebAssembly.compileStreaming(fetch(new URL("mica.wasm", import.meta.url), { cache: "no-cache" }));
 
 self.onmessage = async ({ data: { id, args, files = {}, stdin = "" } }) => {
   try {

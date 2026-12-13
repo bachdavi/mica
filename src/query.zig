@@ -37,6 +37,7 @@ const undefined_rows = @import("evaluation/undefined.zig");
 const Grounding = @import("evaluation/Grounding.zig");
 const model_build = @import("evaluation/model.zig");
 const SourceDiagnostic = @import("diagnostics/source.zig");
+const Report = @import("diagnostics/Report.zig");
 const progress = @import("diagnostics/progress.zig");
 const text_table = @import("text_table.zig");
 const Allocator = std.mem.Allocator;
@@ -158,7 +159,7 @@ pub fn evaluate(gpa: Allocator, io: std.Io, evaluated: Run, request: Request, ou
         const expectations = try expectationRelations(a, &analyzed.air, &model_air);
         if (outputs.len == 0 and expectations.len == 0) {
             if (!in_query) return true;
-            try err.writeAll("The expression must declare an output, e.g. `output shipped(w, s, n) { ... }`.\n");
+            try err.writeAll("The expression must declare an output, e.g. `output shipped { for (w, s) in model::ship { w, s, units: model::ship[w, s] } }`.\n");
             return false;
         }
         if (request.format == .csv and outputs.len > 1) {
@@ -243,7 +244,7 @@ pub fn checkOutputs(gpa: Allocator, owned: Allocator, request: Request, live: Ca
     const outputs = try outputRelations(a, &analyzed.air, false);
     const expectations = try expectationRelations(a, &analyzed.air, &model_air);
     if (outputs.len == 0 and expectations.len == 0) return &.{};
-    try analyzed.air.retainReachable(gpa, try groundedRoots(a, outputs, expectations));
+    try analyzed.air.retainReachable(gpa, try groundedRoots(a, &analyzed.air, outputs, expectations));
     var sources: std.ArrayList(Air.ExternalSource) = .empty;
     // Table names and columns point into `analyzed`, freed on return.
     for (try optimize.externalSources(owned, &analyzed.air)) |source| {
@@ -471,10 +472,10 @@ const Builder = struct {
             solves = @intFromFloat(m.value);
         };
         try b.views.row(round, &.{.{ .i64 = solves }});
-        try w.writeAll("def solution::status(status: string) { @\"run://summary\"(status) }\n" ++
-            "def solution::round(round: i64) { @\"run://round\"(round) }\n" ++
-            "def solution::objective(value: f64) { @\"run://objective\"(value) }\n" ++
-            "def solution::metric(name: string, value: f64) { @\"run://metric\"(name, value) }\n");
+        try w.writeAll("define solution::status(status: string) { @\"run://summary\"(status) }\n" ++
+            "define solution::round(round: i64) { @\"run://round\"(round) }\n" ++
+            "define solution::objective(value: f64) { @\"run://objective\"(value) }\n" ++
+            "define solution::metric(name: string, value: f64) { @\"run://metric\"(name, value) }\n");
         try b.entries.appendSlice(a, &.{
             .{ .name = "solution::status", .description = "solver status, e.g. \"optimal\"" },
             .{ .name = "solution::round", .description = "number of solves of the run" },
@@ -492,7 +493,7 @@ const Builder = struct {
             if (!std.math.isFinite(limit)) continue;
             try b.views.row(certificate, &.{ .{ .string = model.roots[root].name }, .{ .string = try keyText(a, model.roots[root].keys) }, .{ .string = if (lower) "lower" else "upper" }, .{ .f64 = limit }, .{ .f64 = pair.multiplier } });
         }
-        try w.writeAll("def solution::certificate(name: string, keys: string, bound: string, limit: f64, multiplier: f64) { @\"run://certificate\"(name, keys, bound, limit, multiplier) }\n");
+        try w.writeAll("define solution::certificate(name: string, keys: string, bound: string, limit: f64, multiplier: f64) { @\"run://certificate\"(name, keys, bound, limit, multiplier) }\n");
         try b.entries.append(a, .{ .name = "solution::certificate", .description = "LP infeasibility proof: comparison bounds whose weighted sum is contradictory", .needs = .diagnosis });
         try b.structure();
         try b.domainChanges();
@@ -594,13 +595,14 @@ const Builder = struct {
         assert(relation.kind == .variable);
         const columns = relation.decisions.len;
         const variables = b.loaded.model.variables;
+        const name = b.model.relations[relation.choice_view orelse id].name;
         var matching: u32 = 0;
-        for (variables) |v| matching += @intFromBool(std.mem.eql(u8, v.name, relation.name));
+        for (variables) |v| matching += @intFromBool(std.mem.eql(u8, v.name, name));
         var result: std.ArrayList(Group) = try .initCapacity(a, matching);
         var group_of: std.HashMapUnmanaged([]const Value, usize, KeysContext, std.hash_map.default_max_load_percentage) = .empty;
         try group_of.ensureTotalCapacity(a, matching);
         for (variables, 0..) |v, index| {
-            if (!std.mem.eql(u8, v.name, relation.name)) continue;
+            if (!std.mem.eql(u8, v.name, name)) continue;
             const slot = group_of.getOrPutAssumeCapacity(v.keys);
             if (!slot.found_existing) {
                 const ids = try a.alloc(?usize, columns);
@@ -665,7 +667,7 @@ const Builder = struct {
 
     fn fillSource(b: *Builder, view: *View) !void {
         for (b.model.relations, 0..) |relation, id| {
-            if (!nameable(relation.name)) continue;
+            if (!nameable(relation.name) or relation.choice_view != null) continue;
             const line = for (b.model.definitions) |definition| {
                 if (definition.relation == id and definition.start < definition.end) break b.model.instructions[definition.start].location.line;
             } else continue;
@@ -673,7 +675,7 @@ const Builder = struct {
             for (0..line) |_| _ = lines.next();
             const kind: []const u8 = switch (relation.kind) {
                 .variable => "decision",
-                else => @tagName(relation.kind),
+                else => if (relation.choice_bits != null) "decision" else @tagName(relation.kind),
             };
             try b.views.row(view, &.{ .{ .string = relation.name }, .{ .string = kind }, .{ .i64 = @intCast(line + 1) }, .{ .string = std.mem.trim(u8, lines.next() orelse "", " \t\r") } });
         }
@@ -789,14 +791,14 @@ const Builder = struct {
         _ = try b.views.add("disconnected", &.{ "name", "keys", "col" }, &.{ .string, .string, .i64 }, .given);
         _ = try b.views.add("diagnosis_lines", &.{ "line", "text" }, &.{ .i64, .string }, .given);
         _ = try b.views.add("iis", &.{ "kind", "name", "keys", "bound" }, &.{ .string, .string, .string, .string }, .given);
-        try w.writeAll("def solution::source(name: string, kind: string, line: i64, text: string) { @\"run://source\"(name, kind, line, text) }\n" ++
-            "def solution::disconnected(name: string, keys: string, column: i64) { @\"run://disconnected\"(name, keys, column) }\n" ++
-            "def solution::constant(name: string, keys: string, satisfied: bool) { @\"run://constant\"(name, keys, satisfied) }\n" ++
-            "def solution::emptyRequirement(name: string, keys: string) { @\"run://empty_requirement\"(name, keys) }\n" ++
-            "def solution::checks(name: string, failures: i64) { @\"run://checks\"(name, failures) }\n" ++
-            "def solution::invalidDecision(name: string, keys: string, column: i64, value: f64, problem: string) { @\"run://invalid_decision\"(name, keys, column, value, problem) }\n" ++
-            "def solution::diagnosis(line: i64, text: string) { @\"run://diagnosis_lines\"(line, text) }\n" ++
-            "def solution::iis(kind: string, name: string, keys: string, bound: string) { @\"run://iis\"(kind, name, keys, bound) }\n");
+        try w.writeAll("define solution::source(name: string, kind: string, line: i64, text: string) { @\"run://source\"(name, kind, line, text) }\n" ++
+            "define solution::disconnected(name: string, keys: string, column: i64) { @\"run://disconnected\"(name, keys, column) }\n" ++
+            "define solution::constant(name: string, keys: string, satisfied: bool) { @\"run://constant\"(name, keys, satisfied) }\n" ++
+            "define solution::emptyRequirement(name: string, keys: string) { @\"run://empty_requirement\"(name, keys) }\n" ++
+            "define solution::checks(name: string, failures: i64) { @\"run://checks\"(name, failures) }\n" ++
+            "define solution::invalidDecision(name: string, keys: string, column: i64, value: f64, problem: string) { @\"run://invalid_decision\"(name, keys, column, value, problem) }\n" ++
+            "define solution::diagnosis(line: i64, text: string) { @\"run://diagnosis_lines\"(line, text) }\n" ++
+            "define solution::iis(kind: string, name: string, keys: string, bound: string) { @\"run://iis\"(kind, name, keys, bound) }\n");
         try b.entries.appendSlice(a, &.{
             .{ .name = "solution::source", .description = "first source line of every declaration in the saved model" },
             .{ .name = "solution::disconnected", .description = "decision columns the solve cannot depend on: no constraint path to the selected objective, or in no comparison when there is none", .needs = .computed },
@@ -812,7 +814,7 @@ const Builder = struct {
     /// `solution::domainChange` relative to `baseline` (`fillDomainChange`).
     fn domainChanges(b: *Builder) !void {
         _ = try b.views.add("domain_change", &.{ "change", "kind", "name", "keys", "col" }, &.{ .string, .string, .string, .string, .i64 }, .domain_change);
-        try b.prelude.writer.writeAll("def solution::domainChange(change: string, kind: string, name: string, keys: string, column: i64) { @\"run://domain_change\"(change, kind, name, keys, column) }\n");
+        try b.prelude.writer.writeAll("define solution::domainChange(change: string, kind: string, name: string, keys: string, column: i64) { @\"run://domain_change\"(change, kind, name, keys, column) }\n");
         try b.entries.append(b.a, .{ .name = "solution::domainChange", .description = "instances added or removed relative to the --baseline run", .needs = .baseline });
     }
 
@@ -825,7 +827,7 @@ const Builder = struct {
         for (b.model.relations, 0..) |relation, index| {
             if (relation.kind != .variable and relation.kind != .requirement) continue;
             // An expectation constrains nothing: it has no solver rows.
-            if (relation.expect) continue;
+            if (relation.expect or (relation.kind == .requirement and relation.choice_view != null)) continue;
             const id: Air.RelationId = @intCast(index);
             const names = try parameterNames(a, b.model, id);
             if (relation.kind == .variable) {
@@ -843,6 +845,7 @@ const Builder = struct {
                     .description = try std.fmt.allocPrint(a, "decision ({s}) at its saved value", .{kinds.written()}),
                     .needs = .assignment,
                 }}, &.{});
+                if (relation.choice_view != null) continue;
                 // The same values among the run's results, as the model
                 // itself reads them between solves (`Air.results_scheme`).
                 try keyed.view(try std.fmt.allocPrint(a, "value_{d}", .{id}), null, value_columns, params, f64s, .{ .relation = id, .part = .value }, &.{.{
@@ -1010,7 +1013,7 @@ const Keyed = struct {
             if (leading) |l| arguments[0] = .{ .param = try self.unique(l.param), .type = l.type };
             for (self.key_names, self.keys, 0..) |key, ty, k| arguments[@intFromBool(leading != null) + k] = .{ .param = key, .type = ty };
             for (selected.items) |i| arguments[values + i] = .{ .param = try self.unique(params[i]), .type = value_types[i] };
-            try w.print("def {s}(", .{relation.name});
+            try w.print("define {s}(", .{relation.name});
             var first = true;
             for (arguments) |argument| if (argument) |pair| {
                 try w.print("{s}{s}: {t}", .{ if (first) "" else ", ", pair.param, pair.type });
@@ -1183,12 +1186,22 @@ const Session = struct {
         return .{ .tree = tree, .air = air, .located = located };
     }
 
+    const IntegritySink = struct {
+        located: Located,
+        err: *std.Io.Writer,
+
+        pub fn integrityError(sink: IntegritySink, location: ?Air.Location, message: []const u8) !void {
+            const loc = location orelse return sink.err.print("error: {s}\n", .{message});
+            try sink.located.render(sink.err, loc.start, loc.end, message, &.{}, null);
+        }
+    };
+
     /// Drops the definitions `outputs` and `expectations` do not reach, fills
     /// the computed views the rest uses, then evaluates. Returns null after
     /// printing diagnostics.
     fn ground(self: Session, analyzed: *Analyzed, outputs: []const Output, expectations: []const Expectation, err: *std.Io.Writer) !?Grounded {
         assert(outputs.len + expectations.len != 0);
-        try analyzed.air.retainReachable(self.gpa, try groundedRoots(self.a, outputs, expectations));
+        try analyzed.air.retainReachable(self.gpa, try groundedRoots(self.a, &analyzed.air, outputs, expectations));
         try self.fillComputed(&analyzed.air, err);
         var diagnostic: Plan.Diagnostic = .{};
         var plan = Plan.initWithDiagnostic(self.gpa, &analyzed.air, &diagnostic) catch |e| {
@@ -1212,24 +1225,31 @@ const Session = struct {
         try self.attachExternals(&grounded);
         const counts = try self.a.alloc(u64, grounded.plan.graph.operators.len);
         @memset(counts, 0);
-        var failed: ?Plan.RelationId = null;
-        Evaluator.execute(self.gpa, &grounded.plan, &grounded.state, .{ .grounding = &grounded.grounding, .undefined_rows = counts, .failed = &failed }) catch |e| switch (e) {
+        var duplicates: std.ArrayList(Evaluator.Duplicate) = .empty;
+        defer {
+            for (duplicates.items) |duplicate| self.gpa.free(duplicate.key);
+            duplicates.deinit(self.gpa);
+        }
+        Evaluator.execute(self.gpa, &grounded.plan, &grounded.state, .{ .grounding = &grounded.grounding, .undefined_rows = counts, .duplicates = &duplicates }) catch |e| switch (e) {
             error.OutOfMemory => return e,
             else => {
-                if (e == error.DuplicateKey and failed != null) {
-                    const relation = grounded.plan.relations[failed.?];
-                    if (relation.read_prefix == 0)
-                        try err.print("Evaluation failed: '{s}' has several rows, but it is read as a value (`{s}`), which needs at most one\n", .{ relation.name, relation.name })
-                    else if (relation.read_prefix) |width|
-                        try err.print("Evaluation failed: '{s}' has several rows with the same values in its first {d} column(s), but `{s}[...]` reads its value by them, which needs at most one row\n", .{ relation.name, width, relation.name })
-                    else
-                        try err.print("Evaluation failed: '{s}' has two rows with the same key, but a relation with `key` columns has one row per key\n", .{relation.name});
+                if (e == error.DuplicateKey and duplicates.items.len != 0) {
+                    for (duplicates.items) |duplicate| {
+                        var buffer: [512]u8 = undefined;
+                        const message = Report.duplicateMessage(&buffer, &grounded.plan, duplicate) catch "duplicate key";
+                        try err.print("Evaluation failed: {s}\n", .{std.mem.cutPrefix(u8, message, "grounding failed: ") orelse message});
+                    }
                 } else try err.print("Evaluation failed: {t}\n", .{e});
                 grounded.deinit(self.gpa);
                 return null;
             },
         };
         grounded.undefined_rows = try self.reportUndefined(&grounded.plan, analyzed.located, counts, err);
+        const sink = IntegritySink{ .located = analyzed.located, .err = err };
+        if (try Report.checkIntegrity(sink, self.gpa, &grounded.plan, &analyzed.air, &grounded.state) != null) {
+            grounded.deinit(self.gpa);
+            return null;
+        }
         return grounded;
     }
 
@@ -1455,17 +1475,19 @@ const Session = struct {
         const w = &text.writer;
         for (picked, 0..) |index, i| {
             const relation = relations[index];
-            try w.print("output r{d}(", .{i});
+            try w.print("output r{d} {{ for ", .{i});
             if (relation.columns.len == 0) {
-                try w.print("present: bool) {{ {s}() and present = true }}\n", .{relation.entry.name});
+                try w.print("present where {s}() and present = true {{ present }} }}\n", .{relation.entry.name});
                 continue;
             }
             // Untyped: an output takes its column types from its body,
             // entity types included.
             for (relation.types, 0..) |_, k| try w.print("{s}c{d}", .{ if (k == 0) "" else ", ", k });
-            try w.print(") {{ {s}(", .{relation.entry.name});
+            try w.print(" where {s}(", .{relation.entry.name});
             for (relation.columns, 0..) |_, k| try w.print("{s}c{d}", .{ if (k == 0) "" else ", ", k });
-            try w.writeAll(") }\n");
+            try w.writeAll(") { ");
+            for (relation.columns, 0..) |_, k| try w.print("c{d}, ", .{k});
+            try w.writeAll("} }\n");
         }
         var analyzed = (try self.analyze(text.written(), "generated expression", err)) orelse return null;
         errdefer analyzed.deinit(self.gpa);
@@ -1618,7 +1640,7 @@ fn overview(session: Session, builder: *Builder, info: RunInfo, relations: []con
         if (requirement) |name| try hints.append(a, .{ try std.fmt.allocPrint(a, "mica query {s}", .{name}), "binding, slack, or violated per instance" });
     }
     try hints.append(a, .{ "mica query --describe <relation>", "columns, meaning, definition, first rows" });
-    try hints.append(a, .{ "mica query --expr 'output result(...) { ... }'", "any other question, in Mica" });
+    try hints.append(a, .{ "mica query --expr 'output result { for ... { ... } }'", "any other question, in Mica" });
     var width: usize = 0;
     for (hints.items) |hint| width = @max(width, hint[0].len);
     try out.writeAll("\nNext:\n");
@@ -1902,10 +1924,10 @@ pub fn catalog(a: Allocator, air: *const Air, model: *const Air, generated: []co
     try listed.ensureTotalCapacity(a, model.relations.len + air.outputs.len + generated.len);
     for (model.relations, 0..) |relation, model_id| {
         // Synthesized relations (e.g. inline range domains) are not nameable.
-        if (!nameable(relation.name)) continue;
+        if (!nameable(relation.name) or relation.module_constant or relation.choice_view != null) continue;
         const name = try std.fmt.allocPrint(a, "model::{s}", .{relation.name});
         const entry: Entry = switch (relation.kind) {
-            .relation => .{ .name = name, .description = "relation" },
+            .relation => if (relation.choice_bits != null) .{ .name = name, .description = "entity choice at its saved value", .needs = .assignment } else .{ .name = name, .description = "relation" },
             .minimize, .maximize => .{ .name = name, .description = try std.fmt.allocPrint(a, "objective ({t}), one value", .{relation.kind}), .needs = .assignment },
             .variable => for (generated) |entry| {
                 if (std.mem.eql(u8, entry.name, name)) break entry;
@@ -1926,6 +1948,11 @@ pub fn catalog(a: Allocator, air: *const Air, model: *const Air, generated: []co
     for (generated) |entry| if (std.mem.startsWith(u8, entry.name, "solution::")) {
         const id = ids.get(entry.name).?;
         listed.appendAssumeCapacity(.{ .entry = entry, .id = id, .columns = try parameterNames(a, air, id), .types = air.relations[id].columns });
+    };
+    for (model.relations) |relation| if (relation.choice_bits != null) {
+        const id = ids.get(try std.fmt.allocPrint(a, "model::{s}", .{relation.name})) orelse continue;
+        const name = try std.fmt.allocPrint(a, "solution::{s}::value", .{relation.name});
+        try listed.append(a, .{ .entry = .{ .name = name, .description = "selected entity tuple", .needs = .assignment }, .id = id, .columns = try parameterNames(a, air, id), .types = air.relations[id].columns });
     };
     return listed.items;
 }
@@ -2169,7 +2196,7 @@ fn expectationRelations(a: Allocator, air: *const Air, model: *const Air) ![]con
 
 /// What evaluating `outputs` and `expectations` needs: their relations, and
 /// the instances and compared sides of the expectations. Allocated in `a`.
-fn groundedRoots(a: Allocator, outputs: []const Output, expectations: []const Expectation) ![]const Air.RelationId {
+fn groundedRoots(a: Allocator, air: *const Air, outputs: []const Output, expectations: []const Expectation) ![]const Air.RelationId {
     var list: std.ArrayList(Air.RelationId) = try .initCapacity(a, outputs.len + 4 * expectations.len);
     for (outputs) |output| list.appendAssumeCapacity(output.relation);
     for (expectations) |expectation| {
@@ -2177,6 +2204,9 @@ fn groundedRoots(a: Allocator, outputs: []const Output, expectations: []const Ex
         if (expectation.domain) |domain| list.appendAssumeCapacity(domain);
         for (expectation.sides) |side| if (side) |id| list.appendAssumeCapacity(id);
     }
+    // Checks aren't calls: a data column typed by an entity needs its
+    // keys even when the query never explicitly reads that entity.
+    try air.includeIntegrityRoots(a, &list);
     return list.items;
 }
 
@@ -2186,44 +2216,10 @@ fn groundedRoots(a: Allocator, outputs: []const Output, expectations: []const Ex
 /// reads. Samples are allocated in `a`.
 fn expectationFailure(gpa: Allocator, a: Allocator, state: *Database, expectation: Expectation, name: []const u8) !?SolverModel.ExpectFailure {
     const holding = &state.relations[expectation.relation];
-    const domain_id = expectation.domain orelse {
-        if (holding.row_count != 0) return null;
-        return .{ .declaration = expectation.relation, .expectation = name, .count = 1, .samples = &.{} };
-    };
-    const domain = &state.relations[domain_id];
-    const width = holding.schema.len;
-    assert(domain.schema.len == width);
+    const domain = if (expectation.domain) |id| &state.relations[id] else null;
     if (!holding.sorted_unique) try holding.sortAndDeduplicate(gpa);
-    if (!domain.sorted_unique) try domain.sortAndDeduplicate(gpa);
-    var count: u64 = 0;
-    var samples: std.ArrayList([]const Value) = .empty;
-    var matched: usize = 0;
-    for (0..domain.row_count) |row| {
-        // Both are sorted by their columns; merge.
-        const order: std.math.Order = while (matched < holding.row_count) : (matched += 1) {
-            const order = compareRows(holding, matched, domain, row, width);
-            if (order != .lt) break order;
-        } else .gt;
-        if (order == .eq) continue;
-        count += 1;
-        if (samples.items.len == SolverModel.ExpectFailure.sample_limit) continue;
-        const keys = try a.alloc(Value, width);
-        for (keys, 0..) |*key, col| key.* = switch (domain.value(row, col)) {
-            .string => |text| .{ .string = try a.dupe(u8, text) },
-            else => |value| value,
-        };
-        try samples.append(a, keys);
-    }
-    if (count == 0) return null;
-    return .{ .declaration = expectation.relation, .expectation = name, .count = count, .samples = samples.items };
-}
-
-fn compareRows(left: *const Relation, left_row: usize, right: *const Relation, right_row: usize, width: usize) std.math.Order {
-    for (0..width) |col| {
-        const order = compareValues(left.value(left_row, col), right.value(right_row, col));
-        if (order != .eq) return order;
-    }
-    return .eq;
+    if (domain) |rows| if (!rows.sorted_unique) try rows.sortAndDeduplicate(gpa);
+    return model_build.expectationFailure(a, expectation.relation, name, domain, holding);
 }
 
 /// The first `limit` of `total` rows, for `--describe`.

@@ -9,17 +9,17 @@
 use std::{count, max, min, sum};
 
 module source {
-    entity Rack { key name: string }
-    entity Server { key name: string, rack: Rack, cores: f64 }
+    entity Rack(name: string);
+    entity Server(name: string) { rack: Rack, cores: f64 }
     // Each replica serves an equal share of the shard's load, in cores.
-    entity Shard { key name: string, load: f64, replicas: i64 }
+    entity Shard(name: string) { load: f64, replicas: i64 }
 
-    def Rack {
+    define Rack {
         "r1";
         "r2";
         "r3"
     }
-    def Server {
+    define Server {
         ("db1", "r1", 16.0);
         ("db2", "r1", 32.0);
         ("db3", "r2", 16.0);
@@ -27,7 +27,7 @@ module source {
         ("db5", "r3", 32.0);
         ("db6", "r3", 16.0)
     }
-    def Shard {
+    define Shard {
         ("orders", 18.0, 2);
         ("users", 12.0, 2);
         ("events", 16.0, 2);
@@ -38,7 +38,7 @@ module source {
         ("catalog", 7.0, 1)
     }
     // Where the replicas run today.
-    def current(shard: Shard, server: Server) {
+    define current(shard: Shard, server: Server) {
         ("orders", "db2");
         ("orders", "db4");
         ("users", "db2");
@@ -68,27 +68,25 @@ module source {
 module plan {
     use source::{Rack, Server, Shard, current};
 
-    def replicaLoad(key s: Shard, cores: f64) {
+    define replicaLoad(s: Shard) -> (cores: f64) {
         cores = s.load / (s.replicas as f64)
     }
 
-    var place(s: Shard, v: Server) -> (on: binary) {
-        s in Shard
-    }
-    var peak -> (percent: continuous) {
+    choose place(s in Shard, v in Server) -> binary;
+    choose peak -> (percent: continuous) {
         percent <= 100.0
     }
-    var trough -> (percent: continuous) {
+    choose trough -> (percent: continuous) {
         percent >= 0.0
     }
 
     // The percentage of a server's cores its replicas use.
-    def utilization(key v: Server, percent: f64) {
+    define utilization(v: Server) -> (percent: f64) {
         percent = sum { replicaLoad[s] * place[s, v] for s } * 100.0 / v.cores
     }
     // Replicas that leave the server they run on today.
-    def moves(n: f64) {
-        n = sum { 1.0 - place[s, v] for s, v where current(s, v) }
+    define moves -> f64 {
+        sum { 1.0 - place[s, v] for s, v where current(s, v) }
     }
 
     require replicated {
@@ -116,12 +114,22 @@ module plan {
         peak - trough + 2.0 * moves
     }
 
-    output servers(v: Server, percent) {
-        percent = utilization[v]
+    output servers {
+        for v in Server {
+            v,
+            percent: utilization[v],
+        }
     }
     // Each replica's server, and whether it runs there today.
-    output placement(s: Shard, v: Server, change) {
-        place[s, v] > 0.5 and
-        ((current(s, v) and change = "kept") or (not current(s, v) and change = "new"))
+    output placement {
+        for (s, v) in place where place[s, v] > 0.5 {
+            s,
+            v,
+            change: if current(s, v) {
+                "kept"
+            } else {
+                "new"
+            },
+        }
     }
 }

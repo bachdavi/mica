@@ -213,19 +213,19 @@ test "inputs route references by scheme and check arity and types" {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     const cases = [_]struct { source: [:0]const u8, no_databases: bool = false }{
-        .{ .source = "def r(i: i64, n: string) { @\"duckdb://items\"(i, n, _, _) }" },
-        .{ .source = "def r(i: i32, p: f64) { @\"duckdb://main.items\"(i, _, p, _) }" },
-        .{ .source = "def r(s: string, q: f64) { @\"csv://demand\"(s, q) }" },
-        .{ .source = "def r(q: u8) { @\"csv://demand\"(_, q) }" },
-        .{ .source = "def r(i: i64) { @\"duckdb://items\"(i, _, _) }" },
-        .{ .source = "def r(i: u8) { @\"duckdb://items\"(i, _, _, _) }" },
-        .{ .source = "def r(d: f64) { @\"duckdb://items\"(_, _, _, d) }" },
-        .{ .source = "def r(s: string) { exists q { @\"csv://demand\"(s, q) } }" },
-        .{ .source = "def r(s: string) { @\"csv://absent\"(s) }" },
-        .{ .source = "def r(s: string) { @\"csv://missing\"(s) }" },
-        .{ .source = "def r(s: string) { @\"items\"(s) }" },
-        .{ .source = "def r(s: string) { @\"run://summary\"(s) }" },
-        .{ .source = "def r(s: string) { @\"duckdb://items\"(s, _, _, _) }", .no_databases = true },
+        .{ .source = "define r(i: i64, n: string) { @\"duckdb://items\"(i, n, _, _) }" },
+        .{ .source = "define r(i: i32, p: f64) { @\"duckdb://main.items\"(i, _, p, _) }" },
+        .{ .source = "define r(s: string, q: f64) { @\"csv://demand\"(s, q) }" },
+        .{ .source = "define r(q: u8) { @\"csv://demand\"(_, q) }" },
+        .{ .source = "define r(i: i64) { @\"duckdb://items\"(i, _, _) }" },
+        .{ .source = "define r(i: u8) { @\"duckdb://items\"(i, _, _, _) }" },
+        .{ .source = "define r(d: f64) { @\"duckdb://items\"(_, _, _, d) }" },
+        .{ .source = "define r(s: string) { exists q { @\"csv://demand\"(s, q) } }" },
+        .{ .source = "define r(s: string) { @\"csv://absent\"(s) }" },
+        .{ .source = "define r(s: string) { @\"csv://missing\"(s) }" },
+        .{ .source = "define r(s: string) { @\"items\"(s) }" },
+        .{ .source = "define r(s: string) { @\"run://summary\"(s) }" },
+        .{ .source = "define r(s: string) { @\"duckdb://items\"(s, _, _, _) }", .no_databases = true },
     };
     for (cases) |case| {
         var tree = try Ast.parse(gpa, case.source);
@@ -275,11 +275,11 @@ test "snapshots read DuckDB and CSV sources positionally, one entry per distinct
     defer db.deinit();
     var inputs: Inputs = .{ .io = io, .connection = db.connection, .csv_files = &.{.{ .name = "demand", .path = try fixture.path(a, "demand.csv") }} };
     var tree = try Ast.parse(gpa,
-        \\def a(i: i64, n: string) { @"duckdb://items"(n, i) }
-        \\def b(n: string) { @"duckdb://items"(n, _) }
-        \\def c(n: string) { @"duckdb://items"(n, 2) }
-        \\def d(s: string, q: f64) { @"csv://demand"(s, q) }
-        \\def e() { @"csv://demand"(_, _) }
+        \\define a(i: i64, n: string) { @"duckdb://items"(n, i) }
+        \\define b(n: string) { @"duckdb://items"(n, _) }
+        \\define c(n: string) { @"duckdb://items"(n, 2) }
+        \\define d(s: string, q: f64) { @"csv://demand"(s, q) }
+        \\define e() { @"csv://demand"(_, _) }
     );
     defer tree.deinit(gpa);
     var air = try Air.analyzeWithCatalog(gpa, &tree, inputs.catalog());
@@ -338,10 +338,10 @@ test "an optimized plan still snapshots every source the unoptimized program rea
     // `dead` is not observable and `folded` folds its scan away; a query
     // over the run compiles both, unoptimized.
     var tree = try Ast.parse(gpa,
-        \\def live(i: i64) { @"duckdb://items"(i, _) }
-        \\def dead(n: string) { @"duckdb://other"(n) }
-        \\def folded(i: i64) { @"duckdb://items"(i, _) and 1 > 2 }
-        \\var pick(i: i64) -> (v: binary) { live(i) or folded(i) }
+        \\define live(i: i64) { @"duckdb://items"(i, _) }
+        \\define dead(n: string) { @"duckdb://other"(n) }
+        \\define folded(i: i64) { @"duckdb://items"(i, _) and 1 > 2 }
+        \\choose pick(i: i64) -> (v: binary) { live(i) or folded(i) }
         \\require used { forall i where pick(i, _) { exists v { pick(i, v) and v >= 1 } } }
     );
     defer tree.deinit(gpa);

@@ -210,11 +210,11 @@ test "a model compiles with the file modules it uses, or reports where it fails"
     defer out.deinit();
     const cases = [_][]const [2][]const u8{
         &.{
-            .{ "src/model.mica", "module data;\nuse data::cost;\nvar x -> (v: continuous) { v >= 0.0 }\nminimize total { cost * x }\n" },
-            .{ "src/data.mica", "def cost(c: f64) { c = 2.0 }\n" },
+            .{ "src/model.mica", "module data;\nuse data::cost;\nchoose x -> (v: continuous) { v >= 0.0 }\nminimize total { cost * x }\n" },
+            .{ "src/data.mica", "define cost -> (c: f64) { c = 2.0 }\n" },
         },
-        &.{.{ "model.mica", "def p(x: i64) { x = \n" }},
-        &.{.{ "model.mica", "def p(x: i64) { q(x) }\n" }},
+        &.{.{ "model.mica", "define p(x: i64) { x = \n" }},
+        &.{.{ "model.mica", "define p(x: i64) { q(x) }\n" }},
         &.{.{ "model.mica", "use missing::thing;\n" }},
     };
     for (cases) |files| {
@@ -230,10 +230,10 @@ test "a model compiles with the file modules it uses, or reports where it fails"
         \\2 | 
         \\  | ^
         \\---
-        \\model.mica:1:17: error: unknown relation 'q'
+        \\model.mica:1:20: error: unknown relation 'q'
         \\  |
-        \\1 | def p(x: i64) { q(x) }
-        \\  |                 ^
+        \\1 | define p(x: i64) { q(x) }
+        \\  |                    ^
         \\---
         \\model.mica:1:5: error: `use` names 'missing::thing', which does not exist
         \\  |

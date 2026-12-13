@@ -122,9 +122,10 @@ pub fn fill(self: *RoundResults, gpa: Allocator, plan: *const Plan, solved: Solv
                 const keys = plan.relations[decision].key_count;
                 const width = plan.relations[decision].columns.len;
                 // The decision columns of one key are consecutive variables
-                // (`operators.zig`, where a `var` rule adds them).
+                // (`operators.zig`, where a `choose` rule adds them).
                 for (solved.model.variables, 0..) |variable, id| {
                     if (variable.origin != .decision or variable.declaration != decision or variable.column != 0) continue;
+                    if (plan.relations[decision].choice_view != null and values[id] < 0.5) continue;
                     assert(variable.keys.len == keys and id + (width - keys) <= values.len);
                     for (tuple.items, columns) |*value, column| {
                         value.* = if (column < keys) variable.keys[column] else .{ .f64 = values[id + (column - keys)] };

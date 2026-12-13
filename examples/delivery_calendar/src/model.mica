@@ -16,22 +16,22 @@ module source {
     use std::string::{lower, splitPart, trim};
 
     // Pallets each depot's trucks carry per day.
-    entity Depot { key name: string, pallets: f64 }
-    def Depot {
+    entity Depot(name: string) { pallets: f64 }
+    define Depot {
         ("north", 20.0);
         ("south", 14.0)
     }
 
     // The export as it is, every column text but the pallets.
-    def export(id: string, customer: string, depot: string, placed: string, due: string, pallets: f64) {
+    define export(id: string, customer: string, depot: string, placed: string, due: string, pallets: f64) {
         @"csv://orders"(id, customer, depot, placed, due, pallets)
     }
 
     // The export, cleaned: "dc-north " is depot "north", dates are day
     // numbers. A depot code that names no depot fails the cast. The head's
     // `id` is a key of `Order`; `id as string` is its text.
-    entity Order { key id: string, customer: string, depot: Depot, placed: i64, due: i64, pallets: f64 }
-    def Order(id, customer, depot, placed, due, pallets) {
+    entity Order(id: string) { customer: string, depot: Depot, placed: i64, due: i64, pallets: f64 }
+    define Order(id, customer, depot, placed, due, pallets) {
         exists raw_customer, raw_depot, raw_placed, raw_due {
             export(id as string, raw_customer, raw_depot, raw_placed, raw_due, pallets) and
             customer = trim[raw_customer] and
@@ -42,20 +42,20 @@ module source {
     }
     // A date that does not parse has no day number and drops its order.
     expect everyOrder {
-        forall id where export(id, ..) {
+        forall id where export(id, _, _, _, _, _) {
             exists o in Order {
                 o.id = id
             }
         }
     }
 
-    def holiday(day: i64) {
+    define holiday(day: i64) {
         exists text {
             holidayText(text) and
             parseDate(text, day)
         }
     }
-    def holidayText {
+    define holidayText {
         "2026-12-24";
         "2026-12-25";
         "2026-12-26";
@@ -68,7 +68,7 @@ module calendar {
     use std::date::{makeDate, weekday};
 
     // Three weeks from Monday 14 December 2026.
-    def horizon(day: i64) {
+    define horizon(day: i64) {
         exists first, offset {
             makeDate(2026, 12, 14, first) and
             offset in 0..28 and
@@ -76,7 +76,7 @@ module calendar {
         }
     }
     // Trucks run Monday (1) to Friday (5), except on holidays.
-    def workday(day: i64) {
+    define workday(day: i64) {
         horizon(day) and
         weekday[day] <= 5 and
         not holiday(day)
@@ -90,14 +90,14 @@ module plan {
 
     // An order goes out after the day it was placed, at most a week late.
     // Each day of waiting costs a point, each day late ten.
-    def option(key o: Order, key day: i64, cost: f64) {
+    define option(o: Order, day: i64) -> (cost: f64) {
         workday(day) and
         day > o.placed and
         day <= o.due + 7 and
         cost = ((day - o.placed) + 10 * max[0, day - o.due]) as f64
     }
 
-    var deliver(o: Order, day: i64) -> (go: binary) {
+    choose deliver(o: Order, day: i64) -> (go: binary) {
         (o, day) in option
     }
 
@@ -134,27 +134,30 @@ module report {
     use std::string::concat;
 
     // The orders per depot, from the data alone.
-    def customer(d: Depot, name: string) {
+    define customer(d: Depot, name: string) {
         exists o in Order {
             o.depot = d and
             name = o.customer
         }
     }
-    def customerPallets(key d: Depot, key name: string, total: f64) {
+    define customerPallets(d: Depot, name: string) -> (total: f64) {
         customer(d, name) and
         total = sum { o.pallets for o in Order where o.depot = d and o.customer = name }
     }
-    output depots(d: Depot, orders: u64, pallets: f64, median: f64, p90: f64, stddev: f64, largest: string, customers: string) {
-        orders = count { for o in Order where o.depot = d } and
-        pallets = sum { o.pallets for o in Order where o.depot = d } and
-        median = median { o.pallets for o in Order where o.depot = d } else 0.0 and
-        p90 = quantile { o.pallets, 0.9 for o in Order where o.depot = d } else 0.0 and
-        stddev = stddev { o.pallets for o in Order where o.depot = d } else 0.0 and
-        largest = argmax { name, total for name, total where customerPallets(d, name, total) } else "" and
-        customers = stringAgg { name, ", " for name where customer(d, name) } else ""
+    output depots {
+        for d in Depot {
+            d,
+            orders: count { for o in Order where o.depot = d },
+            pallets: sum { o.pallets for o in Order where o.depot = d },
+            median: median { o.pallets for o in Order where o.depot = d } orelse 0.0,
+            p90: quantile { o.pallets, 0.9 for o in Order where o.depot = d } orelse 0.0,
+            stddev: stddev { o.pallets for o in Order where o.depot = d } orelse 0.0,
+            largest: argmax { name, total for name, total where customerPallets(d, name, total) } orelse "",
+            customers: stringAgg { name, ", " for name where customer(d, name) } orelse "",
+        }
     }
 
-    def dayName(key n: i64, name: string) {
+    define dayName(n: i64) -> (name: string) {
         (1, "Mon");
         (2, "Tue");
         (3, "Wed");
@@ -163,7 +166,7 @@ module report {
     }
     // ISO weeks, as 2026-W53: 28 December 2026 to 3 January 2027 are week 53
     // of 2026, and 4 January starts week 1 of 2027.
-    def weekLabel(key day: i64, label: string) {
+    define weekLabel(day: i64) -> (label: string) {
         exists week, pad {
             workday(day) and
             isoWeek(day, week) and
@@ -172,22 +175,24 @@ module report {
         }
     }
 
-    output deliveries(o: Order, customer, date, weekday, late) {
-        exists day {
-            deliver[o, day] > 0.5 and
-            customer = o.customer and
-            date = formatDate[day] and
-            weekday = dayName[weekday[day]] and
-            late = max[0, day - o.due]
+    output deliveries {
+        for (o, day) in deliver where deliver[o, day] > 0.5 {
+            o,
+            customer: o.customer,
+            date: formatDate[day],
+            weekday: dayName[weekday[day]],
+            late: max[0, day - o.due],
         }
     }
-    def week(label: string) {
+    define week(label: string) {
         exists day {
             weekLabel(day, label)
         }
     }
-    output weeks(week, pallets) {
-        week(week) and
-        pallets = sum { o.pallets * deliver[o, day] for o, day where weekLabel(day, week) }
+    output weeks {
+        for week in week {
+            week,
+            pallets: sum { o.pallets * deliver[o, day] for o, day where weekLabel(day, week) },
+        }
     }
 }

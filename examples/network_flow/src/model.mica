@@ -3,7 +3,7 @@
 // Expected optimum: 13.
 use std::sum;
 
-def edges(i: i64, j: i64, cap: f64) {
+define edges(i: i64, j: i64) -> (cap: f64) {
     (1, 2, 9);
     (1, 3, 8);
     (3, 2, 2);
@@ -16,16 +16,12 @@ def edges(i: i64, j: i64, cap: f64) {
 }
 
 // The flow on each arc, within its capacity.
-var flow(i: i64, j: i64) -> (x: continuous) {
-    exists cap {
-        edges(i, j, cap) and
-        x <= cap and
-        x >= 0
-    }
+choose flow((i, j) in edges) -> (x: continuous) {
+    x >= 0 and x <= edges[i, j]
 }
 
 // Nodes with arcs in and out: all but the source and the sink.
-def interiorNodes(n: i64) {
+define interiorNodes(n: i64) {
     edges(n, _, _) and
     edges(_, n, _)
 }
@@ -41,7 +37,10 @@ maximize totalFlow {
     sum { flow[1, j] for j }
 }
 
-output arcs(i, j, x) {
-    x = flow[i, j] and
-    x > 0.0
+output arcs {
+    for (i, j) in flow where flow[i, j] > 0.0 {
+        i,
+        j,
+        x: flow[i, j],
+    }
 }

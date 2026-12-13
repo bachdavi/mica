@@ -152,11 +152,11 @@ pub fn renderDiagnostic(self: SourceSet, out: *std.Io.Writer, diagnostic: anytyp
 
 test "offsets map back to their own file and line" {
     const a = std.testing.allocator;
-    var set = try init(a, &.{ .{ .path = "model.mica", .text = "def a { 1 }\ndef b { 2 }" }, .{ .path = "what_if.mica", .text = "def c { 3 }\n" } });
+    var set = try init(a, &.{ .{ .path = "model.mica", .text = "define a { 1 }\ndefine b { 2 }" }, .{ .path = "what_if.mica", .text = "define c { 3 }\n" } });
     defer set.deinit(a);
-    try std.testing.expectEqualStrings("// file: model.mica\ndef a { 1 }\ndef b { 2 }\n// file: what_if.mica\ndef c { 3 }\n", set.text);
-    const b = std.mem.indexOf(u8, set.text, "def b").?;
-    const c_offset = std.mem.indexOf(u8, set.text, "def c").?;
+    try std.testing.expectEqualStrings("// file: model.mica\ndefine a { 1 }\ndefine b { 2 }\n// file: what_if.mica\ndefine c { 3 }\n", set.text);
+    const b = std.mem.indexOf(u8, set.text, "define b").?;
+    const c_offset = std.mem.indexOf(u8, set.text, "define c").?;
     try std.testing.expectEqual(Position{ .path = "model.mica", .line = 2, .column = 1 }, set.position(b));
     try std.testing.expectEqual(Position{ .path = "what_if.mica", .line = 1, .column = 1 }, set.position(c_offset));
     var out: std.Io.Writer.Allocating = .init(a);
@@ -167,9 +167,9 @@ test "offsets map back to their own file and line" {
 
 test "a single file is used unchanged" {
     const a = std.testing.allocator;
-    var set = try init(a, &.{.{ .path = "model.mica", .text = "def a { 1 }" }});
+    var set = try init(a, &.{.{ .path = "model.mica", .text = "define a { 1 }" }});
     defer set.deinit(a);
-    try std.testing.expectEqualStrings("def a { 1 }", set.text);
+    try std.testing.expectEqualStrings("define a { 1 }", set.text);
     try std.testing.expectEqual(Position{ .path = "model.mica", .line = 1, .column = 9 }, set.position(8));
 }
 
@@ -177,11 +177,11 @@ test "a file of a module is wrapped in it" {
     const a = std.testing.allocator;
     var set = try init(a, &.{
         .{ .path = "src/model.mica", .text = "module data;\n" },
-        .{ .path = "src/data/inputs.mica", .text = "def x { 1 }", .module = "data::inputs" },
+        .{ .path = "src/data/inputs.mica", .text = "define x { 1 }", .module = "data::inputs" },
     });
     defer set.deinit(a);
-    try std.testing.expectEqualStrings("// file: src/model.mica\nmodule data;\nmodule data { module inputs { // file: src/data/inputs.mica\ndef x { 1 }\n} }\n", set.text);
-    const x = std.mem.indexOf(u8, set.text, "def x").?;
+    try std.testing.expectEqualStrings("// file: src/model.mica\nmodule data;\nmodule data { module inputs { // file: src/data/inputs.mica\ndefine x { 1 }\n} }\n", set.text);
+    const x = std.mem.indexOf(u8, set.text, "define x").?;
     try std.testing.expectEqual(Position{ .path = "src/data/inputs.mica", .line = 1, .column = 1 }, set.position(x));
     // The wrapper's closing braces belong to the file they close.
     try std.testing.expectEqual(@as(usize, 1), set.fileAt(set.text.len - 2));

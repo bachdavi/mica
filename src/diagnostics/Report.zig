@@ -100,7 +100,7 @@ pub fn undefinedOperations(self: Report, gpa: std.mem.Allocator, counts: []const
     }
 }
 
-/// Decisions whose bounds no value satisfies (a key of the `var` domain
+/// Decisions whose bounds no value satisfies (a key of the `choose` domain
 /// whose body is false or undefined there): the model is infeasible before
 /// solving.
 pub fn falseBounds(self: Report, model: *const SolverModel) !void {
@@ -134,6 +134,13 @@ pub fn falseInstances(self: Report, model: *const SolverModel) !void {
         if (count > report_limit) continue;
         const instance = model.roots[root];
         message.clearRetainingCapacity();
+        if (self.plan.relations[instance.declaration].choice_view != null) {
+            try message.writer.writeAll("choice ");
+            try writeTuple(&message.writer, instance.name, instance.keys);
+            try message.writer.writeAll(" has no admissible candidate, so the model is infeasible");
+            try self.atDeclaration(instance.declaration, .warning, message.written());
+            continue;
+        }
         try message.writer.writeAll("requirement ");
         try writeTuple(&message.writer, instance.name, instance.keys);
         try message.writer.writeAll(" is false before solving, so the model is infeasible: no assignment of the decisions satisfies it (usually its body reads data or a decision that has no row for this instance, or a comparison is constant and false)");
@@ -189,7 +196,7 @@ pub fn largeBigM(self: Report, model: *const SolverModel) !void {
     if (!(largest.value > large_big_m) or largest.root >= model.roots.len) return;
     const root = model.roots[largest.root];
     var buffer: [512]u8 = undefined;
-    const message = std.fmt.bufPrint(&buffer, "requirement {s} needs a big-M of {e:.1} to state its alternatives (its decisions' bounds are wide), which weakens the relaxation and is fragile numerically; tighter bounds in the `var` declarations help", .{ root.name, largest.value }) catch return;
+    const message = std.fmt.bufPrint(&buffer, "requirement {s} needs a big-M of {e:.1} to state its alternatives (its decisions' bounds are wide), which weakens the relaxation and is fragile numerically; tighter bounds in the `choose` declarations help", .{ root.name, largest.value }) catch return;
     try self.atDeclaration(root.declaration, .warning, message);
 }
 
@@ -237,8 +244,7 @@ pub fn drops(self: Report, model: *const SolverModel) !void {
 /// that are not keys of their entity: such a row joins no row of the entity,
 /// which is usually a typo in the data. Entities the plan does not evaluate
 /// are not compared. True when there are any.
-pub fn missingKeys(self: Report, gpa: std.mem.Allocator, state: *const Database) !bool {
-    const plan = self.plan;
+fn missingKeys(sink: anytype, gpa: std.mem.Allocator, plan: *const Plan, state: *const Database) !bool {
     const is_evaluated = try gpa.alloc(bool, plan.relations.len);
     defer gpa.free(is_evaluated);
     @memset(is_evaluated, false);
@@ -283,68 +289,67 @@ pub fn missingKeys(self: Report, gpa: std.mem.Allocator, state: *const Database)
                 missing.sample,
                 if (missing.count == 1) "it joins" else "they join",
             }) catch continue;
-            try self.atDeclaration(@intCast(id), .err, message);
+            try sink.integrityError(declarationLocation(plan, @intCast(id)), message);
         }
     }
     return any;
 }
 
-/// Reports errors about values cast to an entity with `as` that are not keys
-/// of it (`Air.entity_casts`): the cast has no result for them. True when
-/// there are any.
-pub fn entityCasts(self: Report, gpa: std.mem.Allocator, air: *const Air, state: *const Database) !bool {
-    const plan = self.plan;
-    var any = false;
-    for (air.entity_casts) |cast| {
-        if (!evaluated(plan, cast.report)) continue;
-        const keys = plan.relations[cast.entity].key_columns;
-        const columns = try gpa.alloc(u32, keys.len);
-        defer gpa.free(columns);
-        for (columns, 0..) |*column, i| column.* = @intCast(i);
-        const missing = try evaluator.missingKeys(gpa, &state.relations[cast.report], columns, &state.relations[cast.entity], keys) orelse continue;
-        defer gpa.free(missing.sample);
-        any = true;
-        var buffer: [512]u8 = undefined;
-        const message = std.fmt.bufPrint(&buffer, "{d} value{s} cast to '{s}' {s} not a key of it, e.g. {s}; the cast has no result for {s}", .{
-            missing.count,
-            plural(missing.count),
-            plan.relations[cast.entity].name,
-            if (missing.count == 1) "is" else "are",
-            missing.sample,
-            if (missing.count == 1) "it" else "them",
-        }) catch continue;
-        try self.sources.render(self.err, cast.location.start, cast.location.end, message, self.color);
-    }
-    return any;
+pub const IntegrityFailure = enum { key, contribution };
+
+/// Check all data obligations after grounding, including lazy rounds.
+pub fn integrity(self: Report, gpa: std.mem.Allocator, air: *const Air, state: *const Database) !?IntegrityFailure {
+    return checkIntegrity(self, gpa, self.plan, air, state);
 }
 
-/// Reports errors about reads in the value of an aggregate over a stated
-/// domain that have no row for some of its keys (`Air.read_checks`): their
-/// contributions would be left out of the total. True when there are any.
-pub fn readChecks(self: Report, gpa: std.mem.Allocator, air: *const Air, state: *const Database) !bool {
-    const plan = self.plan;
-    var any = false;
-    for (air.read_checks) |read| {
-        if (!evaluated(plan, read.report)) continue;
-        const columns = try gpa.alloc(u32, plan.relations[read.check].columns.len);
-        defer gpa.free(columns);
-        for (columns, 0..) |*column, i| column.* = @intCast(i);
-        const missing = try evaluator.missingKeys(gpa, &state.relations[read.report], columns, &state.relations[read.check], columns) orelse continue;
-        defer gpa.free(missing.sample);
-        any = true;
-        const name = plan.relations[read.relation].name;
-        var buffer: [768]u8 = undefined;
-        const message = std.fmt.bufPrint(&buffer, "'{s}' has no row for {d} key{s} the aggregate's `in` or `where` ranges, e.g. {s}, so {s} would be left out; give the read a default (`{s}[...] else 0.0`), or drop `in` and `where` to range only the rows it has", .{
-            name,
-            missing.count,
-            plural(missing.count),
-            missing.sample,
-            if (missing.count == 1) "its contribution" else "their contributions",
-            name,
-        }) catch continue;
-        try self.sources.render(self.err, read.location.start, read.location.end, message, self.color);
+fn integrityError(self: Report, location: ?Air.Location, message: []const u8) !void {
+    const loc = location orelse return self.err.print("error: {s}\n", .{message});
+    try self.sources.render(self.err, loc.start, loc.end, message, self.color);
+}
+
+/// Queries and runs use different source maps. Both check the same data
+/// and report the same counterexamples, at their original source locations.
+pub fn checkIntegrity(sink: anytype, gpa: std.mem.Allocator, plan: *const Plan, air: *const Air, state: *const Database) !?IntegrityFailure {
+    var keys = try missingKeys(sink, gpa, plan, state);
+    var contributions = false;
+    for (air.integrity_checks) |check| {
+        const message = try integrityMessage(gpa, plan, state, check) orelse continue;
+        defer gpa.free(message);
+        switch (check.kind) {
+            .cast => keys = true,
+            .contribution => contributions = true,
+        }
+        try sink.integrityError(check.location, message);
     }
-    return any;
+    if (keys) return .key;
+    if (contributions) return .contribution;
+    return null;
+}
+
+/// Shared by grounding and saved-run queries, which map locations differently.
+/// The caller owns the message.
+fn integrityMessage(gpa: std.mem.Allocator, plan: *const Plan, state: *const Database, read: Air.IntegrityCheck) !?[]const u8 {
+    if (!evaluated(plan, read.report)) return null;
+    const missing = &state.relations[read.report];
+    if (missing.row_count == 0) return null;
+    const columns = try gpa.alloc(u32, plan.relations[read.report].columns.len);
+    defer gpa.free(columns);
+    for (columns, 0..) |*column, i| column.* = @intCast(i);
+    const sample = try evaluator.renderKey(gpa, missing, 0, columns);
+    defer gpa.free(sample);
+    if (read.kind == .cast) return try std.fmt.allocPrint(gpa, "{d} value{s} cast to '{s}' {s} not a key of it, e.g. {s}; the cast has no result for {s}", .{
+        missing.row_count,
+        plural(missing.row_count),
+        plan.relations[read.kind.cast].name,
+        if (missing.row_count == 1) "is" else "are",
+        sample,
+        if (missing.row_count == 1) "it" else "them",
+    });
+    return try std.fmt.allocPrint(gpa, "the contribution has no row for {d} key{s} the aggregate's `in` or `where` ranges, e.g. {s}; give missing reads a default with `orelse`, or range only the bindings that have a value", .{
+        missing.row_count,
+        plural(missing.row_count),
+        if (columns.len == 1) sample[1 .. sample.len - 1] else sample,
+    });
 }
 
 /// Literals in formulas used as keys of an entity that are not keys of it
@@ -413,12 +418,12 @@ fn groundingReason(e: anyerror) []const u8 {
         error.UnresolvedType => "a column's type could not be inferred; add typed data or a typed literal",
         error.ObjectiveNotUnique => "an objective must ground to exactly one value; with this data it has none or several rows",
         error.InexactObjectiveValue => "an integer objective value is too large to be represented exactly as f64",
-        error.UnboundedDisjunct => "with this data, an alternative of this requirement (a side of `or`, or a negated comparison) constrains decisions without a finite bound, so no big-M can switch it off; bound those decisions in their `var` declarations",
+        error.UnboundedDisjunct => "with this data, an alternative of this requirement (a side of `or`, or a negated comparison) constrains decisions without a finite bound, so no big-M can switch it off; bound those decisions in their `choose` declarations",
         error.InexactStrictComparison => "with this data, a strict comparison of this requirement (written, or from negating a comparison) has fractional coefficients or bounds the solver cannot tighten exactly; LP/MIP solvers state only <=, >= and =, so compare integer decisions with integral coefficients, or state the other side with a margin",
         error.TooManyAlternatives => "with this data, an instance of this requirement holds under more than 1024 alternatives (combinations of `or`, negations and witnesses of an `exists`), each a binary decision; split the requirement or key the witnesses",
-        error.AmbiguousDecisionBounds => "with this data, a decision of this declaration gets its bounds from several rows with different limits (an implicit 'or' of bounds); make the limit unique per key, e.g. by marking the data's `key` columns, or state which applies, e.g. `v <= min { l for l where limit(k, l) } else 0.0`",
+        error.AmbiguousDecisionBounds => "with this data, a decision of this declaration gets its bounds from several rows with different limits (an implicit 'or' of bounds); make the limit unique per key, e.g. by declaring the data's keys with `->`, or state which applies, e.g. `v <= min { l for l where limit(k, l) } orelse 0.0`",
         error.UndefinedOperation => "operations without a result (see above) are errors; guard them (e.g. `c != 0.0 and r = l / c`)",
-        error.DuplicateKey => "two rows have the same key, but a relation with `key` columns has one row per key",
+        error.DuplicateKey => "two rows have the same key, but a keyed relation has one row per key",
         error.MissingKey => "values that are not keys of their entity (see above) are errors",
         error.MissingRead => "reads without a row in an aggregate's domain (see above) are errors",
         error.LazyAlternatives => "an instance of this requirement holds under several alternatives (`or`, `implies`, `not`, or several witnesses of an `exists` over decision values), which a requirement that reads the run's results cannot add between solves; state one conjunction of comparisons",
@@ -444,7 +449,9 @@ pub fn groundingFailure(self: Report, e: anyerror, failed: ?Plan.RelationId, dup
         return self.err.print("{s}: {s}\n", .{ path, message });
     };
     const reason = groundingReason(e);
-    if (e == error.DuplicateKey and duplicates.len != 0) {
+    // Evaluation collects duplicate keys across stages. They can also
+    // cause a downstream decision to see several bounds for one key.
+    if ((e == error.DuplicateKey or e == error.AmbiguousDecisionBounds) and duplicates.len != 0) {
         for (duplicates) |duplicate| {
             var buffer: [512]u8 = undefined;
             const message = duplicateMessage(&buffer, plan, duplicate) catch reason;
@@ -464,7 +471,7 @@ pub fn groundingFailure(self: Report, e: anyerror, failed: ?Plan.RelationId, dup
 
 /// Why `duplicate`'s relation cannot have its rows, and what to do; in
 /// `buffer`.
-fn duplicateMessage(buffer: []u8, plan: *const Plan, duplicate: evaluator.Duplicate) ![]const u8 {
+pub fn duplicateMessage(buffer: []u8, plan: *const Plan, duplicate: evaluator.Duplicate) ![]const u8 {
     const name = plan.relations[duplicate.relation].name;
     // A changed relation's own rows are in `<name>$base` (`Air.changes`):
     // its duplicates come from the changes.
@@ -490,8 +497,8 @@ fn duplicateMessage(buffer: []u8, plan: *const Plan, duplicate: evaluator.Duplic
         return std.fmt.bufPrint(buffer, "grounding failed: '{s}' has several rows for {d} values of its {f}, e.g. {s}, but `{s}[...]` reads its value by them, which needs at most one row; mark its `key` columns, or join its rows with a call, e.g. `{s}(...)`", .{ name, duplicate.count, FirstColumns{ .count = width }, duplicate.key, name, name });
     }
     if (duplicate.count == 1)
-        return std.fmt.bufPrint(buffer, "grounding failed: '{s}' has two rows with key {s}, but a relation with `key` columns has one row per key; {s}", .{ name, duplicate.key, advice });
-    return std.fmt.bufPrint(buffer, "grounding failed: '{s}' has {d} keys with several rows, e.g. {s}, but a relation with `key` columns has one row per key; {s}", .{ name, duplicate.count, duplicate.key, advice });
+        return std.fmt.bufPrint(buffer, "grounding failed: '{s}' has two rows with key {s}, but a keyed relation has one row per key; {s}", .{ name, duplicate.key, advice });
+    return std.fmt.bufPrint(buffer, "grounding failed: '{s}' has {d} keys with several rows, e.g. {s}, but a keyed relation has one row per key; {s}", .{ name, duplicate.count, duplicate.key, advice });
 }
 
 fn plural(count: u64) []const u8 {

@@ -10,22 +10,22 @@ use std::sum;
 module source {
     // Entities: keyed relations whose keys are types, so a warehouse id is
     // never passed where a store id belongs.
-    entity Warehouse { key w: i64, supply: f64 }
-    entity Store { key s: i64, demand: f64 }
+    entity Warehouse(w: i64) { supply: f64 }
+    entity Store(s: i64) { demand: f64 }
 
-    def Warehouse {
+    define Warehouse {
         (1, 35);
         (2, 50);
         (3, 40)
     }
-    def Store {
+    define Store {
         (101, 45);
         (102, 20);
         (103, 30);
         (104, 30)
     }
     // One route per (warehouse, store).
-    def route(key w: Warehouse, key s: Store, cost: f64, capacity: f64) {
+    define route(w: Warehouse, s: Store) -> (cost: f64, capacity: f64) {
         (1, 101, 2, 30);
         (1, 102, 4, 20);
         (1, 103, 5, 20);
@@ -44,25 +44,23 @@ module source {
 module plan {
     use source::{Store, Warehouse, route};
 
-    // Every route carries at least one pallet. Bounds in a var body become
-    // solver variable bounds. `route` has two values, so a call binds the
+    // Every route carries at least one pallet. Bounds in a choose body become
+    // solver variable bounds. `route` has two values, so a lookup binds the
     // capacity.
-    var shipment(w: Warehouse, s: Store) -> (pallets: integer) {
-        exists capacity {
-            route(w, s, _, capacity) and
-            pallets >= 1 and
-            pallets <= capacity
-        }
+    choose shipment(w: Warehouse, s: Store) -> (pallets: integer) {
+        let r = route[w, s];
+        pallets >= 1 and
+        pallets <= r.capacity
     }
 
     // A head typed by an entity ranges all its keys, so a warehouse or store
     // without routes still has a total, 0, and its requirement still holds
     // an instance.
-    def sent(key w: Warehouse, total: f64) {
-        total = sum { shipment[w, s] for s }
+    define sent(w: Warehouse) -> f64 {
+        sum { shipment[w, s] for s }
     }
-    def received(key s: Store, total: f64) {
-        total = sum { shipment[w, s] for w }
+    define received(s: Store) -> f64 {
+        sum { shipment[w, s] for w }
     }
 
     // One instance per warehouse and one per store. `w.supply` reads the
@@ -79,7 +77,7 @@ module plan {
     }
 
     minimize shippingCost {
-        sum { cost * shipment[w, s] for w, s, cost where route(w, s, cost, _) }
+        sum { route[w, s].cost * shipment[w, s] for w, s }
     }
 }
 
@@ -87,11 +85,17 @@ module report {
     use plan::{sent, shipment};
 
     // Outputs read decisions at their solved values.
-    output shipments(w, s, pallets) {
-        pallets = shipment[w, s] and
-        pallets > 0
+    output shipments {
+        for (w, s) in shipment where shipment[w, s] > 0 {
+            w,
+            s,
+            pallets: shipment[w, s],
+        }
     }
-    output warehouseLoad(w, total) {
-        sent(w, total)
+    output warehouseLoad {
+        for w in sent {
+            w,
+            total: sent[w],
+        }
     }
 }

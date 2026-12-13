@@ -181,10 +181,10 @@ test "file modules load as a tree, beside a root and in a file's directory" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "src/data");
     try tmp.dir.createDirPath(io, "src/plan");
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/model.mica", .data = "module data;\nmodule plan { module extra; def a { 1 } }\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/data.mica", .data = "module inputs; // in src/data\ndef d { 2 }\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/data/inputs.mica", .data = "def x { \"module y;\" }\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/plan/extra.mica", .data = "def e { 3 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/model.mica", .data = "module data;\nmodule plan { module extra; define a { 1 } }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/data.mica", .data = "module inputs; // in src/data\ndefine d { 2 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/data/inputs.mica", .data = "define x { \"module y;\" }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/plan/extra.mica", .data = "define e { 3 }\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "src/what_if.mica", .data = "require extra { 1 = 1 }\n" });
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -207,9 +207,9 @@ test "load failures point at the declaration" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data = "def a { 1 }\nmodule missing;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data = "define a { 1 }\nmodule missing;\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "twice.mica", .data = "module once;\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "once.mica", .data = "def z { 1 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "once.mica", .data = "define z { 1 }\n" });
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);

@@ -4,23 +4,26 @@ use source::{Nurse, Shift, calendar::{day, unavailable}, preferred, qualified};
 use window;
 
 // Sparse decisions: unavailable or unqualified assignments never exist.
-def candidate(nurse: Nurse, day: i64, shift: Shift) {
+define candidate(nurse: Nurse, day: i64, shift: Shift) {
     day(day) and
     qualified(nurse, shift) and
     not unavailable(nurse, day)
 }
 // A shift other than the nurse's preferred one costs a point.
-def penalty(key nurse: Nurse, key shift: Shift, points: f64) {
-    (preferred(nurse, shift) and points = 0) or
-    (not preferred(nurse, shift) and points = 1)
+define penalty(nurse: Nurse, shift: Shift) -> f64 {
+    if preferred[nurse] = shift {
+        0
+    } else {
+        1
+    }
 }
-def nextDay(day: i64, next: i64) {
+define nextDay(day: i64, next: i64) {
     day(day) and
     day(next) and
     next = day + 1
 }
 // All complete windows.
-def windowStart(first: i64) {
+define windowStart(first: i64) {
     day(first) and
     day(first + window - 1)
 }

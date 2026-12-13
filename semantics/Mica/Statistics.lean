@@ -3,18 +3,18 @@ import Mica.Syntax
 /-!
 # Statistics of data
 
-`@argmin`, `@argmax`, `@median`, `@quantile`, `@stddev` and `@stringAgg`
+`argmin`, `argmax`, `median`, `quantile`, `stddev` and `stringAgg`
 (`Mica.Stat`) over the distinct contributions of a group, as lists of data
 values (the reducer's `for` variables, then its value terms).
 
-* `@argmin(result, criterion ...)`: the result of a contribution no other
+* `argmin { result, criterion for ... }`: the result of a contribution no other
   betters: a lesser criterion, or the same criterion and a lesser result.
-* `@quantile(value, p ...)` (the median is `p = 0.5`): the values as `f64`
+* `quantile { value, p for ... }` (the median is `p = 0.5`): the values as `f64`
   in ascending order, interpolated linearly between the ranks around
   `p * (n - 1)`, computed in `f64`.
-* `@stddev`: the sample standard deviation (divisor `n - 1`) of the values
+* `stddev`: the sample standard deviation (divisor `n - 1`) of the values
   as `f64`, summed in ascending order; none for one contribution.
-* `@stringAgg(value, separator ...)`: the values in ascending order joined
+* `stringAgg { value, separator for ... }`: the values in ascending order joined
   by the separator.
 
 A value that is not finite does not exist (`StatResult.undefined`). Every
@@ -26,7 +26,7 @@ an evaluator finds them in.
 
 namespace Mica
 
-/-- The last two values of a contribution: an `@argmin`'s result and
+/-- The last two values of a contribution: an `argmin`'s result and
 criterion. -/
 def last2 (c : List Value) : Option (Value × Value) :=
   match c.reverse with
@@ -87,7 +87,7 @@ def stddevF (xs : List Float) : Float :=
 
 inductive StatResult where
   | value (v : Value)
-  /-- No contributions: no value, like `@min` of nothing. -/
+  /-- No contributions: no value, like `min` of nothing. -/
   | empty
   /-- Contributions, but no value: a result that is not finite, a deviation
   of one contribution. -/
@@ -99,7 +99,7 @@ def floatResult (x : Float) : StatResult :=
   | none => .undefined
 
 /-- The value of a statistic that is a function of its contributions
-(`@argmin` and `@argmax` are relations: `argRelD`). -/
+(`argmin` and `argmax` are relations: `argRelD`). -/
 def statResult (s : Stat) (L : List (List Value)) : StatResult :=
   match s with
   | .argmin | .argmax => .empty
@@ -153,7 +153,7 @@ theorem statValueD_of_statRelD {s : Stat} {L : List (List Value)} {v : Value}
   · exact absurd rfl hs'
   all_goals (split at h <;> simp_all)
 
-/-- An `@argmin`'s value is the result of one of its contributions. -/
+/-- An `argmin`'s value is the result of one of its contributions. -/
 theorem argRelD_mem {ord : Ordering} {L : List (List Value)} {v : Value} (h : argRelD ord L v = true) :
     v ∈ L.filterMap fun c => (last2 c).map (·.1) := by
   simp only [argRelD, List.any_eq_true] at h

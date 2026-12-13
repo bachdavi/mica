@@ -83,7 +83,7 @@ fn measure(bench: *Bench, input: Input, kernel: []const u8, columns: []const u8,
 fn reals(gpa: std.mem.Allocator, rows: u64) !Input {
     return .{
         .definition = try std.fmt.allocPrint(gpa,
-            \\def input(i: i64, x: f64) {{ i in 0..{d} and exists k {{ k = (i % 1000) as f64 and x = k / 1000.0 + 0.5 }} }}
+            \\define input(i: i64, x: f64) {{ i in 0..{d} and exists k {{ k = (i % 1000) as f64 and x = k / 1000.0 + 0.5 }} }}
         , .{rows}),
         .columns = "i, x",
         .rows = rows,
@@ -94,7 +94,7 @@ fn reals(gpa: std.mem.Allocator, rows: u64) !Input {
 fn groupedReals(gpa: std.mem.Allocator, rows: u64, groups: u64) !Input {
     return .{
         .definition = try std.fmt.allocPrint(gpa,
-            \\def input(i: i64, g: i64, x: f64) {{ i in 0..{d} and g = i % {d} and exists k {{ k = (i % 1000) as f64 and x = k / 1000.0 + 0.5 }} }}
+            \\define input(i: i64, g: i64, x: f64) {{ i in 0..{d} and g = i % {d} and exists k {{ k = (i % 1000) as f64 and x = k / 1000.0 + 0.5 }} }}
         , .{ rows, groups }),
         .columns = "i, g, x",
         .rows = rows,
@@ -110,7 +110,7 @@ fn text(buffer: []u8, i: u64) []const u8 {
 fn strings(gpa: std.mem.Allocator, rows: u64) !Input {
     return .{
         .definition = try std.fmt.allocPrint(gpa,
-            \\def input(i: i64, s: string) {{ i in 0..{d} and s = ((i * 7919) % 1000003) as string }}
+            \\define input(i: i64, s: string) {{ i in 0..{d} and s = ((i * 7919) % 1000003) as string }}
         , .{rows}),
         .columns = "i, s",
         .rows = rows,
@@ -142,7 +142,7 @@ fn mapReal(comptime location: std.builtin.SourceLocation, kernel: []const u8, sm
 //     kernel: 20.499 ms
 //     kernel throughput: 48782670 rows/s
 test "benchmark: kernel math sqrt" {
-    try mapReal(@src(), "def result(i: i64, y: f64) { exists x { input(i, x) and std::math::sqrt(x, y) } }", 3_000, 1_000_000);
+    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { input(i, x) and std::math::sqrt(x, y) } }", 3_000, 1_000_000);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
@@ -153,7 +153,7 @@ test "benchmark: kernel math sqrt" {
 //     kernel: 24.393 ms
 //     kernel throughput: 40995648 rows/s
 test "benchmark: kernel math sin" {
-    try mapReal(@src(), "def result(i: i64, y: f64) { exists x { input(i, x) and std::math::sin(x, y) } }", 3_000, 1_000_000);
+    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { input(i, x) and std::math::sin(x, y) } }", 3_000, 1_000_000);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
@@ -164,7 +164,7 @@ test "benchmark: kernel math sin" {
 //     kernel: 29.537 ms
 //     kernel throughput: 33855365 rows/s
 test "benchmark: kernel math exp" {
-    try mapReal(@src(), "def result(i: i64, y: f64) { exists x { input(i, x) and std::math::exp(x, y) } }", 3_000, 1_000_000);
+    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { input(i, x) and std::math::exp(x, y) } }", 3_000, 1_000_000);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
@@ -175,7 +175,7 @@ test "benchmark: kernel math exp" {
 //     kernel: 20.070 ms
 //     kernel throughput: 49826849 rows/s
 test "benchmark: kernel f64 multiply" {
-    try mapReal(@src(), "def result(i: i64, y: f64) { exists x { input(i, x) and y = x * x } }", 3_000, 100_000_000);
+    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { input(i, x) and y = x * x } }", 3_000, 100_000_000);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
@@ -186,7 +186,7 @@ test "benchmark: kernel f64 multiply" {
 //     kernel: 21.819 ms
 //     kernel throughput: 45832052 rows/s
 test "benchmark: kernel f64 divide" {
-    try mapReal(@src(), "def result(i: i64, y: f64) { exists x { input(i, x) and y = 1.0 / x } }", 3_000, 1_000_000);
+    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { input(i, x) and y = 1.0 / x } }", 3_000, 1_000_000);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
@@ -197,7 +197,7 @@ test "benchmark: kernel f64 divide" {
 //     kernel: 51.430 ms
 //     kernel throughput: 19443889 rows/s
 test "benchmark: kernel builtin pow" {
-    try mapReal(@src(), "def result(i: i64, y: f64) { exists x { input(i, x) and std::math::pow(x, 2.5, y) } }", 3_000, 1_000_000);
+    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { input(i, x) and std::math::pow(x, 2.5, y) } }", 3_000, 1_000_000);
 }
 
 fn mapInteger(comptime location: std.builtin.SourceLocation, kernel: []const u8, smoke: u64, rows: u64) !void {
@@ -205,7 +205,7 @@ fn mapInteger(comptime location: std.builtin.SourceLocation, kernel: []const u8,
     var bench: Bench = .init(location);
     defer bench.deinit();
     const count = bench.parameter("rows", smoke, rows);
-    const definition = try std.fmt.allocPrint(gpa, "def input(i: i64) {{ i in 0..{d} }}", .{count});
+    const definition = try std.fmt.allocPrint(gpa, "define input(i: i64) {{ i in 0..{d} }}", .{count});
     defer gpa.free(definition);
     try measure(&bench, .{ .definition = definition, .columns = "i", .rows = count }, kernel, "i, y", count);
 }
@@ -218,7 +218,7 @@ fn mapInteger(comptime location: std.builtin.SourceLocation, kernel: []const u8,
 //     kernel: 19.599 ms
 //     kernel throughput: 51022577 rows/s
 test "benchmark: kernel i64 multiply" {
-    try mapInteger(@src(), "def result(i: i64, y: i64) { input(i) and y = i * 3 }", 3_000, 1_000_000);
+    try mapInteger(@src(), "define result(i: i64, y: i64) { input(i) and y = i * 3 }", 3_000, 1_000_000);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
@@ -229,7 +229,7 @@ test "benchmark: kernel i64 multiply" {
 //     kernel: 19.225 ms
 //     kernel throughput: 52016506 rows/s
 test "benchmark: kernel i64 divide" {
-    try mapInteger(@src(), "def result(i: i64, y: i64) { input(i) and y = i / 7 }", 3_000, 1_000_000);
+    try mapInteger(@src(), "define result(i: i64, y: i64) { input(i) and y = i / 7 }", 3_000, 1_000_000);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
@@ -240,7 +240,7 @@ test "benchmark: kernel i64 divide" {
 //     kernel: 19.134 ms
 //     kernel throughput: 52262875 rows/s
 test "benchmark: kernel i64 remainder" {
-    try mapInteger(@src(), "def result(i: i64, y: i64) { input(i) and y = i % 7 }", 3_000, 1_000_000);
+    try mapInteger(@src(), "define result(i: i64, y: i64) { input(i) and y = i % 7 }", 3_000, 1_000_000);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
@@ -251,7 +251,7 @@ test "benchmark: kernel i64 remainder" {
 //     kernel: 31.893 ms
 //     kernel throughput: 31355170 rows/s
 test "benchmark: kernel conversion i64 to f64" {
-    try mapInteger(@src(), "def result(i: i64, y: f64) { input(i) and y = i as f64 }", 3_000, 1_000_000);
+    try mapInteger(@src(), "define result(i: i64, y: f64) { input(i) and y = i as f64 }", 3_000, 1_000_000);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
@@ -270,7 +270,7 @@ test "benchmark: kernel comparison filter" {
     // x < 0.75 holds for k in [0, 250) of every 1000 rows.
     var expected: u64 = 0;
     for (0..input.rows) |i| expected += @intFromBool(i % 1000 < 250);
-    try measure(&bench, input, "def result(i: i64) { exists x { input(i, x) and x < 0.75 } }", "i", expected);
+    try measure(&bench, input, "define result(i: i64) { exists x { input(i, x) and x < 0.75 } }", "i", expected);
 }
 
 fn stringPredicate(comptime location: std.builtin.SourceLocation, kernel: []const u8, comptime predicate: fn ([]const u8) bool) !void {
@@ -290,7 +290,7 @@ fn stringPredicate(comptime location: std.builtin.SourceLocation, kernel: []cons
 //     kernel: 4.261 ms
 //     kernel throughput: 117357118 rows/s
 test "benchmark: kernel string contains" {
-    try stringPredicate(@src(), "def result(i: i64) { exists s { input(i, s) and std::string::contains(s, \"77\") } }", struct {
+    try stringPredicate(@src(), "define result(i: i64) { exists s { input(i, s) and std::string::contains(s, \"77\") } }", struct {
         fn f(s: []const u8) bool {
             return std.mem.indexOf(u8, s, "77") != null;
         }
@@ -306,7 +306,7 @@ test "benchmark: kernel string contains" {
 //     kernel throughput: 30734082 rows/s
 test "benchmark: kernel string like" {
     // Some 1, then any digit, then 3, anywhere: `%` restarts on mismatch.
-    try stringPredicate(@src(), "def result(i: i64) { exists s { input(i, s) and std::string::like(s, \"%1_3%\") } }", struct {
+    try stringPredicate(@src(), "define result(i: i64) { exists s { input(i, s) and std::string::like(s, \"%1_3%\") } }", struct {
         fn f(s: []const u8) bool {
             if (s.len < 3) return false;
             for (0..s.len - 2) |at| if (s[at] == '1' and s[at + 2] == '3') return true;
@@ -323,7 +323,7 @@ test "benchmark: kernel string like" {
 //     kernel: 0.616 ms
 //     kernel throughput: 811907105 rows/s
 test "benchmark: kernel string startsWith" {
-    try stringPredicate(@src(), "def result(i: i64) { exists s { input(i, s) and std::string::startsWith(s, \"12\") } }", struct {
+    try stringPredicate(@src(), "define result(i: i64) { exists s { input(i, s) and std::string::startsWith(s, \"12\") } }", struct {
         fn f(s: []const u8) bool {
             return std.mem.startsWith(u8, s, "12");
         }
@@ -343,7 +343,7 @@ test "benchmark: kernel builtin string length" {
     defer bench.deinit();
     const input = try strings(gpa, bench.parameter("rows", 3_000, 500_000));
     defer gpa.free(input.definition);
-    try measure(&bench, input, "def result(i: i64, n: i64) { exists s { input(i, s) and std::string::length(s, n) } }", "i, n", input.rows);
+    try measure(&bench, input, "define result(i: i64, n: i64) { exists s { input(i, s) and std::string::length(s, n) } }", "i, n", input.rows);
 }
 
 /// `aggregate` over `groupedReals`, one result row per group.
@@ -357,8 +357,8 @@ fn reduce(comptime location: std.builtin.SourceLocation, comptime aggregate: []c
     const input = try groupedReals(gpa, count, group_count);
     defer gpa.free(input.definition);
     // Every group has rows; `else` is the value an empty one would take.
-    const default = if (comptime std.mem.eql(u8, aggregate, "sum")) "" else " else 0.0";
-    const kernel = try std.fmt.allocPrint(gpa, "def result(g: i64, t: f64) {{ g in 0..{d} and t = std::" ++ aggregate ++ " {{ x for i, x where input(i, g, x) }}" ++ default ++ " }}", .{group_count});
+    const default = if (comptime std.mem.eql(u8, aggregate, "sum")) "" else " orelse 0.0";
+    const kernel = try std.fmt.allocPrint(gpa, "define result(g: i64, t: f64) {{ g in 0..{d} and t = std::" ++ aggregate ++ " {{ x for i, x where input(i, g, x) }}" ++ default ++ " }}", .{group_count});
     defer gpa.free(kernel);
     try measure(&bench, input, kernel, "g, t", group_count);
 }
@@ -428,7 +428,7 @@ test "benchmark: kernel reduce count" {
     const groups = bench.parameter("groups", 10, 1_000);
     const input = try groupedReals(gpa, rows, groups);
     defer gpa.free(input.definition);
-    const kernel = try std.fmt.allocPrint(gpa, "use std::{{count}}; def result(g: i64, n: u64) {{ g in 0..{d} and n = count {{ for i where input(i, g, _) }} }}", .{groups});
+    const kernel = try std.fmt.allocPrint(gpa, "use std::{{count}}; define result(g: i64, n: u64) {{ g in 0..{d} and n = count {{ for i where input(i, g, _) }} }}", .{groups});
     defer gpa.free(kernel);
     try measure(&bench, input, kernel, "g, n", groups);
 }
@@ -447,9 +447,9 @@ test "benchmark: kernel reduce i64 sum" {
     defer bench.deinit();
     const rows = bench.parameter("rows", 3_000, 500_000);
     const groups = bench.parameter("groups", 10, 1_000);
-    const definition = try std.fmt.allocPrint(gpa, "def input(i: i64, g: i64) {{ i in 0..{d} and g = i % {d} }}", .{ rows, groups });
+    const definition = try std.fmt.allocPrint(gpa, "define input(i: i64, g: i64) {{ i in 0..{d} and g = i % {d} }}", .{ rows, groups });
     defer gpa.free(definition);
-    const kernel = try std.fmt.allocPrint(gpa, "use std::{{sum}}; def result(g: i64, t: i64) {{ g in 0..{d} and t = sum {{ i for i where input(i, g) }} }}", .{groups});
+    const kernel = try std.fmt.allocPrint(gpa, "use std::{{sum}}; define result(g: i64, t: i64) {{ g in 0..{d} and t = sum {{ i for i where input(i, g) }} }}", .{groups});
     defer gpa.free(kernel);
     try measure(&bench, .{ .definition = definition, .columns = "i, g", .rows = rows }, kernel, "g, t", groups);
 }

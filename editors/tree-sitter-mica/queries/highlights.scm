@@ -12,8 +12,8 @@
 (boolean) @constant
 
 [
-  "def"
-  "var"
+  "define"
+  "choose"
   "require"
   "expect"
   "minimize"
@@ -31,16 +31,19 @@
   "in"
   "for"
   "where"
+  "let"
+  "if"
   "else"
+  "orelse"
   "and"
   "or"
   "implies"
   "not"
 ] @keyword
 
-; `key id: string`: the key marker.
-(key) @keyword
+(local (tuple (identifier) @variable.parameter))
 
+(projected_field name: (identifier) @property ":")
 
 (type
   (identifier) @type)
@@ -53,6 +56,9 @@
   name: (relation_name
     (identifier) @function .))
 
+(output
+  name: (relation_name
+    (identifier) @function .))
 
 (decision
   name: (relation_name
@@ -119,8 +125,6 @@
   ":"
   "::"
 ] @punctuation.delimiter
-
-(rest) @punctuation.special
 
 ; `d.storage`: the field name.
 (field_access field: (identifier) @property)

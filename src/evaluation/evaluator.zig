@@ -52,7 +52,7 @@ pub const Duplicate = struct { relation: Plan.RelationId, key: []const u8, count
 /// `UnsupportedAffineModel`: the plan's affine gate (`Plan.affine.ineligible`,
 /// the one definition of what grounding supports) rejected it; operators
 /// assert what the gate checks, so such a plan is never evaluated.
-/// `DuplicateKey`: a relation with `key` columns has two rows with the same key.
+/// `DuplicateKey`: a keyed relation has two rows with the same key.
 pub const Error = operators.Error || error{ IncompatibleState, UnsupportedAffineModel, DuplicateKey };
 
 pub fn execute(gpa: Allocator, plan: *const Plan, state: *Database, options: Options) Error!void {
@@ -108,11 +108,14 @@ fn executeStage(gpa: Allocator, plan: *const Plan, state: *Database, stage: Plan
         const block_load = profile.beginBlock("eval.load_entry");
         defer profile.endBlock(block_load);
         const target = &state.relations[plan.rules[stage.initial_rules[0]].target];
-        var loaded = try Relation.readTrusted(gpa, entry.source.file, entry.source.io, entry.source.offset, entry.source.length);
-        errdefer loaded.deinit(gpa);
-        try permute(gpa, &loaded, entry.order);
-        target.deinit(gpa);
-        target.* = loaded;
+        {
+            var loaded = try Relation.readTrusted(gpa, entry.source.file, entry.source.io, entry.source.offset, entry.source.length);
+            errdefer loaded.deinit(gpa);
+            try permute(gpa, &loaded, entry.order);
+            target.deinit(gpa);
+            target.* = loaded;
+        }
+        // The database now owns the snapshot, even when key validation fails.
         try checkKeys(gpa, plan, state, stage, options.duplicates, options.failed);
         return;
     };
@@ -168,7 +171,7 @@ fn clear(gpa: Allocator, relation: *Relation) Relation.Error!void {
 /// The snapshot entry rule `rule_id` copies, when its relation is exactly
 /// that entry, its columns maybe in another order: the rule only scans an
 /// external source, binding a distinct variable to each column it reads
-/// (`def r(key a: i64, b: f64) { @"duckdb://t"(a, _, b) }`), maybe projected
+/// (`define r(a: i64) -> (b: f64) { @"duckdb://t"(a, _, b) }`), maybe projected
 /// on all of them in another order (`order`, the entry column of each
 /// relation column; null for the entry's own order), and nothing about the
 /// relation is decision-dependent or changed (`Air.changes`). The snapshot
@@ -326,7 +329,7 @@ pub fn missingKeys(gpa: Allocator, relation: *const Relation, columns: []const u
     return .{ .count = count, .sample = try gpa.dupe(u8, sample[1 .. sample.len - 1]) };
 }
 
-fn renderKey(gpa: Allocator, relation: *const Relation, row: usize, keys: []const u32) (Allocator.Error || std.Io.Writer.Error)![]const u8 {
+pub fn renderKey(gpa: Allocator, relation: *const Relation, row: usize, keys: []const u32) (Allocator.Error || std.Io.Writer.Error)![]const u8 {
     var text: std.Io.Writer.Allocating = .init(gpa);
     defer text.deinit();
     try text.writer.writeByte('(');
@@ -477,7 +480,7 @@ const Runtime = struct {
         const rule = rt.plan.rules[rule_id];
         const status = progress.start(rt.plan.relations[rule.target].name, 0);
         defer status.end();
-        // A `var` rule's keys are its instance domain (see `operators.Decisions`).
+        // A `choose` rule's keys are its instance domain (see `operators.Decisions`).
         var domain: ?Relation = if (rt.plan.graph.get(rule.root).data == .decisions and rt.grounding != null)
             try model.decisionDomain(rt.gpa, rt.plan, rt.state, rt.grounding.?, .{ .batch_size = rt.batch_size, .disk_buffer = rt.disk_buffer }, rule)
         else

@@ -8,12 +8,18 @@ features that are sugar have no core counterpart:
 
 * `forall v in r { φ }` is `not (exists v { r(v) and not φ })`, and
   `forall vs where ψ { φ }` is `not (exists vs { ψ and not φ })`; the
-  `forall`s and `implies` that lead a `require` or a `check` are its instance
-  domain instead (`Decl.require`, `Decl.check`, `Mica.Check`), and `implies`
-  stands nowhere else;
+  `forall`s and `implies` that lead a `require` or an `expect` state its
+  instance domain (`Decl.require`, `Decl.check`, `Mica.Check`). Elsewhere
+  `p implies q` means `not p or q`;
 * `_` is a fresh variable quantified around its own call;
-* ranges, literal rows and several `def`s of one relation are `facts` and
-  unions; namespaces and imports are name resolution.
+* ranges, literal rows and several `define`s of one relation are `facts`
+  and unions; namespaces and imports are name resolution;
+* `let`, `if`, `in`, comprehensions, `r[k]` and `r[k].field` elaborate to
+  scoped formulas. The result columns of a keyed relation follow `->`;
+  membership projects its keys. A scalar has the empty key;
+* `choose` lowers to `Decl.var`. An entity-valued choice uses binary
+  decisions on candidate tuples and an exactly-one requirement. `output`
+  and `expect` over solved values are evaluated against concrete rows.
 
 Two distinctions are explicit in the core that the surface leaves to the
 planner:
@@ -27,7 +33,7 @@ planner:
 * **Anchoring.** `reduce` always yields every group its context supplies,
   with `sum`/`count` 0 when it has no contributions. Elaboration rejects a
   group variable the context does not bind, so every group comes from the
-  context. A constant `else` of another aggregate is elaborated as
+  context. An `orelse` of another aggregate is elaborated as
   `(exists locals { body and value } and reduce) or (not exists ... and
   result = default)`.
 
@@ -88,7 +94,7 @@ inductive AggTy where
 
 Assumption: elaboration passes a reducer's `for` variables as the leading
 `args` (the value last), so "distinct tuples of `args`" is mica.md's "each
-distinct assignment of the `for` variables". `else` defaults (of reducers
+distinct assignment of the `for` variables". `orelse` defaults (of reducers
 and call arguments), entities, and `insert`/`remove`/`update` have no core
 counterpart: elaboration lowers them to the formulas here (`Mica.Sugar`
 gives them their meaning). -/
@@ -123,11 +129,11 @@ inductive Sense where
   deriving DecidableEq, Repr
 
 inductive Decl where
-  /-- `def r(params) { body }`; several definitions of `r` are a union. -/
+  /-- `define r(params) { body }`; several definitions of `r` are a union. -/
   | defn (r : Rel) (params : List Var) (body : Formula)
   /-- Literal rows (ranges expanded). -/
   | facts (r : Rel) (rows : List (List Value))
-  /-- `var r(keys) -> (cols) { body }`: one decision per key tuple of the
+  /-- `choose r(keys) -> (cols) { body }`: one decision per key tuple of the
   body's instance domain and column; the body's comparisons on the columns
   are bounds. -/
   | var (r : Rel) (keys : List Var) (cols : List (Var × DecKind)) (body : Formula)
@@ -147,7 +153,7 @@ inductive Decl where
 
 structure Program where
   decls : List Decl
-  /-- `key` columns: a relation declared with key columns holds at most one
+  /-- Key columns: a relation declared with key columns holds at most one
   row per key (`Program.KeyViolated`), checked at run time. -/
   keys : List (Rel × List Nat) := []
   deriving Repr
@@ -374,6 +380,9 @@ def Formula.conj : List Formula → Formula
 /-- Variables a conjunct defines from one of `S`: `y` of `y = e` with `e`
 reading `S`, an aggregate result whose group or contributions read `S`. -/
 def Formula.definedFrom (S : List Var) : Formula → List Var
+  -- The value and fallback branches of `orelse` define the same result.
+  -- If either depends on S, neither can supply that result as a guard.
+  | .or φ ψ | .and φ ψ => φ.definedFrom S ++ ψ.definedFrom S
   | .bind y e => if e.vars.any S.contains then [y] else []
   | .reduce locals body aggs =>
     aggs.filterMap fun a => if (outer locals body a).any S.contains then some a.result else none

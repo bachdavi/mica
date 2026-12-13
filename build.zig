@@ -126,7 +126,10 @@ fn linkHighs(b: *std.Build, module: *std.Build.Module) void {
 }
 
 /// The examples the playground offers: one file each, with inline data.
-const playground_examples = [_][]const u8{
+const docs_examples = [_][]const u8{
+    "first_model", "production_plan", "machine_assignment",
+};
+const project_examples = [_][]const u8{
     "staffing", "diet",              "network_flow",    "multi_commodity_network", "assembly_planning",
     "job_shop", "workshop_schedule", "shard_balancing", "travelling_salesman",
 };
@@ -164,18 +167,23 @@ fn addSite(b: *std.Build, options: *std.Build.Step.Options, test_options_module:
     });
     const convert = b.addRunArtifact(docs_page);
     convert.addFileArg(b.path("src/language/mica.md"));
+    convert.addFileArg(b.path("src/language/mica_cheatsheet.md"));
     const docs = convert.addOutputFileArg("docs.smd");
     const update = b.addUpdateSourceFiles();
+    for (docs_examples) |name| {
+        const file = b.fmt("{s}.mica", .{name});
+        update.addCopyFileToSource(convert.addOutputFileArg(file), b.fmt("site/assets/examples/{s}", .{file}));
+    }
     update.addCopyFileToSource(wasm.getEmittedBin(), "site/assets/mica.wasm");
     update.addCopyFileToSource(docs, "site/content/docs.smd");
     update.addCopyFileToSource(b.path("assets/mica-icon-black.svg"), "site/assets/mica-icon.svg");
     update.addCopyFileToSource(b.path("assets/mica-180.png"), "site/assets/mica-180.png");
-    for (playground_examples) |name| update.addCopyFileToSource(
+    for (project_examples) |name| update.addCopyFileToSource(
         b.path(b.fmt("examples/{s}/src/model.mica", .{name})),
         b.fmt("site/assets/examples/{s}.mica", .{name}),
     );
     var index: std.Io.Writer.Allocating = .init(b.allocator);
-    std.json.Stringify.value(playground_examples, .{}, &index.writer) catch @panic("OOM");
+    std.json.Stringify.value(docs_examples ++ project_examples, .{}, &index.writer) catch @panic("OOM");
     update.addBytesToSource(index.written(), "site/assets/examples/index.json");
     b.step("site", "Write mica.wasm, the documentation page and the examples into the Zine site in site/").dependOn(&update.step);
 }

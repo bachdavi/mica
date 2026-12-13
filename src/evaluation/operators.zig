@@ -77,7 +77,7 @@ pub const Options = struct {
     /// without a result (decision 1: they have no tuple), and not guarded by
     /// a false conjunct. Caller-owned.
     undefined_rows: ?[]u64 = null,
-    /// The decision keys of the `var` rule being evaluated (its instance
+    /// The decision keys of the `choose` rule being evaluated (its instance
     /// domain, sorted and distinct), when computable: a key without a body row
     /// still gets its decisions, with bounds no value satisfies. Caller-owned.
     decision_domain: ?*const Relation = null,
@@ -269,6 +269,16 @@ pub const Graph = struct {
         graph.uses = uses;
     }
 
+    /// Reserve the cleanup slot before acquiring the relation's GPA storage.
+    fn bufferedRelation(graph: *Graph, columns: []const Plan.Column) Relation.Error!*Relation {
+        const a = graph.arena.allocator();
+        try graph.buffers.ensureUnusedCapacity(a, 1);
+        const rows = try a.create(Relation);
+        rows.* = try Relation.init(graph.gpa, try graph.schema(columns));
+        graph.buffers.appendAssumeCapacity(rows);
+        return rows;
+    }
+
     /// An operator several others read, evaluated once into a relation and
     /// scanned by each; null for one read once, or one a rescan would not
     /// save (a scan), or whose rows carry guards or decision values.
@@ -280,11 +290,7 @@ pub const Graph = struct {
         if (graph.options.morsel != null) return null;
         const a = graph.arena.allocator();
         const relation = graph.shared[id] orelse built: {
-            const types_ = try a.alloc(Relation.Type, physical.len);
-            for (types_, physical) |*ty, col| ty.* = col.type;
-            const rows = try a.create(Relation);
-            rows.* = try Relation.init(graph.gpa, types_);
-            try graph.buffers.append(a, rows);
+            const rows = try graph.bufferedRelation(physical);
             const source = try graph.openFresh(id, physical);
             while (try source.next(graph)) |batch| try rows.appendBatch(graph.gpa, batch);
             graph.shared[id] = rows;
@@ -1215,7 +1221,9 @@ pub const Graph = struct {
                 return .{ .relation = stored.relation, .start = @intCast(scan.position), .end = @intCast(scan.end), .source = source };
             },
             .project => |project| {
-                if (project.lifts.len != 0) return null;
+                // Seeking the stored rows directly would bypass the sort
+                // that removes repeats of the projected columns.
+                if (project.distinct != null or project.lifts.len != 0) return null;
                 const input = (try graph.seekable(project.input)) orelse return null;
                 const source = try a.alloc(u32, op.columns.len);
                 for (source, project.indices) |*dest, index| dest.* = input.source[index];
@@ -1302,9 +1310,7 @@ pub const Graph = struct {
                 driver = .{ .operator = side, .ranks = side_columns, .ordering = &.{} };
             } else {
                 for (variables, side.columns) |*variable, column| variable.* = column.variable;
-                const relation = try a.create(Relation);
-                relation.* = try Relation.init(graph.gpa, try graph.schema(side.columns));
-                try graph.buffers.append(a, relation);
+                const relation = try graph.bufferedRelation(side.columns);
                 inputs.appendAssumeCapacity(.{ .relation = relation, .start = 0, .end = 0, .ranks = side_columns, .variables = variables, .buffer = .{ .operator = side, .relation = relation } });
             }
         }
@@ -1450,7 +1456,7 @@ pub const Operator = struct {
                 .relation, .disk => if (scan.plain()) scan.end - scan.position else null,
             },
             .extend => |extend| extend.input.exactRows(),
-            .project => |project| project.input.exactRows(),
+            .project => |project| if (project.distinct != null) null else project.input.exactRows(),
             .guard => |guard| guard.input.exactRows(),
             else => null,
         };
@@ -1487,7 +1493,7 @@ pub const Operator = struct {
             .select => |select| select.input.skipBelow(columns, target, row),
             .project => |project| {
                 var mapped: [max_skip_keys]u32 = undefined;
-                if (project.lifts.len != 0 or columns.len > mapped.len) return;
+                if (project.distinct != null or project.lifts.len != 0 or columns.len > mapped.len) return;
                 for (mapped[0..columns.len], columns) |*dest, column| dest.* = project.indices[column];
                 project.input.skipBelow(mapped[0..columns.len], target, row);
             },
@@ -2003,8 +2009,12 @@ pub const Decisions = struct {
         for (schema, columns) |*ty, column| ty.* = column.type;
         var input = try Relation.init(gpa, schema);
         defer input.deinit(gpa);
-        while (try decisions.input.next(graph)) |batch| try input.appendBatch(gpa, batch);
-        try input.sortAndDeduplicate(gpa);
+        {
+            const span = profile.beginBlock("decisions.input");
+            defer profile.endBlock(span);
+            while (try decisions.input.next(graph)) |batch| try input.appendBatch(gpa, batch);
+            try input.sortAndDeduplicate(gpa);
+        }
         const kinds = decisions.relation.decisions;
         const arena = graph.arena.allocator();
         const values = try arena.alloc(Relation.Value, d.key_count);
@@ -2026,64 +2036,74 @@ pub const Decisions = struct {
         // decisions with bounds no value satisfies), else from the body rows.
         const domain = graph.options.decision_domain;
         if (domain) |keys| assert(keys.schema.len == d.key_count and keys.sorted_unique);
-        // Per output row: the row with its key (of the domain or the input),
-        // and per decision column its variable's leaf.
+        // Keys come from either source. Variables are consecutive in
+        // (row, decision column) order, so no leaf buffer is needed.
         const Source = struct { domain: bool, row: usize };
-        var sources: std.ArrayList(Source) = .empty;
+        // The two sorted sets normally overlap. Retain checked appends
+        // for a key present only on one side of the merge.
+        const expected = if (domain) |keys| keys.row_count else input.row_count;
+        try decisions.grounding.reserveDecisions(expected, d.key_count, kinds.len);
+        var sources: std.ArrayList(Source) = try .initCapacity(gpa, expected);
         defer sources.deinit(gpa);
-        var leaves: std.ArrayList(u64) = .empty;
-        defer leaves.deinit(gpa);
+        const first_variable = decisions.grounding.variables.items.len;
         var start: usize = 0;
         var key: usize = 0;
-        while (start < input.row_count or (domain != null and key < domain.?.row_count)) {
-            const order: std.math.Order = if (domain) |keys| order: {
-                if (key == keys.row_count) break :order .gt;
-                if (start == input.row_count) break :order .lt;
-                break :order compareKeys(keys, key, &input, start, d.key_count);
-            } else .gt;
-            if (order == .lt) {
-                // A domain key without body rows.
-                for (lower, upper) |*lo, *hi| {
-                    lo.* = std.math.inf(f64);
-                    hi.* = -std.math.inf(f64);
+        {
+            const span = profile.beginBlock("decisions.enumerate");
+            defer profile.endBlock(span);
+            while (start < input.row_count or (domain != null and key < domain.?.row_count)) {
+                const order: std.math.Order = if (domain) |keys| order: {
+                    if (key == keys.row_count) break :order .gt;
+                    if (start == input.row_count) break :order .lt;
+                    break :order compareKeys(keys, key, &input, start, d.key_count);
+                } else .gt;
+                if (order == .lt) {
+                    // A domain key without body rows.
+                    for (lower, upper) |*lo, *hi| {
+                        lo.* = std.math.inf(f64);
+                        hi.* = -std.math.inf(f64);
+                    }
+                    for (values, 0..) |*value, col| value.* = domain.?.value(key, col);
+                    try sources.append(gpa, .{ .domain = true, .row = key });
+                    key += 1;
+                } else {
+                    if (order == .eq) key += 1;
+                    const end = start + 1 + std.mem.indexOfScalar(bool, starts[start + 1 ..], true).?;
+                    // The body rows of a key are its bound witnesses, distinct
+                    // after deduplication. `exists c { cap(k, c) and v <= c }`
+                    // with two rows of `cap` says `v` is below one of them, which
+                    // no variable bound states; taking the tighter would silently
+                    // decide which. As for requirements, the witness must be one.
+                    if (end - start > 1 and d.bounds.len != 0) return error.AmbiguousDecisionBounds;
+                    for (kinds, lower, upper) |kind, *lo, *hi| {
+                        lo.* = if (kind == .binary) 0 else -std.math.inf(f64);
+                        hi.* = if (kind == .binary) 1 else std.math.inf(f64);
+                    }
+                    for (d.bounds, bound_values) |bound, column| for (column[start..end]) |value| {
+                        if (bound.lower) lower[bound.decision] = @max(lower[bound.decision], value);
+                        if (bound.upper) upper[bound.decision] = @min(upper[bound.decision], value);
+                    };
+                    for (values, 0..) |*value, col| value.* = input.value(start, col);
+                    try sources.append(gpa, .{ .domain = false, .row = start });
+                    start = end;
                 }
-                for (values, 0..) |*value, col| value.* = domain.?.value(key, col);
-                try sources.append(gpa, .{ .domain = true, .row = key });
-                key += 1;
-            } else {
-                if (order == .eq) key += 1;
-                const end = start + 1 + std.mem.indexOfScalar(bool, starts[start + 1 ..], true).?;
-                // The body rows of a key are its bound witnesses, distinct
-                // after deduplication. `exists c { cap(k, c) and v <= c }`
-                // with two rows of `cap` says `v` is below one of them, which
-                // no variable bound states; taking the tighter would silently
-                // decide which. As for requirements, the witness must be one.
-                if (end - start > 1 and d.bounds.len != 0) return error.AmbiguousDecisionBounds;
-                for (kinds, lower, upper) |kind, *lo, *hi| {
-                    lo.* = if (kind == .binary) 0 else -std.math.inf(f64);
-                    hi.* = if (kind == .binary) 1 else std.math.inf(f64);
+                // One copy of the key for all its decision columns.
+                const owned = try decisions.grounding.ownKeys(values);
+                for (kinds, lower, upper, 0..) |kind, lo, hi, col| {
+                    _ = try decisions.grounding.addVariableOwned(.{
+                        .declaration = d.relation,
+                        .column = @intCast(col),
+                        .kind = kind,
+                        .lower = lo,
+                        .upper = hi,
+                        .keys = owned,
+                    });
                 }
-                for (d.bounds, bound_values) |bound, column| for (column[start..end]) |value| {
-                    if (bound.lower) lower[bound.decision] = @max(lower[bound.decision], value);
-                    if (bound.upper) upper[bound.decision] = @min(upper[bound.decision], value);
-                };
-                for (values, 0..) |*value, col| value.* = input.value(start, col);
-                try sources.append(gpa, .{ .domain = false, .row = start });
-                start = end;
-            }
-            // One copy of the key for all its decision columns.
-            const owned = try decisions.grounding.ownKeys(values);
-            for (kinds, lower, upper, 0..) |kind, lo, hi, col| {
-                try leaves.append(gpa, try decisions.grounding.addVariableOwned(.{
-                    .declaration = d.relation,
-                    .column = @intCast(col),
-                    .kind = kind,
-                    .lower = lo,
-                    .upper = hi,
-                    .keys = owned,
-                }));
             }
         }
+        assert(decisions.grounding.variables.items.len == first_variable + sources.items.len * kinds.len);
+        const emit_span = profile.beginBlock("decisions.emit");
+        defer profile.endBlock(emit_span);
         // The rows, in key order and one per key: built a batch at a time,
         // key columns gathered from their source, then the leaves.
         var rows = try Relation.init(gpa, decisions.output);
@@ -2097,7 +2117,8 @@ pub const Decisions = struct {
             for (0..d.key_count) |col| gatherKey(buffer.columns[col], chunk, &input, domain, col);
             for (kinds, d.key_count..) |_, col| {
                 const output = @constCast(buffer.columns[col].u64);
-                for (output[0..chunk.len], first..) |*leaf, row| leaf.* = leaves.items[row * kinds.len + (col - d.key_count)];
+                const base = first_variable + (col - d.key_count);
+                for (output[0..chunk.len], first..) |*leaf, row| leaf.* = Grounding.variableForm(@intCast(base + row * kinds.len));
             }
             try rows.appendBatch(gpa, buffer.batch(chunk.len));
             first = last;
@@ -2711,9 +2732,9 @@ test "a distinct projection of rows stored in its order removes their repeats" {
     const gpa = std.testing.allocator;
     var tree = try Ast.parse(gpa,
         \\use std::count;
-        \\def offer(g: string, s: i64) { ("a", 1); ("a", 2); ("a", 3); ("b", 1) }
-        \\def grp(g: string) { exists s { offer(g, s) } }
-        \\def n(key g: string, k: u64) { grp(g) and k = count { for s where offer(g, s) } }
+        \\define offer(g: string, s: i64) { ("a", 1); ("a", 2); ("a", 3); ("b", 1) }
+        \\define grp(g: string) { exists s { offer(g, s) } }
+        \\define n(g: string) -> (k: u64) { grp(g) and k = count { for s where offer(g, s) } }
     );
     defer tree.deinit(gpa);
     var air = try Air.analyzeWithOptions(gpa, &tree, .{ .optimize = true });
@@ -2741,12 +2762,12 @@ test "a distinct projection that sorts is ordered by its own columns" {
     const gpa = std.testing.allocator;
     var tree = try Ast.parse(gpa,
         \\use std::sum;
-        \\entity FM { key id: string, key month: u64, cap: f64 }
-        \\def FM(f, m, c) { ("A", 1, 1.0); ("A", 2, 10.0); ("A", 3, 100.0); ("B", 1, 1000.0); ("B", 2, 10000.0); ("B", 3, 100000.0) }
-        \\entity MD { key month: u64 }
-        \\def MD { 1; 2; 3 }
-        \\def capr(key f: FM, c: f64) { f in FM and c = f.cap }
-        \\def total(key m: MD, t: f64) { m in MD and t = sum { capr[f] for f in FM where f.month as MD = m } }
+        \\entity FM(id: string, month: u64) { cap: f64 }
+        \\define FM(f, m, c) { ("A", 1, 1.0); ("A", 2, 10.0); ("A", 3, 100.0); ("B", 1, 1000.0); ("B", 2, 10000.0); ("B", 3, 100000.0) }
+        \\entity MD(month: u64);
+        \\define MD { 1; 2; 3 }
+        \\define capr(f: FM) -> (c: f64) { f in FM and c = f.cap }
+        \\define total(m: MD) -> (t: f64) { m in MD and t = sum { capr[f] for f in FM where f.month as MD = m } }
     );
     defer tree.deinit(gpa);
     var air = try Air.analyzeWithOptions(gpa, &tree, .{ .optimize = true });
@@ -2768,19 +2789,19 @@ test "a distinct projection that sorts is ordered by its own columns" {
 
 test "joins of relations stored in key order leapfrog; others hash" {
     const source =
-        \\def item(key i: i64, weight: i64) { (1, 10); (2, 20); (3, 30); (5, 50) }
-        \\def stock(i: i64, bin: string, amount: i64) { (1, "x", 5); (3, "x", 7); (3, "y", 8); (4, "z", 1) }
-        \\def price(key i: i64, cents: i64) { (2, 99); (3, 250); (5, 10) }
-        \\def named(name: string, i: i64) { ("a", 1); ("b", 3) }
-        \\def lot(key i: i64, key bin: string, grade: i64) { (3, "y", 1); (3, "z", 2); (4, "z", 3) }
-        \\def two(i: i64, w: i64, b: string, a: i64) { item(i, w) and stock(i, b, a) }
-        \\def three(i: i64, w: i64, a: i64, c: i64) { exists b { item(i, w) and stock(i, b, a) and price(i, c) } }
-        \\def pair(i: i64, b: string, a: i64, g: i64) { stock(i, b, a) and lot(i, b, g) }
-        \\def unordered(n: string, w: i64) { exists i { named(n, i) and item(i, w) } }
-        \\def constant(i: i64, c: i64) { item(i, 30) and price(i, c) }
-        \\def filtered(i: i64, w: i64, a: i64) { exists b { item(i, w) and stock(i, b, a) and a > 5 } }
-        \\def streams(i: i64, w: i64, c: i64) { item(i, w) and w > 10 and price(i, c) and c > 10 }
-        \\def sparse(i: i64, a: i64, c: i64) { exists b { stock(i, b, a) and a >= 7 and price(i, c) } }
+        \\define item(i: i64) -> (weight: i64) { (1, 10); (2, 20); (3, 30); (5, 50) }
+        \\define stock(i: i64, bin: string, amount: i64) { (1, "x", 5); (3, "x", 7); (3, "y", 8); (4, "z", 1) }
+        \\define price(i: i64) -> (cents: i64) { (2, 99); (3, 250); (5, 10) }
+        \\define named(name: string, i: i64) { ("a", 1); ("b", 3) }
+        \\define lot(i: i64, bin: string) -> (grade: i64) { (3, "y", 1); (3, "z", 2); (4, "z", 3) }
+        \\define two(i: i64, w: i64, b: string, a: i64) { item(i, w) and stock(i, b, a) }
+        \\define three(i: i64, w: i64, a: i64, c: i64) { exists b { item(i, w) and stock(i, b, a) and price(i, c) } }
+        \\define pair(i: i64, b: string, a: i64, g: i64) { stock(i, b, a) and lot(i, b, g) }
+        \\define unordered(n: string, w: i64) { exists i { named(n, i) and item(i, w) } }
+        \\define constant(i: i64, c: i64) { item(i, 30) and price(i, c) }
+        \\define filtered(i: i64, w: i64, a: i64) { exists b { item(i, w) and stock(i, b, a) and a > 5 } }
+        \\define streams(i: i64, w: i64, c: i64) { item(i, w) and w > 10 and price(i, c) and c > 10 }
+        \\define sparse(i: i64, a: i64, c: i64) { exists b { stock(i, b, a) and a >= 7 and price(i, c) } }
     ;
     try expectJoins(source, "two", snaptest.snap(@src(),
         \\optimized:

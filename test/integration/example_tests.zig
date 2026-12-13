@@ -181,9 +181,9 @@ test "build run writes only its outputs to standard output, and a reader that le
     const project = try tmp.dir.realPathFileAlloc(io, ".", a);
     try tmp.dir.writeFile(io, .{ .sub_path = "mica.zon", .data = ".{ .model = \"model.mica\" }\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data =
-        \\var amount -> (v: continuous) { v >= 0.0 and v <= 2.0 }
+        \\choose amount -> (v: continuous) { v >= 0.0 and v <= 2.0 }
         \\maximize best { amount }
-        \\output shown(name: string, value: f64) { name = "x\ty" and value = amount }
+        \\output shown { for name, value where name = "x\ty" and value = amount { name, value } }
         \\
     });
 

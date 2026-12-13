@@ -5,12 +5,12 @@
 // of a parse tree.
 
 const keywords = new Set([
-  "def", "var", "require", "expect", "minimize", "maximize", "output", "insert", "remove", "update",
+  "define", "choose", "require", "expect", "minimize", "maximize", "output", "insert", "remove", "update",
   "entity", "as", "module", "use", "exists", "forall", "in", "for", "where", "else", "and", "or",
-  "implies", "not", "key",
+  "implies", "not", "let", "if", "orelse",
 ]);
 // Declarations whose next name is what they declare.
-const declaring = new Set(["def", "var", "require", "expect", "minimize", "maximize", "output", "insert", "remove", "update"]);
+const declaring = new Set(["define", "choose", "require", "expect", "minimize", "maximize", "output", "insert", "remove", "update"]);
 
 const token = new RegExp([
   String.raw`(?<comment>\/\/[^\n]*)`,
@@ -40,12 +40,12 @@ export function highlight(source) {
   // Context, by significant token.
   let declares = null; // the keyword whose name comes next
   let head = 0; // depth of parentheses in a declaration's head
-  let binder = false; // between `exists`/`forall` and its `in`, `where` or `{`
   let path = false; // a `use` path, to its `;`, or a `module` name
   let moduleBody = false; // the module name is a block's (`module a::b {`), not a file's
   let domain = false; // the relation name after `in`
   let typeNext = false; // after `entity`
-  // Bracket depths at which a quantifier's header (to its body's `{`) began:
+  let outputDepth = -1; // outer output block, or its nested `for` projection
+  // Bracket depths at which a filter (to its body's `{`) began:
   // an aggregate there is parenthesized, so `name {` opens the body.
   const headers = [];
   let depth = 0;
@@ -59,8 +59,6 @@ export function highlight(source) {
       case "bracket": t.cls = "punctuation_bracket"; break;
       case "operator":
         if (t.text === "@") t.cls = "function";
-        // `(i, ..)`: the rest of a call's or a head's columns.
-        else if (t.text === ".." && (before?.text === "(" || before?.text === ",") && (after?.text === ")" || after?.text === ",")) t.cls = "punctuation_special";
         else t.cls = "operator";
         break;
       case "name": {
@@ -70,10 +68,12 @@ export function highlight(source) {
         else if (path) t.cls = moduleBody ? "type" : null;
         else if (typeNext) t.cls = "type";
         else if (declares) t.cls = after?.text === "::" ? null : "function";
-        else if (before?.text === ":" || before?.text === "as") t.cls = "type";
-        else if (after?.text === ":") t.cls = "variable_parameter";
-        else if (head > 0 && (before?.text === "(" || before?.text === "," || before?.text === "key")) t.cls = "variable_parameter";
-        else if (binder || domain) t.cls = null;
+        else if (before?.text === "let" || (head > 0 && ["(", ","].includes(before?.text))) t.cls = "variable_parameter";
+        else if (after?.text === ":") t.cls = depth === outputDepth ? "property" : "variable_parameter";
+        else if (before?.text === "->" || before?.text === "as" ||
+                 (before?.text === ":" && code[i - 2]?.cls === "variable_parameter") ||
+                 (before?.text === "::" && code[i - 2]?.cls === "type")) t.cls = "type";
+        else if (domain) t.cls = null;
         else if (before?.text === "." && before.kind === "operator") t.cls = "property";
         else if (after?.text === "(" || after?.text === "[") t.cls = "function_call";
         else if (after?.text === "{") t.cls = headers.at(-1) === depth ? null : "function_builtin";
@@ -88,11 +88,12 @@ export function highlight(source) {
       if (t.text === "use" || t.text === "module") path = true;
       if (t.text === "use") moduleBody = false;
       if (t.text === "module") moduleBody = code.slice(i + 1).find((n) => n.text === "{" || n.text === ";")?.text === "{";
-      if (t.text === "exists" || t.text === "forall") {
-        binder = true;
+      if (t.text === "let" && after?.text === "(") head = -1;
+      if (t.text === "output") outputDepth = depth + 1;
+      if (t.text === "for" && depth === outputDepth) outputDepth++;
+      if (["exists", "forall", "if"].includes(t.text) || (t.text === "for" && depth + 1 === outputDepth)) {
         headers.push(depth);
       }
-      if (t.text === "in" || t.text === "where") binder = false;
       domain = t.text === "in";
     } else if (t.kind === "name") {
       if (after?.text !== "::") {
@@ -105,19 +106,17 @@ export function highlight(source) {
       head = head < 0 ? 1 : head + 1;
     } else if (t.text === ")" && head > 0) {
       head -= 1;
-      // `var x(...) -> (...)`: the decision's columns are a head too.
+      // `define x(...) -> (...)`: named results are a head too.
       if (head === 0 && after?.text === "->") head = -1;
-    } else if (t.text === "->" && head < 0) {
-      // Waiting for the `(` of the decision's columns.
     } else if (t.text === "{" || t.text === ";") {
       head = 0;
-      binder = false;
       // A `use` path's braces list names; a module's body ends its name.
       if (t.text === ";" || before?.text !== "::") path = false;
     }
     if (t.text !== "::" && t.kind !== "name") domain = false;
     if (t.kind === "bracket") {
       if (t.text === "{" && headers.at(-1) === depth) headers.pop();
+      if (t.text === "}" && depth === outputDepth) outputDepth = -1;
       depth += "([{".includes(t.text) ? 1 : -1;
     }
   }

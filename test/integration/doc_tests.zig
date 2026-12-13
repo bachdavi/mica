@@ -85,7 +85,7 @@ const Rule = struct { anchor: []const u8, context: Context };
 
 const rules = [_]Rule{
     .{ .anchor = "module data;                 // src/data.mica", .context = .{ .files = &.{
-        .{ .path = "src/data.mica", .data = "def item { 1; 2 }\n" },
+        .{ .path = "src/data.mica", .data = "define item { 1; 2 }\n" },
     } } },
     .{ .anchor = "@\"duckdb://inputs.workers\"", .context = .{ .external = .{
         .duckdb = &.{
@@ -98,15 +98,15 @@ const rules = [_]Rule{
         .duckdb = &.{.{ .name = "inputs", .sql = "CREATE TABLE machines(m VARCHAR, kind VARCHAR, hours DOUBLE); INSERT INTO machines VALUES ('A', 'lathe', 40)" }},
         .csv = &.{.{ .path = "demand", .data = "product,units\nwidget,15\n" }},
     } } },
-    .{ .anchor = "routeCapacity[", .context = .{ .model_with = "def routeCapacity(key w: string, key s: string, cap: f64) { (\"north\", \"south\", 10.0) }\n" } },
+    .{ .anchor = "routeCapacity[", .context = .{ .model_with = "define routeCapacity(w: string, s: string) -> (cap: f64) { (\"north\", \"south\", 10.0) }\n" } },
     .{ .anchor = "module what_if {", .context = .{ .what_if = .quick_reference } },
     .{ .anchor = "module machine_down {", .context = .{ .what_if = .quick_reference } },
-    .{ .anchor = "var unmet(p: string)", .context = .{ .patch = .{
+    .{ .anchor = "choose unmet(p: string)", .context = .{ .patch = .{
         .reference = .quick_reference,
         .replaces = &.{ "require meetDemand ", "minimize totalHours " },
     } } },
     .{ .anchor = "::amount", .context = .{ .query = .first_model } },
-    .{ .anchor = "output tight(m)", .context = .{ .patch = .{ .reference = .quick_reference, .replaces = &.{} } } },
+    .{ .anchor = "output tight {", .context = .{ .patch = .{ .reference = .quick_reference, .replaces = &.{} } } },
 };
 
 /// A result the docs state for the model snippet containing `anchor`:
@@ -117,26 +117,28 @@ const Expectation = struct { anchor: []const u8, arguments: []const []const u8, 
 
 const expectations = [_]Expectation{
     // "A complete first model": three decisions of 2, objective 6.
-    .{ .anchor = "output amounts(k, value)", .arguments = &.{"total"}, .csv = "value\n6\n" },
-    .{ .anchor = "output amounts(k, value)", .arguments = &.{"amounts"}, .csv = "k,value\n0,2\n1,2\n2,2\n" },
+    .{ .anchor = "output amounts {", .arguments = &.{"total"}, .csv = "value\n6\n" },
+    .{ .anchor = "output amounts {", .arguments = &.{"amounts"}, .csv = "k,value\n0,2\n1,2\n2,2\n" },
+    .{ .anchor = "define factor(p: Product)", .arguments = &.{"summary"}, .csv = "total\n28\n" },
+    .{ .anchor = "output charges {", .arguments = &.{"charges"}, .csv = "warehouse,s,price,total\nA,X,2.5,30\nB,X,1,24\n" },
     // *Partial operations*: `ratio` only for i = 1.
-    .{ .anchor = "def ratio(i: i64, r: f64)", .arguments = &.{"ratio"}, .csv = "i,r\n1,0.5\n" },
+    .{ .anchor = "define ratio(i: i64, r: f64)", .arguments = &.{"ratio"}, .csv = "i,r\n1,0.5\n" },
     // `std::math`: "This complete model has objective 3".
     .{ .anchor = "floor(distance+0.5, c)", .arguments = &.{"total"}, .csv = "value\n3\n" },
     // Reducers: the total is 18; each distinct cost once is 13.
-    .{ .anchor = "def itemCount(n: u64)", .arguments = &.{"total"}, .csv = "t\n18\n" },
-    .{ .anchor = "def itemCount(n: u64)", .arguments = &.{ "--expr", "use std::{sum}; output distinct(t: i64) { t = sum { cost for cost where model::price(_, cost) } }" }, .csv = "t\n13\n" },
+    .{ .anchor = "define itemCount(n: u64)", .arguments = &.{"total"}, .csv = "t\n18\n" },
+    .{ .anchor = "define itemCount(n: u64)", .arguments = &.{ "--expr", "use std::{sum}; output distinct { t: sum { cost for cost where model::price(_, cost) } }" }, .csv = "t\n13\n" },
     // `cheapest` is 5 for a and b, and 0 for c.
-    .{ .anchor = "def cheapest(g: string, c: i64)", .arguments = &.{"cheapest"}, .csv = "g,c\na,5\nb,5\nc,0\n" },
+    .{ .anchor = "define cheapest(g: string, c: i64)", .arguments = &.{"cheapest"}, .csv = "g,c\na,5\nb,5\nc,0\n" },
     // `total` is 13, 5 and 0.
-    .{ .anchor = "def total(g: string, t: i64)", .arguments = &.{"total"}, .csv = "g,t\na,13\nb,5\nc,0\n" },
+    .{ .anchor = "define total(g: string, t: i64)", .arguments = &.{"total"}, .csv = "g,t\na,13\nb,5\nc,0\n" },
     // A read over a stated domain: `total` and `priced` are 9.
-    .{ .anchor = "def total(t: f64) { t = sum { cost[k] else 0.0 for k in item } }", .arguments = &.{"total"}, .csv = "t\n9\n" },
-    .{ .anchor = "def priced(t: f64)", .arguments = &.{"priced"}, .csv = "t\n9\n" },
+    .{ .anchor = "define total -> (t: f64) { t = sum { cost[k] orelse 0.0 for k in item } }", .arguments = &.{"total"}, .csv = "t\n9\n" },
+    .{ .anchor = "define priced(t: f64)", .arguments = &.{"priced"}, .csv = "t\n9\n" },
     // Statistics: `best` is cheap for north and fast for south.
-    .{ .anchor = "def summary(l: string, best: string", .arguments = &.{ "--expr", "output best(l: string, b: string) { model::summary(l, b, _, _) }" }, .csv = "l,b\nnorth,cheap\nsouth,fast\n" },
+    .{ .anchor = "define summary(l: string, best: string", .arguments = &.{ "--expr", "output best { for l, b where model::summary(l, b, _, _) { l, b } }" }, .csv = "l,b\nnorth,cheap\nsouth,fast\n" },
     // `std::string`: `cleaned` has a row for 1 only.
-    .{ .anchor = "def cleaned(row: i64, region: string, quantity: i64)", .arguments = &.{"cleaned"}, .csv = "row,region,quantity\n1,north,12\n" },
+    .{ .anchor = "define cleaned(row: i64, region: string, quantity: i64)", .arguments = &.{"cleaned"}, .csv = "row,region,quantity\n1,north,12\n" },
 };
 
 /// Appends the snippets of `doc` to `snippets`; their text borrows `doc`.
@@ -462,8 +464,8 @@ test "a run names the failing instances of each conjunct of an expectation, besi
     defer project.deinit();
     try project.write("mica.zon", ".{ .model = \"src/model.mica\" }\n");
     try project.write("src/model.mica",
-        \\def p { 0; 1; 2; 3 }
-        \\def q { 1; 2 }
+        \\define p { 0; 1; 2; 3 }
+        \\define q { 1; 2 }
         \\expect both { forall x in q { x > 1 } and forall y in p { q(y) } and exists z { p(z) and z > 5 } }
         \\expect ratio { forall x where p(x) { 6 / x > 2 } }
         \\expect range { forall x in p { x >= 1 and x < 3 and x != 2 } }
@@ -527,11 +529,11 @@ test "a model brings the run's results in with `use solution`; a query has them 
     defer project.deinit();
     try project.write("mica.zon", ".{ .model = \"src/model.mica\" }\n");
     const model =
-        \\var make(k: i64) -> (x: continuous) { k in 1..3 and x <= 3.0 }
+        \\choose make(k: i64) -> (x: continuous) { k in 1..3 and x <= 3.0 }
         \\maximize total { make[1] + make[2] }
         \\module report {
         \\    USE
-        \\    output state(s, v) { solution::status(s) and solution::objective(v) }
+        \\    output state { for s, v where solution::status(s) and solution::objective(v) { s, v } }
         \\}
         \\
     ;
@@ -539,10 +541,10 @@ test "a model brings the run's results in with `use solution`; a query has them 
     const failure = try project.run(a, &.{"build"}) orelse return error.TestUnexpectedResult;
     try snaptest.snap(@src(),
         \\$ mica build
-        \\src/model.mica:5:26: error: unknown relation 'solution::status'
+        \\src/model.mica:5:35: error: unknown relation 'solution::status'
         \\  |
-        \\5 |     output state(s, v) { solution::status(s) and solution::objective(v) }
-        \\  |                          ^~~~~~~~
+        \\5 |     output state { for s, v where solution::status(s) and solution::objective(v) { s, v } }
+        \\  |                                   ^~~~~~~~
         \\help: The run's results are no part of the model; add `use solution;` to this file.
         \\
     ).diff(failure);
@@ -551,7 +553,7 @@ test "a model brings the run's results in with `use solution`; a query has them 
     var out: std.Io.Writer.Allocating = .init(a);
     for ([_][]const []const u8{
         &.{ "build", "run" },
-        &.{ "query", "--csv", "--expr", "output state(s: string, v: f64) { solution::status(s) and solution::objective(v) }" },
+        &.{ "query", "--csv", "--expr", "output state { for s, v where solution::status(s) and solution::objective(v) { s, v } }" },
     }) |args| switch (try project.output(a, args)) {
         .failed => |text| {
             std.debug.print("{s}\n", .{text});
@@ -576,17 +578,17 @@ test "snippets are fenced Mica, sh --expr arguments, and inline query expression
     defer arena.deinit();
     const a = arena.allocator();
     const doc: Doc = .{ .name = "doc.md", .text =
-        \\Inline `def x { 1 }` is prose; `output result(k: i64) { model::x(k) }` is a query.
+        \\Inline `define x { 1 }` is prose; `output result { for k where model::x(k) { k } }` is a query.
         \\`module w { }` is prose; `module what_if { }` is a what-if.
         \\```mica
-        \\def x { 1 }
+        \\define x { 1 }
         \\```
         \\```sh
         \\mica build run
-        \\mica query --expr 'output result(k: i64) { model::x(k) }'
+        \\mica query --expr 'output result { for k where model::x(k) { k } }'
         \\```
         \\```zig
-        \\.{ .model = "`output o(k) { k = 1 }`" }
+        \\.{ .model = "`output o { for k where k = 1 { k } }`" }
         \\```
         \\
     };
@@ -595,11 +597,11 @@ test "snippets are fenced Mica, sh --expr arguments, and inline query expression
     var out: std.Io.Writer.Allocating = .init(a);
     for (snippets.items) |snippet| try out.writer.print("{d} {t}: {s}|\n", .{ snippet.line, snippet.kind, snippet.text });
     try snaptest.snap(@src(),
-        \\1 query: output result(k: i64) { model::x(k) }|
+        \\1 query: output result { for k where model::x(k) { k } }|
         \\2 model: module what_if { }|
-        \\4 model: def x { 1 }
+        \\4 model: define x { 1 }
         \\|
-        \\8 query: output result(k: i64) { model::x(k) }|
+        \\8 query: output result { for k where model::x(k) { k } }|
         \\
     ).diff(out.written());
 }
@@ -607,11 +609,11 @@ test "snippets are fenced Mica, sh --expr arguments, and inline query expression
 test "a patch removes whole declarations" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const source = "module n {\n    def a { 1 }\n    require r {\n        exists v { x(v) and { v } }\n    }\n    def b { 2 }\n}\n";
+    const source = "module n {\n    define a { 1 }\n    require r {\n        exists v { x(v) and { v } }\n    }\n    define b { 2 }\n}\n";
     try snaptest.snap(@src(),
         \\module n {
-        \\    def a { 1 }
-        \\    def b { 2 }
+        \\    define a { 1 }
+        \\    define b { 2 }
         \\}
         \\
     ).diff(try withoutDeclarations(arena.allocator(), source, &.{"require r "}));

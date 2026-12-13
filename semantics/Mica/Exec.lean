@@ -213,7 +213,7 @@ def aggK (m : Bool) (locals : List Var) (φ : Formula) (a : Agg) (ν : DEnv) (al
 
 /-- Values aggregate `a` may take over the contribution lists `Cs`: its
 value, or one of a contribution's last two values (an extremum, an
-`@argmin`'s result). -/
+`argmin`'s result). -/
 def aggCands (a : Agg) (Cs : List (List (List Value))) : List Value :=
   Cs.flatMap fun C => (aggValueD a C).toList ++ (C.filterMap List.getLast? ++
     C.filterMap fun c => (last2 c).map (·.1))

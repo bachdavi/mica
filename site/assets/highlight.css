@@ -10,4 +10,4 @@
 .type { color: #075985; }
 .property, .variable_parameter { color: #953800; }
 .operator { color: #525e6d; }
-.punctuation_bracket, .punctuation_delimiter, .punctuation_special { color: #57606a; }
+.punctuation_bracket, .punctuation_delimiter { color: #57606a; }

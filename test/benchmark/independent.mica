@@ -1,0 +1,11 @@
+// Every site can ship one unit independently. The optimum is the site count.
+define site {
+    0..100000
+}
+choose ship(i in site) -> (units: continuous) {
+    units >= 0.0 and
+    units <= 1.0
+}
+maximize volume {
+    std::sum { ship[i] for i in site }
+}

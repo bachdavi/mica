@@ -29,6 +29,7 @@
 //! grounding error fails with the program printed.
 //!
 //! Regression smoke run (fixed seeds): zig build test-fuzz-engine
+//! FUZZ_TIMING=1 zig build test-fuzz-engine -Dtest-filter='fuzz engine deterministic programs' -Doptimize=ReleaseSafe
 //! Coverage-guided campaign:          zig build test-fuzz-engine --fuzz=100K
 //! Triage a failure: run with ENGINE_FAILURES=<dir>, then
 //!   ENGINE_PROGRAM=<dir>/<hash> zig build test-fuzz-engine -Dtest-filter='fuzz engine replays a saved program'
@@ -72,6 +73,72 @@ const Outcome = union(enum) {
     evaluated: struct { full: []const u8, observable: []const u8, rejected: bool },
 };
 
+/// Exclusive wall times across all variants, only for the fixed-seed run.
+const Timing = struct {
+    const Stage = enum { generate, files, parse, analyze, plan, snapshot, evaluate, render, model, cleanup, compare, format_source, failure };
+    ns: std.EnumArray(Stage, i128) = .initFill(0),
+    stage: Stage = .generate,
+    last: i128,
+    threadlocal var active: ?*Timing = null;
+
+    fn now() i128 {
+        return std.Io.Timestamp.now(std.testing.io, .awake).toNanoseconds();
+    }
+
+    fn enter(next: Stage) void {
+        const t = active orelse return;
+        const end = now();
+        t.ns.getPtr(t.stage).* += end - t.last;
+        t.last = end;
+        t.stage = next;
+    }
+
+    fn report(t: *Timing, comptime n: usize) void {
+        enter(.generate);
+        var total: i128 = 0;
+        for (std.enums.values(Stage)) |stage| {
+            const ns = t.ns.get(stage);
+            total += ns;
+            std.debug.print("{t}: {d:.3} ms/program\n", .{ stage, @as(f64, @floatFromInt(ns)) / (n * std.time.ns_per_ms) });
+        }
+        std.debug.print("total: {d:.3} ms/program\n", .{@as(f64, @floatFromInt(total)) / (n * std.time.ns_per_ms)});
+    }
+};
+
+/// FUZZ_STATES reports only the original program, before any rewrites
+/// or failure injection. Counts refer to materialized results, not syntax.
+const States = struct {
+    derived: usize = 0,
+    populated: usize = 0,
+    recursive: usize = 0,
+    populated_recursive: usize = 0,
+    undefined_sites: usize = 0,
+    model: bool = false,
+    decisions: usize = 0,
+    rows: usize = 0,
+    multi: usize = 0,
+    alternatives: usize = 0,
+
+    threadlocal var active: ?*States = null;
+
+    fn observe(s: *States, plan: *const Plan, state: *const NativeDatabase) void {
+        for (plan.relations, 0..) |rel, id| {
+            const name = if (std.mem.lastIndexOfScalar(u8, rel.name, ':')) |i| rel.name[i + 1 ..] else rel.name;
+            if (name.len < 2 or name[0] != 'r' or !std.ascii.isDigit(name[1])) continue;
+            s.derived += 1;
+            s.populated += @intFromBool(state.relations[id].row_count != 0);
+        }
+        for (plan.stages) |stage| {
+            if (!stage.recursive) continue;
+            s.recursive += 1;
+            for (stage.relations) |id| if (state.relations[id].row_count != 0) {
+                s.populated_recursive += 1;
+                break;
+            };
+        }
+    }
+};
+
 /// Where a program's CSV files are, and where its input snapshots go.
 const Files = struct {
     inputs: *Inputs,
@@ -91,11 +158,13 @@ fn documented(err: anyerror) bool {
 /// size, which must agree. `a` is an arena for the returned text; `gpa`
 /// checks the engine's own allocations.
 fn compile(gpa: Allocator, a: Allocator, files: *Files, source: [:0]const u8, optimize: bool) !Outcome {
+    Timing.enter(.parse);
     var tree = try Ast.parse(gpa, source);
     defer tree.deinit(gpa);
     if (tree.errors.items.len != 0) return .{ .skipped = "syntax" };
     // The unoptimized analysis names the observable relations, which an
     // optimized compilation keeps under the same IDs.
+    Timing.enter(.analyze);
     var reference = try Air.analyzeWithOptions(gpa, &tree, .{ .catalog = files.inputs.catalog() });
     defer reference.deinit();
     if (reference.diagnostics.len != 0) {
@@ -112,6 +181,7 @@ fn compile(gpa: Allocator, a: Allocator, files: *Files, source: [:0]const u8, op
     for (reference.relations, air.relations[0..reference.relations.len]) |before, after| {
         if (!std.mem.eql(u8, before.name, after.name)) return error.OptimizedRelationsRenumbered;
     }
+    Timing.enter(.plan);
     var diagnostic: Plan.Diagnostic = .{};
     var plan = Plan.initWithDiagnostic(gpa, &air, &diagnostic) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -132,6 +202,7 @@ fn compile(gpa: Allocator, a: Allocator, files: *Files, source: [:0]const u8, op
     for (columns, 0..) |*names, id| names.* = try air.columnNames(a, @intCast(id));
 
     // Snapshot the CSV sources, as `mica build run` does.
+    Timing.enter(.snapshot);
     const sources = try external.sources(gpa, &plan);
     defer external.freeSources(gpa, sources);
     files.snapshots += 1;
@@ -148,6 +219,7 @@ fn compile(gpa: Allocator, a: Allocator, files: *Files, source: [:0]const u8, op
     try state.attach(gpa, &plan, &snapshot, null);
     const counts = try gpa.alloc(u64, plan.graph.operators.len);
     defer gpa.free(counts);
+    defer Timing.enter(.cleanup);
     return evaluate(gpa, a, &plan, &state, columns, visible, counts);
 }
 
@@ -156,6 +228,7 @@ fn compile(gpa: Allocator, a: Allocator, files: *Files, source: [:0]const u8, op
 /// separated), so `differential_fuzz.normalized` orders them by content
 /// rather than by the declaration order a variant changes.
 fn evaluate(gpa: Allocator, a: Allocator, plan: *const Plan, state: *NativeDatabase, columns: []const []const []const u8, visible: []const bool, counts: []u64) !Outcome {
+    Timing.enter(.evaluate);
     var full: std.Io.Writer.Allocating = .init(a);
     var observable: std.Io.Writer.Allocating = .init(a);
     var grounding = try Grounding.init(gpa);
@@ -166,6 +239,8 @@ fn evaluate(gpa: Allocator, a: Allocator, plan: *const Plan, state: *NativeDatab
         const text = try std.fmt.allocPrint(a, "rejected: {t}\n", .{err});
         return .{ .evaluated = .{ .full = text, .observable = text, .rejected = true } };
     };
+    Timing.enter(.render);
+    if (States.active) |s| s.observe(plan, state);
     for (plan.relations, 0..) |relation, id| {
         if (relation.kind != .relation or relation.guarded or relation.requires_binding) continue;
         if (std.mem.indexOfScalar(bool, relation.symbolic, true) != null) continue;
@@ -180,7 +255,9 @@ fn evaluate(gpa: Allocator, a: Allocator, plan: *const Plan, state: *NativeDatab
     // The declarations that reach an undefined operation, by name.
     const reached = try a.alloc(bool, plan.relations.len);
     @memset(reached, false);
-    for (try undefined_rows.sites(a, plan, counts)) |site| reached[site.relation] = true;
+    const sites = try undefined_rows.sites(a, plan, counts);
+    if (States.active) |s| s.undefined_sites = sites.len;
+    for (sites) |site| reached[site.relation] = true;
     for (plan.relations, reached, 0..) |relation, reaches, id| {
         if (!reaches) continue;
         try full.writer.print("\nundefined {s}\n\n", .{relation.name});
@@ -190,7 +267,11 @@ fn evaluate(gpa: Allocator, a: Allocator, plan: *const Plan, state: *NativeDatab
     var has_model = false;
     for (plan.rules) |rule| has_model = has_model or rule.sink != null;
     if (has_model) model: {
-        var model = native_model.build(gpa, plan, state, &grounding, .{}) catch |err| {
+        Timing.enter(.model);
+        // Equivalent traversal orders can number the indicator columns
+        // differently. Compare the alternatives by their decision terms.
+        var disjunctions: std.ArrayList(native_model.Options.Disjunction) = .empty;
+        var model = native_model.build(gpa, plan, state, &grounding, .{ .record = .{ .arena = a, .list = &disjunctions } }) catch |err| {
             if (!documented(err)) return err;
             try full.writer.print("\nrejected: {t}\n", .{err});
             try observable.writer.print("\nrejected: {t}\n", .{err});
@@ -198,8 +279,23 @@ fn evaluate(gpa: Allocator, a: Allocator, plan: *const Plan, state: *NativeDatab
             break :model;
         };
         defer model.deinit();
+        if (States.active) |s| {
+            s.model = true;
+            for (model.variables) |v| s.decisions += @intFromBool(v.origin == .decision);
+            s.rows = model.matrix.lower.len;
+            s.alternatives = disjunctions.items.len;
+            for (0..s.rows) |row| {
+                var terms: usize = 0;
+                for (model.matrix.columns[model.matrix.starts[row]..model.matrix.starts[row + 1]]) |col| {
+                    terms += @intFromBool(model.variables[col].origin == .decision);
+                }
+                s.multi += @intFromBool(terms > 1);
+            }
+        }
+        Timing.enter(.render);
+        const recorded: differential.Recorded = .{ .grounding = &grounding, .disjunctions = disjunctions.items };
         for ([_]*std.Io.Writer{ &full.writer, &observable.writer }, [_]?[]const bool{ null, visible }) |writer, mask| {
-            for (try differential.nativeModelLines(a, &model, null, mask)) |line| try writer.print("\nmodel {s}\n\n", .{line});
+            for (try differential.nativeModelLines(a, &model, recorded, mask)) |line| try writer.print("\nmodel {s}\n\n", .{line});
         }
     }
     return .{ .evaluated = .{ .full = full.written(), .observable = observable.written(), .rejected = rejected } };
@@ -212,8 +308,23 @@ fn mismatch(what: []const u8, source: []const u8, other: []const u8) error{Engin
 
 /// Checks one program and its variants; see the file comment.
 fn check(counts: *Counts, gpa: Allocator, a: Allocator, files: *Files, source: [:0]const u8, variant: [:0]const u8, failure_index: ?usize) !void {
+    var states: States = .{};
+    if (std.process.Environ.containsConstant(std.testing.environ, "FUZZ_STATES")) States.active = &states;
+    defer States.active = null;
     const original = try compile(gpa, a, files, source, false);
-    if (failure_index) |index| try checkAllocationFailure(a, files, source, original, index);
+    if (States.active != null) {
+        States.active = null;
+        if (original == .evaluated and !original.evaluated.rejected) std.debug.print("states: {any}\n", .{states});
+    }
+    if (failure_index) |index| {
+        // Account for the whole injected failure separately.
+        Timing.enter(.failure);
+        const saved = Timing.active;
+        Timing.active = null;
+        defer Timing.active = saved;
+        try checkAllocationFailure(a, files, source, original, index);
+    }
+    Timing.enter(.compare);
     switch (original) {
         .skipped => |reason| {
             counts.skipped += 1;
@@ -230,6 +341,7 @@ fn check(counts: *Counts, gpa: Allocator, a: Allocator, files: *Files, source: [
     // The optimized compilation, checked where optimization preserves meaning.
     if (original == .evaluated and !original.evaluated.rejected) {
         const optimized = try compile(gpa, a, files, source, true);
+        Timing.enter(.compare);
         if (optimized != .evaluated or optimized.evaluated.rejected) {
             std.debug.print("the unoptimized program evaluated, the optimized one is {t}\n", .{optimized});
             return mismatch("optimized outcome differs", source, source);
@@ -245,10 +357,12 @@ fn check(counts: *Counts, gpa: Allocator, a: Allocator, files: *Files, source: [
     }
     // Rewrites that must mean the same.
     var diagnostics: std.Io.Writer.Discarding = .init(&.{});
+    Timing.enter(.format_source);
     const formatted = try format.format(a, source, "generated", &diagnostics.writer);
     const variants = [_][:0]const u8{ variant, try a.dupeSentinel(u8, formatted, 0) };
     for (variants, [_][]const u8{ "metamorphic variant", "formatted program" }) |other_source, what| {
         const other = try compile(gpa, a, files, other_source, false);
+        Timing.enter(.compare);
         const same = std.meta.activeTag(original) == std.meta.activeTag(other) and switch (original) {
             .evaluated => |e| std.mem.eql(u8, try normalized(a, e.full), try normalized(a, other.evaluated.full)),
             else => true,
@@ -323,6 +437,7 @@ fn normalized(a: Allocator, text: []const u8) ![]const u8 {
 }
 
 fn one(counts: *Counts, smith: *Smith) !void {
+    Timing.enter(.generate);
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -330,6 +445,7 @@ fn one(counts: *Counts, smith: *Smith) !void {
     const program = try engine_gen.generate(a, smith);
     // An allocation to fail, on a log scale: up to 2^17.
     const failure_index = smith.value(u64) % (@as(u64, 1) << @intCast(smith.value(u64) % 18));
+    Timing.enter(.files);
     try run(counts, a, program, failure_index);
 }
 
@@ -355,6 +471,7 @@ fn run(counts: *Counts, a: Allocator, program: engine_gen.Program, failure_index
     }
     var inputs: Inputs = .{ .io = io, .csv_files = csv_files };
     var files: Files = .{ .inputs = &inputs, .directory = directory };
+    defer Timing.enter(.cleanup);
     check(counts, gpa, a, &files, source, program.variant, failure_index) catch |err| {
         std.debug.print("engine fuzz failure ({t}) for program:\n{s}\n", .{ err, source });
         save(a, program) catch |save_err| std.debug.print("could not save the program: {t}\n", .{save_err});
@@ -428,11 +545,50 @@ test "fuzz engine replays a saved input" {
     try one(&counts, &smith);
 }
 
+test "fuzz engine duplicate key in a loaded snapshot" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var counts: Counts = .{};
+    const source = "define t(k: i64) -> (v: i64) { @\"csv://t\"(k, v) }";
+    try run(&counts, arena.allocator(), .{
+        .source = source,
+        .variant = source,
+        .files = &.{.{ .name = "t", .text = "k,v\n1,2\n1,3\n1,4\n" }},
+    }, null);
+    try std.testing.expectEqual(1, counts.rejected);
+}
+
+// A separate non-instrumented campaign. Print each batch's seed before
+// generation so even a panic can be replayed with the same ENGINE_SEED.
+test "randomized engine campaign" {
+    const text = std.process.Environ.getAlloc(std.testing.environ, std.testing.allocator, "ENGINE_SEED") catch return;
+    defer std.testing.allocator.free(text);
+    const seed = try std.fmt.parseInt(u64, text, 10);
+    const batches = if (std.process.Environ.containsConstant(std.testing.environ, "ENGINE_CAMPAIGN")) 1_000_000 else @as(usize, 1);
+    for (0..batches) |batch| {
+        const current = seed +% batch;
+        std.debug.print("ENGINE_SEED={d}\n", .{current});
+        var random = std.Random.DefaultPrng.init(current);
+        var bytes: [4096]u8 = undefined;
+        var counts: Counts = .{};
+        for (0..100) |_| {
+            random.random().bytes(&bytes);
+            var smith: Smith = .{ .in = &bytes };
+            try one(&counts, &smith);
+        }
+        std.debug.print("batch: {d} evaluated, {d} unsupported, {d} rejected, {d} skipped\n", .{ counts.evaluated, counts.unsupported, counts.rejected, counts.skipped });
+    }
+}
+
 test "fuzz engine deterministic programs" {
     var random = std.Random.DefaultPrng.init(0x656e67696e65);
     var bytes: [4096]u8 = undefined;
     var counts: Counts = .{};
     const programs: usize = 50;
+    var timing: Timing = .{ .last = Timing.now() };
+    if (std.process.Environ.containsConstant(std.testing.environ, "FUZZ_TIMING")) Timing.active = &timing;
+    defer Timing.active = null;
+    defer if (Timing.active != null) timing.report(programs);
     for (0..programs) |_| {
         random.random().bytes(&bytes);
         var smith: Smith = .{ .in = &bytes };
@@ -440,5 +596,6 @@ test "fuzz engine deterministic programs" {
     }
     if (std.process.Environ.containsConstant(std.testing.environ, "FUZZ_VERBOSE")) std.debug.print("engine fuzz: {d} evaluated, {d} unsupported, {d} rejected, {d} skipped of {d}\n", .{ counts.evaluated, counts.unsupported, counts.rejected, counts.skipped, programs });
     // Most programs must evaluate, or the generator has drifted.
+    try std.testing.expectEqual(0, counts.skipped);
     try std.testing.expect(counts.evaluated * 2 >= programs);
 }

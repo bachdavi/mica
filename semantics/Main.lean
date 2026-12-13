@@ -1,5 +1,6 @@
 import Lean.Data.Json
 import Mica.BigM
+import Mica.ExactDomain
 
 /-!
 # `mica-oracle`
@@ -10,7 +11,8 @@ prints the report of
 `test/integration/core_export.zig`:
 
 ```
-program  := {"decls": [decl], "strata": [[rel]]}
+program  := {"decls": [decl], "strata": [[rel]], "keys": [{"rel", "cols": [nat]}],
+             "domains": [{"rel", "decision", "promised", "complete": bool}]}
 decl     := {"defn": {"rel", "params": [var], "body": formula}}
           | {"facts": {"rel", "rows": [[value]]}}
           | {"var": {"rel", "keys": [var], "cols": [[var, kind]], "body"}}
@@ -200,16 +202,31 @@ def valueJson : Value → Json
   | .str s => Json.mkObj [("str", s)]
   | .bool b => Json.mkObj [("bool", b)]
 
-def report (r : Exec.Report) : Json :=
+def failureJson (name : Rel) (keys : List Value) : Json :=
+  Json.mkObj [("rel", name), ("keys", Json.arr (keys.map valueJson).toArray)]
+
+def domainChecks (r : Exec.Report) (m : Sym.Model) (checks : Array Json) : Except String (List Json) := do
+  let mut failures := []
+  for check in checks do
+    let label ← str check "rel"
+    let promised ← str check "promised"
+    let some expected := r.relations.lookup promised
+      | throw s!"{label}: {promised} is not a data domain"
+    let actual := m.decisionKeys (← str check "decision")
+    let missing := if ← (← field check "complete").getBool? then
+      Sym.domainFailures expected actual else Sym.domainFailures actual expected
+    failures := missing.map (failureJson label) ++ failures
+  return failures
+
+def report (r : Exec.Report) (domains : List Json) : Json :=
+  let failures := r.checkFailures.map fun (name, inst) => failureJson name (inst.map Prod.snd)
   Json.mkObj [
     ("relations", Json.mkObj (r.relations.map fun (name, rows) =>
       (name, Json.arr (rows.map fun row => Json.arr (row.map valueJson).toArray).toArray))),
     ("undefined", Json.arr (r.undefined.map fun (name, ex) => Json.mkObj [
       ("rel", name),
       ("example", Json.mkObj (ex.map fun (x, v) => (x, (v.map valueJson).getD Json.null)))]).toArray),
-    ("check_failures", Json.arr (r.checkFailures.map fun (name, inst) => Json.mkObj [
-      ("rel", name),
-      ("keys", Json.arr (inst.map fun (_, v) => valueJson v).toArray)]).toArray),
+    ("check_failures", Json.arr (domains ++ failures).toArray),
     ("duplicate_keys", Json.arr (r.duplicateKeys.map fun (name, key) => Json.mkObj [
       ("rel", name),
       ("key", Json.arr (key.map fun v => (v.map valueJson).getD Json.null).toArray)]).toArray),
@@ -290,8 +307,11 @@ def runJson (input : String) : Except String Json := do
   let P : Program := { decls, keys }
   let r := Exec.run P strata
   let m := Sym.model P strata
+  let domains ← match field j "domains" with
+    | .ok ds => domainChecks r m (← ds.getArr?)
+    | .error _ => pure []
   -- Everything outside the verified fragment, data and model alike.
-  return ((report { r with unverified := r.unverified ++ m.unverified }).setObjVal! "model" (modelJson m)).setObjVal!
+  return ((report { r with unverified := r.unverified ++ m.unverified } domains).setObjVal! "model" (modelJson m)).setObjVal!
     "milp" (milpJson (Sym.lower m))
 
 end Oracle

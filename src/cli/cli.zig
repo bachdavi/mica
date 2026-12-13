@@ -380,7 +380,7 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\--- status 0
         \\$ mica build
         \\Model: src/model.mica
-        \\Declarations: 1 decision, 1 requirement, 0 expectations, 1 objective, 6 definitions, 1 output
+        \\Declarations: 1 decision, 1 requirement, 0 expectations, 1 objective, 1 definition, 1 output
         \\Objective: plan::profit (maximize)
         \\Ready: mica build run
         \\--- status 0
@@ -452,12 +452,77 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
     ).diff(log.written());
 }
 
+test "aggregate coverage checks data keys before solving, including decision binders" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source =
+        \\define item { 1; 2 }
+        \\define price(i: i64) -> f64 { (1, 3.0) }
+        \\choose make(i in item) -> binary;
+        \\
+    ;
+    inline for (.{
+        "maximize profit { std::sum { price[i] * make[i] for i in make } }",
+        "maximize profit { std::sum { price[i] * x for i, x where make(i, x) } }",
+        "define total -> f64 { std::sum { price[i] for i where i = 1 or i = 2 } }",
+    }) |declaration| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.mica", .data = source ++ declaration });
+        var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer log.deinit();
+        try runForTest(tmp.dir, &.{ "run", "model.mica" }, &log.writer);
+        try std.testing.expect(std.mem.indexOf(u8, log.written(), "has no row for 1 key the aggregate's `in` or `where` ranges, e.g. 2") != null);
+        try std.testing.expect(std.mem.endsWith(u8, log.written(), "--- status 1\n"));
+    }
+}
+
+test "boolean conditions distinguish explicit false from absence" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.mica", .data =
+        \\entity Product(id: i64) { listed: bool }
+        \\define Product { (1, true); (2, true); (3, true); (4, false) }
+        \\define active(i: i64) -> bool { (1, true); (2, false) }
+        \\define show -> bool { true }
+        \\output result {
+        \\    for p in Product where show and p.listed {
+        \\        id: p.id,
+        \\        yes: if active[p.id] { true } else { false },
+        \\        off: if active[p.id] = false { true } else { false },
+        \\        excluded: if not active[p.id] { true } else { false }
+        \\    }
+        \\}
+    });
+    var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer log.deinit();
+    try runForTest(tmp.dir, &.{ "run", "model.mica" }, &log.writer);
+    try snaptest.snap(@src(),
+        \\$ mica run model.mica
+        \\result:
+        \\id | yes   | off   | excluded
+        \\---+-------+-------+---------
+        \\1  | true  | false | false
+        \\2  | false | true  | true
+        \\3  | false | false | true
+        \\(3 rows)
+        \\--- stderr
+        \\Status: optimal (HiGHS 7)
+        \\Solution: optimal
+        \\Objective: feasibility
+        \\Best bound: 0
+        \\Grounding time: <snap:ignore>
+        \\Solve time: <snap:ignore>
+        \\
+        \\--- status 0
+        \\
+    ).diff(log.written());
+}
+
 test "a file runs on its own, in memory" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
     try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data =
-        \\var x -> (v: continuous) { v >= 1.0 and v <= 4.0 }
+        \\choose x -> (v: continuous) { v >= 1.0 and v <= 4.0 }
         \\minimize low { x }
         \\maximize high { x }
         \\
@@ -497,11 +562,11 @@ test "a file's outputs print as JSON lines" {
     defer tmp.cleanup();
     const io = std.testing.io;
     try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data =
-        \\def label { (1, "a | b"); (2, "c, \"d\"") }
-        \\var x -> (v: continuous) { v >= 1.0 and v <= 4.0 }
+        \\define label { (1, "a | b"); (2, "c, \"d\"") }
+        \\choose x -> (v: continuous) { v >= 1.0 and v <= 4.0 }
         \\maximize high { x }
-        \\output named(k, text, value) { label(k, text) and value = x }
-        \\output none(k) { label(k, _) and k > 2 }
+        \\output named { for k, text where label(k, text) { k, text, value: x } }
+        \\output none { for k where label(k, _) and k > 2 { k } }
         \\
     });
     var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -531,8 +596,8 @@ test "fmt formats the project's files, or the files given" {
     const io = std.testing.io;
     try tmp.dir.writeFile(io, .{ .sub_path = "mica.zon", .data = ".{ .model = \"src/model.mica\" }\n" });
     try tmp.dir.createDirPath(io, "src");
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/model.mica", .data = "def p(x: i64){x=1}\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "other.mica", .data = "def q(x: i64){x=2}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/model.mica", .data = "define p(x: i64){x=1}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other.mica", .data = "define q(x: i64){x=2}\n" });
     var src = try tmp.dir.openDir(io, "src", .{});
     defer src.close(io);
     var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -554,7 +619,7 @@ test "fmt formats the project's files, or the files given" {
         \\other.mica
         \\--- status 0
         \\src/model.mica:
-        \\def p(x: i64) {
+        \\define p(x: i64) {
         \\    x = 1
         \\}
         \\

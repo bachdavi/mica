@@ -682,9 +682,9 @@ test "results round-trip the solver model and the solve, as fromRun gives them" 
     const io = std.testing.io;
     var tree = try Ast.parse(gpa,
         \\use std::{sum};
-        \\def route { ("a", 1, 2.5); ("a", 2, 4.0); ("b", 1, 1.0) }
-        \\def source { "a"; "b" }
-        \\var ship(s: string, t: i64) -> (n: integer, on: binary) { route(s, t, _) and n >= 0 }
+        \\define route { ("a", 1, 2.5); ("a", 2, 4.0); ("b", 1, 1.0) }
+        \\define source { "a"; "b" }
+        \\choose ship(s: string, t: i64) -> (n: integer, on: binary) { route(s, t, _) and n >= 0 }
         \\require cap { forall s in source { exists total { total = sum { n for t, n where ship(s, t, n, _) } and total <= 10 } } }
         \\require link { forall s, t where route(s, t, _) { exists n, o { ship(s, t, n, o) and n <= 10.0 * o } } }
         \\minimize cost { sum { p * n + o for s, t, p, n, o where route(s, t, p) and ship(s, t, n, o) } }

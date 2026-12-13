@@ -31,15 +31,15 @@ const routes_per_store = 5;
 
 const model_source =
     \\use std::{sum};
-    \\def warehouse(key w: i64, supply: f64) { @"duckdb://warehouse"(w, supply) }
-    \\def store(key s: i64, demand: f64) { @"duckdb://store"(s, demand) }
-    \\def route(w: i64, s: i64, cost: f64) { @"duckdb://route"(w, s, cost) }
-    \\var shipment(w: i64, s: i64) -> (n: continuous) { exists cost { route(w, s, cost) and n >= 0.0 } }
-    \\def sent(w: i64, total: f64) {
+    \\define warehouse(w: i64) -> (supply: f64) { @"duckdb://warehouse"(w, supply) }
+    \\define store(s: i64) -> (demand: f64) { @"duckdb://store"(s, demand) }
+    \\define route(w: i64, s: i64, cost: f64) { @"duckdb://route"(w, s, cost) }
+    \\choose shipment(w: i64, s: i64) -> (n: continuous) { exists cost { route(w, s, cost) and n >= 0.0 } }
+    \\define sent(w: i64, total: f64) {
     \\    (exists supply { warehouse(w, supply) }) and
     \\    total = sum { n for s, n where shipment(w, s, n) }
     \\}
-    \\def received(s: i64, total: f64) {
+    \\define received(s: i64, total: f64) {
     \\    (exists demand { store(s, demand) }) and
     \\    total = sum { n for w, n where shipment(w, s, n) }
     \\}
@@ -285,7 +285,7 @@ test "benchmark: query over a saved run" {
     }
     // Joins the saved assignment with an input table and aggregates it, so
     // the query reads both `results.db` and `inputs.db`.
-    const text = "use std::{sum}; output result(total: f64) { total = sum { n for w, s, cost, n where model::route(w, s, cost) and model::shipment(w, s, n) } }";
+    const text = "use std::{sum}; output result { total: sum { n for w, s, cost, n where model::route(w, s, cost) and model::shipment(w, s, n) } }";
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(gpa);
@@ -336,7 +336,7 @@ test "benchmark: status query over a saved run" {
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
     bench.start();
-    const ok = try query.run(gpa, std.testing.io, .{ .results = workload.results_path }, .{ .model = model_source, .query = "output result(status: string) { solution::status(status) }", .format = .csv }, &out.writer, &err.writer);
+    const ok = try query.run(gpa, std.testing.io, .{ .results = workload.results_path }, .{ .model = model_source, .query = "output result { for status where solution::status(status) { status } }", .format = .csv }, &out.writer, &err.writer);
     const elapsed = bench.stop();
     try std.testing.expectEqualStrings("", err.written());
     try std.testing.expect(ok);

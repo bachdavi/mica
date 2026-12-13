@@ -707,10 +707,10 @@ test "a run is made in its project directory, and found by ID and as the latest"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "src");
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/model.mica", .data = "def p(x: i64) { x = 1 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/model.mica", .data = "define p(x: i64) { x = 1 }\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "demand.csv", .data = "k\n1\n" });
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    var run = try create(a, io, tmp.dir, &.{"src/model.mica"}, "def p(x: i64) { x = 1 }\n", .{
+    var run = try create(a, io, tmp.dir, &.{"src/model.mica"}, "define p(x: i64) { x = 1 }\n", .{
         .csv = &.{.{ .name = "demand", .path = "demand.csv" }},
         .project = "demo",
     });

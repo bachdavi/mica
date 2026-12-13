@@ -201,7 +201,7 @@ pub fn build(gpa: Allocator, plan: *const Plan, state: *const Database, groundin
     return model;
 }
 
-/// The decision keys of the `var` rule `rule` (its planned instance
+/// The decision keys of the `choose` rule `rule` (its planned instance
 /// domain), evaluated over `state`, which must hold the relations it reads;
 /// null when the body's rows define the decisions. Sorted and distinct;
 /// owned by the caller.
@@ -268,7 +268,7 @@ const Builder = struct {
             @memset(b.names, null);
         }
         if (b.names[id]) |text| return text;
-        const text = try b.a.dupe(u8, b.plan.relations[id].name);
+        const text = try b.a.dupe(u8, b.plan.relations[b.plan.relations[id].choice_view orelse id].name);
         b.names[id] = text;
         return text;
     }
@@ -368,13 +368,18 @@ const Builder = struct {
         assert(relation.schema.len == width + @intFromBool(guarded) and relation.sorted_unique);
         var domain = try b.instances(rule, width);
         defer domain.deinit(b.gpa);
+        if (b.plan.relations[rule.target].expect) {
+            if (try expectationFailure(b.a, rule.target, b.plan.relations[rule.target].name, &domain, relation)) |failure| {
+                var diagnostic = failure;
+                diagnostic.reads = try expectationReads(b.a, b.plan, b.state, rule.target);
+                diagnostic.sides = try expectationSides(b.a, b.plan, b.state, rule.target, failure.samples);
+                try b.expect_failures.append(b.gpa, diagnostic);
+            }
+            return;
+        }
         const keys = try b.gpa.alloc(types.Value, width);
         defer b.gpa.free(keys);
         var matched: usize = 0;
-        // An expectation adds no roots: its instances without a row are failures.
-        const expect = b.plan.relations[rule.target].expect;
-        var failures: u64 = 0;
-        var samples: std.ArrayList([]const types.Value) = .empty;
         const constant = [2]u64{ Grounding.false_set, Grounding.true_set };
         for (0..domain.row_count) |row| {
             // Both are sorted by the key columns; merge. An instance's rows
@@ -383,24 +388,9 @@ const Builder = struct {
             var end = matched;
             while (end < relation.row_count and compareKeys(relation, end, &domain, row, width) == .eq) end += 1;
             const sets: []const u64 = if (end == matched) constant[0..1] else if (guarded) relation.column(width).u64[matched..end] else constant[1..2];
-            if (expect) {
-                // No decisions: a guard set is constant, and a true one
-                // absorbs the others (`evaluator.mergeGuards`).
-                if (sets[0] != Grounding.false_set) continue;
-                failures += 1;
-                if (samples.items.len < SolverModel.ExpectFailure.sample_limit) {
-                    for (keys, 0..) |*key, col| key.* = domain.value(row, col);
-                    try samples.append(b.a, try copyValues(b.a, keys));
-                }
-                continue;
-            }
             for (keys, 0..) |*key, col| key.* = domain.value(row, col);
             const root = try b.addRoot(rule, .requirement, keys);
             try b.instance(rule.target, root, sets);
-        }
-        if (expect) {
-            if (failures != 0) try b.expect_failures.append(b.gpa, .{ .declaration = rule.target, .expectation = try b.a.dupe(u8, b.plan.relations[rule.target].name), .count = failures, .samples = samples.items, .reads = try expectationReads(b.a, b.plan, b.state, rule.target), .sides = try expectationSides(b.a, b.plan, b.state, rule.target, samples.items) });
-            return;
         }
         try b.dropped(rule, &domain);
     }
@@ -944,9 +934,14 @@ const Builder = struct {
         if (definition.symbolic[0]) {
             const form = relation.column(0).u64[0];
             offset = b.grounding.rounded(b.grounding.offsetOf(form));
-            const terms = b.grounding.termsOf(form);
-            for (terms.variables) |variable| try b.objective_columns.append(b.gpa, variable);
-            try b.grounding.appendRounded(b.gpa, &b.objective_values, terms.coefficients);
+            if (Grounding.asVariable(form)) |id| {
+                try b.objective_columns.append(b.gpa, id);
+                try b.objective_values.append(b.gpa, 1);
+            } else {
+                const terms = b.grounding.termsOf(form);
+                try b.objective_columns.appendSlice(b.gpa, terms.variables);
+                try b.grounding.appendRounded(b.gpa, &b.objective_values, terms.coefficients);
+            }
         } else offset = switch (relation.value(0, 0)) {
             inline .f32, .f64 => |value| value,
             inline .u8, .u32, .u64, .u128, .i32, .i64 => |value| if (@abs(value) <= 1 << 53) @floatFromInt(value) else return b.fail(rule.target, error.InexactObjectiveValue),
@@ -1000,11 +995,11 @@ const Unchanged = struct {
     /// only the keys of decisions.
     fn init(b: *Builder, rule: Plan.Rule) Error!?Unchanged {
         const relations = try b.gpa.dupe(Relation, b.state.relations);
+        errdefer b.gpa.free(relations);
         var owned: std.ArrayList(Plan.RelationId) = try .initCapacity(b.gpa, rule.recompute.len);
         errdefer {
             for (owned.items) |id| relations[id].deinit(b.gpa);
             owned.deinit(b.gpa);
-            b.gpa.free(relations);
         }
         for (rule.changes) |change| relations[change.target] = b.state.relations[change.base];
         var view: Database = .{ .relations = relations, .externals = b.state.externals, .memory = b.state.memory };
@@ -1046,7 +1041,7 @@ const Unchanged = struct {
         return .{ .state = view, .owned = try owned.toOwnedSlice(b.gpa) };
     }
 
-    /// Decision relation `id` over `view`: its keys, from its `var` rule's
+    /// Decision relation `id` over `view`: its keys, from its `choose` rule's
     /// domain, with every other column zero. Null without such a domain.
     fn decisionKeys(b: *Builder, view: *const Database, stage: Plan.Stage, id: Plan.RelationId) Error!?Relation {
         const rule = for (stage.initial_rules) |rule_id| {
@@ -1064,11 +1059,11 @@ const Unchanged = struct {
         defer keys.deinit(b.gpa);
         assert(keys.schema.len >= key_count);
         const schema = b.state.relations[id].schema;
-        var result = try Relation.init(b.gpa, schema);
-        errdefer result.deinit(b.gpa);
         const row = try b.gpa.alloc(types.Value, schema.len);
         defer b.gpa.free(row);
         for (row[key_count..], schema[key_count..]) |*value, ty| value.* = zero(ty) orelse return null;
+        var result = try Relation.init(b.gpa, schema);
+        errdefer result.deinit(b.gpa);
         for (0..keys.row_count) |key_row| {
             for (row[0..key_count], 0..) |*value, col| value.* = keys.value(key_row, col);
             try result.appendRow(b.gpa, row);
@@ -1106,6 +1101,36 @@ fn removedRows(base: *const Relation, target: *const Relation) u64 {
         removed += 1;
     }
     return removed;
+}
+
+/// User expectations and generated domain obligations both require every
+/// instance to hold. Merge in key order; the returned failure lives in `a`.
+/// A closed expectation has one implicit instance (the empty tuple).
+pub fn expectationFailure(a: Allocator, target: Plan.RelationId, name: []const u8, instances: ?*const Relation, holding: *const Relation) Allocator.Error!?SolverModel.ExpectFailure {
+    const width = if (instances) |domain| domain.schema.len else 0;
+    const guarded = holding.schema.len == width + 1;
+    assert(holding.schema.len == width or guarded);
+    var matched: usize = 0;
+    var failures: u64 = 0;
+    var samples: std.ArrayList([]const types.Value) = .empty;
+    for (0..if (instances) |domain| domain.row_count else 1) |row| {
+        if (instances) |domain| {
+            while (matched < holding.row_count and compareKeys(holding, matched, domain, row, width) == .lt) matched += 1;
+        }
+        // With no symbolic decisions a true guard absorbs all alternatives.
+        if (matched < holding.row_count and (instances == null or compareKeys(holding, matched, instances.?, row, width) == .eq) and
+            (!guarded or holding.column(width).u64[matched] != Grounding.false_set)) continue;
+        failures += 1;
+        if (instances == null or samples.items.len == SolverModel.ExpectFailure.sample_limit) continue;
+        const keys = try a.alloc(types.Value, width);
+        for (keys, 0..) |*key, col| key.* = switch (instances.?.value(row, col)) {
+            .string => |text| .{ .string = try a.dupe(u8, text) },
+            else => |value| value,
+        };
+        try samples.append(a, keys);
+    }
+    if (failures == 0) return null;
+    return .{ .declaration = target, .expectation = try a.dupe(u8, name), .count = failures, .samples = samples.items };
 }
 
 fn compareKeys(relation: *const Relation, row: usize, domain: *const Relation, domain_row: usize, width: usize) std.math.Order {

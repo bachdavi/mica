@@ -14,55 +14,55 @@ const Air = mica.Air;
 const Smith = std.testing.Smith;
 
 const seeds = [_][]const u8{
-    "def p(x: i64) { x = - 1 or x in - 3..- 2 }",
-    "def p(x: i64) { 1 }",
-    "def p(x: i64) { 1; 2 }",
-    "def p(x: i64) { q(x)=1 }",
-    "def p(x: i64) { 1 and q(x) }",
-    "def p(x: i64, y: i64) { (1, 2,); (3, 4) }",
-    "var p(x -> y): binary { x=1 }",
-    "var p(x: i64) -> (y) { x=1 }",
+    "define p(x: i64) { x = - 1 or x in - 3..- 2 }",
+    "define p(x: i64) { 1 }",
+    "define p(x: i64) { 1; 2 }",
+    "define p(x: i64) { q(x)=1 }",
+    "define p(x: i64) { 1 and q(x) }",
+    "define p(x: i64, y: i64) { (1, 2,); (3, 4) }",
+    "choose p(x -> y): binary { x=1 }",
+    "choose p(x: i64) -> (y) { x=1 }",
     "",
     "\xef\xbb\xbf// comment",
-    "def",
-    "def p(x: i64) { (",
+    "define",
+    "define p(x: i64) { (",
     "\x00\xff",
-    "def d(x: i64) { x = -1 or x =  0 or x =  1_000 } def p(x: i64) { d(x) and not x=0 }",
-    "def d(x: i64,y: i64) { (x = 1 and y = 2) or (x = 2 and y = 3) } def p(x: i64,z: i64) { exists y { d(x,y) and d(y,z) } }",
-    "module a { def d(x: i64) { x in 0..4 } } use a::{d}; def p(x: i64) { x in d }",
-    "def label(x: string) { x = \"\\uD83D\\uDE00\" }",
-    "var v(k: i64) -> (x: integer,y: continuous) { k in 0..3 } require r { forall k where k in 0..3 { exists x,y { v(k,x,y) and x>=0 and y>=0.0 } } }",
-    "def d { 0..3 } var v(k: i64) -> (x: continuous) { d(k) } require r { forall k in d { exists x { v(k,x) and x>=0.0 } } }",
-    "def d { (0, 1.0); (1, 2.0) } var v(k: i64) -> (x: continuous) { d(k,_) } require r { forall k, c where d(k,c) and c > 1.0 { exists x { v(k,x) and x<=c } } }",
-    "def d { 0..3 } def e { (0, 1.0) } var v(k: i64) -> (x: continuous) { d(k) } require r { forall k where v(k,_) { forall j where e(k,j) { exists x { v(k,x) and x>=j } } } }",
-    "use std::{sum}; var v(k: i64) -> (x: continuous) { k in 0..3 } require r { exists t { t = sum { x for k, x where v(k,x) } and t<=9.0 } } require s { exists x { v(0,x) and x>=1.0 } }",
-    "var v(k: i64) -> (x: continuous) { k in 0..3 } require bad(k: i64) { exists x { v(k,x) and x>=0.0 } }",
-    "var v(k: i64) -> (x: continuous) { k in 0..3 } require r { forall k where v(k,_) { k > 1 implies exists x { v(k,x) and x>=0.0 } } }",
-    "def d { 0..3 } var v(k: i64) -> (x: continuous) { d(k) } require bad { forall k in d { exists x { v(k,x) and x>=0.0 } } and forall k in d { exists x { v(k,x) and x<=1.0 } } }",
-    "var x -> (v: continuous); minimize cost { x[] } maximize other { x[]*2.0 }",
-    "def p(x: string) { @\"duckdb://schema.table\"(x, _) }",
-    "def d(x: i64) { x in 0..3 } def all() { forall x in d {d(x)} }",
-    "def bad(x: i64) { missing(x) }",
-    "def bad(x: i64) { x=\"\\uD800\" }",
-    "def bad(x: f64) { x = 18446744073709551616 }",
-    "def bad(x: i64) { x = 1e9999 }",
-    "def bad(x: i64) { x < 2 < 3 }",
-    "def bad(x: i64) { exists y,z in 0..3 { x=y } }",
+    "define d(x: i64) { x = -1 or x =  0 or x =  1_000 } define p(x: i64) { d(x) and not x=0 }",
+    "define d(x: i64,y: i64) { (x = 1 and y = 2) or (x = 2 and y = 3) } define p(x: i64,z: i64) { exists y { d(x,y) and d(y,z) } }",
+    "module a { define d(x: i64) { x in 0..4 } } use a::{d}; define p(x: i64) { x in d }",
+    "define label(x: string) { x = \"\\uD83D\\uDE00\" }",
+    "choose v(k: i64) -> (x: integer,y: continuous) { k in 0..3 } require r { forall k where k in 0..3 { exists x,y { v(k,x,y) and x>=0 and y>=0.0 } } }",
+    "define d { 0..3 } choose v(k: i64) -> (x: continuous) { d(k) } require r { forall k in d { exists x { v(k,x) and x>=0.0 } } }",
+    "define d { (0, 1.0); (1, 2.0) } choose v(k: i64) -> (x: continuous) { d(k,_) } require r { forall k, c where d(k,c) and c > 1.0 { exists x { v(k,x) and x<=c } } }",
+    "define d { 0..3 } define e { (0, 1.0) } choose v(k: i64) -> (x: continuous) { d(k) } require r { forall k where v(k,_) { forall j where e(k,j) { exists x { v(k,x) and x>=j } } } }",
+    "use std::{sum}; choose v(k: i64) -> (x: continuous) { k in 0..3 } require r { exists t { t = sum { x for k, x where v(k,x) } and t<=9.0 } } require s { exists x { v(0,x) and x>=1.0 } }",
+    "choose v(k: i64) -> (x: continuous) { k in 0..3 } require bad(k: i64) { exists x { v(k,x) and x>=0.0 } }",
+    "choose v(k: i64) -> (x: continuous) { k in 0..3 } require r { forall k where v(k,_) { k > 1 implies exists x { v(k,x) and x>=0.0 } } }",
+    "define d { 0..3 } choose v(k: i64) -> (x: continuous) { d(k) } require bad { forall k in d { exists x { v(k,x) and x>=0.0 } } and forall k in d { exists x { v(k,x) and x<=1.0 } } }",
+    "choose x -> (v: continuous); minimize cost { x[] } maximize other { x[]*2.0 }",
+    "define p(x: string) { @\"duckdb://schema.table\"(x, _) }",
+    "define d(x: i64) { x in 0..3 } define all() { forall x in d {d(x)} }",
+    "define bad(x: i64) { missing(x) }",
+    "define bad(x: i64) { x=\"\\uD800\" }",
+    "define bad(x: f64) { x = 18446744073709551616 }",
+    "define bad(x: i64) { x = 1e9999 }",
+    "define bad(x: i64) { x < 2 < 3 }",
+    "define bad(x: i64) { exists y,z in 0..3 { x=y } }",
     // Every scalar type: typed rows, limits, conversions, aggregates.
-    "def t { (255, 1.5, true); (0, -0.5, false) } def p(x: u8, y: f32, b: bool) { t(x, y, b) and b = true }",
-    "def p(x: u128, y: u64) { x = 340282366920938463463374607431768211455 and y = x as u64 }",
-    "def p(x: i32, y: u32) { x in -2..3 and y = x as u32 and x * 2147483647 > -2147483648 }",
-    "def p(x: f32, y: f64, z: f32) { x = 0.1 and y = x as f64 and z = y as f32 and z + 3.4028234663852886e38 > x }",
-    "use std::{sum, count, avg}; def t { (1, 200); (2, 100) } def s(z: u8, n: u64, m: f64) { z = sum { v for k, v where t(k, v) } and n = count { for k, v where t(k, v) } and m = avg { v for k, v where t(k, v) } else 0.0 }",
-    "def d(x: u8) { x in 0..4 } def f(x: u8, b: bool) { d(x) and (b = true or b = false) and x * 64 >= 128 }",
-    "def bad(x: u8) { x = 256 }",
-    "def bad(x: u8) { x = -1 }",
-    "def bad(x: f32) { x = 1e39 }",
-    "def bad(x: f32) { x = 16777217 }",
-    "def bad(x: bool) { x = true and x < false }",
-    "def bad(x: u16) { x = 1 }",
-    "def bad(x: u128) { x = 340282366920938463463374607431768211456 }",
-    "def bad(x: i32, y: i64) { x in 0..2 and y = x }",
+    "define t { (255, 1.5, true); (0, -0.5, false) } define p(x: u8, y: f32, b: bool) { t(x, y, b) and b = true }",
+    "define p(x: u128, y: u64) { x = 340282366920938463463374607431768211455 and y = x as u64 }",
+    "define p(x: i32, y: u32) { x in -2..3 and y = x as u32 and x * 2147483647 > -2147483648 }",
+    "define p(x: f32, y: f64, z: f32) { x = 0.1 and y = x as f64 and z = y as f32 and z + 3.4028234663852886e38 > x }",
+    "use std::{sum, count, avg}; define t { (1, 200); (2, 100) } define s(z: u8, n: u64, m: f64) { z = sum { v for k, v where t(k, v) } and n = count { for k, v where t(k, v) } and m = avg { v for k, v where t(k, v) } orelse 0.0 }",
+    "define d(x: u8) { x in 0..4 } define f(x: u8, b: bool) { d(x) and (b = true or b = false) and x * 64 >= 128 }",
+    "define bad(x: u8) { x = 256 }",
+    "define bad(x: u8) { x = -1 }",
+    "define bad(x: f32) { x = 1e39 }",
+    "define bad(x: f32) { x = 16777217 }",
+    "define bad(x: bool) { x = true and x < false }",
+    "define bad(x: u16) { x = 1 }",
+    "define bad(x: u128) { x = 340282366920938463463374607431768211456 }",
+    "define bad(x: i32, y: i64) { x in 0..2 and y = x }",
 };
 
 /// Key types of generated programs (ranges need an integer type).
@@ -218,10 +218,10 @@ fn generated(_: void, smith: *Smith) !void {
     for (0..count) |i| {
         // The keys' integer type; literals in `formula` (0 to 20) fit each.
         const key = integer_types[smith.index(integer_types.len)];
-        try out.writer.print("module n{d} {{ def d(x: {s}) {{ x in 0..{d} }} def selected(x: {s}) {{ d(x) and (", .{ i, key, smith.valueRangeAtMost(u8, 1, 20), key });
+        try out.writer.print("module n{d} {{ define d(x: {s}) {{ x in 0..{d} }} define selected(x: {s}) {{ d(x) and (", .{ i, key, smith.valueRangeAtMost(u8, 1, 20), key });
         try formula(smith, &out.writer, 3);
         // Decisions are floats: integer data meets them through `as f64`.
-        try out.writer.print(") }} var amount(x: {s}) -> (v: integer) {{ d(x) }} ", .{key});
+        try out.writer.print(") }} choose amount(x: {s}) -> (v: integer) {{ d(x) }} ", .{key});
         // A requirement states its instances with `forall`s (over a
         // relation, a filter, an antecedent, or nested), or not at all (one
         // instance).
@@ -241,13 +241,13 @@ fn generated(_: void, smith: *Smith) !void {
         // an aggregate in the value's type.
         const value = typed_literals[smith.index(typed_literals.len)];
         const target = typed_literals[smith.index(typed_literals.len)];
-        try out.writer.writeAll(" def t {");
+        try out.writer.writeAll(" define t {");
         for (0..smith.valueRangeAtMost(u8, 1, 4)) |row| {
             try out.writer.print("{s} ({d}, {s}, {s})", .{ if (row == 0) "" else ";", row, value.literals[smith.index(value.literals.len)], if (smith.value(bool)) "true" else "false" });
         }
-        try out.writer.print(" }} def typed(x: {s}, v: {s}, b: bool) {{ d(x) and t(x, v, b) }}", .{ key, value.name });
-        try out.writer.print(" def conv(x: {s}, y: {s}) {{ exists v {{ typed(x, v, _) and y = v as {s} }} }}", .{ key, target.name, target.name });
-        try out.writer.print(" def total(s: {s}) {{ s = {s} {{ v for x, v, b where typed(x, v, b) and b {s} true }} }} }}\n", .{ value.name, switch (smith.valueRangeAtMost(u8, 0, 2)) {
+        try out.writer.print(" }} define typed(x: {s}, v: {s}, b: bool) {{ d(x) and t(x, v, b) }}", .{ key, value.name });
+        try out.writer.print(" define conv(x: {s}, y: {s}) {{ exists v {{ typed(x, v, _) and y = v as {s} }} }}", .{ key, target.name, target.name });
+        try out.writer.print(" define total(s: {s}) {{ s = {s} {{ v for x, v, b where typed(x, v, b) and b {s} true }} }} }}\n", .{ value.name, switch (smith.valueRangeAtMost(u8, 0, 2)) {
             0 => "sum",
             1 => "min",
             else => "max",

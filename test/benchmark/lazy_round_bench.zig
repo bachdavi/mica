@@ -34,17 +34,17 @@ test "benchmark: one round of a lazy requirement" {
     const source = try std.fmt.allocPrintSentinel(gpa,
         \\use solution;
         \\use std::sum;
-        \\def node {{ 0..{d} }}
-        \\def arc(i: i64, j: i64) {{ node(i) and node(j) and i != j and j - i <= 3 and i - j <= 3 }}
-        \\var go(i: i64, j: i64) -> (taken: binary) {{ arc(i, j) }}
+        \\define node {{ 0..{d} }}
+        \\define arc(i: i64, j: i64) {{ node(i) and node(j) and i != j and j - i <= 3 and i - j <= 3 }}
+        \\choose go(i: i64, j: i64) -> (taken: binary) {{ arc(i, j) }}
         \\require leave {{ forall i in node {{ sum {{ go[i, j] for j }} = 1 }} }}
         \\minimize length {{ sum {{ go[i, j] for i, j }} }}
-        \\def next(i: i64, j: i64) {{ solution::go::value[i, j] > 0.5 }}
-        \\def linked(i: i64, j: i64) {{ next(i, j) }}
-        \\def linked(i: i64, j: i64) {{ exists k {{ linked(i, k) and next(k, j) }} }}
-        \\def tour(key i: i64, t: i64) {{ linked(i, t) and not exists j {{ linked(i, j) and j < t }} }}
-        \\def leaves(t: i64, i: i64, j: i64) {{ tour(i, t) and arc(i, j) and not tour(j, t) }}
-        \\def subtour(t: i64) {{ leaves(t, _, _) }}
+        \\define next(i: i64, j: i64) {{ solution::go::value[i, j] > 0.5 }}
+        \\define linked(i: i64, j: i64) {{ next(i, j) }}
+        \\define linked(i: i64, j: i64) {{ exists k {{ linked(i, k) and next(k, j) }} }}
+        \\define tour(i: i64) -> (t: i64) {{ linked(i, t) and not exists j {{ linked(i, j) and j < t }} }}
+        \\define leaves(t: i64, i: i64, j: i64) {{ tour(i, t) and arc(i, j) and not tour(j, t) }}
+        \\define subtour(t: i64) {{ leaves(t, _, _) }}
         \\require connected {{ forall t in subtour {{ sum {{ go[i, j] for i, j where leaves(t, i, j) }} >= 1 }} }}
     , .{nodes}, 0);
     defer gpa.free(source);

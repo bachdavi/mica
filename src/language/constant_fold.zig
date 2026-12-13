@@ -71,14 +71,14 @@ fn integer(comptime T: type, op: Air.Inst.Data, lhs: T, rhs: T) ?T {
 }
 
 test "literal arithmetic folds transitively without overflow or precision loss" {
-    const source = "def result(x: i64) { x=(2+3)*4 } " ++
-        "def negative(x: i64) { x=(-7)/2 } " ++
-        "def exact(x: u64) { x=18446744073709551615-1 } " ++
-        "def overflow(x: i64) { x=9223372036854775807+1 } " ++
-        "def zero(x: i64) { x=1/0 } " ++
-        "def remainder(x: i64) { x=(-7)%3 } " ++
-        "def remainderZero(x: i64) { x=7%0 } " ++
-        "def fraction(x: f64) { x=(2.0+3.0)/2.0 }";
+    const source = "define result(x: i64) { x=(2+3)*4 } " ++
+        "define negative(x: i64) { x=(-7)/2 } " ++
+        "define exact(x: u64) { x=18446744073709551615-1 } " ++
+        "define overflow(x: i64) { x=9223372036854775807+1 } " ++
+        "define zero(x: i64) { x=1/0 } " ++
+        "define remainder(x: i64) { x=(-7)%3 } " ++
+        "define remainderZero(x: i64) { x=7%0 } " ++
+        "define fraction(x: f64) { x=(2.0+3.0)/2.0 }";
     var tree = try Ast.parse(std.testing.allocator, source);
     defer tree.deinit(std.testing.allocator);
     var air = try Air.analyze(std.testing.allocator, &tree);

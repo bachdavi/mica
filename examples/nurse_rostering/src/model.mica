@@ -26,9 +26,7 @@ module domain;
 
 // Days in a rest window; at most three of them may be worked.
 // `domain` reads it back: files may name each other in cycles.
-def window {
-    4
-}
+let window = 4;
 
 module plan {
     // Imports serve this file only, and nest as in Rust.
@@ -38,10 +36,10 @@ module plan {
     use super::window;
     use std::math::abs;
 
-    var assigned(nurse: Nurse, day: i64, shift: Shift) -> (selected: binary) {
+    choose assigned(nurse: Nurse, day: i64, shift: Shift) -> binary {
         candidate(nurse, day, shift)
     }
-    var deviation(nurse: Nurse) -> (points: integer) {
+    choose deviation(nurse: Nurse) -> (points: integer) {
         // Nonnegativity is a solver variable bound, not a separate constraint.
         points >= 0
     }
@@ -50,18 +48,18 @@ module plan {
     // ranges over the assignments that exist. The groups are anchored to
     // the source domains, so a group without candidates is 0, not missing:
     // removing all eligible nurses must not erase demand.
-    def coverage(key day: i64, key shift: Shift, total: f64) {
+    define coverage(day: i64, shift: Shift) -> (total: f64) {
         (day, shift) in demand and
         total = sum { assigned[nurse, day, shift] for nurse }
     }
-    def dailyLoad(key nurse: Nurse, key day: i64, total: f64) {
+    define dailyLoad(nurse: Nurse, day: i64) -> (total: f64) {
         day(day) and
         total = sum { assigned[nurse, day, shift] for shift }
     }
-    def workload(key nurse: Nurse, total: f64) {
-        total = sum { assigned[nurse, day, shift] for day, shift }
+    define workload(nurse: Nurse) -> f64 {
+        sum { assigned[nurse, day, shift] for day, shift }
     }
-    def windowLoad(key nurse: Nurse, key first: i64, total: f64) {
+    define windowLoad(nurse: Nurse, first: i64) -> (total: f64) {
         windowStart(first) and
         total = sum {
             assigned[nurse, day, shift]
@@ -80,7 +78,7 @@ module plan {
         }
     }
     require oneShiftPerDay {
-        forall nurse, day where nurse in Nurse and day(day) {
+        forall nurse in Nurse, day in day {
             dailyLoad[nurse, day] <= 1
         }
     }
@@ -88,11 +86,11 @@ module plan {
     // shift. An assignment that does not exist counts as 0.
     require restAfterNight {
         forall nurse, day, next where nurse in Nurse and nextDay(day, next) {
-            (assigned[nurse, day, "night"] else 0.0) + (assigned[nurse, next, "day"] else 0.0) <= 1
+            (assigned[nurse, day, "night"] orelse 0.0) + (assigned[nurse, next, "day"] orelse 0.0) <= 1
         }
     }
     require maxConsecutiveDays {
-        forall nurse, first where nurse in Nurse and windowStart(first) {
+        forall nurse in Nurse, first in windowStart {
             windowLoad[nurse, first] <= 3
         }
     }
@@ -108,17 +106,21 @@ module plan {
             deviation[nurse] >= abs[workload[nurse] - nurse.target]
         }
     }
-    def preferenceCost(total: f64) {
-        total = sum { penalty[nurse, shift] * assigned[nurse, day, shift] for nurse, day, shift }
+    define preferenceCost -> f64 {
+        sum { penalty[nurse, shift] * assigned[nurse, day, shift] for nurse, day, shift }
     }
-    def fairnessCost(total: f64) {
-        total = sum { deviation[nurse] for nurse }
+    define fairnessCost -> f64 {
+        sum { deviation[nurse] for nurse }
     }
     minimize rosterCost {
         preferenceCost + 2 * fairnessCost
     }
 
-    output roster(day, shift, nurse) {
-        assigned[nurse, day, shift] > 0.5
+    output roster {
+        for (nurse, day, shift) in assigned where assigned[nurse, day, shift] > 0.5 {
+            day,
+            shift,
+            nurse,
+        }
     }
 }

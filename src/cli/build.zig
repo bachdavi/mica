@@ -136,6 +136,8 @@ fn writeCheckSummary(plan: *const Plan, air: *const Air, paths: []const []const 
     for (plan.relations, air.relations) |relation, analyzed| {
         // The run's results are no declarations of the model.
         if (analyzed.results) continue;
+        // Internal projections and integrity reports are not declarations.
+        if (relation.kind == .relation and std.mem.indexOfScalar(u8, relation.name, '$') != null) continue;
         if (!relation.expect) {
             counts.getPtr(relation.kind).* += 1;
             if (relation.kind == .requirement and relation.round) lazy += 1;

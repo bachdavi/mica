@@ -4,8 +4,8 @@
 //! functions, string tests and ordering, equalities to propagate, constant
 //! comparisons and contradictions, grouped/anchored/global aggregates,
 //! recursion, partial operations on data and decisions, decisions, data and
-//! decision requirements (each stating its instances with a chain: a head
-//! and `implies`, `forall ... where`, `forall ... in`, nested chains, or none;
+//! decision requirements (each stating its instances with a chain:
+//! `implies`, `forall ... where`, `forall ... in`, nested chains, or none;
 //! selected by data or by the keys of a decision; with data the constraint
 //! only asserts), objectives, helpers called once (inlinable),
 //! equated head variables, multi-way joins, aggregates over joins (many to
@@ -40,11 +40,11 @@ const Smith = std.testing.Smith;
 const strings = [_][]const u8{ "a", "b", "ab", "ba", "c a", "" };
 const grouped = [_][]const u8{ "sum", "count", "min", "max", "avg" };
 const global = [_][]const u8{ "sum", "min", "max", "avg" };
-/// The `else` an aggregate needs for a group without contributions:
+/// The `orelse` an aggregate needs for a group without contributions:
 /// none for `sum` and `count` (0), else `default` (`avg`'s is a float).
 fn emptyGroup(aggregate: []const u8, default: []const u8) []const u8 {
     if (std.mem.eql(u8, aggregate, "sum") or std.mem.eql(u8, aggregate, "count")) return "";
-    if (std.mem.eql(u8, aggregate, "avg")) return " else -1.0";
+    if (std.mem.eql(u8, aggregate, "avg")) return " orelse -1.0";
     return default;
 }
 const kinds = [_][]const u8{ "continuous", "integer", "binary" };
@@ -198,8 +198,8 @@ const Generator = struct {
 
     /// The program's text and its rewrite.
     fn split(g: *Generator, comptime original: []const u8, args: anytype, comptime rewritten: []const u8, alt_args: anytype) !void {
-        try g.out.writeAll(try unhead(g.a, try std.fmt.allocPrint(g.a, original, args)));
-        try g.alt.writeAll(try unhead(g.a, try std.fmt.allocPrint(g.a, rewritten, alt_args)));
+        try g.out.print(original, args);
+        try g.alt.print(rewritten, alt_args);
     }
 
     fn comparison(g: *Generator) []const u8 {
@@ -222,19 +222,19 @@ const Generator = struct {
             else => .u128,
         };
         // `keyType` types `node`, and so every key joined with it.
-        try g.both("def node {{ 0..6 }}\n", .{});
-        if (g.key != .i64) try g.both("def keyType(x: {t}) {{ node(x) }}\n", .{g.key});
-        try g.both("def edge {{", .{});
+        try g.both("define node {{ 0..6 }}\n", .{});
+        if (g.key != .i64) try g.both("define keyType(x: {t}) {{ node(x) }}\n", .{g.key});
+        try g.both("define edge {{", .{});
         const edges = g.range(1, 10);
         for (0..edges) |i| try g.both("{s} ({d}, {d})", .{ if (i == 0) "" else ";", g.int(5), g.int(5) });
-        try g.both(" }}\ndef weight {{", .{});
+        try g.both(" }}\ndefine weight {{", .{});
         const weights = g.range(1, 8);
         for (0..weights) |i| try g.both("{s} ({d}, {d:.1})", .{ if (i == 0) "" else ";", g.int(6), g.real() });
-        try g.both(" }}\ndef label {{", .{});
+        try g.both(" }}\ndefine label {{", .{});
         const labels = g.range(1, 6);
         for (0..labels) |i| try g.both("{s} ({d}, \"{s}\")", .{ if (i == 0) "" else ";", g.int(5), strings[g.pick(strings.len)] });
         // Keyed by item: one price per item (`update` changes it).
-        try g.both(" }}\ndef price(key item, amount) {{", .{});
+        try g.both(" }}\ndefine price(item: {t}) -> (amount: f64) {{", .{g.key});
         const prices = g.range(1, 6);
         for (0..prices) |i| try g.both("{s} ({d}, {d:.1})", .{ if (i == 0) "" else ";", i, g.real() });
         try g.both(" }}\n", .{});
@@ -280,25 +280,25 @@ const Generator = struct {
                 const source = g.anyBinary();
                 const op = g.comparison();
                 const rhs = if (g.coin()) "y" else try std.fmt.allocPrint(g.a, "{d}", .{g.int(5)});
-                try g.split("def r{d}(x, y) {{ {s}(x, y) and x {s} {s} }}\n", .{ id, source, op, rhs }, "def r{d}(x, y) {{ {s} {s} x and {s}(x, y) }}\n", .{ id, rhs, flipped(op), source });
+                try g.split("define r{d}(x, y) {{ {s}(x, y) and x {s} {s} }}\n", .{ id, source, op, rhs }, "define r{d}(x, y) {{ {s} {s} x and {s}(x, y) }}\n", .{ id, rhs, flipped(op), source });
                 try g.binary.append(g.a, id);
             },
             1 => {
                 const first = g.anyBinary();
                 const second = g.anyBinary();
-                try g.split("def r{d}(x, z) {{ exists y {{ {s}(x, y) and {s}(y, z) }} }}\n", .{ id, first, second }, "def r{d}(x, z) {{ exists y {{ {s}(y, z) and {s}(x, y) }} }}\n", .{ id, second, first });
+                try g.split("define r{d}(x, z) {{ exists y {{ {s}(x, y) and {s}(y, z) }} }}\n", .{ id, first, second }, "define r{d}(x, z) {{ exists y {{ {s}(y, z) and {s}(x, y) }} }}\n", .{ id, second, first });
                 try g.binary.append(g.a, id);
             },
             2 => {
                 const domain = g.anyUnary();
                 const source = g.anyBinary();
-                try g.split("def r{d}(x) {{ {s}(x) and not {s}(x, _) }}\n", .{ id, domain, source }, "def r{d}(x) {{ not (exists w {{ {s}(x, w) }}) and {s}(x) }}\n", .{ id, source, domain });
+                try g.split("define r{d}(x) {{ {s}(x) and not {s}(x, _) }}\n", .{ id, domain, source }, "define r{d}(x) {{ not (exists w {{ {s}(x, w) }}) and {s}(x) }}\n", .{ id, source, domain });
                 try g.unary.append(g.a, id);
             },
             3 => {
                 const source = g.anyBinary();
                 const expr = try g.intExpr(3);
-                try g.split("def r{d}(x, v) {{ exists y {{ {s}(x, y) and v = {s} }} }}\n", .{ id, source, expr }, "def r{d}(x, v) {{ exists y {{ {s} = v and {s}(x, y) }} }}\n", .{ id, expr, source });
+                try g.split("define r{d}(x, v) {{ exists y {{ {s}(x, y) and v = {s} }} }}\n", .{ id, source, expr }, "define r{d}(x, v) {{ exists y {{ {s} = v and {s}(x, y) }} }}\n", .{ id, expr, source });
                 try g.binary.append(g.a, id);
             },
             4 => {
@@ -309,7 +309,7 @@ const Generator = struct {
                     else => "/",
                 };
                 const constant = g.real() + 0.25;
-                try g.split("def r{d}(k, v) {{ exists w {{ weight(k, w) and v = w {s} {d:.1} }} }}\n", .{ id, op, constant }, "def r{d}(k, v) {{ exists w {{ w {s} {d:.1} = v and weight(k, w) }} }}\n", .{ id, op, constant });
+                try g.split("define r{d}(k, v) {{ exists w {{ weight(k, w) and v = w {s} {d:.1} }} }}\n", .{ id, op, constant }, "define r{d}(k, v) {{ exists w {{ w {s} {d:.1} = v and weight(k, w) }} }}\n", .{ id, op, constant });
             },
             5 => {
                 const aggregate = grouped[g.pick(5)];
@@ -317,39 +317,40 @@ const Generator = struct {
                 // The groups are the keys of `node`; empty ones count 0 or
                 // take the default.
                 if (std.mem.eql(u8, aggregate, "count")) {
-                    try g.split("def r{d}(k, t) {{ node(k) and t = count {{ for y where {s}(k, y) }} }}\n", .{ id, source }, "def r{d}(k, t) {{ count {{ for y where {s}(k, y) }} = t and node(k) }}\n", .{ id, source });
+                    try g.split("define r{d}(k, t) {{ node(k) and t = count {{ for y where {s}(k, y) }} }}\n", .{ id, source }, "define r{d}(k, t) {{ count {{ for y where {s}(k, y) }} = t and node(k) }}\n", .{ id, source });
                 } else {
-                    const default = emptyGroup(aggregate, " else -1.0");
-                    try g.split("def r{d}(k, t) {{ node(k) and t = {s} {{ w for y, w where {s}(k, y) and weight(y, w) }}{s} }}\n", .{ id, aggregate, source, default }, "def r{d}(k, t) {{ {s} {{ w for w, y where weight(y, w) and {s}(k, y) }}{s} = t and node(k) }}\n", .{ id, aggregate, source, default });
+                    const default = emptyGroup(aggregate, " orelse -1.0");
+                    try g.split("define r{d}(k, t) {{ node(k) and t = {s} {{ w for y, w where {s}(k, y) and weight(y, w) }}{s} }}\n", .{ id, aggregate, source, default }, "define r{d}(k, t) {{ {s} {{ w for w, y where weight(y, w) and {s}(k, y) }}{s} = t and node(k) }}\n", .{ id, aggregate, source, default });
                 }
             },
             6 => {
                 const op = g.comparison();
                 const constant = g.real();
                 const aggregate = global[g.pick(4)];
-                try g.split("def r{d}(t) {{ t = {s} {{ w for k, w where weight(k, w) and w {s} {d:.1} }} }}\n", .{ id, aggregate, op, constant }, "def r{d}(t) {{ {s} {{ w for w, k where {d:.1} {s} w and weight(k, w) }} = t }}\n", .{ id, aggregate, constant, flipped(op) });
+                const default = emptyGroup(aggregate, " orelse -1.0");
+                try g.split("define r{d}(t) {{ t = {s} {{ w for k, w where weight(k, w) and w {s} {d:.1} }}{s} }}\n", .{ id, aggregate, op, constant, default }, "define r{d}(t) {{ {s} {{ w for w, k where {d:.1} {s} w and weight(k, w) }}{s} = t }}\n", .{ id, aggregate, constant, flipped(op), default });
             },
             7 => {
                 const base = g.anyBinary();
                 const step = g.anyBinary();
-                try g.split("def r{d}(x, y) {{ {s}(x, y) }}\ndef r{d}(x, z) {{ exists y {{ r{d}(x, y) and {s}(y, z) }} }}\n", .{ id, base, id, id, step }, "def r{d}(x, z) {{ exists y {{ {s}(y, z) and r{d}(x, y) }} }}\ndef r{d}(x, y) {{ {s}(x, y) }}\n", .{ id, step, id, id, base });
+                try g.split("define r{d}(x, y) {{ {s}(x, y) }}\ndefine r{d}(x, z) {{ exists y {{ r{d}(x, y) and {s}(y, z) }} }}\n", .{ id, base, id, id, step }, "define r{d}(x, z) {{ exists y {{ {s}(y, z) and r{d}(x, y) }} }}\ndefine r{d}(x, y) {{ {s}(x, y) }}\n", .{ id, step, id, id, base });
                 try g.binary.append(g.a, id);
             },
             8 => {
                 const functions = [_][]const u8{ "contains", "startsWith", "endsWith" };
                 const function = functions[g.pick(functions.len)];
                 const pattern = strings[g.pick(strings.len)];
-                try g.split("def r{d}(k, s) {{ label(k, s) and std::string::{s}(s, \"{s}\") }}\n", .{ id, function, pattern }, "def r{d}(k, s) {{ std::string::{s}(s, \"{s}\") and label(k, s) }}\n", .{ id, function, pattern });
+                try g.split("define r{d}(k, s) {{ label(k, s) and std::string::{s}(s, \"{s}\") }}\n", .{ id, function, pattern }, "define r{d}(k, s) {{ std::string::{s}(s, \"{s}\") and label(k, s) }}\n", .{ id, function, pattern });
             },
             9 => {
                 const source = g.anyBinary();
                 const domain = g.anyUnary();
-                try g.split("def r{d}(x) {{ {s}(x, _) or {s}(x) }}\n", .{ id, source, domain }, "def r{d}(x) {{ {s}(x) or exists w {{ {s}(x, w) }} }}\n", .{ id, domain, source });
+                try g.split("define r{d}(x) {{ {s}(x, _) or {s}(x) }}\n", .{ id, source, domain }, "define r{d}(x) {{ {s}(x) or exists w {{ {s}(x, w) }} }}\n", .{ id, domain, source });
                 try g.unary.append(g.a, id);
             },
             10 => {
                 const domain = g.anyUnary();
-                try g.split("def r{d}(x, f, i) {{ {s}(x) and f = x as f64 and i = f as i64 }}\n", .{ id, domain }, "def r{d}(x, f, i) {{ i = f as i64 and f = x as f64 and {s}(x) }}\n", .{ id, domain });
+                try g.split("define r{d}(x, f, i) {{ {s}(x) and f = x as f64 and i = f as i64 }}\n", .{ id, domain }, "define r{d}(x, f, i) {{ i = f as i64 and f = x as f64 and {s}(x) }}\n", .{ id, domain });
             },
             // Partial operations: divisors may be zero, guarded in either
             // order, by a disjunct, or under negation.
@@ -357,19 +358,19 @@ const Generator = struct {
                 const source = g.anyBinary();
                 switch (g.pick(4)) {
                     0 => {
-                        try g.split("def r{d}(x, v) {{ exists y {{ {s}(x, y) and v = x / y }} }}\n", .{ id, source }, "def r{d}(x, v) {{ exists y {{ v = x / y and {s}(x, y) }} }}\n", .{ id, source });
+                        try g.split("define r{d}(x, v) {{ exists y {{ {s}(x, y) and v = x / y }} }}\n", .{ id, source }, "define r{d}(x, v) {{ exists y {{ v = x / y and {s}(x, y) }} }}\n", .{ id, source });
                         try g.binary.append(g.a, id);
                     },
                     1 => {
-                        try g.split("def r{d}(x, v) {{ exists y {{ {s}(x, y) and y != 0 and v = x / y }} }}\n", .{ id, source }, "def r{d}(x, v) {{ exists y {{ v = x / y and {s}(x, y) and 0 != y }} }}\n", .{ id, source });
+                        try g.split("define r{d}(x, v) {{ exists y {{ {s}(x, y) and y != 0 and v = x / y }} }}\n", .{ id, source }, "define r{d}(x, v) {{ exists y {{ v = x / y and {s}(x, y) and 0 != y }} }}\n", .{ id, source });
                         try g.binary.append(g.a, id);
                     },
                     2 => {
-                        try g.split("def r{d}(x) {{ exists y {{ {s}(x, y) and (y = 0 or x / y > 1) }} }}\n", .{ id, source }, "def r{d}(x) {{ exists y {{ (1 < x / y or 0 = y) and {s}(x, y) }} }}\n", .{ id, source });
+                        try g.split("define r{d}(x) {{ exists y {{ {s}(x, y) and (y = 0 or x / y > 1) }} }}\n", .{ id, source }, "define r{d}(x) {{ exists y {{ (1 < x / y or 0 = y) and {s}(x, y) }} }}\n", .{ id, source });
                         try g.unary.append(g.a, id);
                     },
                     else => {
-                        try g.split("def r{d}(x) {{ exists y {{ {s}(x, y) and not (x / y > 1) }} }}\n", .{ id, source }, "def r{d}(x) {{ exists y {{ not (1 < x / y) and {s}(x, y) }} }}\n", .{ id, source });
+                        try g.split("define r{d}(x) {{ exists y {{ {s}(x, y) and not (x / y > 1) }} }}\n", .{ id, source }, "define r{d}(x) {{ exists y {{ not (1 < x / y) and {s}(x, y) }} }}\n", .{ id, source });
                         try g.unary.append(g.a, id);
                     },
                 }
@@ -378,26 +379,26 @@ const Generator = struct {
             13 => if (g.coin()) {
                 const domain = g.anyUnary();
                 const half = g.key.half();
-                try g.split("def r{d}(x, v) {{ {s}(x) and v = x * {d} }}\n", .{ id, domain, half }, "def r{d}(x, v) {{ v = x * {d} and {s}(x) }}\n", .{ id, half, domain });
+                try g.split("define r{d}(x, v) {{ {s}(x) and v = x * {d} }}\n", .{ id, domain, half }, "define r{d}(x, v) {{ v = x * {d} and {s}(x) }}\n", .{ id, half, domain });
             } else {
-                try g.split("def r{d}(k, i) {{ exists w {{ weight(k, w) and i = w as i64 }} }}\n", .{id}, "def r{d}(k, i) {{ exists w {{ i = w as i64 and weight(k, w) }} }}\n", .{id});
+                try g.split("define r{d}(k, i) {{ exists w {{ weight(k, w) and i = w as i64 }} }}\n", .{id}, "define r{d}(k, i) {{ exists w {{ i = w as i64 and weight(k, w) }} }}\n", .{id});
             },
             // Recursion: arithmetic counting within a range, non-linear
             // closure through `or`, and reachability avoiding a lower stratum.
             14 => {
                 const k = g.range(1, 3);
-                try g.split("def r{d}(x: {t}) {{ x = 0 }}\ndef r{d}(y: {t}) {{ exists x {{ r{d}(x) and y = x + {d} and node(y) }} }}\n", .{ id, g.key, id, g.key, id, k }, "def r{d}(y: {t}) {{ exists x {{ node(y) and y = x + {d} and r{d}(x) }} }}\ndef r{d}(x: {t}) {{ x = 0 }}\n", .{ id, g.key, k, id, id, g.key });
+                try g.split("define r{d}(x: {t}) {{ x = 0 }}\ndefine r{d}(y: {t}) {{ exists x {{ r{d}(x) and y = x + {d} and node(y) }} }}\n", .{ id, g.key, id, g.key, id, k }, "define r{d}(y: {t}) {{ exists x {{ node(y) and y = x + {d} and r{d}(x) }} }}\ndefine r{d}(x: {t}) {{ x = 0 }}\n", .{ id, g.key, k, id, id, g.key });
                 try g.unary.append(g.a, id);
             },
             15 => if (g.coin()) {
                 const source = g.anyBinary();
-                try g.split("def r{d}(x, y) {{ {s}(x, y) or exists z {{ r{d}(x, z) and r{d}(z, y) }} }}\n", .{ id, source, id, id }, "def r{d}(x, y) {{ (exists z {{ r{d}(z, y) and r{d}(x, z) }}) or {s}(x, y) }}\n", .{ id, id, id, source });
+                try g.split("define r{d}(x, y) {{ {s}(x, y) or exists z {{ r{d}(x, z) and r{d}(z, y) }} }}\n", .{ id, source, id, id }, "define r{d}(x, y) {{ (exists z {{ r{d}(z, y) and r{d}(x, z) }}) or {s}(x, y) }}\n", .{ id, id, id, source });
                 try g.binary.append(g.a, id);
             } else {
                 const start = g.anyUnary();
                 const avoid = g.anyUnary();
                 const step = g.anyBinary();
-                try g.split("def r{d}(x) {{ {s}(x) }}\ndef r{d}(y) {{ exists x {{ r{d}(x) and {s}(x, y) and not {s}(y) }} }}\n", .{ id, start, id, id, step, avoid }, "def r{d}(y) {{ exists x {{ not {s}(y) and {s}(x, y) and r{d}(x) }} }}\ndef r{d}(x) {{ {s}(x) }}\n", .{ id, avoid, step, id, id, start });
+                try g.split("define r{d}(x) {{ {s}(x) }}\ndefine r{d}(y) {{ exists x {{ r{d}(x) and {s}(x, y) and not {s}(y) }} }}\n", .{ id, start, id, id, step, avoid }, "define r{d}(y) {{ exists x {{ not {s}(y) and {s}(x, y) and r{d}(x) }} }}\ndefine r{d}(x) {{ {s}(x) }}\n", .{ id, avoid, step, id, id, start });
                 try g.unary.append(g.a, id);
             },
             // Integer aggregates with tied and negative values; contributions
@@ -411,11 +412,11 @@ const Generator = struct {
                     else => "3 - y * y",
                 };
                 const domain = g.anyUnary();
-                const default = emptyGroup(aggregate, " else 0");
+                const default = emptyGroup(aggregate, " orelse 0");
                 if (g.coin()) {
-                    try g.split("def r{d}(k, t) {{ {s}(k) and t = {s} {{ {s} for y where {s}(k, y) }}{s} }}\n", .{ id, domain, aggregate, value, source, default }, "def r{d}(k, t) {{ {s} {{ {s} for y where {s}(k, y) }}{s} = t and {s}(k) }}\n", .{ id, aggregate, value, source, default, domain });
+                    try g.split("define r{d}(k, t) {{ {s}(k) and t = {s} {{ {s} for y where {s}(k, y) }}{s} }}\n", .{ id, domain, aggregate, value, source, default }, "define r{d}(k, t) {{ {s} {{ {s} for y where {s}(k, y) }}{s} = t and {s}(k) }}\n", .{ id, aggregate, value, source, default, domain });
                 } else {
-                    try g.split("def r{d}(k, t) {{ {s}(k) and t = {s} {{ z for z where exists y {{ {s}(k, y) and z = {s} }} }}{s} }}\n", .{ id, domain, aggregate, source, value, default }, "def r{d}(k, t) {{ {s} {{ z for z where exists y {{ {s} = z and {s}(k, y) }} }}{s} = t and {s}(k) }}\n", .{ id, aggregate, value, source, default, domain });
+                    try g.split("define r{d}(k, t) {{ {s}(k) and t = {s} {{ z for z where exists y {{ {s}(k, y) and z = {s} }} }}{s} }}\n", .{ id, domain, aggregate, source, value, default }, "define r{d}(k, t) {{ {s} {{ z for z where exists y {{ {s} = z and {s}(k, y) }} }}{s} = t and {s}(k) }}\n", .{ id, aggregate, value, source, default, domain });
                 }
             },
             // Overflowing contributions and totals; global counts.
@@ -423,9 +424,9 @@ const Generator = struct {
                 const source = g.anyBinary();
                 if (g.coin()) {
                     const half = g.key.half();
-                    try g.split("def r{d}(t) {{ t = sum {{ x * {d} for x, y where {s}(x, y) }} }}\n", .{ id, half, source }, "def r{d}(t) {{ sum {{ x * {d} for y, x where {s}(x, y) }} = t }}\n", .{ id, half, source });
+                    try g.split("define r{d}(t) {{ t = sum {{ x * {d} for x, y where {s}(x, y) }} }}\n", .{ id, half, source }, "define r{d}(t) {{ sum {{ x * {d} for y, x where {s}(x, y) }} = t }}\n", .{ id, half, source });
                 } else {
-                    try g.split("def r{d}(t) {{ t = count {{ for x, y where {s}(x, y) }} }}\n", .{ id, source }, "def r{d}(t) {{ count {{ for y, x where {s}(x, y) }} = t }}\n", .{ id, source });
+                    try g.split("define r{d}(t) {{ t = count {{ for x, y where {s}(x, y) }} }}\n", .{ id, source }, "define r{d}(t) {{ count {{ for y, x where {s}(x, y) }} = t }}\n", .{ id, source });
                 }
             },
             // Strings: LIKE, ordering, negated tests, and constant keys.
@@ -433,22 +434,22 @@ const Generator = struct {
                 0 => {
                     const patterns = [_][]const u8{ "%a", "a%", "_", "%", "_a%", "" };
                     const pattern = patterns[g.pick(patterns.len)];
-                    try g.split("def r{d}(k, s) {{ label(k, s) and std::string::like(s, \"{s}\") }}\n", .{ id, pattern }, "def r{d}(k, s) {{ std::string::like(s, \"{s}\") and label(k, s) }}\n", .{ id, pattern });
+                    try g.split("define r{d}(k, s) {{ label(k, s) and std::string::like(s, \"{s}\") }}\n", .{ id, pattern }, "define r{d}(k, s) {{ std::string::like(s, \"{s}\") and label(k, s) }}\n", .{ id, pattern });
                 },
                 1 => {
                     const op = g.comparison();
-                    try g.split("def r{d}(k, j) {{ exists s, t {{ label(k, s) and label(j, t) and s {s} t }} }}\n", .{ id, op }, "def r{d}(k, j) {{ exists t, s {{ t {s} s and label(j, t) and label(k, s) }} }}\n", .{ id, flipped(op) });
+                    try g.split("define r{d}(k, j) {{ exists s, t {{ label(k, s) and label(j, t) and s {s} t }} }}\n", .{ id, op }, "define r{d}(k, j) {{ exists t, s {{ t {s} s and label(j, t) and label(k, s) }} }}\n", .{ id, flipped(op) });
                     try g.binary.append(g.a, id);
                 },
                 2 => {
                     const pattern = strings[g.pick(strings.len)];
-                    try g.split("def r{d}(k) {{ exists s {{ label(k, s) and not std::string::contains(s, \"{s}\") }} }}\n", .{ id, pattern }, "def r{d}(k) {{ exists s {{ not std::string::contains(s, \"{s}\") and label(k, s) }} }}\n", .{ id, pattern });
+                    try g.split("define r{d}(k) {{ exists s {{ label(k, s) and not std::string::contains(s, \"{s}\") }} }}\n", .{ id, pattern }, "define r{d}(k) {{ exists s {{ not std::string::contains(s, \"{s}\") and label(k, s) }} }}\n", .{ id, pattern });
                     try g.unary.append(g.a, id);
                 },
                 else => {
                     const domain = g.anyUnary();
                     const pattern = strings[g.pick(strings.len)];
-                    try g.split("def r{d}(k) {{ {s}(k) and not label(k, \"{s}\") }}\n", .{ id, domain, pattern }, "def r{d}(k) {{ not label(k, \"{s}\") and {s}(k) }}\n", .{ id, pattern, domain });
+                    try g.split("define r{d}(k) {{ {s}(k) and not label(k, \"{s}\") }}\n", .{ id, domain, pattern }, "define r{d}(k) {{ not label(k, \"{s}\") and {s}(k) }}\n", .{ id, pattern, domain });
                     try g.unary.append(g.a, id);
                 },
             },
@@ -462,20 +463,20 @@ const Generator = struct {
                         1 => "w >= 0.0 and ",
                         else => "w >= -1.0 and w <= 1.0 and ",
                     };
-                    try g.split("def r{d}(k, r) {{ exists w {{ weight(k, w) and {s}std::math::{s}(w, r) }} }}\n", .{ id, guard, function }, "def r{d}(k, r) {{ exists w {{ std::math::{s}(w, r) and {s}weight(k, w) }} }}\n", .{ id, function, guard });
+                    try g.split("define r{d}(k, r) {{ exists w {{ weight(k, w) and {s}std::math::{s}(w, r) }} }}\n", .{ id, guard, function }, "define r{d}(k, r) {{ exists w {{ std::math::{s}(w, r) and {s}weight(k, w) }} }}\n", .{ id, function, guard });
                 } else {
                     const domain = g.anyUnary();
-                    try g.split("def r{d}(x, r) {{ {s}(x) and std::math::{s}(x - 2, r) }}\n", .{ id, domain, function }, "def r{d}(x, r) {{ std::math::{s}(x - 2, r) and {s}(x) }}\n", .{ id, function, domain });
+                    try g.split("define r{d}(x, r) {{ {s}(x) and std::math::{s}(x - 2, r) }}\n", .{ id, domain, function }, "define r{d}(x, r) {{ std::math::{s}(x - 2, r) and {s}(x) }}\n", .{ id, function, domain });
                 }
             },
             // Conversions that fail for negative or unrepresentable values.
             20 => if (g.coin()) {
                 const source = g.anyBinary();
-                try g.split("def r{d}(x, u) {{ exists y {{ {s}(x, y) and u = (x - y) as u64 }} }}\n", .{ id, source }, "def r{d}(x, u) {{ exists y {{ u = (x - y) as u64 and {s}(x, y) }} }}\n", .{ id, source });
+                try g.split("define r{d}(x, u) {{ exists y {{ {s}(x, y) and u = (x - y) as u64 }} }}\n", .{ id, source }, "define r{d}(x, u) {{ exists y {{ u = (x - y) as u64 and {s}(x, y) }} }}\n", .{ id, source });
             } else {
                 const domain = g.anyUnary();
                 const quarter = g.key.quarter();
-                try g.split("def r{d}(x, f) {{ {s}(x) and f = (x * {d}) as f64 }}\n", .{ id, domain, quarter }, "def r{d}(x, f) {{ f = (x * {d}) as f64 and {s}(x) }}\n", .{ id, quarter, domain });
+                try g.split("define r{d}(x, f) {{ {s}(x) and f = (x * {d}) as f64 }}\n", .{ id, domain, quarter }, "define r{d}(x, f) {{ f = (x * {d}) as f64 and {s}(x) }}\n", .{ id, quarter, domain });
             },
             // Equalities that propagate: join keys, constants, copies, and
             // a constant defining an arithmetic operand.
@@ -483,26 +484,26 @@ const Generator = struct {
                 0 => {
                     const first = g.anyBinary();
                     const second = g.anyBinary();
-                    try g.split("def r{d}(x, y) {{ exists a, b {{ {s}(x, a) and {s}(y, b) and a = b }} }}\n", .{ id, first, second }, "def r{d}(x, y) {{ exists b, a {{ b = a and {s}(y, b) and {s}(x, a) }} }}\n", .{ id, second, first });
+                    try g.split("define r{d}(x, y) {{ exists a, b {{ {s}(x, a) and {s}(y, b) and a = b }} }}\n", .{ id, first, second }, "define r{d}(x, y) {{ exists b, a {{ b = a and {s}(y, b) and {s}(x, a) }} }}\n", .{ id, second, first });
                     try g.binary.append(g.a, id);
                 },
                 1 => {
                     const source = g.anyBinary();
                     const value = g.int(5);
-                    try g.split("def r{d}(x) {{ exists y {{ {s}(x, y) and y = {d} }} }}\n", .{ id, source, value }, "def r{d}(x) {{ exists y {{ {d} = y and {s}(x, y) }} }}\n", .{ id, value, source });
+                    try g.split("define r{d}(x) {{ exists y {{ {s}(x, y) and y = {d} }} }}\n", .{ id, source, value }, "define r{d}(x) {{ exists y {{ {d} = y and {s}(x, y) }} }}\n", .{ id, value, source });
                     try g.unary.append(g.a, id);
                 },
                 2 => {
                     const source = g.anyBinary();
                     const op = g.comparison();
                     const value = g.int(5);
-                    try g.split("def r{d}(x, z) {{ exists y {{ {s}(x, y) and z = y and z {s} {d} }} }}\n", .{ id, source, op, value }, "def r{d}(x, z) {{ exists y {{ {d} {s} z and y = z and {s}(x, y) }} }}\n", .{ id, value, flipped(op), source });
+                    try g.split("define r{d}(x, z) {{ exists y {{ {s}(x, y) and z = y and z {s} {d} }} }}\n", .{ id, source, op, value }, "define r{d}(x, z) {{ exists y {{ {d} {s} z and y = z and {s}(x, y) }} }}\n", .{ id, value, flipped(op), source });
                     try g.binary.append(g.a, id);
                 },
                 else => {
                     const domain = g.anyUnary();
                     const value = g.int(5);
-                    try g.split("def r{d}(x, v) {{ exists c {{ {s}(x) and c = {d} and v = x - c }} }}\n", .{ id, domain, value }, "def r{d}(x, v) {{ exists c {{ v = x - c and {d} = c and {s}(x) }} }}\n", .{ id, value, domain });
+                    try g.split("define r{d}(x, v) {{ exists c {{ {s}(x) and c = {d} and v = x - c }} }}\n", .{ id, domain, value }, "define r{d}(x, v) {{ exists c {{ v = x - c and {d} = c and {s}(x) }} }}\n", .{ id, value, domain });
                     try g.binary.append(g.a, id);
                 },
             },
@@ -515,19 +516,19 @@ const Generator = struct {
                     const other = g.comparison();
                     const lhs = g.int(5);
                     const rhs = g.int(5);
-                    try g.split("def r{d}(x, y) {{ {s}(x, y) and ({d} {s} {d} or x {s} y) }}\n", .{ id, source, lhs, op, rhs, other }, "def r{d}(x, y) {{ (y {s} x or {d} {s} {d}) and {s}(x, y) }}\n", .{ id, flipped(other), rhs, flipped(op), lhs, source });
+                    try g.split("define r{d}(x, y) {{ {s}(x, y) and ({d} {s} {d} or x {s} y) }}\n", .{ id, source, lhs, op, rhs, other }, "define r{d}(x, y) {{ (y {s} x or {d} {s} {d}) and {s}(x, y) }}\n", .{ id, flipped(other), rhs, flipped(op), lhs, source });
                     try g.binary.append(g.a, id);
                 },
                 1 => {
                     const domain = g.anyUnary();
                     const first = g.int(5);
                     const second = g.int(5);
-                    try g.split("def r{d}(x) {{ {s}(x) and x = {d} and x = {d} }}\n", .{ id, domain, first, second }, "def r{d}(x) {{ {d} = x and {s}(x) and {d} = x }}\n", .{ id, second, domain, first });
+                    try g.split("define r{d}(x) {{ {s}(x) and x = {d} and x = {d} }}\n", .{ id, domain, first, second }, "define r{d}(x) {{ {d} = x and {s}(x) and {d} = x }}\n", .{ id, second, domain, first });
                     try g.unary.append(g.a, id);
                 },
                 2 => {
                     const source = g.anyBinary();
-                    try g.split("def r{d}(x, y) {{ {s}(x, y) and x <= x and {s}(x, y) and y = y }}\n", .{ id, source, source }, "def r{d}(x, y) {{ y = y and {s}(x, y) and x >= x }}\n", .{ id, source });
+                    try g.split("define r{d}(x, y) {{ {s}(x, y) and x <= x and {s}(x, y) and y = y }}\n", .{ id, source, source }, "define r{d}(x, y) {{ y = y and {s}(x, y) and x >= x }}\n", .{ id, source });
                     try g.binary.append(g.a, id);
                 },
                 3 => {
@@ -535,12 +536,12 @@ const Generator = struct {
                     const value = g.int(5);
                     const op = g.comparison();
                     const limit = g.real();
-                    try g.split("def r{d}(k, f) {{ {s}(k) and f = {d} as f64 and f {s} {d:.1} }}\n", .{ id, domain, value, op, limit }, "def r{d}(k, f) {{ {d:.1} {s} f and f = {d} as f64 and {s}(k) }}\n", .{ id, limit, flipped(op), value, domain });
+                    try g.split("define r{d}(k, f) {{ {s}(k) and f = {d} as f64 and f {s} {d:.1} }}\n", .{ id, domain, value, op, limit }, "define r{d}(k, f) {{ {d:.1} {s} f and f = {d} as f64 and {s}(k) }}\n", .{ id, limit, flipped(op), value, domain });
                 },
                 else => {
                     const source = g.anyBinary();
                     const op = g.comparison();
-                    try g.split("def r{d}(x) {{ exists y {{ {s}(x, y) and (0 {s} 1 or x / y > 1) }} }}\n", .{ id, source, op }, "def r{d}(x) {{ exists y {{ (1 < x / y or 1 {s} 0) and {s}(x, y) }} }}\n", .{ id, flipped(op), source });
+                    try g.split("define r{d}(x) {{ exists y {{ {s}(x, y) and (0 {s} 1 or x / y > 1) }} }}\n", .{ id, source, op }, "define r{d}(x) {{ exists y {{ (1 < x / y or 1 {s} 0) and {s}(x, y) }} }}\n", .{ id, flipped(op), source });
                     try g.unary.append(g.a, id);
                 },
             },
@@ -553,11 +554,11 @@ const Generator = struct {
                 const op = g.comparison();
                 const value = g.int(5);
                 if (g.coin()) {
-                    try g.split("def r{d}(x, y) {{ exists z {{ {s}(x, z) and {s}(z, y) }} }}\n", .{ helper, first, second }, "def r{d}(x, y) {{ exists z {{ {s}(z, y) and {s}(x, z) }} }}\n", .{ helper, second, first });
+                    try g.split("define r{d}(x, y) {{ exists z {{ {s}(x, z) and {s}(z, y) }} }}\n", .{ helper, first, second }, "define r{d}(x, y) {{ exists z {{ {s}(z, y) and {s}(x, z) }} }}\n", .{ helper, second, first });
                 } else {
-                    try g.split("def r{d}(x, y) {{ exists z {{ {s}(x, z) and y = x / z }} }}\n", .{ helper, first }, "def r{d}(x, y) {{ exists z {{ y = x / z and {s}(x, z) }} }}\n", .{ helper, first });
+                    try g.split("define r{d}(x, y) {{ exists z {{ {s}(x, z) and y = x / z }} }}\n", .{ helper, first }, "define r{d}(x, y) {{ exists z {{ y = x / z and {s}(x, z) }} }}\n", .{ helper, first });
                 }
-                try g.split("def r{d}(x, y) {{ r{d}(x, y) and x {s} {d} }}\n", .{ id, helper, op, value }, "def r{d}(x, y) {{ {d} {s} x and r{d}(x, y) }}\n", .{ id, value, flipped(op), helper });
+                try g.split("define r{d}(x, y) {{ r{d}(x, y) and x {s} {d} }}\n", .{ id, helper, op, value }, "define r{d}(x, y) {{ {d} {s} x and r{d}(x, y) }}\n", .{ id, value, flipped(op), helper });
                 try g.binary.append(g.a, id);
             },
             // Two head variables equated: a join key only for planning.
@@ -565,9 +566,9 @@ const Generator = struct {
                 const first = g.anyBinary();
                 const second = g.anyBinary();
                 if (g.coin()) {
-                    try g.split("def r{d}(x, y) {{ {s}(x, _) and {s}(_, y) and x = y }}\n", .{ id, first, second }, "def r{d}(x, y) {{ y = x and (exists b {{ {s}(b, y) }}) and exists a {{ {s}(x, a) }} }}\n", .{ id, second, first });
+                    try g.split("define r{d}(x, y) {{ {s}(x, _) and {s}(_, y) and x = y }}\n", .{ id, first, second }, "define r{d}(x, y) {{ y = x and (exists b {{ {s}(b, y) }}) and exists a {{ {s}(x, a) }} }}\n", .{ id, second, first });
                 } else {
-                    try g.split("def r{d}(x, y) {{ (exists z {{ {s}(x, z) and {s}(y, z) }}) and x = y }}\n", .{ id, first, second }, "def r{d}(x, y) {{ y = x and exists z {{ {s}(y, z) and {s}(x, z) }} }}\n", .{ id, second, first });
+                    try g.split("define r{d}(x, y) {{ (exists z {{ {s}(x, z) and {s}(y, z) }}) and x = y }}\n", .{ id, first, second }, "define r{d}(x, y) {{ y = x and exists z {{ {s}(y, z) and {s}(x, z) }} }}\n", .{ id, second, first });
                 }
                 try g.binary.append(g.a, id);
             },
@@ -577,7 +578,7 @@ const Generator = struct {
                 const second = g.anyBinary();
                 const third = g.anyBinary();
                 const op = g.comparison();
-                try g.split("def r{d}(x, w) {{ exists y, z {{ {s}(x, y) and {s}(y, z) and {s}(z, w) and x {s} w }} }}\n", .{ id, first, second, third, op }, "def r{d}(x, w) {{ exists z, y {{ w {s} x and {s}(z, w) and {s}(y, z) and {s}(x, y) }} }}\n", .{ id, flipped(op), third, second, first });
+                try g.split("define r{d}(x, w) {{ exists y, z {{ {s}(x, y) and {s}(y, z) and {s}(z, w) and x {s} w }} }}\n", .{ id, first, second, third, op }, "define r{d}(x, w) {{ exists z, y {{ w {s} x and {s}(z, w) and {s}(y, z) and {s}(x, y) }} }}\n", .{ id, flipped(op), third, second, first });
                 try g.binary.append(g.a, id);
             },
             // Aggregates over joins: many-to-many with groups on the other
@@ -636,17 +637,17 @@ const Generator = struct {
                     else => try std.fmt.allocPrint(g.a, "x - {d}", .{g.int(4)}),
                 };
                 switch (g.pick(4)) {
-                    0 => try g.split("def r{d}(x) {{ exists z {{ (({s}(x) and z {s} {d}) or {s}(x)) and z = {s} }} }}\n", .{ id, first, op, c, second, value }, "def r{d}(x) {{ exists z {{ {s} = z and ({s}(x) or ({d} {s} z and {s}(x))) }} }}\n", .{ id, value, second, c, flipped(op), first }),
+                    0 => try g.split("define r{d}(x) {{ exists z {{ (({s}(x) and z {s} {d}) or {s}(x)) and z = {s} }} }}\n", .{ id, first, op, c, second, value }, "define r{d}(x) {{ exists z {{ {s} = z and ({s}(x) or ({d} {s} z and {s}(x))) }} }}\n", .{ id, value, second, c, flipped(op), first }),
                     1 => {
                         const third = g.anyUnary();
                         const fourth = g.anyUnary();
-                        try g.split("def r{d}(x) {{ exists z {{ (({s}(x) and z {s} {d}) or {s}(x)) and z = {s} and (({s}(x) and z != {d}) or {s}(x)) }} }}\n", .{ id, first, op, c, second, value, third, c, fourth }, "def r{d}(x) {{ exists z {{ (({s}(x) and z != {d}) or {s}(x)) and (({s}(x) and z {s} {d}) or {s}(x)) and z = {s} }} }}\n", .{ id, third, c, fourth, first, op, c, second, value });
+                        try g.split("define r{d}(x) {{ exists z {{ (({s}(x) and z {s} {d}) or {s}(x)) and z = {s} and (({s}(x) and z != {d}) or {s}(x)) }} }}\n", .{ id, first, op, c, second, value, third, c, fourth }, "define r{d}(x) {{ exists z {{ (({s}(x) and z != {d}) or {s}(x)) and (({s}(x) and z {s} {d}) or {s}(x)) and z = {s} }} }}\n", .{ id, third, c, fourth, first, op, c, second, value });
                     },
                     2 => {
                         const source = g.anyBinary();
-                        try g.split("def r{d}(x) {{ exists y, t {{ t = sum {{ v for v where {s}(y, v) }} and (({s}(x) and t {s} {d}) or {s}(x)) and y = {s} }} }}\n", .{ id, source, first, op, c, second, value }, "def r{d}(x) {{ exists y, t {{ y = {s} and ({s}(x) or ({s}(x) and {d} {s} t)) and t = sum {{ v for v where {s}(y, v) }} }} }}\n", .{ id, value, second, first, c, flipped(op), source });
+                        try g.split("define r{d}(x) {{ exists y, t {{ t = sum {{ v for v where {s}(y, v) }} and (({s}(x) and t {s} {d}) or {s}(x)) and y = {s} }} }}\n", .{ id, source, first, op, c, second, value }, "define r{d}(x) {{ exists y, t {{ y = {s} and ({s}(x) or ({s}(x) and {d} {s} t)) and t = sum {{ v for v where {s}(y, v) }} }} }}\n", .{ id, value, second, first, c, flipped(op), source });
                     },
-                    else => try g.split("def r{d}(x) {{ exists z {{ (({s}(x) and exists w {{ w = {s} and z {s} w }}) or {s}(x)) and z = x + {d} }} }}\n", .{ id, first, value, op, second, c }, "def r{d}(x) {{ exists z {{ z = x + {d} and ({s}(x) or (exists w {{ z {s} w and {s} = w }} and {s}(x))) }} }}\n", .{ id, c, second, op, value, first }),
+                    else => try g.split("define r{d}(x) {{ exists z {{ (({s}(x) and exists w {{ w = {s} and z {s} w }}) or {s}(x)) and z = x + {d} }} }}\n", .{ id, first, value, op, second, c }, "define r{d}(x) {{ exists z {{ z = x + {d} and ({s}(x) or (exists w {{ z {s} w and {s} = w }} and {s}(x))) }} }}\n", .{ id, c, second, op, value, first }),
                 }
                 try g.unary.append(g.a, id);
             },
@@ -659,9 +660,9 @@ const Generator = struct {
                 const op = g.comparison();
                 const c = g.real();
                 switch (g.pick(3)) {
-                    0 => try g.split("def r{d}(x) {{ {s}(x) and not price[x] {s} {d:.1} }}\n", .{ id, domain, op, c }, "def r{d}(x) {{ (not price(x, _) or price[x] {s} {d:.1}) and {s}(x) }}\n", .{ id, complement(op), c, domain }),
-                    1 => try g.split("def r{d}(x) {{ {s}(x) and (price[x] {s} {d:.1} implies edge(x, _)) }}\n", .{ id, domain, op, c }, "def r{d}(x) {{ {s}(x) and (edge(x, _) or not price(x, _) or price[x] {s} {d:.1}) }}\n", .{ id, domain, complement(op), c }),
-                    else => try g.split("def r{d}(x) {{ {s}(x) and not (price[x] {s} {d:.1} and edge(x, _)) }}\n", .{ id, domain, op, c }, "def r{d}(x) {{ {s}(x) and (not edge(x, _) or not (exists a {{ price(x, a) and a {s} {d:.1} }})) }}\n", .{ id, domain, op, c }),
+                    0 => try g.split("define r{d}(x) {{ {s}(x) and not price[x] {s} {d:.1} }}\n", .{ id, domain, op, c }, "define r{d}(x) {{ (not price(x, _) or price[x] {s} {d:.1}) and {s}(x) }}\n", .{ id, complement(op), c, domain }),
+                    1 => try g.split("define r{d}(x) {{ {s}(x) and (price[x] {s} {d:.1} implies edge(x, _)) }}\n", .{ id, domain, op, c }, "define r{d}(x) {{ {s}(x) and (edge(x, _) or not price(x, _) or price[x] {s} {d:.1}) }}\n", .{ id, domain, complement(op), c }),
+                    else => try g.split("define r{d}(x) {{ {s}(x) and not (price[x] {s} {d:.1} and edge(x, _)) }}\n", .{ id, domain, op, c }, "define r{d}(x) {{ {s}(x) and (not edge(x, _) or not (exists a {{ price(x, a) and a {s} {d:.1} }})) }}\n", .{ id, domain, op, c }),
                 }
                 try g.unary.append(g.a, id);
             },
@@ -669,18 +670,18 @@ const Generator = struct {
                 const domain = g.anyUnary();
                 const all = g.anyUnary();
                 const op = g.comparison();
-                try g.split("def r{d}(x) {{ {s}(x) and forall y in {s} {{ y {s} x }} }}\n", .{ id, domain, all, op }, "def r{d}(x) {{ not (exists y {{ {s}(y) and not x {s} y }}) and {s}(x) }}\n", .{ id, all, flipped(op), domain });
+                try g.split("define r{d}(x) {{ {s}(x) and forall y in {s} {{ y {s} x }} }}\n", .{ id, domain, all, op }, "define r{d}(x) {{ not (exists y {{ {s}(y) and not x {s} y }}) and {s}(x) }}\n", .{ id, all, flipped(op), domain });
                 try g.unary.append(g.a, id);
             },
         }
     }
 
-    /// `def r<h> { v; ... }`: a fresh table of `s` values (duplicates
+    /// `define r<h> { v; ... }`: a fresh table of `s` values (duplicates
     /// allowed); its type comes from the typed heads reading it.
     fn values(g: *Generator, s: Scalar) !usize {
         const h = g.name();
         const all = s.values();
-        try g.both("def r{d} {{", .{h});
+        try g.both("define r{d} {{", .{h});
         const rows = g.range(1, 5);
         for (0..rows) |i| try g.both("{s} {s}", .{ if (i == 0) "" else ";", all[@intCast(g.draw(all.len))] });
         try g.both(" }}\n", .{});
@@ -708,14 +709,14 @@ const Generator = struct {
         switch (g.pick(3)) {
             0 => {
                 const c = g.operand(s);
-                try g.split("def r{d}(x: {t}, y: {t}) {{ r{d}(x) and y = x {s} {s} }}\n", .{ id, s, s, h, op, c }, "def r{d}(x: {t}, y: {t}) {{ x {s} {s} = y and r{d}(x) }}\n", .{ id, s, s, op, c, h });
+                try g.split("define r{d}(x: {t}, y: {t}) {{ r{d}(x) and y = x {s} {s} }}\n", .{ id, s, s, h, op, c }, "define r{d}(x: {t}, y: {t}) {{ x {s} {s} = y and r{d}(x) }}\n", .{ id, s, s, op, c, h });
             },
             // Both operands from data: `i32` min divided by -1, `u8` 255 + 255.
-            1 => try g.split("def r{d}(x: {t}, y: {t}, z: {t}) {{ r{d}(x) and r{d}(y) and z = x {s} y }}\n", .{ id, s, s, s, h, h, op }, "def r{d}(x: {t}, y: {t}, z: {t}) {{ x {s} y = z and r{d}(y) and r{d}(x) }}\n", .{ id, s, s, s, op, h, h }),
+            1 => try g.split("define r{d}(x: {t}, y: {t}, z: {t}) {{ r{d}(x) and r{d}(y) and z = x {s} y }}\n", .{ id, s, s, s, h, h, op }, "define r{d}(x: {t}, y: {t}, z: {t}) {{ x {s} y = z and r{d}(y) and r{d}(x) }}\n", .{ id, s, s, s, op, h, h }),
             else => {
                 const cmp = g.comparison();
                 const c = g.operand(s);
-                try g.split("def r{d}(x: {t}, y: {t}) {{ r{d}(x) and r{d}(y) and x {s} y + {s} }}\n", .{ id, s, s, h, h, cmp, c }, "def r{d}(x: {t}, y: {t}) {{ y + {s} {s} x and r{d}(y) and r{d}(x) }}\n", .{ id, s, s, c, flipped(cmp), h, h });
+                try g.split("define r{d}(x: {t}, y: {t}) {{ r{d}(x) and r{d}(y) and x {s} y + {s} }}\n", .{ id, s, s, h, h, cmp, c }, "define r{d}(x: {t}, y: {t}) {{ y + {s} {s} x and r{d}(y) and r{d}(x) }}\n", .{ id, s, s, c, flipped(cmp), h, h });
             },
         }
     }
@@ -728,7 +729,7 @@ const Generator = struct {
         const to = numerics[g.pick(numerics.len)];
         const h = try g.values(from);
         if (g.coin()) {
-            try g.split("def r{d}(x: {t}, y: {t}) {{ r{d}(x) and y = x as {t} }}\n", .{ id, from, to, h, to }, "def r{d}(x: {t}, y: {t}) {{ y = x as {t} and r{d}(x) }}\n", .{ id, from, to, to, h });
+            try g.split("define r{d}(x: {t}, y: {t}) {{ r{d}(x) and y = x as {t} }}\n", .{ id, from, to, h, to }, "define r{d}(x: {t}, y: {t}) {{ y = x as {t} and r{d}(x) }}\n", .{ id, from, to, to, h });
         } else {
             // Not `=`: an equality between variables binds one from the
             // other in the written order in the oracle's translation.
@@ -739,7 +740,7 @@ const Generator = struct {
                 3 => ">",
                 else => ">=",
             };
-            try g.split("def r{d}(x: {t}, z: {t}) {{ exists y {{ r{d}(x) and y = x as {t} and z = y as {t} and z {s} x }} }}\n", .{ id, from, from, h, to, from, cmp }, "def r{d}(x: {t}, z: {t}) {{ exists y {{ x {s} z and z = y as {t} and y = x as {t} and r{d}(x) }} }}\n", .{ id, from, from, flipped(cmp), from, to, h });
+            try g.split("define r{d}(x: {t}, z: {t}) {{ exists y {{ r{d}(x) and y = x as {t} and z = y as {t} and z {s} x }} }}\n", .{ id, from, from, h, to, from, cmp }, "define r{d}(x: {t}, z: {t}) {{ exists y {{ x {s} z and z = y as {t} and y = x as {t} and r{d}(x) }} }}\n", .{ id, from, from, flipped(cmp), from, to, h });
         }
     }
 
@@ -750,7 +751,7 @@ const Generator = struct {
         const s = numerics[g.pick(numerics.len)];
         const h = g.name();
         const all = s.values();
-        try g.both("def r{d} {{", .{h});
+        try g.both("define r{d} {{", .{h});
         const rows = g.range(1, 6);
         for (0..rows) |i| try g.both("{s} ({d}, {s})", .{ if (i == 0) "" else ";", g.int(3), all[@intCast(g.draw(all.len))] });
         try g.both(" }}\n", .{});
@@ -760,20 +761,20 @@ const Generator = struct {
         // `count` and `avg` do not type their values: a typed view does.
         const source = if (untyped) blk: {
             const view = g.name();
-            try g.both("def r{d}(k, v: {t}) {{ r{d}(k, v) }}\n", .{ view, s, h });
+            try g.both("define r{d}(k, v: {t}) {{ r{d}(k, v) }}\n", .{ view, s, h });
             break :blk view;
         } else h;
         // `count { for` takes no value; the others reduce `v`.
         const head = if (std.mem.eql(u8, aggregate, "count")) "count { for" else try std.fmt.allocPrint(g.a, "{s} {{ v for", .{aggregate});
-        const default = emptyGroup(aggregate, try std.fmt.allocPrint(g.a, " else {s}", .{all[0]}));
+        const default = emptyGroup(aggregate, try std.fmt.allocPrint(g.a, " orelse {s}", .{all[0]}));
         if (g.coin()) {
             // The groups are the rows' keys, 0, 1 and 2 (`g.int(3)`).
             const groups = g.name();
-            try g.both("def r{d} {{ 0; 1; 2 }}\n", .{groups});
-            try g.split("def r{d}(g, t: {s}) {{ r{d}(g) and t = {s} v where r{d}(g, v) }}{s} }}\n", .{ id, result, groups, head, source, default }, "def r{d}(g, t: {s}) {{ {s} v where r{d}(g, v) }}{s} = t and r{d}(g) }}\n", .{ id, result, head, source, default, groups });
+            try g.both("define r{d} {{ 0; 1; 2 }}\n", .{groups});
+            try g.split("define r{d}(g, t: {s}) {{ r{d}(g) and t = {s} v where r{d}(g, v) }}{s} }}\n", .{ id, result, groups, head, source, default }, "define r{d}(g, t: {s}) {{ {s} v where r{d}(g, v) }}{s} = t and r{d}(g) }}\n", .{ id, result, head, source, default, groups });
             try g.aggregated.append(g.a, id);
         } else {
-            try g.split("def r{d}(t: {s}) {{ t = {s} k, v where r{d}(k, v) }}{s} }}\n", .{ id, result, head, source, default }, "def r{d}(t: {s}) {{ {s} v, k where r{d}(k, v) }}{s} = t }}\n", .{ id, result, head, source, default });
+            try g.split("define r{d}(t: {s}) {{ t = {s} k, v where r{d}(k, v) }}{s} }}\n", .{ id, result, head, source, default }, "define r{d}(t: {s}) {{ {s} v, k where r{d}(k, v) }}{s} = t }}\n", .{ id, result, head, source, default });
         }
     }
 
@@ -781,7 +782,7 @@ const Generator = struct {
     /// calls with a `bool` constant, and counts of the true rows.
     fn booleans(g: *Generator, id: usize) !void {
         const h = g.name();
-        try g.both("def r{d} {{", .{h});
+        try g.both("define r{d} {{", .{h});
         const rows = g.range(1, 6);
         for (0..rows) |i| try g.both("{s} ({d}, {s})", .{ if (i == 0) "" else ";", g.int(5), if (g.coin()) "true" else "false" });
         try g.both(" }}\n", .{});
@@ -789,20 +790,20 @@ const Generator = struct {
         switch (g.pick(4)) {
             0 => {
                 const op = if (g.coin()) "=" else "!=";
-                try g.split("def r{d}(k) {{ exists b {{ r{d}(k, b) and b {s} {s} }} }}\n", .{ id, h, op, literal }, "def r{d}(k) {{ exists b {{ {s} {s} b and r{d}(k, b) }} }}\n", .{ id, literal, op, h });
+                try g.split("define r{d}(k) {{ exists b {{ r{d}(k, b) and b {s} {s} }} }}\n", .{ id, h, op, literal }, "define r{d}(k) {{ exists b {{ {s} {s} b and r{d}(k, b) }} }}\n", .{ id, literal, op, h });
                 try g.unary.append(g.a, id);
             },
             1 => {
                 const op = if (g.coin()) "=" else "!=";
-                try g.split("def r{d}(k, j) {{ exists b, c {{ r{d}(k, b) and r{d}(j, c) and b {s} c }} }}\n", .{ id, h, h, op }, "def r{d}(k, j) {{ exists c, b {{ c {s} b and r{d}(j, c) and r{d}(k, b) }} }}\n", .{ id, op, h, h });
+                try g.split("define r{d}(k, j) {{ exists b, c {{ r{d}(k, b) and r{d}(j, c) and b {s} c }} }}\n", .{ id, h, h, op }, "define r{d}(k, j) {{ exists c, b {{ c {s} b and r{d}(j, c) and r{d}(k, b) }} }}\n", .{ id, op, h, h });
                 try g.binary.append(g.a, id);
             },
             2 => {
                 const domain = g.anyUnary();
-                try g.split("def r{d}(k) {{ {s}(k) and not r{d}(k, {s}) }}\n", .{ id, domain, h, literal }, "def r{d}(k) {{ not (exists b {{ r{d}(k, b) and b = {s} }}) and {s}(k) }}\n", .{ id, h, literal, domain });
+                try g.split("define r{d}(k) {{ {s}(k) and not r{d}(k, {s}) }}\n", .{ id, domain, h, literal }, "define r{d}(k) {{ not (exists b {{ r{d}(k, b) and b = {s} }}) and {s}(k) }}\n", .{ id, h, literal, domain });
                 try g.unary.append(g.a, id);
             },
-            else => try g.split("def r{d}(t) {{ t = count {{ for k, b where r{d}(k, b) and b = {s} }} }}\n", .{ id, h, literal }, "def r{d}(t) {{ count {{ for b, k where {s} = b and r{d}(k, b) }} = t }}\n", .{ id, literal, h }),
+            else => try g.split("define r{d}(t) {{ t = count {{ for k, b where r{d}(k, b) and b = {s} }} }}\n", .{ id, h, literal }, "define r{d}(t) {{ count {{ for b, k where {s} = b and r{d}(k, b) }} = t }}\n", .{ id, literal, h }),
         }
     }
 
@@ -810,20 +811,20 @@ const Generator = struct {
         const left = g.anyBinary();
         const right = g.anyBinary();
         const aggregate = grouped[g.pick(5)];
-        const default = emptyGroup(aggregate, " else -1.0");
+        const default = emptyGroup(aggregate, " orelse -1.0");
         switch (g.pick(6)) {
             // Value on one side, group on the other.
             0 => if (std.mem.eql(u8, aggregate, "count")) {
-                try g.split("def r{d}(g, t) {{ node(g) and t = count {{ for k, y where {s}(k, g) and {s}(k, y) }} }}\n", .{ id, left, right }, "def r{d}(g, t) {{ count {{ for y, k where {s}(k, y) and {s}(k, g) }} = t and node(g) }}\n", .{ id, right, left });
+                try g.split("define r{d}(g, t) {{ node(g) and t = count {{ for k, y where {s}(k, g) and {s}(k, y) }} }}\n", .{ id, left, right }, "define r{d}(g, t) {{ count {{ for y, k where {s}(k, y) and {s}(k, g) }} = t and node(g) }}\n", .{ id, right, left });
             } else {
-                try g.split("def r{d}(g, t) {{ node(g) and t = {s} {{ w for k, w where {s}(k, g) and weight(k, w) }}{s} }}\n", .{ id, aggregate, left, default }, "def r{d}(g, t) {{ {s} {{ w for w, k where weight(k, w) and {s}(k, g) }}{s} = t and node(g) }}\n", .{ id, aggregate, left, default });
+                try g.split("define r{d}(g, t) {{ node(g) and t = {s} {{ w for k, w where {s}(k, g) and weight(k, w) }}{s} }}\n", .{ id, aggregate, left, default }, "define r{d}(g, t) {{ {s} {{ w for w, k where weight(k, w) and {s}(k, g) }}{s} = t and node(g) }}\n", .{ id, aggregate, left, default });
             },
             // Arguments from both sides: each value counts once per distinct
             // other-side tuple; decimals sum exactly.
             1 => if (std.mem.eql(u8, aggregate, "count")) {
-                try g.split("def r{d}(g, t) {{ g = 0 and t = count {{ for k, y, z where {s}(k, y) and {s}(k, z) }} }}\n", .{ id, left, right }, "def r{d}(g, t) {{ count {{ for z, y, k where {s}(k, z) and {s}(k, y) }} = t and 0 = g }}\n", .{ id, right, left });
+                try g.split("define r{d}(g, t) {{ g = 0 and t = count {{ for k, y, z where {s}(k, y) and {s}(k, z) }} }}\n", .{ id, left, right }, "define r{d}(g, t) {{ count {{ for z, y, k where {s}(k, z) and {s}(k, y) }} = t and 0 = g }}\n", .{ id, right, left });
             } else {
-                try g.split("def r{d}(g, t) {{ g = 0 and t = {s} {{ v for k, y, w, v where {s}(k, y) and weight(k, w) and v = w / 10.0 }}{s} }}\n", .{ id, aggregate, left, default }, "def r{d}(g, t) {{ {s} {{ w / 10.0 for v, w, y, k where w / 10.0 = v and weight(k, w) and {s}(k, y) }}{s} = t and 0 = g }}\n", .{ id, aggregate, left, default });
+                try g.split("define r{d}(g, t) {{ g = 0 and t = {s} {{ v for k, y, w, v where {s}(k, y) and weight(k, w) and v = w / 10.0 }}{s} }}\n", .{ id, aggregate, left, default }, "define r{d}(g, t) {{ {s} {{ w / 10.0 for v, w, y, k where w / 10.0 = v and weight(k, w) and {s}(k, y) }}{s} = t and 0 = g }}\n", .{ id, aggregate, left, default });
             },
             // A product grouped by both sides, or totalled.
             2 => {
@@ -831,27 +832,27 @@ const Generator = struct {
                 // `count` takes no value: it sums the weights instead.
                 const valued = if (std.mem.eql(u8, aggregate, "count")) "sum" else aggregate;
                 if (g.coin()) {
-                    try g.split("def r{d}(g, t) {{ {s}(g) and t = {s} {{ w for k, w where weight(k, w) }}{s} }}\n", .{ id, domain, valued, default }, "def r{d}(g, t) {{ {s} {{ w for w, k where weight(k, w) }}{s} = t and {s}(g) }}\n", .{ id, valued, default, domain });
+                    try g.split("define r{d}(g, t) {{ {s}(g) and t = {s} {{ w for k, w where weight(k, w) }}{s} }}\n", .{ id, domain, valued, default }, "define r{d}(g, t) {{ {s} {{ w for w, k where weight(k, w) }}{s} = t and {s}(g) }}\n", .{ id, valued, default, domain });
                 } else {
-                    try g.split("def r{d}(g, t) {{ g = 0 and t = {s} {{ w for k, w, h where weight(k, w) and {s}(h) }}{s} }}\n", .{ id, valued, domain, default }, "def r{d}(g, t) {{ {s} {{ w for h, w, k where {s}(h) and weight(k, w) }}{s} = t and 0 = g }}\n", .{ id, valued, domain, default });
+                    try g.split("define r{d}(g, t) {{ g = 0 and t = {s} {{ w for k, w, h where weight(k, w) and {s}(h) }}{s} }}\n", .{ id, valued, domain, default }, "define r{d}(g, t) {{ {s} {{ w for h, w, k where {s}(h) and weight(k, w) }}{s} = t and 0 = g }}\n", .{ id, valued, domain, default });
                 }
             },
             // Anchored groups: keys without joined rows count zero.
             3 => {
                 const domain = g.anyUnary();
-                try g.split("def r{d}(g, t) {{ {s}(g) and t = count {{ for y, z where {s}(g, y) and {s}(g, z) }} }}\n", .{ id, domain, left, right }, "def r{d}(g, t) {{ count {{ for z, y where {s}(g, z) and {s}(g, y) }} = t and {s}(g) }}\n", .{ id, right, left, domain });
+                try g.split("define r{d}(g, t) {{ {s}(g) and t = count {{ for y, z where {s}(g, y) and {s}(g, z) }} }}\n", .{ id, domain, left, right }, "define r{d}(g, t) {{ count {{ for z, y where {s}(g, z) and {s}(g, y) }} = t and {s}(g) }}\n", .{ id, right, left, domain });
             },
             // Integer values near the top of the key type: totals overflow
             // only once the join repeats them.
             4 => {
                 const sixth = g.key.sixth();
-                try g.split("def r{d}(g, t) {{ g = 0 and t = sum {{ v for k, y, z, v where {s}(k, y) and v = y * {d} and {s}(k, z) }} }}\n", .{ id, left, sixth, right }, "def r{d}(g, t) {{ sum {{ v for v, z, y, k where {s}(k, z) and y * {d} = v and {s}(k, y) }} = t and 0 = g }}\n", .{ id, right, sixth, left });
+                try g.split("define r{d}(g, t) {{ g = 0 and t = sum {{ v for k, y, z, v where {s}(k, y) and v = y * {d} and {s}(k, z) }} }}\n", .{ id, left, sixth, right }, "define r{d}(g, t) {{ sum {{ v for v, z, y, k where {s}(k, z) and y * {d} = v and {s}(k, y) }} = t and 0 = g }}\n", .{ id, right, sixth, left });
             },
             // Integer values grouped on the other side.
             else => {
                 const valued = if (std.mem.eql(u8, aggregate, "count")) "sum" else aggregate;
-                const integer = emptyGroup(valued, " else 0");
-                try g.split("def r{d}(g, t) {{ node(g) and t = {s} {{ y - 2 for k, y where {s}(k, y) and {s}(k, g) }}{s} }}\n", .{ id, valued, left, right, integer }, "def r{d}(g, t) {{ {s} {{ y - 2 for y, k where {s}(k, g) and {s}(k, y) }}{s} = t and node(g) }}\n", .{ id, valued, right, left, integer });
+                const integer = emptyGroup(valued, " orelse 0");
+                try g.split("define r{d}(g, t) {{ node(g) and t = {s} {{ y - 2 for k, y where {s}(k, y) and {s}(k, g) }}{s} }}\n", .{ id, valued, left, right, integer }, "define r{d}(g, t) {{ {s} {{ y - 2 for y, k where {s}(k, g) and {s}(k, y) }}{s} = t and node(g) }}\n", .{ id, valued, right, left, integer });
             },
         }
         try g.aggregated.append(g.a, id);
@@ -862,15 +863,15 @@ const Generator = struct {
     /// depends on.
     fn statistic(g: *Generator) !void {
         switch (g.pick(6)) {
-            0 => try g.split("def stat(g, t) {{ node(g) and t = median {{ w for k, w where weight(k, w) and edge(k, g) }} else -1.0 }}\n", .{}, "def stat(g, t) {{ median {{ w for w, k where edge(k, g) and weight(k, w) }} else -1.0 = t and node(g) }}\n", .{}),
+            0 => try g.split("define stat(g, t) {{ node(g) and t = median {{ w for k, w where weight(k, w) and edge(k, g) }} orelse -1.0 }}\n", .{}, "define stat(g, t) {{ median {{ w for w, k where edge(k, g) and weight(k, w) }} orelse -1.0 = t and node(g) }}\n", .{}),
             1 => {
                 const p = ([_][]const u8{ "0.0", "0.25", "0.9", "1.0" })[g.pick(4)];
-                try g.split("def stat(g, t) {{ node(g) and t = quantile {{ w, {s} for k, w where weight(k, w) and edge(k, g) }} else -1.0 }}\n", .{p}, "def stat(g, t) {{ quantile {{ w, {s} for w, k where edge(k, g) and weight(k, w) }} else -1.0 = t and node(g) }}\n", .{p});
+                try g.split("define stat(g, t) {{ node(g) and t = quantile {{ w, {s} for k, w where weight(k, w) and edge(k, g) }} orelse -1.0 }}\n", .{p}, "define stat(g, t) {{ quantile {{ w, {s} for w, k where edge(k, g) and weight(k, w) }} orelse -1.0 = t and node(g) }}\n", .{p});
             },
-            2 => try g.split("def stat(g, t) {{ node(g) and t = stddev {{ w for k, w where weight(k, w) and edge(k, g) }} else -1.0 }}\n", .{}, "def stat(g, t) {{ stddev {{ w for w, k where edge(k, g) and weight(k, w) }} else -1.0 = t and node(g) }}\n", .{}),
-            3 => try g.split("def stat(g, t) {{ node(g) and t = argmin {{ k, w for k, w where weight(k, w) and edge(k, g) }} else 0 }}\n", .{}, "def stat(g, t) {{ argmin {{ k, w for w, k where edge(k, g) and weight(k, w) }} else 0 = t and node(g) }}\n", .{}),
-            4 => try g.split("def stat(g, t) {{ node(g) and t = argmax {{ k, w for k, w where weight(k, w) and edge(k, g) }} else 0 }}\n", .{}, "def stat(g, t) {{ argmax {{ k, w for w, k where edge(k, g) and weight(k, w) }} else 0 = t and node(g) }}\n", .{}),
-            else => try g.split("def stat(g, t) {{ node(g) and t = stringAgg {{ s, \"|\" for k, s where label(k, s) and edge(k, g) }} else \"\" }}\n", .{}, "def stat(g, t) {{ stringAgg {{ s, \"|\" for s, k where edge(k, g) and label(k, s) }} else \"\" = t and node(g) }}\n", .{}),
+            2 => try g.split("define stat(g, t) {{ node(g) and t = stddev {{ w for k, w where weight(k, w) and edge(k, g) }} orelse -1.0 }}\n", .{}, "define stat(g, t) {{ stddev {{ w for w, k where edge(k, g) and weight(k, w) }} orelse -1.0 = t and node(g) }}\n", .{}),
+            3 => try g.split("define stat(g, t) {{ node(g) and t = argmin {{ k, w for k, w where weight(k, w) and edge(k, g) }} orelse 0 }}\n", .{}, "define stat(g, t) {{ argmin {{ k, w for w, k where edge(k, g) and weight(k, w) }} orelse 0 = t and node(g) }}\n", .{}),
+            4 => try g.split("define stat(g, t) {{ node(g) and t = argmax {{ k, w for k, w where weight(k, w) and edge(k, g) }} orelse 0 }}\n", .{}, "define stat(g, t) {{ argmax {{ k, w for w, k where edge(k, g) and weight(k, w) }} orelse 0 = t and node(g) }}\n", .{}),
+            else => try g.split("define stat(g, t) {{ node(g) and t = stringAgg {{ s, \"|\" for k, s where label(k, s) and edge(k, g) }} orelse \"\" }}\n", .{}, "define stat(g, t) {{ stringAgg {{ s, \"|\" for s, k where edge(k, g) and label(k, s) }} orelse \"\" = t and node(g) }}\n", .{}),
         }
     }
 
@@ -903,7 +904,7 @@ const Generator = struct {
                 const constant = g.real();
                 try g.out.print("expect positive {{ forall k, w where weight(k, w) {{ w {s} {d:.1} }} }}\n", .{ op, constant });
                 if (violations)
-                    try g.alt.print("def positiveViolation(k, w) {{ weight(k, w) and not {d:.1} {s} w }}\nexpect positive {{ forall k, w where positiveViolation(k, w) {{ 1 = 2 }} }}\n", .{ constant, flipped(op) })
+                    try g.alt.print("define positiveViolation(k, w) {{ weight(k, w) and not {d:.1} {s} w }}\nexpect positive {{ forall k, w where positiveViolation(k, w) {{ 1 = 2 }} }}\n", .{ constant, flipped(op) })
                 else
                     try g.alt.print("expect positive {{ forall k, w where weight(k, w) {{ {d:.1} {s} w }} }}\n", .{ constant, flipped(op) });
             },
@@ -911,7 +912,7 @@ const Generator = struct {
                 const domain = g.anyUnary();
                 try g.out.print("expect leaves {{ forall k in {s} {{ exists y {{ edge(k, y) and y != k }} }} }}\n", .{domain});
                 if (violations)
-                    try g.alt.print("def leavesViolation(k) {{ {s}(k) and not exists y {{ k != y and edge(k, y) }} }}\nexpect leaves {{ forall k where leavesViolation(k) {{ 1 = 2 }} }}\n", .{domain})
+                    try g.alt.print("define leavesViolation(k) {{ {s}(k) and not exists y {{ k != y and edge(k, y) }} }}\nexpect leaves {{ forall k where leavesViolation(k) {{ 1 = 2 }} }}\n", .{domain})
                 else
                     try g.alt.print("expect leaves {{ forall k where {s}(k) {{ exists y {{ k != y and edge(k, y) }} }} }}\n", .{domain});
             },
@@ -920,7 +921,7 @@ const Generator = struct {
                 const limit = g.real();
                 try g.out.print("expect filled {{ forall k in {s} {{ sum {{ w for y, w where edge(k, y) and weight(y, w) }} >= {d:.1} }} }}\n", .{ domain, limit });
                 if (violations)
-                    try g.alt.print("def filledViolation(k) {{ {s}(k) and exists t {{ t = sum {{ w for w, y where weight(y, w) and edge(k, y) }} and t < {d:.1} }} }}\nexpect filled {{ forall k where filledViolation(k) {{ 1 = 2 }} }}\n", .{ domain, limit })
+                    try g.alt.print("define filledViolation(k) {{ {s}(k) and exists t {{ t = sum {{ w for w, y where weight(y, w) and edge(k, y) }} and t < {d:.1} }} }}\nexpect filled {{ forall k where filledViolation(k) {{ 1 = 2 }} }}\n", .{ domain, limit })
                 else
                     try g.alt.print("expect filled {{ forall k where {s}(k) {{ {d:.1} <= sum {{ w for w, y where weight(y, w) and edge(k, y) }} }} }}\n", .{ domain, limit });
             },
@@ -928,7 +929,7 @@ const Generator = struct {
     }
 
     /// A requirement over `q` (and `p` with `flows`). One chain states its
-    /// instances, then the constraint holds for each: a head and `implies`,
+    /// instances, then the constraint holds for each: `implies`,
     /// `forall keys where filter`, `forall key in relation`, a nested chain,
     /// or no chain (one instance). The selecting part is data (calls, joins,
     /// comparisons, `not`, `or`, an aggregate, `exists`, an equality copying
@@ -953,10 +954,10 @@ const Generator = struct {
             // A sum per key, or one total without a chain.
             0 => if (flows) {
                 const limit = g.real() + 4;
-                try g.split("require cap{d}(k) {{ node(k) implies sum {{ u for y, u where p(k, y, u) }} <= {d:.1} }}\n", .{ i, limit }, "require cap{d} {{ forall k in node {{ exists t {{ {d:.1} >= t and t = sum {{ u for u, y where p(k, y, u) }} }} }} }}\n", .{ i, limit });
+                try g.split("require cap{d} {{ forall k where node(k) {{ sum {{ u for y, u where p(k, y, u) }} <= {d:.1} }} }}\n", .{ i, limit }, "require cap{d} {{ forall k in node {{ exists t {{ {d:.1} >= t and t = sum {{ u for u, y where p(k, y, u) }} }} }} }}\n", .{ i, limit });
             } else {
                 const limit = g.real() + 8;
-                try g.split("require cap{d} {{ sum {{ v for k, v where q(k, v) }} <= {d:.1} }}\n", .{ i, limit }, "require cap{d}() {{ exists t {{ {d:.1} >= t and sum {{ v for v, k where q(k, v) }} = t }} }}\n", .{ i, limit });
+                try g.split("require cap{d} {{ sum {{ v for k, v where q(k, v) }} <= {d:.1} }}\n", .{ i, limit }, "require cap{d} {{ exists t {{ {d:.1} >= t and sum {{ v for v, k where q(k, v) }} = t }} }}\n", .{ i, limit });
             },
             1 => {
                 const op: []const u8 = if (g.coin()) ">=" else "<=";
@@ -964,34 +965,34 @@ const Generator = struct {
                 const offset = g.real();
                 switch (g.pick(3)) {
                     // The keys that have a weight.
-                    0 => try g.split("require low{d}(k) {{ weight(k, _) implies exists v, w {{ q(k, v) and weight(k, w) and v {s} {d:.1} * w + {d:.1} }} }}\n", .{ i, op, scale, offset }, "require low{d}(k) {{ (exists w {{ weight(k, w) }}) implies exists w, v {{ weight(k, w) and {d:.1} + w * {d:.1} {s} v and q(k, v) }} }}\n", .{ i, offset, scale, flipped(op) }),
+                    0 => try g.split("require low{d} {{ forall k where weight(k, _) {{ exists v, w {{ q(k, v) and weight(k, w) and v {s} {d:.1} * w + {d:.1} }} }} }}\n", .{ i, op, scale, offset }, "require low{d} {{ forall k where (exists w {{ weight(k, w) }}) {{ exists w, v {{ weight(k, w) and {d:.1} + w * {d:.1} {s} v and q(k, v) }} }} }}\n", .{ i, offset, scale, flipped(op) }),
                     // The keys of the decision: one without a weight is a
                     // false instance.
-                    1 => try g.split("require low{d}(k) {{ q(k, _) implies exists v, w {{ q(k, v) and weight(k, w) and v {s} {d:.1} * w + {d:.1} }} }}\n", .{ i, op, scale, offset }, "require low{d} {{ forall k where q(k, _) {{ exists w, v {{ weight(k, w) and {d:.1} + w * {d:.1} {s} v and q(k, v) }} }} }}\n", .{ i, offset, scale, flipped(op) }),
+                    1 => try g.split("require low{d} {{ forall k where q(k, _) {{ exists v, w {{ q(k, v) and weight(k, w) and v {s} {d:.1} * w + {d:.1} }} }} }}\n", .{ i, op, scale, offset }, "require low{d} {{ forall k where q(k, _) {{ exists w, v {{ weight(k, w) and {d:.1} + w * {d:.1} {s} v and q(k, v) }} }} }}\n", .{ i, offset, scale, flipped(op) }),
                     // The weight is a key too.
-                    else => try g.split("require low{d} {{ forall k, w where weight(k, w) {{ exists v {{ q(k, v) and v {s} {d:.1} * w + {d:.1} }} }} }}\n", .{ i, op, scale, offset }, "require low{d}(k, w) {{ weight(k, w) implies exists v {{ {d:.1} + w * {d:.1} {s} v and q(k, v) }} }}\n", .{ i, offset, scale, flipped(op) }),
+                    else => try g.split("require low{d} {{ forall k, w where weight(k, w) {{ exists v {{ q(k, v) and v {s} {d:.1} * w + {d:.1} }} }} }}\n", .{ i, op, scale, offset }, "require low{d} {{ forall k, w where weight(k, w) {{ exists v {{ {d:.1} + w * {d:.1} {s} v and q(k, v) }} }} }}\n", .{ i, offset, scale, flipped(op) }),
                 }
             },
             2 => if (flows) {
                 // The keys of a decision.
                 const scale = g.real() + 4;
                 const offset = g.real() + 4;
-                try g.split("require link{d}(x, y) {{ p(x, y, _) implies exists u, v {{ p(x, y, u) and q(y, v) and u <= {d:.1} * v + {d:.1} }} }}\n", .{ i, scale, offset }, "require link{d} {{ forall x, y where p(x, y, _) {{ exists v, u {{ u - {d:.1} * v <= {d:.1} and q(y, v) and p(x, y, u) }} }} }}\n", .{ i, scale, offset });
+                try g.split("require link{d} {{ forall x, y where p(x, y, _) {{ exists u, v {{ p(x, y, u) and q(y, v) and u <= {d:.1} * v + {d:.1} }} }} }}\n", .{ i, scale, offset }, "require link{d} {{ forall x, y where p(x, y, _) {{ exists v, u {{ u - {d:.1} * v <= {d:.1} and q(y, v) and p(x, y, u) }} }} }}\n", .{ i, scale, offset });
             } else {
                 const source = g.anyBinary();
                 const limit = g.real() + 4;
                 if (g.coin()) {
-                    try g.split("require pair{d}(x, y) {{ {s}(x, y) implies exists a, b {{ q(x, a) and q(y, b) and a - b <= {d:.1} }} }}\n", .{ i, source, limit }, "require pair{d} {{ forall x, y where {s}(x, y) {{ exists b, a {{ b + {d:.1} >= a and q(y, b) and q(x, a) }} }} }}\n", .{ i, source, limit });
+                    try g.split("require pair{d} {{ forall x, y where {s}(x, y) {{ exists a, b {{ q(x, a) and q(y, b) and a - b <= {d:.1} }} }} }}\n", .{ i, source, limit }, "require pair{d} {{ forall x, y where {s}(x, y) {{ exists b, a {{ b + {d:.1} >= a and q(y, b) and q(x, a) }} }} }}\n", .{ i, source, limit });
                 } else {
                     // A nested chain: the head's key, then the `forall`'s.
-                    try g.split("require pair{d}(x) {{ node(x) implies forall y where {s}(x, y) {{ exists a, b {{ q(x, a) and q(y, b) and a - b <= {d:.1} }} }} }}\n", .{ i, source, limit }, "require pair{d}(x, y) {{ {s}(x, y) and node(x) implies exists b, a {{ b + {d:.1} >= a and q(y, b) and q(x, a) }} }}\n", .{ i, source, limit });
+                    try g.split("require pair{d} {{ forall x where node(x) {{ forall y where {s}(x, y) {{ exists a, b {{ q(x, a) and q(y, b) and a - b <= {d:.1} }} }} }} }}\n", .{ i, source, limit }, "require pair{d} {{ forall x, y where {s}(x, y) and node(x) {{ exists b, a {{ b + {d:.1} >= a and q(y, b) and q(x, a) }} }} }}\n", .{ i, source, limit });
                 }
             },
             3 => {
                 const op = g.comparison();
                 const key = g.int(6);
                 const value = g.real() + 4;
-                try g.split("require fixed{d}(k) {{ node(k) and k {s} {d} implies exists v {{ q(k, v) and v = {d:.1} }} }}\n", .{ i, op, key, value }, "require fixed{d} {{ forall k where {d} {s} k and node(k) {{ exists v {{ {d:.1} = v and q(k, v) }} }} }}\n", .{ i, key, flipped(op), value });
+                try g.split("require fixed{d} {{ forall k where node(k) and k {s} {d} {{ exists v {{ q(k, v) and v = {d:.1} }} }} }}\n", .{ i, op, key, value }, "require fixed{d} {{ forall k where {d} {s} k and node(k) {{ exists v {{ {d:.1} = v and q(k, v) }} }} }}\n", .{ i, key, flipped(op), value });
             },
             // One instance: always, when an antecedent holds, or with data
             // asserted beside the constraint.
@@ -1001,10 +1002,10 @@ const Generator = struct {
                 const x = g.int(5);
                 const y = g.int(5);
                 switch (g.pick(4)) {
-                    0 => try g.split("require mean{d} {{ avg {{ v for k, v where q(k, v) }} else 0.0 >= {d:.1} }}\n", .{ i, limit }, "require mean{d}() {{ {d:.1} <= avg {{ v for k, v where q(k, v) }} else 0.0 }}\n", .{ i, limit }),
-                    1 => try g.split("require mean{d} {{ {s}({d}, {d}) implies avg {{ v for k, v where q(k, v) }} else 0.0 >= {d:.1} }}\n", .{ i, source, x, y, limit }, "require mean{d}() {{ (exists a {{ a = {d} and {s}(a, {d}) }}) implies {d:.1} <= avg {{ v for k, v where q(k, v) }} else 0.0 }}\n", .{ i, x, source, y, limit }),
-                    2 => try g.split("require mean{d}() {{ not {s}({d}, _) implies avg {{ v for k, v where q(k, v) }} else 0.0 >= {d:.1} }}\n", .{ i, source, x, limit }, "require mean{d} {{ not (exists w {{ {s}({d}, w) }}) implies {d:.1} <= avg {{ v for k, v where q(k, v) }} else 0.0 }}\n", .{ i, source, x, limit }),
-                    else => try g.split("require mean{d} {{ {s}({d}, {d}) and avg {{ v for k, v where q(k, v) }} else 0.0 >= {d:.1} }}\n", .{ i, source, x, y, limit }, "require mean{d}() {{ {d:.1} <= avg {{ v for k, v where q(k, v) }} else 0.0 and exists a {{ a = {d} and {s}(a, {d}) }} }}\n", .{ i, limit, x, source, y }),
+                    0 => try g.split("require mean{d} {{ avg {{ v for k, v where q(k, v) }} orelse 0.0 >= {d:.1} }}\n", .{ i, limit }, "require mean{d} {{ {d:.1} <= avg {{ v for k, v where q(k, v) }} orelse 0.0 }}\n", .{ i, limit }),
+                    1 => try g.split("require mean{d} {{ {s}({d}, {d}) implies avg {{ v for k, v where q(k, v) }} orelse 0.0 >= {d:.1} }}\n", .{ i, source, x, y, limit }, "require mean{d} {{ (exists a {{ a = {d} and {s}(a, {d}) }}) implies {d:.1} <= avg {{ v for k, v where q(k, v) }} orelse 0.0 }}\n", .{ i, x, source, y, limit }),
+                    2 => try g.split("require mean{d} {{ not {s}({d}, _) implies avg {{ v for k, v where q(k, v) }} orelse 0.0 >= {d:.1} }}\n", .{ i, source, x, limit }, "require mean{d} {{ not (exists w {{ {s}({d}, w) }}) implies {d:.1} <= avg {{ v for k, v where q(k, v) }} orelse 0.0 }}\n", .{ i, source, x, limit }),
+                    else => try g.split("require mean{d} {{ {s}({d}, {d}) and avg {{ v for k, v where q(k, v) }} orelse 0.0 >= {d:.1} }}\n", .{ i, source, x, y, limit }, "require mean{d} {{ {d:.1} <= avg {{ v for k, v where q(k, v) }} orelse 0.0 and exists a {{ a = {d} and {s}(a, {d}) }} }}\n", .{ i, limit, x, source, y }),
                 }
             },
             // A key copied by equality in the selecting part; a copy in the
@@ -1014,16 +1015,16 @@ const Generator = struct {
                 const op: []const u8 = if (g.coin()) ">=" else "<=";
                 const limit = g.real() + 4;
                 switch (g.pick(3)) {
-                    0 => try g.split("require copy{d}(k, j) {{ {s}(k) and j = k implies exists v {{ q(k, v) and v {s} {d:.1} }} }}\n", .{ i, domain, op, limit }, "require copy{d}(k, j) {{ k = j and {s}(k) implies exists v {{ {d:.1} {s} v and q(k, v) }} }}\n", .{ i, domain, limit, flipped(op) }),
+                    0 => try g.split("require copy{d} {{ forall k, j where {s}(k) and j = k {{ exists v {{ q(k, v) and v {s} {d:.1} }} }} }}\n", .{ i, domain, op, limit }, "require copy{d} {{ forall k, j where k = j and {s}(k) {{ exists v {{ {d:.1} {s} v and q(k, v) }} }} }}\n", .{ i, domain, limit, flipped(op) }),
                     1 => {
                         const other = g.anyUnary();
-                        try g.split("require copy{d}(k) {{ {s}(k) and exists j {{ j = k and {s}(j) }} implies exists j {{ (exists v {{ q(k, v) and v {s} {d:.1} }}) and j = k and {s}(j) }} }}\n", .{ i, domain, other, op, limit, other }, "require copy{d}(k) {{ (exists j {{ {s}(j) and k = j }}) and {s}(k) implies exists j {{ {s}(j) and k = j and (exists v {{ {d:.1} {s} v and q(k, v) }}) }} }}\n", .{ i, other, domain, other, limit, flipped(op) });
+                        try g.split("require copy{d} {{ forall k where {s}(k) and exists j {{ j = k and {s}(j) }} {{ exists j {{ (exists v {{ q(k, v) and v {s} {d:.1} }}) and j = k and {s}(j) }} }} }}\n", .{ i, domain, other, op, limit, other }, "require copy{d} {{ forall k where (exists j {{ {s}(j) and k = j }}) and {s}(k) {{ exists j {{ {s}(j) and k = j and (exists v {{ {d:.1} {s} v and q(k, v) }}) }} }} }}\n", .{ i, other, domain, other, limit, flipped(op) });
                     },
                     // The copy's relation is asserted: keys it lacks are
                     // false instances.
                     else => {
                         const other = g.anyUnary();
-                        try g.split("require copy{d}(k) {{ {s}(k) implies exists j {{ (exists v {{ q(k, v) and v {s} {d:.1} }}) and j = k and {s}(j) }} }}\n", .{ i, domain, op, limit, other }, "require copy{d} {{ forall k in {s} {{ exists j {{ {s}(j) and k = j and (exists v {{ {d:.1} {s} v and q(k, v) }}) }} }} }}\n", .{ i, domain, other, limit, flipped(op) });
+                        try g.split("require copy{d} {{ forall k where {s}(k) {{ exists j {{ (exists v {{ q(k, v) and v {s} {d:.1} }}) and j = k and {s}(j) }} }} }}\n", .{ i, domain, op, limit, other }, "require copy{d} {{ forall k in {s} {{ exists j {{ {s}(j) and k = j and (exists v {{ {d:.1} {s} v and q(k, v) }}) }} }} }}\n", .{ i, domain, other, limit, flipped(op) });
                     },
                 }
             },
@@ -1031,9 +1032,9 @@ const Generator = struct {
             6 => {
                 const limit = g.real() + 4;
                 if (g.coin()) {
-                    try g.split("require ratio{d}(k) {{ weight(k, _) implies exists v, w {{ q(k, v) and weight(k, w) and v / w <= {d:.1} }} }}\n", .{ i, limit }, "require ratio{d}(k) {{ (exists w {{ weight(k, w) }}) implies exists w, v {{ {d:.1} >= v / w and weight(k, w) and q(k, v) }} }}\n", .{ i, limit });
+                    try g.split("require ratio{d} {{ forall k where weight(k, _) {{ exists v, w {{ q(k, v) and weight(k, w) and v / w <= {d:.1} }} }} }}\n", .{ i, limit }, "require ratio{d} {{ forall k where (exists w {{ weight(k, w) }}) {{ exists w, v {{ {d:.1} >= v / w and weight(k, w) and q(k, v) }} }} }}\n", .{ i, limit });
                 } else {
-                    try g.split("require ratio{d} {{ forall k, w where weight(k, w) {{ exists v {{ q(k, v) and v / w <= {d:.1} }} }} }}\n", .{ i, limit }, "require ratio{d}(k, w) {{ weight(k, w) implies exists v {{ {d:.1} >= v / w and q(k, v) }} }}\n", .{ i, limit });
+                    try g.split("require ratio{d} {{ forall k, w where weight(k, w) {{ exists v {{ q(k, v) and v / w <= {d:.1} }} }} }}\n", .{ i, limit }, "require ratio{d} {{ forall k, w where weight(k, w) {{ exists v {{ {d:.1} >= v / w and q(k, v) }} }} }}\n", .{ i, limit });
                 }
             },
             // Selected outside, joined with data inside: empty groups count 0.
@@ -1042,7 +1043,7 @@ const Generator = struct {
                 const source = g.anyBinary();
                 const op: []const u8 = if (g.coin()) ">=" else "<=";
                 const limit = g.real();
-                try g.split("require anchored{d}(k) {{ {s}(k) implies sum {{ v for y, v where {s}(k, y) and q(y, v) }} {s} {d:.1} }}\n", .{ i, domain, source, op, limit }, "require anchored{d} {{ forall k in {s} {{ {d:.1} {s} sum {{ v for v, y where q(y, v) and {s}(k, y) }} }} }}\n", .{ i, domain, limit, flipped(op), source });
+                try g.split("require anchored{d} {{ forall k where {s}(k) {{ sum {{ v for y, v where {s}(k, y) and q(y, v) }} {s} {d:.1} }} }}\n", .{ i, domain, source, op, limit }, "require anchored{d} {{ forall k in {s} {{ {d:.1} {s} sum {{ v for v, y where q(y, v) and {s}(k, y) }} }} }}\n", .{ i, domain, limit, flipped(op), source });
             },
             // Selecting parts as a rule's body would state them: negation,
             // union, an aggregate, a comparison under `exists`, a join. A
@@ -1055,14 +1056,14 @@ const Generator = struct {
                 const cmp = g.comparison();
                 const c = g.real();
                 switch (g.pick(5)) {
-                    0 => try g.split("require sel{d}(k) {{ {s}(k) and not {s}(k, _) implies exists v {{ q(k, v) and v {s} {d:.1} }} }}\n", .{ i, domain, source, op, limit }, "require sel{d} {{ forall k where not (exists w {{ {s}(k, w) }}) and {s}(k) {{ exists v {{ {d:.1} {s} v and q(k, v) }} }} }}\n", .{ i, source, domain, limit, flipped(op) }),
-                    1 => try g.split("require sel{d}(k) {{ ({s}(k, _) or {s}(k)) implies exists v {{ q(k, v) and v {s} {d:.1} }} }}\n", .{ i, source, domain, op, limit }, "require sel{d}(k) {{ ({s}(k) or exists w {{ {s}(k, w) }}) implies exists v {{ {d:.1} {s} v and q(k, v) }} }}\n", .{ i, domain, source, limit, flipped(op) }),
+                    0 => try g.split("require sel{d} {{ forall k where {s}(k) and not {s}(k, _) {{ exists v {{ q(k, v) and v {s} {d:.1} }} }} }}\n", .{ i, domain, source, op, limit }, "require sel{d} {{ forall k where not (exists w {{ {s}(k, w) }}) and {s}(k) {{ exists v {{ {d:.1} {s} v and q(k, v) }} }} }}\n", .{ i, source, domain, limit, flipped(op) }),
+                    1 => try g.split("require sel{d} {{ forall k where ({s}(k, _) or {s}(k)) {{ exists v {{ q(k, v) and v {s} {d:.1} }} }} }}\n", .{ i, source, domain, op, limit }, "require sel{d} {{ forall k where ({s}(k) or exists w {{ {s}(k, w) }}) {{ exists v {{ {d:.1} {s} v and q(k, v) }} }} }}\n", .{ i, domain, source, limit, flipped(op) }),
                     2 => {
                         const least = g.int(2);
-                        try g.split("require sel{d}(k) {{ {s}(k) and count {{ for y where {s}(k, y) }} >= {d} implies exists v {{ q(k, v) and v {s} {d:.1} }} }}\n", .{ i, domain, source, least, op, limit }, "require sel{d} {{ forall k where (exists n {{ n = count {{ for y where {s}(k, y) }} and {d} <= n }}) and {s}(k) {{ exists v {{ {d:.1} {s} v and q(k, v) }} }} }}\n", .{ i, source, least, domain, limit, flipped(op) });
+                        try g.split("require sel{d} {{ forall k where {s}(k) and count {{ for y where {s}(k, y) }} >= {d} {{ exists v {{ q(k, v) and v {s} {d:.1} }} }} }}\n", .{ i, domain, source, least, op, limit }, "require sel{d} {{ forall k where (exists n {{ n = count {{ for y where {s}(k, y) }} and {d} <= n }}) and {s}(k) {{ exists v {{ {d:.1} {s} v and q(k, v) }} }} }}\n", .{ i, source, least, domain, limit, flipped(op) });
                     },
-                    3 => try g.split("require sel{d}(k) {{ exists w {{ weight(k, w) and w {s} {d:.1} }} implies exists v {{ q(k, v) and v {s} {d:.1} }} }}\n", .{ i, cmp, c, op, limit }, "require sel{d} {{ forall k where (exists w {{ {d:.1} {s} w and weight(k, w) }}) {{ exists v {{ {d:.1} {s} v and q(k, v) }} }} }}\n", .{ i, c, flipped(cmp), limit, flipped(op) }),
-                    else => try g.split("require sel{d}(k) {{ exists y, w {{ {s}(k, y) and weight(y, w) and w {s} {d:.1} }} implies exists v {{ q(k, v) and v {s} {d:.1} }} }}\n", .{ i, source, cmp, c, op, limit }, "require sel{d}(k) {{ (exists w, y {{ {d:.1} {s} w and weight(y, w) and {s}(k, y) }}) implies exists v {{ {d:.1} {s} v and q(k, v) }} }}\n", .{ i, c, flipped(cmp), source, limit, flipped(op) }),
+                    3 => try g.split("require sel{d} {{ forall k where exists w {{ weight(k, w) and w {s} {d:.1} }} {{ exists v {{ q(k, v) and v {s} {d:.1} }} }} }}\n", .{ i, cmp, c, op, limit }, "require sel{d} {{ forall k where (exists w {{ {d:.1} {s} w and weight(k, w) }}) {{ exists v {{ {d:.1} {s} v and q(k, v) }} }} }}\n", .{ i, c, flipped(cmp), limit, flipped(op) }),
+                    else => try g.split("require sel{d} {{ forall k where exists y, w {{ {s}(k, y) and weight(y, w) and w {s} {d:.1} }} {{ exists v {{ q(k, v) and v {s} {d:.1} }} }} }}\n", .{ i, source, cmp, c, op, limit }, "require sel{d} {{ forall k where (exists w, y {{ {d:.1} {s} w and weight(y, w) and {s}(k, y) }}) {{ exists v {{ {d:.1} {s} v and q(k, v) }} }} }}\n", .{ i, c, flipped(cmp), source, limit, flipped(op) }),
                 }
             },
             // The keys of a decision, with data only the constraint reads
@@ -1070,9 +1071,9 @@ const Generator = struct {
             9 => {
                 const limit = g.real() + 4;
                 if (flows) {
-                    try g.split("require along{d} {{ forall x, y where p(x, y, _) {{ exists u, w {{ p(x, y, u) and weight(y, w) and u <= w + {d:.1} }} }} }}\n", .{ i, limit }, "require along{d}(x, y) {{ p(x, y, _) implies exists w, u {{ w + {d:.1} >= u and weight(y, w) and p(x, y, u) }} }}\n", .{ i, limit });
+                    try g.split("require along{d} {{ forall x, y where p(x, y, _) {{ exists u, w {{ p(x, y, u) and weight(y, w) and u <= w + {d:.1} }} }} }}\n", .{ i, limit }, "require along{d} {{ forall x, y where p(x, y, _) {{ exists w, u {{ w + {d:.1} >= u and weight(y, w) and p(x, y, u) }} }} }}\n", .{ i, limit });
                 } else {
-                    try g.split("require along{d}(k) {{ q(k, _) implies forall w where weight(k, w) {{ exists v {{ q(k, v) and v <= w + {d:.1} }} }} }}\n", .{ i, limit }, "require along{d} {{ forall k, w where weight(k, w) and q(k, _) {{ exists v {{ w + {d:.1} >= v and q(k, v) }} }} }}\n", .{ i, limit });
+                    try g.split("require along{d} {{ forall k where q(k, _) {{ forall w where weight(k, w) {{ exists v {{ q(k, v) and v <= w + {d:.1} }} }} }} }}\n", .{ i, limit }, "require along{d} {{ forall k, w where weight(k, w) and q(k, _) {{ exists v {{ w + {d:.1} >= v and q(k, v) }} }} }}\n", .{ i, limit });
                 }
             },
             // Chains of `forall`s: a guard under a `forall`, or two of them.
@@ -1082,22 +1083,28 @@ const Generator = struct {
                 if (g.coin()) {
                     const source = g.anyBinary();
                     const op: []const u8 = if (g.coin()) ">=" else "<=";
-                    try g.split("require each{d} {{ forall k in {s} {{ {s}(k, _) implies exists v {{ q(k, v) and v {s} {d:.1} }} }} }}\n", .{ i, domain, source, op, limit + 4 }, "require each{d}(k) {{ (exists y {{ {s}(k, y) }}) and {s}(k) implies exists v {{ {d:.1} {s} v and q(k, v) }} }}\n", .{ i, source, domain, limit + 4, flipped(op) });
+                    try g.split("require each{d} {{ forall k in {s} {{ {s}(k, _) implies exists v {{ q(k, v) and v {s} {d:.1} }} }} }}\n", .{ i, domain, source, op, limit + 4 }, "require each{d} {{ forall k where (exists y {{ {s}(k, y) }}) and {s}(k) {{ exists v {{ {d:.1} {s} v and q(k, v) }} }} }}\n", .{ i, source, domain, limit + 4, flipped(op) });
                 } else {
                     const other = g.anyUnary();
-                    try g.split("require each{d} {{ forall k in {s} {{ forall j in {s} {{ exists a, b {{ q(k, a) and q(j, b) and a + b >= {d:.1} }} }} }} }}\n", .{ i, domain, other, limit }, "require each{d}(k, j) {{ {s}(j) and {s}(k) implies exists b, a {{ {d:.1} <= b + a and q(j, b) and q(k, a) }} }}\n", .{ i, other, domain, limit });
+                    try g.split("require each{d} {{ forall k in {s} {{ forall j in {s} {{ exists a, b {{ q(k, a) and q(j, b) and a + b >= {d:.1} }} }} }} }}\n", .{ i, domain, other, limit }, "require each{d} {{ forall k, j where {s}(j) and {s}(k) {{ exists b, a {{ {d:.1} <= b + a and q(j, b) and q(k, a) }} }} }}\n", .{ i, other, domain, limit });
                 }
             },
         }
     }
 
     fn model(g: *Generator) !void {
-        try g.both("var q(k) -> (v: {s}) {{ {s}(k)", .{ kinds[g.pick(3)], g.anyUnary() });
+        const kind = kinds[g.pick(3)];
+        const domain = g.anyUnary();
+        if (g.coin()) {
+            try g.both("choose q(k in {s}) -> (v: {s}) {{ {s}(k)", .{ domain, kind, if (g.coin()) domain else g.anyUnary() });
+        } else {
+            try g.both("choose q(k) -> (v: {s}) {{ {s}(k)", .{ kind, domain });
+        }
         if (g.coin()) try g.both(" and v >= {d:.1}", .{g.real()});
         if (g.coin()) try g.both(" and v <= {d:.1}", .{g.real() + 6});
         try g.both(" }}\n", .{});
         const flows = g.coin();
-        if (flows) try g.both("var p(x, y) -> (u: continuous) {{ {s}(x, y) and u >= 0.0 }}\n", .{g.anyBinary()});
+        if (flows) try g.both("choose p((x, y) in {s}) -> (u: continuous) {{ u >= 0.0 }}\n", .{g.anyBinary()});
         const count = g.range(1, 3);
         for (0..count) |i| try g.requirement(i, flows);
         switch (g.pick(5)) {
@@ -1127,10 +1134,10 @@ pub fn flipped(op: []const u8) []const u8 {
     return op;
 }
 
-/// Writes one program to `out` and an equivalent rewrite of it to `alt`;
-/// `a` is scratch for the generator.
 const aggregates_import = "use std::{sum, count, min, max, avg, argmin, argmax, median, quantile, stddev, stringAgg};\n";
 
+/// Writes one program to `out` and an equivalent rewrite of it to `alt`;
+/// `a` is scratch for the generator.
 pub fn generate(a: std.mem.Allocator, smith: *Smith, out: *std.Io.Writer, alt: *std.Io.Writer) !void {
     var raw: std.Io.Writer.Allocating = .init(a);
     var raw_alt: std.Io.Writer.Allocating = .init(a);
@@ -1145,6 +1152,29 @@ pub fn generate(a: std.mem.Allocator, smith: *Smith, out: *std.Io.Writer, alt: *
     if (g.coin()) try g.observe();
     if (g.coin()) try g.dataRequirement();
     if (g.coin()) try g.model();
+    // The sparse price table is keyed; node includes unpriced keys. Check
+    // projection, guarded reads and distinctness against relational forms.
+    switch (g.pick(4)) {
+        0 => try g.split(
+            "define quote(k: {t}) -> (v: f64) {{ let p = price[k]; k in node and v = if k in price {{ p }} else {{ 0.0 }} }}\n",
+            .{g.key},
+            "define quote(k: {t}) -> (v: f64) {{ node(k) and price(k, v orelse 0.0) }}\n",
+            .{g.key},
+        ),
+        1 => try g.split(
+            "define distinctQuotes -> u64 {{ let prices = {{ price[k] for k in node }}; count {{ for p in prices }} }}\n",
+            .{},
+            "define distinctQuotes -> u64 {{ count {{ for p where exists k {{ node(k) and price(k, p) }} }} }}\n",
+            .{},
+        ),
+        2 => try g.split(
+            "define positivePrice(k: {t}) {{ let ok = price[k] > 0.0; k in node and ok }}\n",
+            .{g.key},
+            "define positivePrice(k: {t}) {{ exists p {{ price(k, p) and p > 0.0 }} and node(k) }}\n",
+            .{g.key},
+        ),
+        else => {},
+    }
     try out.writeAll(try typed(a, raw.written()));
     try alt.writeAll(try typed(a, raw_alt.written()));
 }
@@ -1184,11 +1214,11 @@ pub fn variant(a: std.mem.Allocator, source: []const u8) ![:0]const u8 {
     return out.toOwnedSliceSentinel(0);
 }
 
-/// `def t { r1; r2; r3 }` becomes `def t { r3; r2; r1; r3 }`; other lines are
+/// `define t { r1; r2; r3 }` becomes `define t { r3; r2; r1; r3 }`; other lines are
 /// unchanged. Ranges (`0..6`) are a single row.
 fn reorderRows(a: std.mem.Allocator, line: []const u8) ![]const u8 {
     const open = std.mem.indexOf(u8, line, " { ") orelse return line;
-    if (std.mem.indexOfScalar(u8, line[0..open], '(') != null or !std.mem.startsWith(u8, line, "def ")) return line;
+    if (std.mem.indexOfScalar(u8, line[0..open], '(') != null or std.mem.indexOf(u8, line[0..open], "->") != null or !std.mem.startsWith(u8, line, "define ")) return line;
     const body = std.mem.trimEnd(u8, line[open + 3 ..], " }");
     var rows: std.ArrayList([]const u8) = .empty;
     var parts = std.mem.splitSequence(u8, body, "; ");
@@ -1269,39 +1299,6 @@ fn withoutHeadings(a: std.mem.Allocator, section: []const u8) ![]const u8 {
     return out.written();
 }
 
-/// A requirement written with a head, `require r(k, j) { a implies b }`, as
-/// requirements state their instances: `require r { forall k, j where a { b
-/// } }` (`require r { b }` without head variables). Other lines unchanged.
-fn unhead(a: std.mem.Allocator, line: []const u8) ![]const u8 {
-    if (!std.mem.startsWith(u8, line, "require ")) return line;
-    const open = std.mem.indexOf(u8, line, " { ") orelse return line;
-    const paren = std.mem.indexOfScalar(u8, line[0..open], '(') orelse return line;
-    const name = line["require ".len..paren];
-    const variables = line[paren + 1 .. open - 1];
-    const close = std.mem.lastIndexOf(u8, line, " }") orelse return line;
-    const body = line[open + 3 .. close];
-    if (variables.len == 0) return std.fmt.allocPrint(a, "require {s} {{ {s} }}{s}", .{ name, body, line[close + 2 ..] });
-    // The first `implies` outside parentheses and braces.
-    var depth: usize = 0;
-    var i: usize = 0;
-    const split = while (i < body.len) : (i += 1) switch (body[i]) {
-        '(', '{' => depth += 1,
-        ')', '}' => depth -= 1,
-        else => if (depth == 0 and std.mem.startsWith(u8, body[i..], " implies ")) break i,
-    } else return line;
-    return std.fmt.allocPrint(a, "require {s} {{ forall {s} where {s} {{ {s} }} }}{s}", .{ name, variables, body[0..split], body[split + " implies ".len ..], line[close + 2 ..] });
-}
-
-test "head-form requirements become forall chains" {
-    const a = std.testing.allocator;
-    const chain = try unhead(a, "require low1(k, w) { weight(k, w) implies exists v { q(k, v) and v <= 1.0 } }\n");
-    defer a.free(chain);
-    try std.testing.expectEqualStrings("require low1 { forall k, w where weight(k, w) { exists v { q(k, v) and v <= 1.0 } } }\n", chain);
-    const keyless = try unhead(a, "require mean2() { not r1(1, _) implies avg { v for k, v where q(k, v) } >= 1.0 }\n");
-    defer a.free(keyless);
-    try std.testing.expectEqualStrings("require mean2 { not r1(1, _) implies avg { v for k, v where q(k, v) } >= 1.0 }\n", keyless);
-}
-
 fn one(counts: *Counts, smith: *Smith) !void {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1312,7 +1309,8 @@ fn one(counts: *Counts, smith: *Smith) !void {
     try generate(a, smith, &out.writer, &alt.writer);
     const source = try a.dupeSentinel(u8, out.written(), 0);
     if (std.process.Environ.containsConstant(std.testing.environ, "FUZZ_SHOW")) std.debug.print("--- program\n{s}\n", .{source});
-    const original = try differential.compare(gpa, source, .{});
+    const options: differential.Options = .{ .render_alternatives = true };
+    const original = try differential.compare(gpa, source, options);
     defer if (original == .matched) gpa.free(original.matched);
     switch (original) {
         .matched => counts.matched += 1,
@@ -1326,7 +1324,7 @@ fn one(counts: *Counts, smith: *Smith) !void {
     }
     // The variant applies the syntactic rewrites on top of the semantic ones.
     const rewritten = try variant(a, alt.written());
-    const other = try differential.compare(gpa, rewritten, .{});
+    const other = try differential.compare(gpa, rewritten, options);
     defer if (other == .matched) gpa.free(other.matched);
     const same = std.meta.activeTag(original) == std.meta.activeTag(other) and
         (original != .matched or std.mem.eql(u8, try normalized(a, original.matched), try normalized(a, other.matched)));
@@ -1370,7 +1368,9 @@ test "fuzz native deterministic programs" {
         try one(&counts, &smith);
     }
     if (std.process.Environ.containsConstant(std.testing.environ, "FUZZ_VERBOSE")) std.debug.print("native fuzz: {d} matched, {d} unsupported, {d} rejected, {d} skipped of {d}\n", .{ counts.matched, counts.unsupported, counts.rejected, counts.skipped, programs });
-    // Most programs must reach a real comparison, or the generator has drifted.
+    // Fixed seeds should always produce well-formed inputs. A grounding
+    // rejection is a tested outcome, a syntax or analysis skip is not.
+    try std.testing.expectEqual(0, counts.skipped);
     try std.testing.expect(counts.matched * 2 >= programs);
 }
 
@@ -1378,15 +1378,15 @@ test "metamorphic variants reorder, duplicate rows, and rename" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const source =
-        \\def edge { (1, 2); (2, 3) }
-        \\def r0(x: i64, y: i64) { edge(x, y) and x != 2 }
-        \\def r1(x: i64) { r0(x, _) or node(x) }
+        \\define edge { (1, 2); (2, 3) }
+        \\define r0(x: i64, y: i64) { edge(x, y) and x != 2 }
+        \\define r1(x: i64) { r0(x, _) or node(x) }
         \\
     ;
     try snaptest.snap(@src(),
-        \\def renamedR1(x: i64) { renamedR0(x, _) or node(x) }
-        \\def renamedR0(x: i64, y: i64) { edge(x, y) and x != 2 }
-        \\def edge { (2, 3); (1, 2); (2, 3) }
+        \\define renamedR1(x: i64) { renamedR0(x, _) or node(x) }
+        \\define renamedR0(x: i64, y: i64) { edge(x, y) and x != 2 }
+        \\define edge { (2, 3); (1, 2); (2, 3) }
         \\
     ).diff(try variant(arena.allocator(), source));
     try std.testing.expectEqualStrings("a\n1,2\n\nr0\n1,2", try normalized(arena.allocator(), "renamedR0\n1,2\n\na\n1,2\n"));

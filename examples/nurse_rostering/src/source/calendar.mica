@@ -2,10 +2,10 @@
 // what its file brings in with `use`; `super` is the module around it.
 use super::Nurse;
 
-def day(day: i64) {
+define day(day: i64) {
     day in 0..7
 }
-def unavailable(key nurse: Nurse, key day: i64) {
+define unavailable(nurse: Nurse, day: i64) {
     ("Ada", 0);
     ("Dara", 6)
 }

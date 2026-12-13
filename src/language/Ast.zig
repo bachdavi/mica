@@ -19,6 +19,9 @@ pub const NodeList = std.MultiArrayList(Node);
 
 source: [:0]const u8,
 tokens: TokenList = .empty,
+/// Analysis-only expansions borrow spellings from the analysis arena.
+/// Token locations still point into the original source.
+spellings: []const []const u8 = &.{},
 nodes: NodeList = .empty,
 extra_data: std.ArrayList(Node.Index) = .empty,
 errors: std.ArrayList(Error) = .empty,
@@ -33,11 +36,11 @@ pub const Node = struct {
     pub const Tag = enum {
         root,
         definition,
-        var_decl,
+        choose_decl,
         require_decl,
         minimize_decl,
         maximize_decl,
-        /// `output name(...) { ... }`: evaluated after the last solve.
+        /// `output name { ... }`: evaluated after the last solve.
         output_decl,
         /// `insert name(...) { ... }` / `remove name(...) { ... }`: rows added to
         /// or removed from the relation `name` after its fixed point.
@@ -48,14 +51,20 @@ pub const Node = struct {
         update_decl,
         /// `expect name(...) { ... }`: an integrity constraint on data.
         expect_decl,
-        /// `entity Name { key id: T, field: T, ... expect c { ... } }`: a keyed
+        /// `entity Name(id: T) { field: T, ... expect c { ... } }`: a keyed
         /// relation and the type of its key. Data is `definition`; `variables`
         /// lists the fields, `body` is 0, `decisions` lists its expectations
         /// (`expect_decl`s whose body `Parse.expectEntityExpectation` wraps in quantifiers
         /// over the entity's rows).
         entity_decl,
         typed_binding,
-        /// `key p: T` in a head or an entity: `data.node` is the parameter.
+        local_binding,
+        /// `{ projection for binder }`, with the same binder as a reducer.
+        comprehension,
+        /// A lexical block: binding nodes in `items`, followed by its final expression.
+        block,
+        conditional,
+        /// An input of a functional definition or entity: `data.node` is the parameter.
         key_binding,
         external,
         module_decl,
@@ -98,6 +107,8 @@ pub const Node = struct {
         implies,
         logical_and,
         logical_not,
+        /// A bool term in condition position, equivalent to `term = true`.
+        is_true,
         equal,
         not_equal,
         less,
@@ -121,7 +132,7 @@ pub const Node = struct {
         cast,
         exists,
         forall,
-        /// `name { value for variables where body } else default`:
+        /// `name { value for variables where body } orelse default`:
         /// an aggregate, a term. main_token is the first token of the plain
         /// name before `{` (`sum`, `std::sum`; `aggregateName`);
         /// analysis resolves it to one of `std`.
@@ -134,23 +145,19 @@ pub const Node = struct {
         /// takes two (`argmin { item, cost for ... }`). main_token is `,`;
         /// node_and_node holds both.
         reducer_arguments,
-        /// `value else default`, an argument of a relation call: `default`
+        /// `value orelse default`, an argument of a relation call: `default`
         /// when the call has no row for its other arguments. main_token is
-        /// `else`; node_and_node holds value and default.
+        /// `orelse`; node_and_node holds value and default.
         defaulted,
-        /// `..` as an argument of a call, an external reference, or the head
-        /// of a `remove` or `update`: as many `_` as the callee has columns
-        /// the other arguments leave over. main_token is `..`; no data.
-        rest,
-        /// `d.storage else 0.0`, `cost[k] else 0.0`: the field or read where
-        /// its row exists, else the default. main_token is `else`;
+        /// `d.storage orelse 0.0`, `cost[k] orelse 0.0`: the field or read where
+        /// its row exists, else the default. main_token is `orelse`;
         /// node_and_node holds the `field` or `read` node and the default.
         field_default,
     };
     pub const Data = union(enum) {
         /// Identifiers and literals retain their spelling in main_token.
         none: void,
-        /// Operand of logical_not or grouped.
+        /// Operand of logical_not, is_true or grouped.
         node: Index,
         /// Left and right operands of logical operators and comparisons.
         node_and_node: [2]Index,
@@ -164,12 +171,17 @@ pub const Node = struct {
             name: Index,
             variables: Index,
             body: Index,
+            scalar_arrow: bool = false,
+            /// Generated `forall` formulas: domain ⊆ keys and keys ⊆ domain.
+            domain_checks: [2]Index = .{ 0, 0 },
             decisions: SubRange = .{ .start = 0, .end = 0 },
             end: TokenIndex,
         },
         /// value is the type node of decisions and annotated definition
         /// parameters.
         binding: struct { name: Index, value: Index },
+        block: struct { items: SubRange, body: Index },
+        conditional: struct { condition: Index, yes: Index, no: Index, end: TokenIndex },
         external: struct { table: Index, arguments: SubRange, end: TokenIndex },
         module_decl: struct { name: Index, declarations: SubRange, end: TokenIndex },
         use_decl: struct { tree: Index, end: TokenIndex },
@@ -191,18 +203,12 @@ pub const Error = struct {
     expected_tag: ?Token.Tag = null,
     /// `reducer_for`: the reducer's name.
     reducer: ?TokenIndex = null,
-    /// `term_as_condition`: the term's last token; `token` is its first.
-    term_end: ?TokenIndex = null,
-    /// `term_as_condition`: the term is a name, a field or a read, which
-    /// may hold a bool.
-    may_be_bool: bool = false,
     pub const Tag = enum {
         expected_token,
         expected_literal,
         expected_term,
         expected_comparison,
         /// `p(x) and n.icu`: a term where a condition belongs.
-        term_as_condition,
         invalid_token,
         /// A definition with parameters whose body is literal rows.
         rows_need_headless,
@@ -219,18 +225,12 @@ pub const Error = struct {
         forall_domain,
         /// `forall k + 1 in r`: a binder declares names, not terms.
         binder_term,
-        /// `min { ... else 0.0 } else 0.0`: a reducer takes one default.
+        /// `min { ... orelse 0.0 } orelse 0.0`: a reducer takes one default.
         reducer_default_inside,
         /// A reducer's value is not followed by `for`; `reducer` names it.
         reducer_for,
-        /// `c as f64 * x`: a cast as the operand of an operator, `-` or
-        /// `else` needs parentheses; `token` is its `as`.
-        cast_parentheses,
-        /// `var x() -> (...)`: a decision without keys has no parentheses.
-        empty_decision_keys,
-        /// `forall x where sum { ... } > 0 { ... }`: an aggregate in a
-        /// quantifier's filter needs parentheses; `token` is its name.
-        aggregate_in_filter,
+        /// An arithmetic operator immediately after an `orelse` default.
+        default_parentheses,
         /// A definition without parameters needs at least one row.
         empty_rows,
         /// A head parameter without `: type`; `token` follows the parameter.
@@ -292,6 +292,7 @@ pub fn tokenStart(tree: *const Ast, index: TokenIndex) usize {
 }
 
 pub fn tokenSlice(tree: *const Ast, index: TokenIndex) []const u8 {
+    if (tree.spellings.len != 0) return tree.spellings[index];
     const loc = tree.tokens.items[index].loc;
     return tree.source[loc.start..loc.end];
 }
@@ -327,12 +328,13 @@ pub const full = struct {
         kind: Node.Tag,
         name: Node.Index,
         /// Identifiers, or typed_binding nodes for annotated parameters,
-        /// either possibly in a key_binding (`key p: T`).
+        /// either possibly in a key_binding (before `->`).
         parameters: []const Node.Index,
+        domain_checks: [2]Node.Index,
         body: ?Node.Index,
         decisions: []const Node.Index,
         standalone: bool,
-        /// `def name { rows }`: no parameters; arity comes from the rows.
+        /// `define name { rows }`: no parameters; arity comes from the rows.
         headless: bool,
     };
     pub const Call = struct {
@@ -352,7 +354,7 @@ pub const full = struct {
 pub fn fullDefinition(tree: *const Ast, index: Node.Index) ?full.Definition {
     const kind = tree.nodeTag(index);
     switch (kind) {
-        .definition, .var_decl, .require_decl, .minimize_decl, .maximize_decl, .output_decl, .insert_decl, .remove_decl, .update_decl, .expect_decl => {},
+        .definition, .choose_decl, .require_decl, .minimize_decl, .maximize_decl, .output_decl, .insert_decl, .remove_decl, .update_decl, .expect_decl => {},
         else => return null,
     }
     const data = tree.nodeData(index).definition;
@@ -361,9 +363,17 @@ pub fn fullDefinition(tree: *const Ast, index: Node.Index) ?full.Definition {
         .name = data.name,
         .parameters = if (data.variables == 0) &.{} else tree.listItems(data.variables).?,
         .body = if (data.body == 0) null else data.body,
+        .domain_checks = data.domain_checks,
         .decisions = tree.span(data.decisions),
         .standalone = tree.tokenTag(data.end) == .semicolon,
         .headless = data.variables == 0,
+    };
+}
+
+pub fn isPredicateTag(tag: Node.Tag) bool {
+    return switch (tag) {
+        .call, .external, .range_binding, .exists, .forall, .logical_not, .logical_and, .logical_or, .implies, .equal, .not_equal, .less, .less_equal, .greater, .greater_equal => true,
+        else => false,
     };
 }
 
@@ -428,22 +438,24 @@ pub fn lastToken(tree: *const Ast, index: Node.Index) TokenIndex {
         const n = tree.node(current);
         switch (n.tag) {
             .root => return @intCast(tree.tokens.items.len - 1),
-            .identifier, .integer, .float, .string, .boolean, .rest => return n.main_token + offset,
+            .block => current = n.data.block.body,
+            .conditional => return n.data.conditional.end + offset,
+            .identifier, .integer, .float, .string, .boolean => return n.main_token + offset,
             .add, .subtract, .multiply, .divide, .remainder, .range, .range_domain, .range_binding, .defaulted, .field_default, .reducer_arguments, .implies, .logical_or, .logical_and, .equal, .not_equal, .less, .less_equal, .greater, .greater_equal, .field, .cast => current = n.data.node_and_node[1],
-            .logical_not, .negate => current = n.data.node,
+            .logical_not, .is_true, .negate => current = n.data.node,
             .grouped => {
                 offset += 1;
                 current = n.data.node;
             },
-            .definition, .var_decl, .require_decl, .minimize_decl, .maximize_decl, .output_decl, .insert_decl, .remove_decl, .update_decl, .entity_decl, .expect_decl => return n.data.definition.end + offset,
+            .definition, .choose_decl, .require_decl, .minimize_decl, .maximize_decl, .output_decl, .insert_decl, .remove_decl, .update_decl, .entity_decl, .expect_decl => return n.data.definition.end + offset,
             .external => return n.data.external.end + offset,
             // A reducer's default may follow its braces.
             .reducer => if (n.data.reducer.default != 0 and tree.firstToken(n.data.reducer.default) > n.data.reducer.end) {
                 current = n.data.reducer.default;
             } else return n.data.reducer.end + offset,
-            .objective_value => return n.data.reducer.end + offset,
+            .objective_value, .comprehension => return n.data.reducer.end + offset,
             .key_binding => current = n.data.node,
-            .typed_binding => current = if (n.data.binding.value == 0) n.data.binding.name else n.data.binding.value,
+            .typed_binding, .local_binding => current = if (n.data.binding.value == 0) n.data.binding.name else n.data.binding.value,
             .rows => {
                 const items = tree.span(n.data.extra_range);
                 // A rows node cannot contain another rows node, so this call
@@ -533,13 +545,13 @@ pub fn renderError(tree: *const Ast, diagnostic: Error, writer: *std.Io.Writer) 
         .invalid_token => return writer.writeAll("invalid token"),
         .forall_domain => return writer.writeAll("a `forall` states its domain: forall x in relation { ... }, or forall x, y where formula { ... }"),
         .binder_term => return writer.writeAll("`forall`, `exists` and `for` declare variables: write names here, e.g. forall k in r { ... } or forall (a, b) in r { ... }; to test a term, write `k + 1 in r` as a formula, e.g. after `where`"),
-        .reducer_default_inside => return writer.writeAll("a reducer's default follows its braces: `min { ... } else 0.0`"),
+        .reducer_default_inside => return writer.writeAll("a reducer's default follows its braces: `min { ... } orelse 0.0`"),
         .tuple_parentheses => return writer.writeAll("`in` binds one variable, or several in parentheses: forall (a, b) in relation { ... }; `forall a, b where ...` takes a filter"),
         .instances_head => return writer.writeAll("a requirement or expectation has no head: `forall` states its instances, e.g. require cap { forall m in machine { load[m] <= machine[m] } }, or forall m, h where machine(m, h) { ... }"),
         .objective_head => return writer.writeAll("an objective has no head: its body is its value, e.g. minimize cost { sum { price[k] * buy[k] for k } }, or minimize cost { fixed + running }"),
         .objective_formula => return writer.writeAll("an objective is one term, without `for` or `where`: add up values over rows in a sum, e.g. minimize cost { fixed + sum { price[k] * buy[k] for k in item } }, and define a relation for anything else"),
         .file_module_qualified => return writer.writeAll("a file module is one name, e.g. `module data;` for data.mica; nest files by declaring `module inner;` in data.mica"),
-        .rows_need_headless => return writer.writeAll("literal rows belong in a definition, e.g. def prices(key item: i64, price: f64) { (1, 5.0); (2, 7.5) }"),
+        .rows_need_headless => return writer.writeAll("literal rows belong in a definition, e.g. define prices(item: i64) -> (price: f64) { (1, 5.0); (2, 7.5) }"),
         .empty_rows => return writer.writeAll("a definition without parameters lists literal rows and needs at least one; arity comes from the rows"),
         .missing_parameter_type => {
             const name = tree.tokenSlice(diagnostic.token - 1);
@@ -550,23 +562,7 @@ pub fn renderError(tree: *const Ast, diagnostic: Error, writer: *std.Io.Writer) 
             const name = tree.tokenSlice(diagnostic.reducer.?);
             return writer.print("expected 'for', found {s}: '{s} {{' starts an aggregate, {s} {{ value for x where ... }}", .{ tokenSymbol(tree.tokenTag(diagnostic.token)), name, name });
         },
-        .empty_decision_keys => return writer.writeAll("a decision without keys has no parentheses: var makespan -> (time: continuous)"),
-        .term_as_condition => {
-            const start = tree.tokenStart(diagnostic.token);
-            const end = diagnostic.term_end.?;
-            const term = tree.source[start .. tree.tokenStart(end) + tree.tokenSlice(end).len];
-            const shown = term.len <= 40 and std.mem.indexOfAny(u8, term, "\r\n") == null;
-            if (shown) try writer.print("expected a condition, found the value `{s}`", .{term}) else try writer.writeAll("expected a condition, found a value");
-            try writer.writeAll(": a condition compares terms (`a = b`, `a < b`) or calls a relation");
-            if (!diagnostic.may_be_bool) return;
-            if (shown) return writer.print("; for a bool, write `{s} = true`", .{term});
-            return writer.writeAll("; for a bool, compare it with `true`");
-        },
-        .cast_parentheses => return writer.writeAll("a cast inside arithmetic, `-` or `else` needs parentheses, so it is clear what it converts: `(c as f64) * x`, `(a + b) as f64`, `-(x as f64)`"),
-        .aggregate_in_filter => {
-            const name = tree.tokenSlice(diagnostic.token);
-            return writer.print("an aggregate in the filter of a `forall` or `exists` needs parentheses, ({s} {{ ... }}): there `{{` starts the body", .{name});
-        },
+        .default_parentheses => return writer.writeAll("group arithmetic after `orelse` with parentheses: `(r[k] orelse a) * b` or `r[k] orelse (a * b)`"),
         else => {},
     }
     const expected = switch (diagnostic.tag) {
@@ -574,11 +570,13 @@ pub fn renderError(tree: *const Ast, diagnostic: Error, writer: *std.Io.Writer) 
         .expected_literal => "literal",
         .expected_term => "identifier or literal",
         .expected_comparison => "comparison operator",
-        .invalid_token, .term_as_condition, .file_module_qualified, .rows_need_headless, .objective_head, .objective_formula, .instances_head, .tuple_parentheses, .forall_domain, .binder_term, .reducer_default_inside, .reducer_for, .empty_decision_keys, .aggregate_in_filter, .empty_rows, .missing_parameter_type, .typed_external_column, .cast_parentheses => unreachable,
+        .invalid_token, .file_module_qualified, .rows_need_headless, .objective_head, .objective_formula, .instances_head, .tuple_parentheses, .forall_domain, .binder_term, .reducer_default_inside, .reducer_for, .empty_rows, .missing_parameter_type, .typed_external_column, .default_parentheses => unreachable,
     };
     const found = tree.tokenTag(diagnostic.token);
     try writer.print("expected {s}, found {s}", .{ expected, tokenSymbol(found) });
-    // `def count(key: i64)`: a keyword where a name belongs.
+    if (found == .paren_open and diagnostic.token > 0 and tree.tokenTag(diagnostic.token - 1) == .identifier)
+        try writer.print("; to read a value use brackets, e.g. `{s}[x]`; parentheses call a relation", .{tree.tokenSlice(diagnostic.token - 1)});
+    // `define count(key: i64)`: a keyword where a name belongs.
     if (diagnostic.tag == .expected_token and diagnostic.expected_tag.? == .identifier and isKeyword(found))
         try writer.print("; {s} is a keyword and cannot be a name", .{tokenSymbol(found)});
 }
@@ -596,8 +594,8 @@ fn tokenSymbol(tag: Token.Tag) []const u8 {
         .integer => "integer",
         .float => "float",
         .string => "string",
-        .keyword_def => "'def'",
-        .keyword_var => "'var'",
+        .keyword_define => "'define'",
+        .keyword_choose => "'choose'",
         .keyword_require => "'require'",
         .keyword_minimize => "'minimize'",
         .keyword_maximize => "'maximize'",
@@ -613,6 +611,9 @@ fn tokenSymbol(tag: Token.Tag) []const u8 {
         .keyword_for => "'for'",
         .keyword_where => "'where'",
         .keyword_else => "'else'",
+        .keyword_if => "'if'",
+        .keyword_let => "'let'",
+        .keyword_orelse => "'orelse'",
         .keyword_true => "'true'",
         .keyword_false => "'false'",
         .keyword_implies => "'implies'",
@@ -621,7 +622,6 @@ fn tokenSymbol(tag: Token.Tag) []const u8 {
         .keyword_insert => "'insert'",
         .keyword_remove => "'remove'",
         .keyword_update => "'update'",
-        .keyword_key => "'key'",
         .keyword_as => "'as'",
         .brace_open => "'{'",
         .brace_close => "'}'",
@@ -651,14 +651,14 @@ fn tokenSymbol(tag: Token.Tag) []const u8 {
 }
 
 test "module declarations and qualified names retain exact source ranges" {
-    var tree = try Ast.parse(std.testing.allocator, "module app :: data { use std::math::{sqrt,exp}; def doc(x: i64) { x = 1 } } def out(x: i64) { app :: data :: doc(x) }");
+    var tree = try Ast.parse(std.testing.allocator, "module app :: data { use std::math::{sqrt,exp}; define doc(x: i64) { x = 1 } } define out(x: i64) { app :: data :: doc(x) }");
     defer tree.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), tree.errors.items.len);
     const declarations = tree.rootDecls();
     try std.testing.expectEqual(@as(usize, 2), declarations.len);
     const ns = tree.node(declarations[0]).data.module_decl;
     try std.testing.expectEqualStrings("app :: data", tree.getNodeSource(ns.name));
-    try std.testing.expectEqualStrings("module app :: data { use std::math::{sqrt,exp}; def doc(x: i64) { x = 1 } }", tree.getNodeSource(declarations[0]));
+    try std.testing.expectEqualStrings("module app :: data { use std::math::{sqrt,exp}; define doc(x: i64) { x = 1 } }", tree.getNodeSource(declarations[0]));
     const children = tree.span(ns.declarations);
     try std.testing.expectEqualStrings("use std::math::{sqrt,exp};", tree.getNodeSource(children[0]));
     const call = tree.fullCall(tree.fullDefinition(declarations[1]).?.body.?).?;
@@ -667,13 +667,13 @@ test "module declarations and qualified names retain exact source ranges" {
 
 test "model declaration views preserve keys decisions and exact source ranges" {
     const source =
-        \\var choice(w: i64, t: i64) -> (x: binary) { candidate(w, t) }
-        \\var timing(t: i64) -> (start: continuous, end: continuous) { task(t) }
-        \\var scalar -> (x: integer);
+        \\choose choice(w: i64, t: i64) -> (x: binary) { candidate(w, t) }
+        \\choose timing(t: i64) -> (start: continuous, end: continuous) { task(t) }
+        \\choose scalar -> (x: integer);
         \\require bound { exists x { scalar(x) and x >= 0 } }
         \\minimize cost { scalar[] }
         \\maximize reward { scalar[] }
-        \\def worker(w: i64) { @"duckdb://planning.workers"(w, _, 1) }
+        \\define worker(w: i64) { @"duckdb://planning.workers"(w, _, 1) }
         \\require ordered { forall t in task { exists s, e { timing(t, s, e) and e >= s } } }
     ;
     var tree = try Ast.parse(std.testing.allocator, source);
@@ -706,9 +706,9 @@ test "model declaration views preserve keys decisions and exact source ranges" {
 }
 
 test "views and exact source ranges" {
-    const source = "// header\ndef ns :: p(x: i64,y: i64) { (x=1 and y=2) or (x=3 and y=4) }\ndef empty(x: i64) {}\n" ++
-        "def q(x: i64) { exists y {ns::p(x,y) and not x = 0} }\n" ++
-        "def r(x: i64) { forall y in ns::p {x < y or x >= 2} }\n";
+    const source = "// header\ndefine ns :: p(x: i64,y: i64) { (x=1 and y=2) or (x=3 and y=4) }\ndefine empty(x: i64) {}\n" ++
+        "define q(x: i64) { exists y {ns::p(x,y) and not x = 0} }\n" ++
+        "define r(x: i64) { forall y in ns::p {x < y or x >= 2} }\n";
     var tree = try Ast.parse(std.testing.allocator, source);
     defer tree.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), tree.errors.items.len);
@@ -721,7 +721,7 @@ test "views and exact source ranges" {
     try std.testing.expectEqualStrings("(x=1 and y=2) or (x=3 and y=4)", tree.getNodeSource(first.body.?));
     const branches = tree.nodeData(first.body.?).node_and_node;
     try std.testing.expectEqualStrings("(x=1 and y=2)", tree.getNodeSource(branches[0]));
-    try std.testing.expectEqualStrings("def empty(x: i64) {}", tree.getNodeSource(defs[1]));
+    try std.testing.expectEqualStrings("define empty(x: i64) {}", tree.getNodeSource(defs[1]));
     try std.testing.expect(tree.fullDefinition(defs[1]).?.body == null);
     const exists = tree.fullQuantifier(tree.fullDefinition(defs[2]).?.body.?).?;
     try std.testing.expectEqual(@as(usize, 1), exists.variables.len);
@@ -750,7 +750,7 @@ test "views and exact source ranges" {
 }
 
 test "scalar rows, nested groups, and empty files" {
-    for ([_][:0]const u8{ "", "// comment\n", "def p(x: i64) { x = 1 }", "def p(x: i64) { ((x = 1)) }" }) |source| {
+    for ([_][:0]const u8{ "", "// comment\n", "define p(x: i64) { x = 1 }", "define p(x: i64) { ((x = 1)) }" }) |source| {
         var tree = try Ast.parse(std.testing.allocator, source);
         defer tree.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(usize, 0), tree.errors.items.len);
@@ -764,7 +764,7 @@ test "scalar rows, nested groups, and empty files" {
 }
 
 test "diagnostics and CRLF, CR, LF, and EOF locations" {
-    var tree = try Ast.parse(std.testing.allocator, "// header\r\ndef p(x: i64) {\r  x =\n}");
+    var tree = try Ast.parse(std.testing.allocator, "// header\r\ndefine p(x: i64) {\r  x =\n}");
     defer tree.deinit(std.testing.allocator);
     const diagnostic = tree.errors.items[0];
     const loc = tree.tokenLocation(diagnostic.token);
@@ -778,7 +778,7 @@ test "diagnostics and CRLF, CR, LF, and EOF locations" {
     try tree.renderError(diagnostic, &writer);
     try std.testing.expectEqualStrings("expected identifier or literal, found '}'", writer.buffered());
 
-    var eof_tree = try Ast.parse(std.testing.allocator, "def p(x: i64) {\n");
+    var eof_tree = try Ast.parse(std.testing.allocator, "define p(x: i64) {\n");
     defer eof_tree.deinit(std.testing.allocator);
     const eof = eof_tree.errors.items[0];
     try std.testing.expectEqual(@as(usize, 1), eof_tree.tokenLocation(eof.token).line);
@@ -787,7 +787,7 @@ test "diagnostics and CRLF, CR, LF, and EOF locations" {
     try eof_tree.renderError(eof, &writer);
     try std.testing.expectEqualStrings("expected identifier or literal, found end of file", writer.buffered());
 
-    var missing = try Ast.parse(std.testing.allocator, "def p x");
+    var missing = try Ast.parse(std.testing.allocator, "define p x");
     defer missing.deinit(std.testing.allocator);
     writer = std.Io.Writer.fixed(&buffer);
     try missing.renderError(missing.errors.items[0], &writer);

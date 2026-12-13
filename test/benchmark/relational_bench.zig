@@ -101,7 +101,7 @@ fn measureOptimized(bench: *Bench, model: []const u8, columns: []const u8, expec
 /// materialization of its result.
 fn measureLeapfrog(bench: *Bench, inputs: []const u8, result: []const u8, columns: []const u8, expected: u64) !void {
     const gpa = std.testing.allocator;
-    const alone = try std.fmt.allocPrint(gpa, "{s}\ndef result(only: i64) {{ only in 0..1 }}", .{inputs});
+    const alone = try std.fmt.allocPrint(gpa, "{s}\ndefine result(only: i64) {{ only in 0..1 }}", .{inputs});
     defer gpa.free(alone);
     const model = try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ inputs, result });
     defer gpa.free(model);
@@ -134,12 +134,12 @@ test "benchmark: relational star join in a bad order" {
     const facts = bench.parameter("facts", 3_000, 8_000_000);
     // Dimensions first, the selective one last, the fact table at the end.
     const model = try std.fmt.allocPrint(gpa,
-        \\def fact(i: i64, a: i64, b: i64, c: i64) {{ i in 0..{d} and a = {s} and b = {s} and c = {s} }}
-        \\def da(a: i64, x: i64) {{ a in 0..100 and x = a + 1 }}
-        \\def db(b: i64, y: i64) {{ b in 0..1000 and y = b * 2 }}
-        \\def dd(c: i64, z: i64) {{ c in 0..10 and z = c * 3 }}
-        \\def dc(c: i64) {{ c in 0..10 and c < 1 }}
-        \\def result(i: i64, x: i64, y: i64) {{ exists a, b, c, z {{ da(a, x) and db(b, y) and dd(c, z) and dc(c) and fact(i, a, b, c) }} }}
+        \\define fact(i: i64, a: i64, b: i64, c: i64) {{ i in 0..{d} and a = {s} and b = {s} and c = {s} }}
+        \\define da(a: i64, x: i64) {{ a in 0..100 and x = a + 1 }}
+        \\define db(b: i64, y: i64) {{ b in 0..1000 and y = b * 2 }}
+        \\define dd(c: i64, z: i64) {{ c in 0..10 and z = c * 3 }}
+        \\define dc(c: i64) {{ c in 0..10 and c < 1 }}
+        \\define result(i: i64, x: i64, y: i64) {{ exists a, b, c, z {{ da(a, x) and db(b, y) and dd(c, z) and dc(c) and fact(i, a, b, c) }} }}
     , .{ facts, mod("i / 7", "100"), mod("i", "1000"), mod("i / 3", "10") });
     defer gpa.free(model);
     var expected: u64 = 0;
@@ -161,11 +161,11 @@ test "benchmark: relational chain join in a bad order" {
     const fanout = 20;
     // e1 is tiny and selective; the chain is written from the large end.
     const model = try std.fmt.allocPrint(gpa,
-        \\def e1(a: i64, b: i64) {{ a in 0..10 and b = a * 13 }}
-        \\def e2(b: i64, c: i64) {{ b in 0..{d} and c = b + 1 }}
-        \\def e3(c: i64, d: i64) {{ c in 0..{d} and d = c * 2 }}
-        \\def e4(d: i64, e: i64) {{ e in 0..{d} and d = e / {d} }}
-        \\def result(a: i64, e: i64) {{ exists b, c, d {{ e4(d, e) and e3(c, d) and e2(b, c) and e1(a, b) }} }}
+        \\define e1(a: i64, b: i64) {{ a in 0..10 and b = a * 13 }}
+        \\define e2(b: i64, c: i64) {{ b in 0..{d} and c = b + 1 }}
+        \\define e3(c: i64, d: i64) {{ c in 0..{d} and d = c * 2 }}
+        \\define e4(d: i64, e: i64) {{ e in 0..{d} and d = e / {d} }}
+        \\define result(a: i64, e: i64) {{ exists b, c, d {{ e4(d, e) and e3(c, d) and e2(b, c) and e1(a, b) }} }}
     , .{ size, size, size * fanout, fanout });
     defer gpa.free(model);
     // a -> b = 13a -> c = 13a + 1 -> d = 26a + 2 -> `fanout` values of e.
@@ -190,9 +190,9 @@ test "benchmark: relational selective filter written after a large join" {
     defer bench.deinit();
     const size = bench.parameter("size", 2_000, 4_000_000);
     const model = try std.fmt.allocPrint(gpa,
-        \\def left(i: i64, k: i64) {{ i in 0..{d} and k = i / 10 }}
-        \\def right(k: i64, j: i64) {{ j in 0..{d} and k = j / 10 }}
-        \\def result(i: i64, j: i64) {{ exists k {{ left(i, k) and right(k, j) and i < 20 }} }}
+        \\define left(i: i64, k: i64) {{ i in 0..{d} and k = i / 10 }}
+        \\define right(k: i64, j: i64) {{ j in 0..{d} and k = j / 10 }}
+        \\define result(i: i64, j: i64) {{ exists k {{ left(i, k) and right(k, j) and i < 20 }} }}
     , .{ size, size });
     defer gpa.free(model);
     try measure(&bench, model, "i, j", 20 * 10);
@@ -211,9 +211,9 @@ test "benchmark: relational group-by aggregate over a join" {
     const orders = bench.parameter("orders", 5_000, 4_000_000);
     const model = try std.fmt.allocPrint(gpa,
         \\use std::{{sum}};
-        \\def order(o: i64, c: i64, amount: i64) {{ o in 0..{d} and c = o / 10 and amount = {s} }}
-        \\def customer(c: i64, g: i64) {{ c in 0..{d} and g = {s} }}
-        \\def result(g: i64, t: i64) {{ g in 0..{d} and t = sum {{ amount for o, c, amount where order(o, c, amount) and customer(c, g) }} }}
+        \\define order(o: i64, c: i64, amount: i64) {{ o in 0..{d} and c = o / 10 and amount = {s} }}
+        \\define customer(c: i64, g: i64) {{ c in 0..{d} and g = {s} }}
+        \\define result(g: i64, t: i64) {{ g in 0..{d} and t = sum {{ amount for o, c, amount where order(o, c, amount) and customer(c, g) }} }}
     , .{ orders, mod("o", "13"), orders / 10, mod("c", "50"), @min(50, orders / 10) });
     defer gpa.free(model);
     try measure(&bench, model, "g, t", @min(50, orders / 10));
@@ -236,11 +236,11 @@ test "benchmark: relational group-by sum over a many-to-many join" {
     // join; a total that rounds differently fails the check.
     const model = try std.fmt.allocPrint(gpa,
         \\use std::{{sum}};
-        \\def order(o: i64, c: i64, amount: f64) {{ o in 0..{d} and c = o / 10 and exists x {{ x = ({s}) as f64 and amount = x / 10.0 }} }}
-        \\def segment(c: i64, g: i64) {{ c in 0..{d} and g in 0..{d} }}
-        \\def total(g: i64, t: f64) {{ g in 0..{d} and t = sum {{ amount for o, c, amount where order(o, c, amount) and segment(c, g) }} }}
-        \\def all(t: f64) {{ t = sum {{ amount for o, c, amount where order(o, c, amount) }} }}
-        \\def result(g: i64) {{ exists t {{ total(g, t) and all(t) }} }}
+        \\define order(o: i64, c: i64, amount: f64) {{ o in 0..{d} and c = o / 10 and exists x {{ x = ({s}) as f64 and amount = x / 10.0 }} }}
+        \\define segment(c: i64, g: i64) {{ c in 0..{d} and g in 0..{d} }}
+        \\define total(g: i64, t: f64) {{ g in 0..{d} and t = sum {{ amount for o, c, amount where order(o, c, amount) and segment(c, g) }} }}
+        \\define all(t: f64) {{ t = sum {{ amount for o, c, amount where order(o, c, amount) }} }}
+        \\define result(g: i64) {{ exists t {{ total(g, t) and all(t) }} }}
     , .{ orders, mod("o", "10"), orders / 10, segments, segments });
     defer gpa.free(model);
     try measure(&bench, model, "g", segments);
@@ -262,10 +262,10 @@ test "benchmark: relational count over a many-to-many join" {
     // counts every order twice.
     const model = try std.fmt.allocPrint(gpa,
         \\use std::{{count}};
-        \\def order(o: i64, c: i64) {{ o in 0..{d} and c = o / 10 }}
-        \\def stock(c: i64, w: i64, r: i64) {{ c in 0..{d} and w in 0..{d} and r = {s} }}
-        \\def total(r: i64, n: u64) {{ r in 0..4 and n = count {{ for o, c, w where order(o, c) and stock(c, w, r) }} }}
-        \\def result(r: i64) {{ total(r, {d}) }}
+        \\define order(o: i64, c: i64) {{ o in 0..{d} and c = o / 10 }}
+        \\define stock(c: i64, w: i64, r: i64) {{ c in 0..{d} and w in 0..{d} and r = {s} }}
+        \\define total(r: i64, n: u64) {{ r in 0..4 and n = count {{ for o, c, w where order(o, c) and stock(c, w, r) }} }}
+        \\define result(r: i64) {{ total(r, {d}) }}
     , .{ orders, orders / 10, warehouses, mod("w", "4"), orders * warehouses / 4 });
     defer gpa.free(model);
     try measure(&bench, model, "r", 4);
@@ -289,11 +289,11 @@ test "benchmark: relational sum over a product" {
     // product.
     const model = try std.fmt.allocPrint(gpa,
         \\use std::{{sum}};
-        \\def item(i: i64, g: i64, a: i64) {{ i in 0..{d} and g = {s} and a = {s} }}
-        \\def hour(h: i64) {{ h in 0..{d} }}
-        \\def total(g: i64, t: i64) {{ g in 0..16 and t = sum {{ a for i, a, h where item(i, g, a) and hour(h) }} }}
-        \\def perItem(g: i64, s: i64) {{ g in 0..16 and s = sum {{ a for i, a where item(i, g, a) }} }}
-        \\def result(g: i64) {{ exists t, s {{ total(g, t) and perItem(g, s) and t = s * {d} }} }}
+        \\define item(i: i64, g: i64, a: i64) {{ i in 0..{d} and g = {s} and a = {s} }}
+        \\define hour(h: i64) {{ h in 0..{d} }}
+        \\define total(g: i64, t: i64) {{ g in 0..16 and t = sum {{ a for i, a, h where item(i, g, a) and hour(h) }} }}
+        \\define perItem(g: i64, s: i64) {{ g in 0..16 and s = sum {{ a for i, a where item(i, g, a) }} }}
+        \\define result(g: i64) {{ exists t, s {{ total(g, t) and perItem(g, s) and t = s * {d} }} }}
     , .{ items, mod("i", "16"), mod("i", "7"), hours, hours });
     defer gpa.free(model);
     try measure(&bench, model, "g", 16);
@@ -313,9 +313,9 @@ test "benchmark: relational join keys equated by a comparison" {
     // Written as a product filtered by `a = b`; propagation makes `a` the
     // join key of both calls.
     const model = try std.fmt.allocPrint(gpa,
-        \\def left(i: i64, k: i64) {{ i in 0..{d} and k = i / 7 }}
-        \\def right(j: i64, k: i64) {{ j in 0..{d} and k = j / 5 }}
-        \\def result(i: i64, j: i64) {{ exists a, b {{ left(i, a) and right(j, b) and a = b }} }}
+        \\define left(i: i64, k: i64) {{ i in 0..{d} and k = i / 7 }}
+        \\define right(j: i64, k: i64) {{ j in 0..{d} and k = j / 5 }}
+        \\define result(i: i64, j: i64) {{ exists a, b {{ left(i, a) and right(j, b) and a = b }} }}
     , .{ size, size });
     defer gpa.free(model);
     // Key k has the i in [7k, 7k + 7) and the j in [5k, 5k + 5) below size.
@@ -365,7 +365,7 @@ fn reachable(gpa: std.mem.Allocator, nodes: usize, edges: []const [2]u32, from: 
 }
 
 const closure =
-    \\def result(x: i64, y: i64) { edge(x, y) or exists z { result(x, z) and edge(z, y) } }
+    \\define result(x: i64, y: i64) { edge(x, y) or exists z { result(x, z) and edge(z, y) } }
 ;
 
 // Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
@@ -379,7 +379,7 @@ test "benchmark: relational transitive closure of a chain" {
     var bench: Bench = .init(@src());
     defer bench.deinit();
     const n = bench.parameter("nodes", 100, 350);
-    const model = try std.fmt.allocPrint(gpa, "def edge(x: i64, y: i64) {{ x in 0..{d} and y = x + 1 }}\n{s}", .{ n, closure });
+    const model = try std.fmt.allocPrint(gpa, "define edge(x: i64, y: i64) {{ x in 0..{d} and y = x + 1 }}\n{s}", .{ n, closure });
     defer gpa.free(model);
     try measure(&bench, model, "x, y", n * (n + 1) / 2);
 }
@@ -396,7 +396,7 @@ test "benchmark: relational transitive closure of a grid" {
     defer bench.deinit();
     const w = bench.parameter("width", 10, 33);
     const model = try std.fmt.allocPrint(gpa,
-        \\def edge(x: i64, y: i64) {{
+        \\define edge(x: i64, y: i64) {{
         \\    (exists r, c {{ r in 0..{d} and c in 0..{d} and x = r * {d} + c and y = x + 1 }}) or
         \\    (exists r, c {{ r in 0..{d} and c in 0..{d} and x = r * {d} + c and y = x + {d} }})
         \\}}
@@ -418,7 +418,7 @@ fn randomGraph(gpa: std.mem.Allocator, nodes: u32, count: usize, seed: u64) !str
     errdefer gpa.free(edges);
     var text: std.Io.Writer.Allocating = .init(gpa);
     errdefer text.deinit();
-    try text.writer.writeAll("def edge {");
+    try text.writer.writeAll("define edge {");
     for (edges, 0..) |*edge, i| {
         edge.* = .{ random.uintLessThan(u32, nodes), random.uintLessThan(u32, nodes) };
         try text.writer.print("{s} ({d}, {d})", .{ if (i == 0) "" else ";", edge[0], edge[1] });
@@ -461,8 +461,8 @@ test "benchmark: relational same generation" {
     const n = bench.parameter("nodes", 100, 2_800);
     const arity = 3;
     const model = try std.fmt.allocPrint(gpa,
-        \\def parent(x: i64, p: i64) {{ x in 1..{d} and p = (x - 1) / {d} }}
-        \\def result(x: i64, y: i64) {{
+        \\define parent(x: i64, p: i64) {{ x in 1..{d} and p = (x - 1) / {d} }}
+        \\define result(x: i64, y: i64) {{
         \\    (exists p {{ parent(x, p) and parent(y, p) }}) or
         \\    (exists a, b {{ parent(x, a) and result(a, b) and parent(y, b) }})
         \\}}
@@ -495,9 +495,9 @@ test "benchmark: relational recursion queried with a bound argument" {
     const n = bench.parameter("nodes", 100, 350);
     // Only the nodes reachable from 0 are needed, not the whole closure.
     const model = try std.fmt.allocPrint(gpa,
-        \\def edge(x: i64, y: i64) {{ x in 0..{d} and y = x + 1 }}
-        \\def reach(x: i64, y: i64) {{ edge(x, y) or exists z {{ reach(x, z) and edge(z, y) }} }}
-        \\def result(y: i64) {{ reach(0, y) }}
+        \\define edge(x: i64, y: i64) {{ x in 0..{d} and y = x + 1 }}
+        \\define reach(x: i64, y: i64) {{ edge(x, y) or exists z {{ reach(x, z) and edge(z, y) }} }}
+        \\define result(y: i64) {{ reach(0, y) }}
     , .{n});
     defer gpa.free(model);
     try measure(&bench, model, "y", n);
@@ -518,15 +518,15 @@ test "benchmark: relational dead definitions around one requirement" {
     const dead = 40;
     var text: std.Io.Writer.Allocating = .init(gpa);
     defer text.deinit();
-    try text.writer.print("use std::{{sum}};\ndef base(i: i64, k: i64) {{ i in 0..{d} and k = {s} }}\n", .{ size, mod("i", "97") });
+    try text.writer.print("use std::{{sum}};\ndefine base(i: i64, k: i64) {{ i in 0..{d} and k = {s} }}\n", .{ size, mod("i", "97") });
     // Joins, aggregates, and a division that reaches no result, none of
     // which the requirement reads.
     for (0..dead) |d| try text.writer.print(
-        \\def dead{d}(i: i64, j: i64) {{ exists k {{ base(i, k) and base(j, k) and i + {d} > j }} }}
-        \\def deadTotal{d}(k: i64, t: i64) {{ k in 0..97 and t = sum {{ i / (k - {d}) for i where base(i, k) }} }}
+        \\define dead{d}(i: i64, j: i64) {{ exists k {{ base(i, k) and base(j, k) and i + {d} > j }} }}
+        \\define deadTotal{d}(k: i64, t: i64) {{ k in 0..97 and t = sum {{ i / (k - {d}) for i where base(i, k) }} }}
         \\
     , .{ d, d, d, d });
-    try text.writer.writeAll("def result(i: i64) { exists k { base(i, k) and k = 3 } }\n");
+    try text.writer.writeAll("define result(i: i64) { exists k { base(i, k) and k = 3 } }\n");
     var expected: u64 = 0;
     for (0..size) |i| expected += @intFromBool(i % 97 == 3);
     try measure(&bench, text.written(), "i", expected);
@@ -544,11 +544,11 @@ test "benchmark: relational arithmetic, filter, and projection chain" {
     defer bench.deinit();
     const size = bench.parameter("size", 5_000, 4_000_000);
     const model = try std.fmt.allocPrint(gpa,
-        \\def s1(i: i64, a: i64) {{ i in 0..{d} and a = i * 3 + 1 }}
-        \\def s2(i: i64, b: i64) {{ exists a {{ s1(i, a) and b = a - 7 and b > 0 }} }}
-        \\def s3(i: i64, c: i64) {{ exists b {{ s2(i, b) and c = b / 2 }} }}
-        \\def s4(i: i64, d: i64) {{ exists c {{ s3(i, c) and d = c * c - c and {s} != 0 }} }}
-        \\def result(d: i64) {{ exists i {{ s4(i, d) }} }}
+        \\define s1(i: i64, a: i64) {{ i in 0..{d} and a = i * 3 + 1 }}
+        \\define s2(i: i64, b: i64) {{ exists a {{ s1(i, a) and b = a - 7 and b > 0 }} }}
+        \\define s3(i: i64, c: i64) {{ exists b {{ s2(i, b) and c = b / 2 }} }}
+        \\define s4(i: i64, d: i64) {{ exists c {{ s3(i, c) and d = c * c - c and {s} != 0 }} }}
+        \\define result(d: i64) {{ exists i {{ s4(i, d) }} }}
     , .{ size, mod("c", "5") });
     defer gpa.free(model);
     // b steps by 3, so every i gives its own c >= 1, and d = c² - c is
@@ -577,10 +577,10 @@ test "benchmark: relational filter on a definition over a large join" {
     // `pairs` has 10 rows per `left` row; only 20 `left` rows pass the filter
     // its consumer applies.
     const model = try std.fmt.allocPrint(gpa,
-        \\def left(i: i64, k: i64) {{ i in 0..{d} and k = i / 10 }}
-        \\def right(k: i64, j: i64) {{ j in 0..{d} and k = j / 10 }}
-        \\def pairs(i: i64, j: i64) {{ exists k {{ left(i, k) and right(k, j) }} }}
-        \\def result(i: i64, j: i64) {{ pairs(i, j) and i < 20 }}
+        \\define left(i: i64, k: i64) {{ i in 0..{d} and k = i / 10 }}
+        \\define right(k: i64, j: i64) {{ j in 0..{d} and k = j / 10 }}
+        \\define pairs(i: i64, j: i64) {{ exists k {{ left(i, k) and right(k, j) }} }}
+        \\define result(i: i64, j: i64) {{ pairs(i, j) and i < 20 }}
     , .{ size, size });
     defer gpa.free(model);
     try measure(&bench, model, "i, j", 20 * 10);
@@ -600,9 +600,9 @@ test "benchmark: relational equality of two head variables" {
     // `a` and `b` are both columns of `result`, so propagation keeps them
     // apart; the join orderer makes `a = b` the key of a hash join.
     const model = try std.fmt.allocPrint(gpa,
-        \\def left(i: i64, k: i64) {{ i in 0..{d} and k = i / 7 }}
-        \\def right(j: i64, k: i64) {{ j in 0..{d} and k = j / 5 }}
-        \\def result(i: i64, j: i64, a: i64, b: i64) {{ left(i, a) and right(j, b) and a = b }}
+        \\define left(i: i64, k: i64) {{ i in 0..{d} and k = i / 7 }}
+        \\define right(j: i64, k: i64) {{ j in 0..{d} and k = j / 5 }}
+        \\define result(i: i64, j: i64, a: i64, b: i64) {{ left(i, a) and right(j, b) and a = b }}
     , .{ size, size });
     defer gpa.free(model);
     var expected: u64 = 0;
@@ -625,11 +625,11 @@ test "benchmark: relational join order across intermediate definitions" {
     // `wide` joins two large relations into one four times larger; only the
     // rows matching the three `tiny` keys survive its consumer.
     const model = try std.fmt.allocPrint(gpa,
-        \\def big(a: i64, b: i64) {{ a in 0..{d} and b = a / 4 }}
-        \\def mid(b: i64, c: i64) {{ c in 0..{d} and b = c / 4 }}
-        \\def tiny(c: i64) {{ c in 0..3 }}
-        \\def wide(a: i64, c: i64) {{ exists b {{ big(a, b) and mid(b, c) }} }}
-        \\def result(a: i64, c: i64) {{ wide(a, c) and tiny(c) }}
+        \\define big(a: i64, b: i64) {{ a in 0..{d} and b = a / 4 }}
+        \\define mid(b: i64, c: i64) {{ c in 0..{d} and b = c / 4 }}
+        \\define tiny(c: i64) {{ c in 0..3 }}
+        \\define wide(a: i64, c: i64) {{ exists b {{ big(a, b) and mid(b, c) }} }}
+        \\define result(a: i64, c: i64) {{ wide(a, c) and tiny(c) }}
     , .{ size, size });
     defer gpa.free(model);
     // c < 3 has b = 0, which a < 4 have.
@@ -650,8 +650,8 @@ test "benchmark: relational filters over a wide stored relation" {
     // Five filters on `wide`, each keeping most rows: unfused, every one
     // gathers all four columns.
     const model = try std.fmt.allocPrint(gpa,
-        \\def wide(i: i64, a: i64, b: i64, c: i64) {{ i in 0..{d} and a = {s} and b = {s} and c = {s} }}
-        \\def result(i: i64) {{ exists a, b, c {{ wide(i, a, b, c) and a != 3 and b != 5 and c != 7 and a != b and i >= 10 }} }}
+        \\define wide(i: i64, a: i64, b: i64, c: i64) {{ i in 0..{d} and a = {s} and b = {s} and c = {s} }}
+        \\define result(i: i64) {{ exists a, b, c {{ wide(i, a, b, c) and a != 3 and b != 5 and c != 7 and a != b and i >= 10 }} }}
     , .{ size, mod("i", "11"), mod("i", "13"), mod("i", "17") });
     defer gpa.free(model);
     var expected: u64 = 0;
@@ -665,8 +665,8 @@ test "benchmark: relational filters over a wide stored relation" {
 
 /// An entity `Item` of `rows` rows with four fields.
 const item_entity =
-    \\entity Item {{ key id: i64, a: i64, b: i64, c: i64, d: i64 }}
-    \\def Item(id, a, b, c, d) {{ exists n {{ n in 0..{d} and id = n as Item and a = n + 1 and b = n * 2 and c = n / 3 and d = n - 7 }} }}
+    \\entity Item(id: i64) {{ a: i64, b: i64, c: i64, d: i64 }}
+    \\define Item(id, a, b, c, d) {{ exists n {{ n in 0..{d} and id = n as Item and a = n + 1 and b = n * 2 and c = n / 3 and d = n - 7 }} }}
     \\
 ;
 
@@ -683,7 +683,7 @@ test "benchmark: relational entity fields of its own rows" {
     const rows = bench.parameter("rows", 2_000, 1_000_000);
     // Four field reads of the row the body already scans: no join is needed.
     const model = try std.fmt.allocPrint(gpa, item_entity ++
-        \\def result(i: Item, s: i64) {{ Item(i, ..) and s = i.a + i.b + i.c + i.d }}
+        \\define result(i: Item, s: i64) {{ Item(i, _, _, _, _) and s = i.a + i.b + i.c + i.d }}
     , .{rows});
     defer gpa.free(model);
     try measureOptimized(&bench, model, "i, s", rows);
@@ -704,8 +704,8 @@ test "benchmark: relational entity fields through a reference" {
     const references = bench.parameter("references", 3_000, 2_000_000);
     // Four fields of the referenced row: one lookup by key instead of four.
     const model = try std.fmt.allocPrint(gpa, item_entity ++
-        \\def order(o: i64, i: Item) {{ o in 0..{d} and i = ((o * 7919) % {d}) as Item }}
-        \\def result(o: i64, s: i64) {{ exists i {{ order(o, i) and s = i.a + i.b + i.c + i.d }} }}
+        \\define order(o: i64, i: Item) {{ o in 0..{d} and i = ((o * 7919) % {d}) as Item }}
+        \\define result(o: i64, s: i64) {{ exists i {{ order(o, i) and s = i.a + i.b + i.c + i.d }} }}
     , .{ rows, references, rows });
     defer gpa.free(model);
     try measureOptimized(&bench, model, "o, s", references);
@@ -725,12 +725,12 @@ test "benchmark: relational leapfrog of two relations with every key" {
     const rows = bench.parameter("rows", 2_000, 2_000_000);
     // Both hold every key: the join advances both cursors row by row.
     const inputs = try std.fmt.allocPrint(gpa,
-        \\def weight(key i: i64, w: i64) {{ i in 0..{d} and w = i * 3 }}
-        \\def stock(key i: i64, a: i64) {{ i in 0..{d} and a = i + 7 }}
+        \\define weight(i: i64) -> (w: i64) {{ i in 0..{d} and w = i * 3 }}
+        \\define stock(i: i64) -> (a: i64) {{ i in 0..{d} and a = i + 7 }}
     , .{ rows, rows });
     defer gpa.free(inputs);
     const result =
-        \\def result(i: i64, s: i64) { exists w, a { weight(i, w) and stock(i, a) and s = w + a } }
+        \\define result(i: i64, s: i64) { exists w, a { weight(i, w) and stock(i, a) and s = w + a } }
     ;
     try measureLeapfrog(&bench, inputs, result, "i, s", rows);
 }
@@ -750,12 +750,12 @@ test "benchmark: relational leapfrog of a small and a large relation" {
     const step = 1000;
     // Every `step`th key of the large relation: seeks skip the rest.
     const inputs = try std.fmt.allocPrint(gpa,
-        \\def large(key i: i64, w: i64) {{ i in 0..{d} and w = i * 3 }}
-        \\def small(key i: i64, a: i64) {{ exists n {{ n in 0..{d} and i = n * {d} and a = n + 7 }} }}
+        \\define large(i: i64) -> (w: i64) {{ i in 0..{d} and w = i * 3 }}
+        \\define small(i: i64) -> (a: i64) {{ exists n {{ n in 0..{d} and i = n * {d} and a = n + 7 }} }}
     , .{ rows, rows / step, step });
     defer gpa.free(inputs);
     const result =
-        \\def result(i: i64, s: i64) { exists w, a { large(i, w) and small(i, a) and s = w + a } }
+        \\define result(i: i64, s: i64) { exists w, a { large(i, w) and small(i, a) and s = w + a } }
     ;
     try measureLeapfrog(&bench, inputs, result, "i, s", rows / step);
 }
@@ -774,14 +774,14 @@ test "benchmark: relational leapfrog of four relations on one key" {
     const rows = bench.parameter("rows", 2_000, 1_000_000);
     // One pass over four cursors instead of three hash tables.
     const inputs = try std.fmt.allocPrint(gpa,
-        \\def a(key i: i64, x: i64) {{ i in 0..{d} and x = i + 1 }}
-        \\def b(key i: i64, x: i64) {{ i in 0..{d} and x = i * 2 }}
-        \\def c(key i: i64, x: i64) {{ i in 0..{d} and x = i / 3 }}
-        \\def d(key i: i64, x: i64) {{ i in 0..{d} and x = i - 7 }}
+        \\define a(i: i64) -> (x: i64) {{ i in 0..{d} and x = i + 1 }}
+        \\define b(i: i64) -> (x: i64) {{ i in 0..{d} and x = i * 2 }}
+        \\define c(i: i64) -> (x: i64) {{ i in 0..{d} and x = i / 3 }}
+        \\define d(i: i64) -> (x: i64) {{ i in 0..{d} and x = i - 7 }}
     , .{ rows, rows, rows, rows });
     defer gpa.free(inputs);
     const result =
-        \\def result(i: i64, s: i64) { exists w, x, y, z { a(i, w) and b(i, x) and c(i, y) and d(i, z) and s = w + x + y + z } }
+        \\define result(i: i64, s: i64) { exists w, x, y, z { a(i, w) and b(i, x) and c(i, y) and d(i, z) and s = w + x + y + z } }
     ;
     try measureLeapfrog(&bench, inputs, result, "i, s", rows);
 }
@@ -800,13 +800,13 @@ test "benchmark: relational leapfrog on a string key" {
     const rows = bench.parameter("rows", 2_000, 1_000_000);
     // Text keys compare through two string tables at every step.
     const inputs = try std.fmt.allocPrint(gpa,
-        \\def name(n: i64, k: string) {{ n in 0..{d} and k = n as string }}
-        \\def weight(key k: string, w: i64) {{ exists n {{ name(n, k) and w = n * 3 }} }}
-        \\def stock(key k: string, a: i64) {{ exists n {{ name(n, k) and a = n + 7 }} }}
+        \\define name(n: i64, k: string) {{ n in 0..{d} and k = n as string }}
+        \\define weight(k: string) -> (w: i64) {{ exists n {{ name(n, k) and w = n * 3 }} }}
+        \\define stock(k: string) -> (a: i64) {{ exists n {{ name(n, k) and a = n + 7 }} }}
     , .{rows});
     defer gpa.free(inputs);
     const result =
-        \\def result(k: string, s: i64) { exists w, a { weight(k, w) and stock(k, a) and s = w + a } }
+        \\define result(k: string, s: i64) { exists w, a { weight(k, w) and stock(k, a) and s = w + a } }
     ;
     try measureLeapfrog(&bench, inputs, result, "k, s", rows);
 }
@@ -825,12 +825,12 @@ test "benchmark: relational leapfrog driven by a filtered relation" {
     const rows = bench.parameter("rows", 2_000, 2_000_000);
     // The filter's output is a stream in key order: it drives, `stock` seeks.
     const inputs = try std.fmt.allocPrint(gpa,
-        \\def weight(key i: i64, w: i64) {{ i in 0..{d} and w = i * 3 }}
-        \\def stock(key i: i64, a: i64) {{ i in 0..{d} and a = i + 7 }}
+        \\define weight(i: i64) -> (w: i64) {{ i in 0..{d} and w = i * 3 }}
+        \\define stock(i: i64) -> (a: i64) {{ i in 0..{d} and a = i + 7 }}
     , .{ rows, rows });
     defer gpa.free(inputs);
     const result =
-        \\def result(i: i64, s: i64) { exists w, a { weight(i, w) and w >= 30 and stock(i, a) and s = w + a } }
+        \\define result(i: i64, s: i64) { exists w, a { weight(i, w) and w >= 30 and stock(i, a) and s = w + a } }
     ;
     try measureLeapfrog(&bench, inputs, result, "i, s", rows - 10);
 }
@@ -851,12 +851,12 @@ test "benchmark: relational leapfrog skipping a filtered large relation" {
     // The large side is filtered, so it is the driver; the small side's
     // keys make its scan skip ahead (`Operator.skipBelow`).
     const inputs = try std.fmt.allocPrint(gpa,
-        \\def large(key i: i64, w: i64) {{ i in 0..{d} and w = i * 3 }}
-        \\def small(key i: i64, a: i64) {{ exists n {{ n in 0..{d} and i = n * {d} and a = n + 7 }} }}
+        \\define large(i: i64) -> (w: i64) {{ i in 0..{d} and w = i * 3 }}
+        \\define small(i: i64) -> (a: i64) {{ exists n {{ n in 0..{d} and i = n * {d} and a = n + 7 }} }}
     , .{ rows, rows / step, step });
     defer gpa.free(inputs);
     const result =
-        \\def result(i: i64, s: i64) { exists w, a { large(i, w) and w >= 0 and small(i, a) and s = w + a } }
+        \\define result(i: i64, s: i64) { exists w, a { large(i, w) and w >= 0 and small(i, a) and s = w + a } }
     ;
     try measureLeapfrog(&bench, inputs, result, "i, s", rows / step);
 }
@@ -875,12 +875,12 @@ test "benchmark: relational leapfrog of two filtered relations" {
     const rows = bench.parameter("rows", 2_000, 2_000_000);
     // Two streams in key order: one drives, the other is buffered.
     const inputs = try std.fmt.allocPrint(gpa,
-        \\def weight(key i: i64, w: i64) {{ i in 0..{d} and w = i * 3 }}
-        \\def stock(key i: i64, a: i64) {{ i in 0..{d} and a = i + 7 }}
+        \\define weight(i: i64) -> (w: i64) {{ i in 0..{d} and w = i * 3 }}
+        \\define stock(i: i64) -> (a: i64) {{ i in 0..{d} and a = i + 7 }}
     , .{ rows, rows });
     defer gpa.free(inputs);
     const result =
-        \\def result(i: i64, s: i64) { exists w, a { weight(i, w) and w >= 30 and stock(i, a) and a >= 17 and s = w + a } }
+        \\define result(i: i64, s: i64) { exists w, a { weight(i, w) and w >= 30 and stock(i, a) and a >= 17 and s = w + a } }
     ;
     try measureLeapfrog(&bench, inputs, result, "i, s", rows - 10);
 }
@@ -956,15 +956,15 @@ fn countPaths(gpa: std.mem.Allocator, nodes: u32, edges: []const PathEdge) !Path
 
 /// The closure of `edge`: what is inside what.
 const path_closure =
-    \\def result(item: i64, part: i64) { edge(item, part, _) }
-    \\def result(item: i64, part: i64) { exists mid { result(item, mid) and edge(mid, part, _) } }
+    \\define result(item: i64, part: i64) { edge(item, part, _) }
+    \\define result(item: i64, part: i64) { exists mid { result(item, mid) and edge(mid, part, _) } }
 ;
 /// Every path with its depth and the product of its quantities, as in
 /// `examples/assembly_planning`, but without the route: paths that agree on
 /// these merge.
 const path_quantities =
-    \\def result(item: i64, part: i64, level: i64, qty: f64) { edge(item, part, qty) and level = 1 }
-    \\def result(item: i64, part: i64, level: i64, qty: f64) {
+    \\define result(item: i64, part: i64, level: i64, qty: f64) { edge(item, part, qty) and level = 1 }
+    \\define result(item: i64, part: i64, level: i64, qty: f64) {
     \\    exists mid, above, qty_above, each {
     \\        result(item, mid, above, qty_above) and edge(mid, part, each) and
     \\        level = above + 1 and depth(level) and qty = qty_above * each
@@ -974,10 +974,10 @@ const path_quantities =
 /// `path_quantities` with the route of each path, built with `concat`: one
 /// row per path.
 const path_routes =
-    \\def result(item: i64, part: i64, level: i64, route: string, qty: f64) {
+    \\define result(item: i64, part: i64, level: i64, route: string, qty: f64) {
     \\    edge(item, part, qty) and level = 1 and route = part as string
     \\}
-    \\def result(item: i64, part: i64, level: i64, route: string, qty: f64) {
+    \\define result(item: i64, part: i64, level: i64, route: string, qty: f64) {
     \\    exists mid, above, route_above, qty_above, each {
     \\        result(item, mid, above, route_above, qty_above) and edge(mid, part, each) and
     \\        level = above + 1 and depth(level) and
@@ -996,7 +996,7 @@ fn measurePaths(bench: *Bench, graph: []const u8, nodes: u32, edges: []const Pat
     const optimize = bench.parameter("optimize", 0, 1) == 1;
     const counts = try countPaths(gpa, nodes, edges);
     // The closure needs no depth; declared there, it would be dead.
-    const levels = try std.fmt.allocPrint(gpa, "def depth {{ 1..{d} }}\n", .{depth});
+    const levels = try std.fmt.allocPrint(gpa, "define depth {{ 1..{d} }}\n", .{depth});
     defer gpa.free(levels);
     const workloads = [_]struct { rules: []const u8, columns: []const u8, rows: u64, label: []const u8, depth: bool }{
         .{ .rules = path_closure, .columns = "item, part", .rows = counts.pairs, .label = "closure", .depth = false },
@@ -1027,7 +1027,7 @@ test "benchmark: relational paths through a tree" {
     const fanout = 4;
     // Node `c`'s parent is (c - 1) / 4: one path per (ancestor, descendant).
     const graph = try std.fmt.allocPrint(gpa,
-        \\def edge(key parent: i64, key child: i64, qty: f64) {{
+        \\define edge(parent: i64, child: i64) -> (qty: f64) {{
         \\    child in 1..{d} and parent = (child - 1) / {d} and qty = (child % 3 + 1) as f64
         \\}}
     , .{ n, fanout });
@@ -1055,7 +1055,7 @@ test "benchmark: relational paths through a layered graph" {
     // Each node of a layer uses three of the next, shared with other nodes:
     // a node starts 3 + 9 + ... paths, one per sequence of choices.
     const graph = try std.fmt.allocPrint(gpa,
-        \\def edge(key parent: i64, key child: i64, qty: f64) {{
+        \\define edge(parent: i64, child: i64) -> (qty: f64) {{
         \\    exists layer, i, j {{
         \\        layer in 0..{d} and i in 0..{d} and j in 0..{d} and
         \\        parent = layer * {d} + i and child = (layer + 1) * {d} + (i + j * 7) % {d} and
@@ -1094,7 +1094,7 @@ test "benchmark: relational paths along a chain" {
     // One path per pair, as many rounds as nodes, and routes of up to n
     // names.
     const graph = try std.fmt.allocPrint(gpa,
-        \\def edge(key parent: i64, key child: i64, qty: f64) {{
+        \\define edge(parent: i64, child: i64) -> (qty: f64) {{
         \\    parent in 0..{d} and child = parent + 1 and qty = (parent % 2 + 1) as f64
         \\}}
     , .{n - 1});

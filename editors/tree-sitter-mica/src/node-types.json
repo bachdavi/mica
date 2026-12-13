@@ -28,6 +28,10 @@
             "named": true
           },
           {
+            "type": "conditional",
+            "named": true
+          },
+          {
             "type": "exists",
             "named": true
           },
@@ -107,6 +111,10 @@
           },
           {
             "type": "cast",
+            "named": true
+          },
+          {
+            "type": "conditional",
             "named": true
           },
           {
@@ -202,6 +210,10 @@
             "named": true
           },
           {
+            "type": "conditional",
+            "named": true
+          },
+          {
             "type": "exists",
             "named": true
           },
@@ -265,19 +277,15 @@
       "required": true,
       "types": [
         {
+          "type": "domain_binding",
+          "named": true
+        },
+        {
           "type": "identifier",
           "named": true
         },
         {
-          "type": "range",
-          "named": true
-        },
-        {
-          "type": "relation_name",
-          "named": true
-        },
-        {
-          "type": "tuple",
+          "type": "local",
           "named": true
         }
       ]
@@ -324,6 +332,10 @@
         },
         {
           "type": "cast",
+          "named": true
+        },
+        {
+          "type": "conditional",
           "named": true
         },
         {
@@ -376,10 +388,6 @@
         },
         {
           "type": "read",
-          "named": true
-        },
-        {
-          "type": "rest",
           "named": true
         },
         {
@@ -481,6 +489,10 @@
           "named": true
         },
         {
+          "type": "conditional",
+          "named": true
+        },
+        {
           "type": "exists",
           "named": true
         },
@@ -544,7 +556,7 @@
     "named": true,
     "fields": {},
     "children": {
-      "multiple": false,
+      "multiple": true,
       "required": false,
       "types": [
         {
@@ -565,6 +577,10 @@
         },
         {
           "type": "cast",
+          "named": true
+        },
+        {
+          "type": "conditional",
           "named": true
         },
         {
@@ -597,6 +613,10 @@
         },
         {
           "type": "integer",
+          "named": true
+        },
+        {
+          "type": "local",
           "named": true
         },
         {
@@ -686,6 +706,10 @@
           "named": true
         },
         {
+          "type": "conditional",
+          "named": true
+        },
+        {
           "type": "default_argument",
           "named": true
         },
@@ -742,10 +766,6 @@
           "named": true
         },
         {
-          "type": "rest",
-          "named": true
-        },
-        {
           "type": "string",
           "named": true
         }
@@ -789,6 +809,10 @@
         },
         {
           "type": "cast",
+          "named": true
+        },
+        {
+          "type": "conditional",
           "named": true
         },
         {
@@ -855,6 +879,389 @@
     }
   },
   {
+    "type": "comprehension",
+    "named": true,
+    "fields": {
+      "condition": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "aggregate",
+            "named": true
+          },
+          {
+            "type": "binary_expression",
+            "named": true
+          },
+          {
+            "type": "boolean",
+            "named": true
+          },
+          {
+            "type": "call",
+            "named": true
+          },
+          {
+            "type": "cast",
+            "named": true
+          },
+          {
+            "type": "conditional",
+            "named": true
+          },
+          {
+            "type": "exists",
+            "named": true
+          },
+          {
+            "type": "external",
+            "named": true
+          },
+          {
+            "type": "field_access",
+            "named": true
+          },
+          {
+            "type": "field_default",
+            "named": true
+          },
+          {
+            "type": "float",
+            "named": true
+          },
+          {
+            "type": "forall",
+            "named": true
+          },
+          {
+            "type": "identifier",
+            "named": true
+          },
+          {
+            "type": "integer",
+            "named": true
+          },
+          {
+            "type": "membership",
+            "named": true
+          },
+          {
+            "type": "negation",
+            "named": true
+          },
+          {
+            "type": "not_expression",
+            "named": true
+          },
+          {
+            "type": "parenthesized_expression",
+            "named": true
+          },
+          {
+            "type": "read",
+            "named": true
+          },
+          {
+            "type": "string",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "aggregate",
+          "named": true
+        },
+        {
+          "type": "binary_expression",
+          "named": true
+        },
+        {
+          "type": "boolean",
+          "named": true
+        },
+        {
+          "type": "call",
+          "named": true
+        },
+        {
+          "type": "cast",
+          "named": true
+        },
+        {
+          "type": "conditional",
+          "named": true
+        },
+        {
+          "type": "domain_binding",
+          "named": true
+        },
+        {
+          "type": "exists",
+          "named": true
+        },
+        {
+          "type": "external",
+          "named": true
+        },
+        {
+          "type": "field_access",
+          "named": true
+        },
+        {
+          "type": "field_default",
+          "named": true
+        },
+        {
+          "type": "float",
+          "named": true
+        },
+        {
+          "type": "forall",
+          "named": true
+        },
+        {
+          "type": "identifier",
+          "named": true
+        },
+        {
+          "type": "integer",
+          "named": true
+        },
+        {
+          "type": "local",
+          "named": true
+        },
+        {
+          "type": "membership",
+          "named": true
+        },
+        {
+          "type": "negation",
+          "named": true
+        },
+        {
+          "type": "not_expression",
+          "named": true
+        },
+        {
+          "type": "parenthesized_expression",
+          "named": true
+        },
+        {
+          "type": "read",
+          "named": true
+        },
+        {
+          "type": "string",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "conditional",
+    "named": true,
+    "fields": {
+      "condition": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "aggregate",
+            "named": true
+          },
+          {
+            "type": "binary_expression",
+            "named": true
+          },
+          {
+            "type": "boolean",
+            "named": true
+          },
+          {
+            "type": "call",
+            "named": true
+          },
+          {
+            "type": "cast",
+            "named": true
+          },
+          {
+            "type": "conditional",
+            "named": true
+          },
+          {
+            "type": "exists",
+            "named": true
+          },
+          {
+            "type": "external",
+            "named": true
+          },
+          {
+            "type": "field_access",
+            "named": true
+          },
+          {
+            "type": "field_default",
+            "named": true
+          },
+          {
+            "type": "float",
+            "named": true
+          },
+          {
+            "type": "forall",
+            "named": true
+          },
+          {
+            "type": "identifier",
+            "named": true
+          },
+          {
+            "type": "integer",
+            "named": true
+          },
+          {
+            "type": "membership",
+            "named": true
+          },
+          {
+            "type": "negation",
+            "named": true
+          },
+          {
+            "type": "not_expression",
+            "named": true
+          },
+          {
+            "type": "parenthesized_expression",
+            "named": true
+          },
+          {
+            "type": "read",
+            "named": true
+          },
+          {
+            "type": "string",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "body",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "constant",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "aggregate",
+          "named": true
+        },
+        {
+          "type": "binary_expression",
+          "named": true
+        },
+        {
+          "type": "boolean",
+          "named": true
+        },
+        {
+          "type": "call",
+          "named": true
+        },
+        {
+          "type": "cast",
+          "named": true
+        },
+        {
+          "type": "conditional",
+          "named": true
+        },
+        {
+          "type": "exists",
+          "named": true
+        },
+        {
+          "type": "external",
+          "named": true
+        },
+        {
+          "type": "field_access",
+          "named": true
+        },
+        {
+          "type": "field_default",
+          "named": true
+        },
+        {
+          "type": "float",
+          "named": true
+        },
+        {
+          "type": "forall",
+          "named": true
+        },
+        {
+          "type": "identifier",
+          "named": true
+        },
+        {
+          "type": "integer",
+          "named": true
+        },
+        {
+          "type": "membership",
+          "named": true
+        },
+        {
+          "type": "negation",
+          "named": true
+        },
+        {
+          "type": "not_expression",
+          "named": true
+        },
+        {
+          "type": "parameter",
+          "named": true
+        },
+        {
+          "type": "parenthesized_expression",
+          "named": true
+        },
+        {
+          "type": "read",
+          "named": true
+        },
+        {
+          "type": "string",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "decision",
     "named": true,
     "fields": {
@@ -875,6 +1282,10 @@
           {
             "type": "parameters",
             "named": true
+          },
+          {
+            "type": "type",
+            "named": true
           }
         ]
       },
@@ -892,6 +1303,10 @@
         "multiple": false,
         "required": false,
         "types": [
+          {
+            "type": "head_domain",
+            "named": true
+          },
           {
             "type": "parameters",
             "named": true
@@ -926,6 +1341,10 @@
           },
           {
             "type": "cast",
+            "named": true
+          },
+          {
+            "type": "conditional",
             "named": true
           },
           {
@@ -991,79 +1410,7 @@
         "required": true,
         "types": [
           {
-            "type": "aggregate",
-            "named": true
-          },
-          {
-            "type": "binary_expression",
-            "named": true
-          },
-          {
-            "type": "boolean",
-            "named": true
-          },
-          {
-            "type": "call",
-            "named": true
-          },
-          {
-            "type": "cast",
-            "named": true
-          },
-          {
-            "type": "exists",
-            "named": true
-          },
-          {
-            "type": "external",
-            "named": true
-          },
-          {
-            "type": "field_access",
-            "named": true
-          },
-          {
-            "type": "field_default",
-            "named": true
-          },
-          {
-            "type": "float",
-            "named": true
-          },
-          {
-            "type": "forall",
-            "named": true
-          },
-          {
             "type": "identifier",
-            "named": true
-          },
-          {
-            "type": "integer",
-            "named": true
-          },
-          {
-            "type": "membership",
-            "named": true
-          },
-          {
-            "type": "negation",
-            "named": true
-          },
-          {
-            "type": "not_expression",
-            "named": true
-          },
-          {
-            "type": "parenthesized_expression",
-            "named": true
-          },
-          {
-            "type": "read",
-            "named": true
-          },
-          {
-            "type": "string",
             "named": true
           }
         ]
@@ -1089,7 +1436,7 @@
         "required": true,
         "types": [
           {
-            "type": "def",
+            "type": "define",
             "named": false
           },
           {
@@ -1106,10 +1453,6 @@
           },
           {
             "type": "minimize",
-            "named": false
-          },
-          {
-            "type": "output",
             "named": false
           },
           {
@@ -1141,7 +1484,25 @@
         "required": false,
         "types": [
           {
+            "type": "head_domain",
+            "named": true
+          },
+          {
             "type": "parameters",
+            "named": true
+          }
+        ]
+      },
+      "result": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "parameters",
+            "named": true
+          },
+          {
+            "type": "type",
             "named": true
           }
         ]
@@ -1159,9 +1520,50 @@
     }
   },
   {
+    "type": "domain_binding",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "comprehension",
+          "named": true
+        },
+        {
+          "type": "identifier",
+          "named": true
+        },
+        {
+          "type": "range",
+          "named": true
+        },
+        {
+          "type": "relation_name",
+          "named": true
+        },
+        {
+          "type": "tuple",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "entity",
     "named": true,
     "fields": {
+      "keys": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "parameters",
+            "named": true
+          }
+        ]
+      },
       "name": {
         "multiple": false,
         "required": true,
@@ -1175,7 +1577,7 @@
     },
     "children": {
       "multiple": true,
-      "required": true,
+      "required": false,
       "types": [
         {
           "type": "entity_expectation",
@@ -1243,6 +1645,10 @@
             "named": true
           },
           {
+            "type": "conditional",
+            "named": true
+          },
+          {
             "type": "exists",
             "named": true
           },
@@ -1306,23 +1712,15 @@
       "required": true,
       "types": [
         {
+          "type": "domain_binding",
+          "named": true
+        },
+        {
           "type": "identifier",
           "named": true
         },
         {
           "type": "quantifier_body",
-          "named": true
-        },
-        {
-          "type": "range",
-          "named": true
-        },
-        {
-          "type": "relation_name",
-          "named": true
-        },
-        {
-          "type": "tuple",
           "named": true
         }
       ]
@@ -1391,6 +1789,10 @@
         },
         {
           "type": "cast",
+          "named": true
+        },
+        {
+          "type": "conditional",
           "named": true
         },
         {
@@ -1481,6 +1883,10 @@
             "named": true
           },
           {
+            "type": "conditional",
+            "named": true
+          },
+          {
             "type": "exists",
             "named": true
           },
@@ -1551,6 +1957,10 @@
             "named": true
           },
           {
+            "type": "identifier",
+            "named": true
+          },
+          {
             "type": "read",
             "named": true
           }
@@ -1584,6 +1994,10 @@
           },
           {
             "type": "cast",
+            "named": true
+          },
+          {
+            "type": "conditional",
             "named": true
           },
           {
@@ -1650,11 +2064,121 @@
       "required": true,
       "types": [
         {
+          "type": "domain_binding",
+          "named": true
+        },
+        {
           "type": "identifier",
           "named": true
         },
         {
           "type": "quantifier_body",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "head_domain",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "domain_binding",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "local",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "aggregate",
+          "named": true
+        },
+        {
+          "type": "binary_expression",
+          "named": true
+        },
+        {
+          "type": "boolean",
+          "named": true
+        },
+        {
+          "type": "call",
+          "named": true
+        },
+        {
+          "type": "cast",
+          "named": true
+        },
+        {
+          "type": "comprehension",
+          "named": true
+        },
+        {
+          "type": "conditional",
+          "named": true
+        },
+        {
+          "type": "exists",
+          "named": true
+        },
+        {
+          "type": "external",
+          "named": true
+        },
+        {
+          "type": "field_access",
+          "named": true
+        },
+        {
+          "type": "field_default",
+          "named": true
+        },
+        {
+          "type": "float",
+          "named": true
+        },
+        {
+          "type": "forall",
+          "named": true
+        },
+        {
+          "type": "identifier",
+          "named": true
+        },
+        {
+          "type": "integer",
+          "named": true
+        },
+        {
+          "type": "membership",
+          "named": true
+        },
+        {
+          "type": "negation",
+          "named": true
+        },
+        {
+          "type": "not_expression",
+          "named": true
+        },
+        {
+          "type": "parameter",
+          "named": true
+        },
+        {
+          "type": "parenthesized_expression",
           "named": true
         },
         {
@@ -1662,7 +2186,11 @@
           "named": true
         },
         {
-          "type": "relation_name",
+          "type": "read",
+          "named": true
+        },
+        {
+          "type": "string",
           "named": true
         },
         {
@@ -1698,6 +2226,14 @@
         },
         {
           "type": "cast",
+          "named": true
+        },
+        {
+          "type": "comprehension",
+          "named": true
+        },
+        {
+          "type": "conditional",
           "named": true
         },
         {
@@ -1795,6 +2331,10 @@
       "required": false,
       "types": [
         {
+          "type": "constant",
+          "named": true
+        },
+        {
           "type": "decision",
           "named": true
         },
@@ -1808,6 +2348,10 @@
         },
         {
           "type": "module_declaration",
+          "named": true
+        },
+        {
+          "type": "output",
           "named": true
         },
         {
@@ -1858,6 +2402,10 @@
         },
         {
           "type": "cast",
+          "named": true
+        },
+        {
+          "type": "conditional",
           "named": true
         },
         {
@@ -1948,6 +2496,10 @@
           "named": true
         },
         {
+          "type": "conditional",
+          "named": true
+        },
+        {
           "type": "exists",
           "named": true
         },
@@ -2007,19 +2559,129 @@
     }
   },
   {
-    "type": "parameter",
+    "type": "output",
     "named": true,
     "fields": {
-      "key": {
+      "condition": {
         "multiple": false,
         "required": false,
         "types": [
           {
-            "type": "key",
+            "type": "aggregate",
+            "named": true
+          },
+          {
+            "type": "binary_expression",
+            "named": true
+          },
+          {
+            "type": "boolean",
+            "named": true
+          },
+          {
+            "type": "call",
+            "named": true
+          },
+          {
+            "type": "cast",
+            "named": true
+          },
+          {
+            "type": "conditional",
+            "named": true
+          },
+          {
+            "type": "exists",
+            "named": true
+          },
+          {
+            "type": "external",
+            "named": true
+          },
+          {
+            "type": "field_access",
+            "named": true
+          },
+          {
+            "type": "field_default",
+            "named": true
+          },
+          {
+            "type": "float",
+            "named": true
+          },
+          {
+            "type": "forall",
+            "named": true
+          },
+          {
+            "type": "identifier",
+            "named": true
+          },
+          {
+            "type": "integer",
+            "named": true
+          },
+          {
+            "type": "membership",
+            "named": true
+          },
+          {
+            "type": "negation",
+            "named": true
+          },
+          {
+            "type": "not_expression",
+            "named": true
+          },
+          {
+            "type": "parenthesized_expression",
+            "named": true
+          },
+          {
+            "type": "read",
+            "named": true
+          },
+          {
+            "type": "string",
             "named": true
           }
         ]
       },
+      "name": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "relation_name",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "domain_binding",
+          "named": true
+        },
+        {
+          "type": "identifier",
+          "named": true
+        },
+        {
+          "type": "projection",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "parameter",
+    "named": true,
+    "fields": {
       "name": {
         "multiple": false,
         "required": true,
@@ -2052,10 +2714,6 @@
       "types": [
         {
           "type": "parameter",
-          "named": true
-        },
-        {
-          "type": "rest",
           "named": true
         }
       ]
@@ -2090,6 +2748,10 @@
           "named": true
         },
         {
+          "type": "conditional",
+          "named": true
+        },
+        {
           "type": "exists",
           "named": true
         },
@@ -2149,12 +2811,23 @@
     }
   },
   {
-    "type": "quantifier_body",
+    "type": "projected_field",
     "named": true,
-    "fields": {},
+    "fields": {
+      "name": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      }
+    },
     "children": {
       "multiple": false,
-      "required": true,
+      "required": false,
       "types": [
         {
           "type": "aggregate",
@@ -2174,6 +2847,10 @@
         },
         {
           "type": "cast",
+          "named": true
+        },
+        {
+          "type": "conditional",
           "named": true
         },
         {
@@ -2206,6 +2883,120 @@
         },
         {
           "type": "integer",
+          "named": true
+        },
+        {
+          "type": "membership",
+          "named": true
+        },
+        {
+          "type": "negation",
+          "named": true
+        },
+        {
+          "type": "not_expression",
+          "named": true
+        },
+        {
+          "type": "parenthesized_expression",
+          "named": true
+        },
+        {
+          "type": "read",
+          "named": true
+        },
+        {
+          "type": "string",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "projection",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "local",
+          "named": true
+        },
+        {
+          "type": "projected_field",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "quantifier_body",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "aggregate",
+          "named": true
+        },
+        {
+          "type": "binary_expression",
+          "named": true
+        },
+        {
+          "type": "boolean",
+          "named": true
+        },
+        {
+          "type": "call",
+          "named": true
+        },
+        {
+          "type": "cast",
+          "named": true
+        },
+        {
+          "type": "conditional",
+          "named": true
+        },
+        {
+          "type": "exists",
+          "named": true
+        },
+        {
+          "type": "external",
+          "named": true
+        },
+        {
+          "type": "field_access",
+          "named": true
+        },
+        {
+          "type": "field_default",
+          "named": true
+        },
+        {
+          "type": "float",
+          "named": true
+        },
+        {
+          "type": "forall",
+          "named": true
+        },
+        {
+          "type": "identifier",
+          "named": true
+        },
+        {
+          "type": "integer",
+          "named": true
+        },
+        {
+          "type": "local",
           "named": true
         },
         {
@@ -2317,6 +3108,10 @@
           "named": true
         },
         {
+          "type": "conditional",
+          "named": true
+        },
+        {
           "type": "exists",
           "named": true
         },
@@ -2391,11 +3186,6 @@
     }
   },
   {
-    "type": "rest",
-    "named": true,
-    "fields": {}
-  },
-  {
     "type": "row",
     "named": true,
     "fields": {},
@@ -2447,6 +3237,10 @@
       "required": false,
       "types": [
         {
+          "type": "constant",
+          "named": true
+        },
+        {
           "type": "decision",
           "named": true
         },
@@ -2460,6 +3254,10 @@
         },
         {
           "type": "module_declaration",
+          "named": true
+        },
+        {
+          "type": "output",
           "named": true
         },
         {
@@ -2495,6 +3293,10 @@
         },
         {
           "type": "cast",
+          "named": true
+        },
+        {
+          "type": "conditional",
           "named": true
         },
         {
@@ -2576,7 +3378,7 @@
     "named": true,
     "fields": {},
     "children": {
-      "multiple": false,
+      "multiple": true,
       "required": true,
       "types": [
         {
@@ -2736,12 +3538,16 @@
     "named": false
   },
   {
+    "type": "choose",
+    "named": false
+  },
+  {
     "type": "comment",
     "named": true,
     "extra": true
   },
   {
-    "type": "def",
+    "type": "define",
     "named": false
   },
   {
@@ -2781,6 +3587,10 @@
     "named": true
   },
   {
+    "type": "if",
+    "named": false
+  },
+  {
     "type": "implies",
     "named": false
   },
@@ -2797,8 +3607,8 @@
     "named": true
   },
   {
-    "type": "key",
-    "named": true
+    "type": "let",
+    "named": false
   },
   {
     "type": "maximize",
@@ -2818,6 +3628,10 @@
   },
   {
     "type": "or",
+    "named": false
+  },
+  {
+    "type": "orelse",
     "named": false
   },
   {
@@ -2846,10 +3660,6 @@
   },
   {
     "type": "use",
-    "named": false
-  },
-  {
-    "type": "var",
     "named": false
   },
   {

@@ -567,7 +567,7 @@ fn endToEnd(gpa: Allocator, a: Allocator, d: Draw, text: []const u8, source: ext
     // after another column of the source is an error.
     var model: std.Io.Writer.Allocating = .init(a);
     const w = &model.writer;
-    try w.writeAll("def t(");
+    try w.writeAll("define t(");
     for (source.types, 0..) |ty, i| try w.print("{s}v{d}: {t}", .{ if (i == 0) "" else ", ", i, ty });
     try w.writeAll(") { @\"csv://t\"(");
     var next: usize = 0;
@@ -578,7 +578,7 @@ fn endToEnd(gpa: Allocator, a: Allocator, d: Draw, text: []const u8, source: ext
             next += 1;
         } else try w.writeAll("_");
     }
-    try w.writeAll(") }\ndef n(k: u64) { k = std::count { for ");
+    try w.writeAll(") }\ndefine n(k: u64) { k = std::count { for ");
     for (0..source.types.len) |i| try w.print("{s}v{d}", .{ if (i == 0) "" else ", ", i });
     try w.writeAll(" where t(");
     for (0..source.types.len) |i| try w.print("{s}v{d}", .{ if (i == 0) "" else ", ", i });

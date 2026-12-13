@@ -3,7 +3,7 @@
 //!
 //! A program has data tables, derived relations and sometimes a model:
 //! - tables of 1 to 90 columns and up to 400 rows of every scalar type, read
-//!   either from literal rows (`def raw_t { ... }` and a typed reader) or
+//!   either from literal rows (`define raw_t { ... }` and a typed reader) or
 //!   from a CSV file (`@"csv://t"`);
 //! - derived relations of random joins (sometimes 10 to 80 atoms over a few
 //!   shared variables), comparisons, arithmetic, negation, disjunction,
@@ -16,7 +16,7 @@
 //! - decisions with requirements, decision-dependent defs (aggregates,
 //!   wrappers, unions tagged by data, sums of aggregates) and an objective of
 //!   up to 90 summands. A requirement states its instances with a chain (a
-//!   typed head and `implies`, `forall keys where`, `forall key in`, nested
+//!   scalar `implies`, `forall keys where`, `forall key in`, nested
 //!   `forall`s, or none for a single instance), selected by data or by the
 //!   keys of a decision; data its constraint reads is asserted.
 //! Variables carry their types (`Ty`), so heads are written typed.
@@ -89,7 +89,12 @@ const Rel = struct {
     keyed: bool = false,
 };
 
-const Var = struct { name: []const u8, ty: Ty };
+const Var = struct {
+    name: []const u8,
+    ty: Ty,
+    /// A full positive call supplies a domain for an outer aggregate key.
+    group_key: bool = false,
+};
 
 const Gen = struct {
     smith: *Smith,
@@ -187,7 +192,7 @@ const Gen = struct {
         var raw: std.Io.Writer.Allocating = .init(g.a);
         var csv: std.Io.Writer.Allocating = .init(g.a);
         for (0..width) |c| try csv.writer.print("{s}c{d}", .{ if (c == 0) "" else ",", c });
-        try raw.writer.print("def raw_{s} {{ ", .{name});
+        try raw.writer.print("define raw_{s} {{ ", .{name});
         // A CSV file may not repeat a line (the connector rejects it), so a
         // row drawn twice is written once, in both forms.
         var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -224,11 +229,11 @@ const Gen = struct {
         var head: std.Io.Writer.Allocating = .init(g.a);
         var args: std.Io.Writer.Allocating = .init(g.a);
         for (cols, 0..) |ty, c| {
-            try head.writer.print("{s}{s}c{d}: {t}", .{ if (c == 0) "" else ", ", if (keyed and c == 0) "key " else "", c, ty });
+            try head.writer.print("{s}c{d}: {t}", .{ if (c == 0) "" else if (keyed and c == 1) ") -> (" else ", ", c, ty });
             try args.writer.print("{s}c{d}", .{ if (c == 0) "" else ", ", c });
         }
-        const literal_reader = try g.print("{s}\ndef {s}({s}) {{ raw_{s}({s}) }}", .{ raw.written(), name, head.written(), name, args.written() });
-        const csv_reader = try g.print("def {s}({s}) {{ @\"csv://{s}\"({s}) }}", .{ name, head.written(), name, args.written() });
+        const literal_reader = try g.print("{s}\ndefine {s}({s}) {{ raw_{s}({s}) }}", .{ raw.written(), name, head.written(), name, args.written() });
+        const csv_reader = try g.print("define {s}({s}) {{ @\"csv://{s}\"({s}) }}", .{ name, head.written(), name, args.written() });
         try g.decls.append(g.a, if (g.coin()) .{ .o = literal_reader, .v = csv_reader } else .{ .o = csv_reader, .v = literal_reader });
         try g.rels.append(g.a, .{ .name = name, .cols = cols, .rows = @floatFromInt(rows), .keyed = keyed });
     }
@@ -245,7 +250,7 @@ const Gen = struct {
     fn domain(g: *Gen) !void {
         const name = try g.relName("d");
         const n = g.range(1, 12);
-        try g.decls.append(g.a, try g.same("def {s} {{ 0..{d} }}", .{ name, n }));
+        try g.decls.append(g.a, try g.same("define {s} {{ 0..{d} }}", .{ name, n }));
         const cols = try g.a.alloc(Ty, 1);
         cols[0] = .i64;
         try g.rels.append(g.a, .{ .name = name, .cols = cols, .rows = @floatFromInt(n) });
@@ -308,6 +313,8 @@ const Body = struct {
         var out: std.Io.Writer.Allocating = .init(g.a);
         try out.writer.print("{s}(", .{rel.name});
         var binds_new = false;
+        const start = b.vars.items.len;
+        var complete = true;
         const explode = b.estimate * rel.rows > 50_000;
         for (rel.cols, 0..) |ty, i| {
             if (i != 0) try out.writer.writeAll(", ");
@@ -317,7 +324,10 @@ const Body = struct {
                 continue;
             };
             if (force_reuse or explode or g.rarely(8)) {
-                try out.writer.writeAll(if (g.coin() or ty == .symbolic) "_" else try g.literal(ty));
+                if (g.coin() or ty == .symbolic) {
+                    complete = false;
+                    try out.writer.writeByte('_');
+                } else try out.writer.writeAll(try g.literal(ty));
                 continue;
             }
             if (g.rarely(10) and ty != .symbolic) {
@@ -330,6 +340,9 @@ const Body = struct {
             binds_new = true;
         }
         try out.writer.writeByte(')');
+        if (complete) for (b.vars.items[start..]) |*v| {
+            v.group_key = true;
+        };
         if (binds_new) b.estimate *= @max(rel.rows, 1);
         return out.written();
     }
@@ -368,10 +381,9 @@ const Body = struct {
         };
     }
 
-    /// `t = @<kind>(value for ... where r(...) [and q(...)] [else default])`
+    /// `t = kind { value for ... where r(...) [and q(...)] } [orelse default]`
     /// binding `t`: anchored on a bound variable sometimes, and sometimes over
-    /// a join of two calls. `min` and `max`
-    /// sometimes give empty groups a default.
+    /// a join of two calls. `min`, `max` and `avg` need a default.
     fn aggregate(b: *Body, top: bool) !?Item {
         const g = b.g;
         var inner: std.ArrayList(Var) = .empty;
@@ -396,8 +408,10 @@ const Body = struct {
                     }
                 }
                 if (ty != .symbolic and g.rarely(4)) if (b.pick(ty)) |v| {
-                    try args.writer.writeAll(v.name);
-                    continue;
+                    if (v.group_key) {
+                        try args.writer.writeAll(v.name);
+                        continue;
+                    }
                 };
                 const v = try g.freshVar(ty);
                 try inner.append(g.a, v);
@@ -425,7 +439,7 @@ const Body = struct {
         }
         const head = if (counting) try g.print("count {{ for", .{}) else try g.print("{s} {{ {s} for", .{ kind, value.?.name });
         // `min`, `max` and `avg` give an empty group its value after the braces.
-        const default = if (zero) "" else try g.print(" else {s}", .{if (result_ty.float()) "0.0" else "0"});
+        const default = if (zero) "" else try g.print(" orelse {s}", .{if (result_ty.float()) "0.0" else "0"});
         const body = try std.mem.join(g.a, " and ", atoms.items);
         std.mem.reverse([]const u8, atoms.items);
         const body_reversed = try std.mem.join(g.a, " and ", atoms.items);
@@ -712,7 +726,7 @@ fn headText(g: *Gen, head: []const Var) ![]const u8 {
     return out.written();
 }
 
-/// `def <name>(head) { body }`, in a module when `module` is given. A
+/// `define <name>(head) { body }`, in a module when `module` is given. A
 /// module sees only its own declarations, so it brings in the top-level
 /// relations the body reads.
 fn declare(g: *Gen, module: ?[]const u8, name: []const u8, head: []const Var, body: Item) !void {
@@ -720,12 +734,12 @@ fn declare(g: *Gen, module: ?[]const u8, name: []const u8, head: []const Var, bo
     if (module) |ns| {
         const uses = try topLevelUses(g, body.o);
         try g.decls.append(g.a, .{
-            .o = try g.print("module {s} {{ {s}def {s}({s}) {{ {s} }} }}", .{ ns, uses, name, h, body.o }),
-            .v = try g.print("module {s} {{ {s}def {s}({s}) {{ {s} }} }}", .{ ns, uses, name, h, body.v }),
+            .o = try g.print("module {s} {{ {s}define {s}({s}) {{ {s} }} }}", .{ ns, uses, name, h, body.o }),
+            .v = try g.print("module {s} {{ {s}define {s}({s}) {{ {s} }} }}", .{ ns, uses, name, h, body.v }),
         });
     } else try g.decls.append(g.a, .{
-        .o = try g.print("def {s}({s}) {{ {s} }}", .{ name, h, body.o }),
-        .v = try g.print("def {s}({s}) {{ {s} }}", .{ name, h, body.v }),
+        .o = try g.print("define {s}({s}) {{ {s} }}", .{ name, h, body.o }),
+        .v = try g.print("define {s}({s}) {{ {s} }}", .{ name, h, body.v }),
     });
 }
 
@@ -793,10 +807,10 @@ fn recursion(g: *Gen) !void {
         try base.writer.print("{s}{s}", .{ sep, if (c == i) "x" else if (c == j) "y" else "_" });
         try step.writer.print("{s}{s}", .{ sep, if (c == i) "y" else if (c == j) "z" else "_" });
     }
-    try g.decls.append(g.a, try g.same("def {s}(x: {t}, y: {t}) {{ {s}({s}) }}", .{ name, ty, ty, rel.name, base.written() }));
+    try g.decls.append(g.a, try g.same("define {s}(x: {t}, y: {t}) {{ {s}({s}) }}", .{ name, ty, ty, rel.name, base.written() }));
     try g.decls.append(g.a, .{
-        .o = try g.print("def {s}(x: {t}, z: {t}) {{ exists y {{ {s}(x, y) and {s}({s}) }} }}", .{ name, ty, ty, name, rel.name, step.written() }),
-        .v = try g.print("def {s}(x: {t}, z: {t}) {{ exists y {{ {s}({s}) and {s}(x, y) }} }}", .{ name, ty, ty, rel.name, step.written(), name }),
+        .o = try g.print("define {s}(x: {t}, z: {t}) {{ exists y {{ {s}(x, y) and {s}({s}) }} }}", .{ name, ty, ty, name, rel.name, step.written() }),
+        .v = try g.print("define {s}(x: {t}, z: {t}) {{ exists y {{ {s}({s}) and {s}(x, y) }} }}", .{ name, ty, ty, rel.name, step.written(), name }),
     });
     const cols = try g.a.alloc(Ty, 2);
     cols[0] = ty;
@@ -981,24 +995,22 @@ fn require(g: *Gen, name: []const u8, instances: Instances, locals: []const []co
 
 /// One program's text of a requirement. The chain's form is drawn for each
 /// program, so a program and its variant often state the same instances
-/// (and key columns) differently: a typed head and `implies`, `forall keys
+/// (and key columns) differently: a scalar `implies`, `forall keys
 /// where`, `forall key in`, and a nested `forall` or its flattening.
 fn stated(g: *Gen, name: []const u8, instances: Instances, variant: bool, constraint: []const u8) ![]const u8 {
     const selecting: ?[]const u8 = if (instances.selecting) |s| (if (variant) s.v else s.o) else null;
     if (instances.keys.len == 0) {
         assert(instances.inner == null);
-        const head = if (g.coin()) "()" else "";
-        const s = selecting orelse return g.print("require {s}{s} {{ {s} }}", .{ name, head, constraint });
-        return g.print("require {s}{s} {{ {s} implies {s} }}", .{ name, head, s, constraint });
+        const s = selecting orelse return g.print("require {s} {{ {s} }}", .{ name, constraint });
+        return g.print("require {s} {{ {s} implies {s} }}", .{ name, s, constraint });
     }
     const s = selecting.?;
     const all = try std.mem.concat(g.a, Var, &.{ instances.keys, instances.inner_keys });
     if (instances.inner) |item| {
         const inner = if (variant) item.v else item.o;
-        return switch (g.below(4)) {
-            0 => g.print("require {s}({s}) {{ {s} implies forall {s} where {s} {{ {s} }} }}", .{ name, try headText(g, instances.keys), s, try varNames(g, instances.inner_keys), inner, constraint }),
-            1 => g.print("require {s} {{ forall {s} where {s} {{ forall {s} where {s} {{ {s} }} }} }}", .{ name, try varNames(g, instances.keys), s, try varNames(g, instances.inner_keys), inner, constraint }),
-            2 => g.print("require {s}({s}) {{ {s} and {s} implies {s} }}", .{ name, try headText(g, all), s, inner, constraint }),
+        return switch (g.below(3)) {
+            0 => g.print("require {s} {{ forall {s} where {s} {{ forall {s} where {s} {{ {s} }} }} }}", .{ name, try varNames(g, instances.keys), s, try varNames(g, instances.inner_keys), inner, constraint }),
+            1 => g.print("require {s} {{ forall {s} where {s} and {s} {{ {s} }} }}", .{ name, try varNames(g, all), s, inner, constraint }),
             else => g.print("require {s} {{ forall {s} where {s} and {s} {{ {s} }} }}", .{ name, try varNames(g, all), inner, s, constraint }),
         };
     }
@@ -1006,7 +1018,6 @@ fn stated(g: *Gen, name: []const u8, instances: Instances, variant: bool, constr
         assert(instances.keys.len == 1);
         return g.print("require {s} {{ forall {s} in {s} {{ {s} }} }}", .{ name, instances.keys[0].name, relation, constraint });
     };
-    if (g.coin()) return g.print("require {s}({s}) {{ {s} implies {s} }}", .{ name, try headText(g, instances.keys), s, constraint });
     return g.print("require {s} {{ forall {s} where {s} {{ {s} }} }}", .{ name, try varNames(g, instances.keys), s, constraint });
 }
 
@@ -1092,7 +1103,7 @@ fn requirements(g: *Gen, key: Ty, decisions: usize, domain: []const u8) !void {
                     break :blk .{ .o = try g.print("(exists k {{ {s} }})", .{s.o}), .v = try g.print("(exists k {{ {s} }})", .{s.v}) };
                 } else null;
                 try require(g, name, .{ .selecting = antecedent }, &.{"t"}, &.{
-                    try g.same("t = avg {{ v for k, v where {s}(k, v) }} else -1.0", .{x}),
+                    try g.same("t = avg {{ v for k, v where {s}(k, v) }} orelse -1.0", .{x}),
                     try comparison(g, "t", ops[g.below(2)], c),
                 });
             },
@@ -1135,13 +1146,13 @@ fn requirements(g: *Gen, key: Ty, decisions: usize, domain: []const u8) !void {
                     try comparison(g, "v", ops[g.below(2)], c),
                 });
             },
-            // A decision-dependent def with data coefficients.
+            // A decision-dependent define with data coefficients.
             else => if (tableWith(g, key, .f64)) |t| {
                 const s = try g.relName("cost");
                 const call = try callAt(g, t.rel, &.{ t.key, t.other }, &.{ "k", "w" });
                 try g.decls.append(g.a, .{
-                    .o = try g.print("def {s}(t: f64) {{ t = sum {{ w * v + {s} for k, v, w where {s}(k, v) and {s} }} }}", .{ s, c, x, call }),
-                    .v = try g.print("def {s}(t: f64) {{ sum {{ {s} + v * w for w, v, k where {s} and {s}(k, v) }} = t }}", .{ s, c, call, x }),
+                    .o = try g.print("define {s} -> (t: f64) {{ t = sum {{ w * v + {s} for k, v, w where {s}(k, v) and {s} }} }}", .{ s, c, x, call }),
+                    .v = try g.print("define {s} -> (t: f64) {{ sum {{ {s} + v * w for w, v, k where {s} and {s}(k, v) }} = t }}", .{ s, c, call, x }),
                 });
                 try g.symbolic.append(g.a, s);
             },
@@ -1163,13 +1174,13 @@ fn model(g: *Gen) !void {
     const decisions = g.range(1, 3);
     for (0..decisions) |i| {
         const kind = ([_][]const u8{ "continuous", "integer", "binary" })[g.below(3)];
-        try g.decls.append(g.a, try g.same("var x{d}(k: {t}) -> (v: {s}) {{ {s}(k{s}) and v >= 0.0 and v <= {d}.0 }}", .{ i, key, kind, rel.name, rest.written(), g.range(1, 9) }));
+        try g.decls.append(g.a, try g.same("choose x{d}(k: {t}) -> (v: {s}) {{ {s}(k{s}) and v >= 0.0 and v <= {d}.0 }}", .{ i, key, kind, rel.name, rest.written(), g.range(1, 9) }));
         // Its sum, scaled, as a decision-dependent value.
         const name = try g.relName("s");
         const scale = g.below(4);
         try g.decls.append(g.a, .{
-            .o = try g.print("def {s}(t: f64) {{ t = sum {{ {d}.5 * v for k, v where x{d}(k, v) }} }}", .{ name, scale, i }),
-            .v = try g.print("def {s}(t: f64) {{ sum {{ v * {d}.5 for v, k where x{d}(k, v) }} = t }}", .{ name, scale, i }),
+            .o = try g.print("define {s} -> (t: f64) {{ t = sum {{ {d}.5 * v for k, v where x{d}(k, v) }} }}", .{ name, scale, i }),
+            .v = try g.print("define {s} -> (t: f64) {{ sum {{ v * {d}.5 for v, k where x{d}(k, v) }} = t }}", .{ name, scale, i }),
         });
         try g.symbolic.append(g.a, name);
         // A lower bound for every key of the decision.
@@ -1184,13 +1195,13 @@ fn model(g: *Gen) !void {
     for (0..g.below(4)) |_| {
         const name = try g.relName("w");
         switch (g.below(3)) {
-            0 => try g.decls.append(g.a, try g.same("def {s}(t: f64) {{ {s}(t) }}", .{ name, syms[g.below(syms.len)] })),
+            0 => try g.decls.append(g.a, try g.same("define {s} -> (t: f64) {{ {s}(t) }}", .{ name, syms[g.below(syms.len)] })),
             1 => {
                 const p = syms[g.below(syms.len)];
                 const q = syms[g.below(syms.len)];
                 try g.decls.append(g.a, .{
-                    .o = try g.print("def {s}(t: f64) {{ exists a, b {{ {s}(a) and {s}(b) and t = a + b }} }}", .{ name, p, q }),
-                    .v = try g.print("def {s}(t: f64) {{ exists b, a {{ t = b + a and {s}(b) and {s}(a) }} }}", .{ name, q, p }),
+                    .o = try g.print("define {s} -> (t: f64) {{ exists a, b {{ {s}(a) and {s}(b) and t = a + b }} }}", .{ name, p, q }),
+                    .v = try g.print("define {s} -> (t: f64) {{ exists b, a {{ t = b + a and {s}(b) and {s}(a) }} }}", .{ name, q, p }),
                 });
             },
             else => {
@@ -1209,12 +1220,12 @@ fn model(g: *Gen) !void {
                     try v.writer.print("{s}{s}", .{ if (i == 0) "" else " or ", branches.items[branches.items.len - 1 - i].v });
                 }
                 try g.decls.append(g.a, .{
-                    .o = try g.print("def {s}(n: string, c: f64) {{ {s} }}", .{ line, o.written() }),
-                    .v = try g.print("def {s}(n: string, c: f64) {{ {s} }}", .{ line, v.written() }),
+                    .o = try g.print("define {s}(n: string, c: f64) {{ {s} }}", .{ line, o.written() }),
+                    .v = try g.print("define {s}(n: string, c: f64) {{ {s} }}", .{ line, v.written() }),
                 });
                 try g.decls.append(g.a, .{
-                    .o = try g.print("def {s}(t: f64) {{ t = sum {{ c for n, c where {s}(n, c) }} }}", .{ name, line }),
-                    .v = try g.print("def {s}(t: f64) {{ sum {{ c for c, n where {s}(n, c) }} = t }}", .{ name, line }),
+                    .o = try g.print("define {s} -> (t: f64) {{ t = sum {{ c for n, c where {s}(n, c) }} }}", .{ name, line }),
+                    .v = try g.print("define {s} -> (t: f64) {{ sum {{ c for c, n where {s}(n, c) }} = t }}", .{ name, line }),
                 });
             },
         }

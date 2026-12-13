@@ -194,14 +194,14 @@ const Generator = struct {
     }
 
     fn expand(g: *Generator, index: Ebnf.NodeIndex) Allocator.Error!void {
-        const hash: u32 = @intFromEnum(index);
+        const hash: u32 = @backingInt(index);
         g.depth += 1;
         defer g.depth -= 1;
         switch (g.grammar.node(index)) {
             .terminal => |text| try g.token(text),
             .special => |text| std.debug.panic("special sequence '{s}' outside a lexical rule", .{text}),
             .end => {},
-            .rule => |r| if (g.grammar.lexical[@intFromEnum(r)]) {
+            .rule => |r| if (g.grammar.lexical[@backingInt(r)]) {
                 try g.lexicalToken(r);
             } else {
                 defer g.expansions += 1;
@@ -242,12 +242,12 @@ const Generator = struct {
     fn pick(g: *Generator, alternatives: []const Ebnf.NodeIndex, hash: u32) usize {
         if (!g.exhausted()) return g.choices.below(alternatives.len, hash);
         var lowest: u32 = std.math.maxInt(u32);
-        for (alternatives) |alternative| lowest = @min(lowest, g.grammar.min_height[@intFromEnum(alternative)]);
+        for (alternatives) |alternative| lowest = @min(lowest, g.grammar.min_height[@backingInt(alternative)]);
         var shallow: usize = 0;
-        for (alternatives) |alternative| shallow += @intFromBool(g.grammar.min_height[@intFromEnum(alternative)] == lowest);
+        for (alternatives) |alternative| shallow += @intFromBool(g.grammar.min_height[@backingInt(alternative)] == lowest);
         var nth = g.choices.below(shallow, hash);
         for (alternatives, 0..) |alternative, i| {
-            if (g.grammar.min_height[@intFromEnum(alternative)] != lowest) continue;
+            if (g.grammar.min_height[@backingInt(alternative)] != lowest) continue;
             if (nth == 0) return i;
             nth -= 1;
         }
@@ -270,7 +270,7 @@ const Generator = struct {
                 else => if (g.slotHere()) |slot| {
                     const previous = if (g.tokens.items.len == 0) "" else g.tokens.items[g.tokens.items.len - 1];
                     const declares = switch (slot) {
-                        .relation => for ([_][]const u8{ "def", "var", "output", "require", "expect", "minimize", "maximize" }) |keyword| {
+                        .relation => for ([_][]const u8{ "define", "choose", "output", "require", "expect", "minimize", "maximize" }) |keyword| {
                             if (std.mem.eql(u8, previous, keyword)) break true;
                         } else false,
                         .entity => std.mem.eql(u8, previous, "entity"),
@@ -298,7 +298,7 @@ const Generator = struct {
                         if (!g.inQualifiedName(module)) return g.token(module);
                     };
                     const names = slot.names();
-                    return g.token(names[g.choices.below(names.len, hash +% @intFromEnum(slot) +% 3)]);
+                    return g.token(names[g.choices.below(names.len, hash +% @backingInt(slot) +% 3)]);
                 },
             }
         }
@@ -379,7 +379,7 @@ const Generator = struct {
 
     /// Characters of a lexical rule; repetitions stay short.
     fn spell(g: *Generator, index: Ebnf.NodeIndex, depth: u32) Allocator.Error!void {
-        const hash: u32 = @intFromEnum(index) +% 0x10000;
+        const hash: u32 = @backingInt(index) +% 0x10000;
         switch (g.grammar.node(index)) {
             .terminal => |text| try g.spelling.appendSlice(g.a, text),
             .special => |text| try g.spelling.append(g.a, g.special(text, hash)),
@@ -573,7 +573,7 @@ fn one(gpa: Allocator, grammar: *const Ebnf, choices: Choices, counts: *Counts) 
     if (counts.analyzed_alternatives.len != 0) for (generator.taken.items) |taken| {
         counts.generated_alternatives[taken.id] = true;
         if (declarationOf(generator.declarations.items, taken.token)) |d| if (dropped[d]) continue;
-        if (@intFromEnum(reached) >= @intFromEnum(Reached.analysis)) counts.analyzed_alternatives[taken.id] = true;
+        if (@backingInt(reached) >= @backingInt(Reached.analysis)) counts.analyzed_alternatives[taken.id] = true;
         if (reached == .planning) counts.planned_alternatives[taken.id] = true;
     };
     try checkMutant(gpa, a, grammar, choices, generator.tokens.items, counts);
@@ -775,7 +775,7 @@ fn reportCoverage(grammar: *const Ebnf, counts: *const Counts) !void {
             .optional, .repeat => 2,
             else => continue,
         };
-        const base = grammar.alternative_base[@intFromEnum(index)];
+        const base = grammar.alternative_base[@backingInt(index)];
         for (base..base + width) |id| {
             total += 1;
             analyzed += @intFromBool(counts.analyzed_alternatives[id]);
@@ -859,7 +859,7 @@ test "fuzz mica syntax deterministic programs" {
             .optional, .repeat => 2,
             else => continue,
         };
-        const base = grammar.alternative_base[@intFromEnum(index)];
+        const base = grammar.alternative_base[@backingInt(index)];
         for (base..base + width) |id| if (!counts.generated_alternatives[id]) {
             var buffer: [256]u8 = undefined;
             var out: std.Io.Writer = .fixed(&buffer);
@@ -905,6 +905,7 @@ test "fuzz mica syntax corpus: the parser and mica.ebnf agree on the docs and ex
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".mica")) continue;
+        if (std.mem.indexOf(u8, entry.path, "/.mica/") != null) continue;
         const text = try entry.dir.readFileAlloc(io, entry.basename, a, .unlimited);
         try sources.append(a, try a.dupeSentinel(u8, text, 0));
     }

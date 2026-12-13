@@ -360,11 +360,7 @@ fn nextRound(gpa: std.mem.Allocator, compilation: *const Compilation, rounds: *R
         }
         // What grounding checks of the data holds for what the results
         // define, too.
-        const missing_keys = try report.missingKeys(gpa, state);
-        const missing_casts = try report.entityCasts(gpa, air, state);
-        const missing_reads = try report.readChecks(gpa, air, state);
-        if (missing_keys or missing_casts) break :blk error.MissingKey;
-        if (missing_reads) break :blk error.MissingRead;
+        if (try report.integrity(gpa, air, state)) |failure| break :blk if (failure == .key) error.MissingKey else error.MissingRead;
         break :blk model_builder.absorb(gpa, plan, state, grounding, .{ .failed = &failed }, &rounds.lazy.?);
     };
     return added catch |e| {
@@ -451,11 +447,7 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
             failed = null;
             break :blk error.UndefinedOperation;
         }
-        const missing_keys = try report.missingKeys(gpa, state);
-        const missing_casts = try report.entityCasts(gpa, air, state);
-        const missing_reads = try report.readChecks(gpa, air, state);
-        if (missing_keys or missing_casts) break :blk error.MissingKey;
-        if (missing_reads) break :blk error.MissingRead;
+        if (try report.integrity(gpa, air, state)) |failure| break :blk if (failure == .key) error.MissingKey else error.MissingRead;
         try report.entityLiterals(air, state);
         artifact.metadata.idle_changes = try Report.findIdleChanges(artifact.allocator, plan, air, state);
         try report.idleChanges(air, artifact.metadata.idle_changes);
@@ -554,11 +546,11 @@ fn expectRun(model: []const u8, config: ProjectConfig, snapshot: anytype) !void 
 test "a run solves, prints its summary and outputs, and reports failed expectations" {
     const model =
         \\use std::sum;
-        \\def demand(key k: i64, n: f64) { (1, 3.0); (2, 4.0) }
-        \\var ship(k: i64) -> (v: continuous) { k in demand and v >= 0.0 and v <= 10.0 }
+        \\define demand(k: i64) -> (n: f64) { (1, 3.0); (2, 4.0) }
+        \\choose ship(k: i64) -> (v: continuous) { k in demand and v >= 0.0 and v <= 10.0 }
         \\require meet { forall k in demand { ship[k] >= demand[k] } }
         \\minimize cost { sum { ship[k] for k } }
-        \\output plan(k, v) { k in demand and v = ship[k] }
+        \\output plan { for k in demand { k, v: ship[k] } }
         \\expect small { forall k in demand { ship[k] <= 3.5 } }
         \\
     ;
@@ -603,8 +595,8 @@ test "a run solves, prints its summary and outputs, and reports failed expectati
 test "a run reports infeasible requirements and data errors at the source" {
     // The bound and the requirement conflict.
     try expectRun(
-        \\def cap(key k: i64, n: f64) { (1, 2.0) }
-        \\var x(k: i64) -> (v: continuous) { k in cap and v >= 0.0 and v <= cap[k] }
+        \\define cap(k: i64) -> (n: f64) { (1, 2.0) }
+        \\choose x(k: i64) -> (v: continuous) { k in cap and v >= 0.0 and v <= cap[k] }
         \\require over { forall k in cap { x[k] >= 5.0 } }
         \\
     , .{}, snaptest.snap(@src(),
@@ -637,30 +629,30 @@ test "a run reports infeasible requirements and data errors at the source" {
     ));
     // Two rows with one key.
     try expectRun(
-        \\def cap(key k: i64, n: f64) { (1, 2.0); (1, 3.0) }
-        \\var x(k: i64) -> (v: continuous) { k in cap and v >= 0.0 and v <= cap[k] }
+        \\define cap(k: i64) -> (n: f64) { (1, 2.0); (1, 3.0) }
+        \\choose x(k: i64) -> (v: continuous) { k in cap and v >= 0.0 and v <= cap[k] }
         \\
     , .{}, snaptest.snap(@src(),
         \\--- stderr
-        \\model.mica:1:31: error: grounding failed: 'cap' has two rows with key (1), but a relation with `key` columns has one row per key; keep one
+        \\model.mica:1:34: error: grounding failed: 'cap' has two rows with key (1), but a keyed relation has one row per key; keep one
         \\  |
-        \\1 | def cap(key k: i64, n: f64) { (1, 2.0); (1, 3.0) }
-        \\  |                               ^
+        \\1 | define cap(k: i64) -> (n: f64) { (1, 2.0); (1, 3.0) }
+        \\  |                                  ^
         \\--- status 1
         \\
     ));
     // An operation without a result.
     try expectRun(
-        \\def stock(key k: i64, n: i64) { (1, 6); (2, 0) }
-        \\def share(key k: i64, s: i64) { k in stock and s = 6 % stock[k] }
-        \\var x(k: i64) -> (v: continuous) { k in share and v >= 0.0 }
+        \\define stock(k: i64) -> (n: i64) { (1, 6); (2, 0) }
+        \\define share(k: i64) -> (s: i64) { k in stock and s = 6 % stock[k] }
+        \\choose x(k: i64) -> (v: continuous) { k in share and v >= 0.0 }
         \\
     , .{}, snaptest.snap(@src(),
         \\--- stderr
-        \\model.mica:2:54: error: '%' has no result for 1 row of 'share' (division by zero)
+        \\model.mica:2:57: error: '%' has no result for 1 row of 'share' (division by zero)
         \\  |
-        \\2 | def share(key k: i64, s: i64) { k in stock and s = 6 % stock[k] }
-        \\  |                                                      ^
+        \\2 | define share(k: i64) -> (s: i64) { k in stock and s = 6 % stock[k] }
+        \\  |                                                         ^
         \\model.mica: grounding failed: operations without a result (see above) are errors; guard them (e.g. `c != 0.0 and r = l / c`)
         \\--- status 1
         \\
@@ -671,12 +663,12 @@ test "a lazy requirement is solved again until a solve adds no row" {
     const model =
         \\use solution;
         \\use std::sum;
-        \\def need(key k: i64, n: f64) { (1, 3.0); (2, 0.0); (3, 1.0) }
-        \\var x(k: i64) -> (v: continuous) { k in need and v >= 0.0 and v <= 9.0 }
+        \\define need(k: i64) -> (n: f64) { (1, 3.0); (2, 0.0); (3, 1.0) }
+        \\choose x(k: i64) -> (v: continuous) { k in need and v >= 0.0 and v <= 9.0 }
         \\minimize total { sum { x[k] for k } }
-        \\def short(k: i64) { solution::x::value[k] < need[k] }
+        \\define short(k: i64) { solution::x::value[k] < need[k] }
         \\require enough { forall k in short { x[k] >= need[k] } }
-        \\output level(k, v) { k in need and v = x[k] }
+        \\output level { for k in need { k, v: x[k] } }
         \\
     ;
     try expectRun(model, .{}, snaptest.snap(@src(),

@@ -19,12 +19,12 @@
 //!   their variables; filters built from
 //!   comparisons, string tests, negated calls, `not`, `or`, nested `exists`
 //!   and `forall`; positive recursion (values only from calls, so it ends);
-//! - a model: `var` declarations over generated domains with constant and
+//! - a model: `choose` declarations over generated domains with constant and
 //!   data-dependent bounds, symbolic definitions over them (aliases of
 //!   decision values, sums grouped by data keys, sums over earlier symbolic
 //!   definitions, unions with a constant branch), requirements, and an
 //!   objective. A requirement states its instances with one chain, then the
-//!   constraint: a head and `implies`, `forall keys where filter { }`,
+//!   constraint: `implies`, `forall keys where filter { }`,
 //!   `forall key in relation { }`, a head, `implies` and a nested `forall`,
 //!   or no chain at all (one instance, with or without an antecedent). The
 //!   selecting part is data like a rule's body (joins, comparisons, `not`,
@@ -44,9 +44,9 @@
 //!
 //! Generated programs avoid shapes where the engine and the spec are known
 //! to disagree or the engine refuses the model (see `Mode`): at most one
-//! partial conjunct per conjunction, no `or` in a `var`'s instance-domain
+//! partial conjunct per conjunction, no `or` in a `choose`'s instance-domain
 //! scope or in a requirement's constraint, no negation in a requirement's
-//! constraint, no definitions in `var` domains, requirement keys bound by
+//! constraint, no definitions in `choose` domains, requirement keys bound by
 //! calls of the selecting part.
 //!
 //! Smoke run (fixed seeds): zig build test-fuzz-differential -Dtest-filter='grammar fuzz deterministic'
@@ -218,7 +218,7 @@ const Node = union(enum) {
                 try w.writeAll(" where ");
                 try r.body.render(w, reversed);
                 try w.writeAll(" }");
-                if (r.default) |default| try w.print(" else {s}", .{default});
+                if (r.default) |default| try w.print(" orelse {s}", .{default});
                 if (reversed) try w.print(" = {s}", .{r.result});
             },
         }
@@ -231,7 +231,7 @@ const Relation = struct {
     /// Leading key columns of a decision relation; its other columns are
     /// decisions or symbolic (`float`).
     keys: usize,
-    /// A `var`, or a `def` whose value columns depend on decisions: data rules
+    /// A `choose`, or a `define` whose value columns depend on decisions: data rules
     /// never read it.
     decision: bool = false,
 };
@@ -256,7 +256,7 @@ const Mode = struct {
     aggregates: bool = true,
     /// A relation that may not be called (the recursive one, in negation).
     excluded: ?[]const u8 = null,
-    /// `or` is allowed. Off in the instance-domain scope of a `var` body
+    /// `or` is allowed. Off in the instance-domain scope of a `choose` body
     /// (positive `and`/`exists`): the oracle has no domain for `or`
     /// (`Formula.dom`); and in a requirement's constraint. A requirement's
     /// selecting part states its instances like a rule's body, `or` included.
@@ -776,8 +776,8 @@ const Generator = struct {
     }
 
     /// A literal table. Rows of a type literals do not infer (such as
-    /// `u8` or `f32`) are `def t<n> { rows }`, typed by
-    /// `def r<n>(c0: u8, ...) { t<n>(c0, ...) }`.
+    /// `u8` or `f32`) are `define t<n> { rows }`, typed by
+    /// `define r<n>(c0: u8, ...) { t<n>(c0, ...) }`.
     fn table(g: *Generator, out: Program) !void {
         const name = try g.relationName();
         const arity = 1 + g.draw(3);
@@ -787,7 +787,7 @@ const Generator = struct {
         for (columns) |c| wrapped = wrapped or !c.inferred();
         const rows = g.pickOf(u8, &table_sizes);
         var text: std.Io.Writer.Allocating = .init(g.a);
-        try text.writer.print("def {s}{s} {{ ", .{ if (wrapped) "t" else "", if (wrapped) name[1..] else name });
+        try text.writer.print("define {s}{s} {{ ", .{ if (wrapped) "t" else "", if (wrapped) name[1..] else name });
         var written: std.ArrayList([]const u8) = .empty;
         for (0..rows) |i| {
             if (i != 0) try text.writer.writeAll("; ");
@@ -811,13 +811,13 @@ const Generator = struct {
             const names = try g.a.alloc([]const u8, arity);
             for (names, 0..) |*n, i| n.* = try g.print("c{d}", .{i});
             const args = try std.mem.join(g.a, ", ", names);
-            const typing = try g.print("def {s}({s}) {{ t{s}({s}) }}", .{ name, try g.typedHead(names, columns), name[1..], args });
+            const typing = try g.print("define {s}({s}) {{ t{s}({s}) }}", .{ name, try g.typedHead(names, columns), name[1..], args });
             try out.declaration(typing, typing);
         }
         try g.relations.append(g.a, .{ .name = name, .columns = columns, .keys = arity });
     }
 
-    /// `def r(heads) { exists others { body } }`.
+    /// `define r(heads) { exists others { body } }`.
     fn rule(g: *Generator, out: Program) !void {
         var scope: Scope = .empty;
         const body = try g.conjunction(&scope, .{ .depth = 2 });
@@ -833,7 +833,7 @@ const Generator = struct {
             c.* = v.ty;
         }
         const full = try g.quantified(scope, names, body);
-        try out.formula(try g.print("def {s}({s}) {{ ", .{ name, try g.typedHead(names, columns) }), full, " }");
+        try out.formula(try g.print("define {s}({s}) {{ ", .{ name, try g.typedHead(names, columns) }), full, " }");
         try g.relations.append(g.a, .{ .name = name, .columns = columns, .keys = columns.len });
         for (names, columns) |n, ty| if (ty == .f64) try g.head_columns.append(g.a, .{ .name = n, .symbolic = false });
     }
@@ -859,11 +859,11 @@ const Generator = struct {
         for (step_heads, self.columns) |*h, ty| h.* = g.varOf(step_scope.items, ty) orelse return;
         for (step_heads, 0..) |h, i| for (step_heads[0..i]) |p| if (std.mem.eql(u8, h, p)) return;
         const full = try g.quantified(step_scope.items, step_heads, .{ .conj = items.items });
-        try out.formula(try g.print("def {s}({s}) {{ ", .{ name, try g.typedHead(step_heads, self.columns) }), full, " }");
+        try out.formula(try g.print("define {s}({s}) {{ ", .{ name, try g.typedHead(step_heads, self.columns) }), full, " }");
     }
 
     /// An expectation: false instances are reported before solving. With keys it
-    /// is `domain implies condition`, the condition a conjunction that may
+    /// is `forall keys where domain { condition }`, a conjunction that may
     /// read the keys; without, a formula that holds or does not.
     fn dataRequirement(g: *Generator, out: Program, index: usize) !void {
         var scope: Scope = .empty;
@@ -876,13 +876,17 @@ const Generator = struct {
         var then_scope: Scope = .empty;
         try then_scope.appendSlice(g.a, keys);
         const then = try g.conjunction(&then_scope, .{ .depth = 2, .disjunction = false, .negation = false });
-        try out.implication(try g.print("expect d{d}({s}) {{ ", .{ index, try g.typedVars(keys) }), full, try g.quantified(then_scope.items, names, then), " }");
+        try out.formula(try g.print("expect d{d} {{ ", .{index}), .{ .forall_where = .{
+            .vars = names,
+            .filter = try g.node(full),
+            .body = try g.node(try g.quantified(then_scope.items, names, then)),
+        } }, " }");
     }
 
-    /// `var q(keys) -> (v: kind, ...) { domain and bounds }`.
+    /// `choose q(keys) -> (v: kind, ...) { domain and bounds }`.
     fn decision(g: *Generator, out: Program, index: usize) !?Relation {
         var scope: Scope = .empty;
-        // Tests on data select the decision's keys, as in a `def` (engine
+        // Tests on data select the decision's keys, as in a `define` (engine
         // and spec agree).
         const domain = try g.conjunction(&scope, .{ .depth = 1, .values = false, .aggregates = false, .disjunction = false });
         const keys = try g.domainKeys(scope.items, 2);
@@ -907,9 +911,9 @@ const Generator = struct {
         const key_names = try g.a.alloc([]const u8, keys.len);
         for (keys, key_names) |k, *n| n.* = k.name;
         const body = try g.quantified(scope.items, key_names, .{ .conj = items.items });
-        // A decision without keys has no parentheses: `var q -> (v: continuous)`.
+        // A decision without keys has no parentheses: `choose q -> (v: continuous)`.
         const head = if (keys.len == 0) name else try g.print("{s}({s})", .{ name, try g.typedVars(keys) });
-        try out.formula(try g.print("var {s} -> ({s}) {{ ", .{ head, try std.mem.join(g.a, ", ", declared.items) }), body, " }");
+        try out.formula(try g.print("choose {s} -> ({s}) {{ ", .{ head, try std.mem.join(g.a, ", ", declared.items) }), body, " }");
         const columns = try g.a.alloc(Ty, keys.len + values);
         for (columns, 0..) |*c, i| c.* = if (i < keys.len) keys[i].ty else .f64;
         const r: Relation = .{ .name = name, .columns = columns, .keys = keys.len, .decision = true };
@@ -942,7 +946,7 @@ const Generator = struct {
         return .{ .node = .{ .leaf = try g.print("{s}({s})", .{ q.name, try std.mem.join(g.a, ", ", args.items) }) }, .value = value };
     }
 
-    /// A `def` whose value column depends on decisions:
+    /// A `define` whose value column depends on decisions:
     /// an alias of a value of `sources` (decisions or earlier symbolic
     /// definitions), or a sum of their values grouped by data keys, possibly
     /// united with a branch of constants for the same keys. Requirements and
@@ -953,14 +957,14 @@ const Generator = struct {
         var keys: []const Var = undefined;
         var value: []const u8 = undefined;
         if (g.chance(30)) {
-            // `def s(keys, v: f64) { q(keys, v, _) }`.
+            // `define s(keys, v: f64) { q(keys, v, _) }`.
             var scope: Scope = .empty;
             const c = try g.decisionCall(&scope, q);
             keys = scope.items;
             value = c.value;
-            try out.formula(try g.print("def {s}({s}{s}{s}: f64) {{ ", .{ name, try g.typedVars(keys), if (keys.len == 0) "" else ", ", value }), c.node, " }");
+            try out.formula(try g.print("define {s}({s}{s}{s}: f64) {{ ", .{ name, try g.typedVars(keys), if (keys.len == 0) "" else ", ", value }), c.node, " }");
         } else {
-            // `def s(keys, t: f64) { domain and t = sum { term for locals, v where q(..., v) } }`.
+            // `define s(keys, t: f64) { domain and t = sum { term for locals, v where q(..., v) } }`.
             var scope: Scope = .empty;
             var domain: ?Node = null;
             if (g.chance(75)) domain = try g.conjunction(&scope, .{ .depth = 1, .disjunction = false, .negation = false });
@@ -987,7 +991,7 @@ const Generator = struct {
             const keyed = if (domain) |d| try g.quantified(scope.items, names, d) else null;
             if (keyed) |d| try conj.append(g.a, d);
             try conj.append(g.a, sum);
-            const head = try g.print("def {s}({s}{s}", .{ name, try g.typedVars(keys), if (keys.len == 0) "" else ", " });
+            const head = try g.print("define {s}({s}{s}", .{ name, try g.typedVars(keys), if (keys.len == 0) "" else ", " });
             try out.formula(try g.print("{s}{s}: f64) {{ ", .{ head, value }), .{ .conj = conj.items }, " }");
             if (keyed != null and keys.len > 0 and g.chance(20)) {
                 // A branch of data: the union's column stays symbolic.
@@ -1095,14 +1099,13 @@ const Generator = struct {
     ///
     /// - no chain: one instance;
     /// - `forall k in r { [guard implies] constraint }`;
-    /// - `selecting implies constraint`, keys in the head (none: one instance
-    ///   if the antecedent holds);
+    /// - `selecting implies constraint`, one instance if the antecedent holds;
     /// - `forall keys where selecting { constraint }` (keys of any type);
-    /// - either of the last two with a nested `forall` binding more keys.
+    /// - a nested `forall` binding more keys.
     fn requirement(g: *Generator, out: Program, decisions: []const Relation, index: usize) !void {
         const q = g.pickOf(Relation, decisions);
         const name = try g.print("c{d}", .{index});
-        if (g.chance(12)) return out.formula(try g.print("require {s}{s} {{ ", .{ name, if (g.chance(50)) "()" else "" }), try g.constraint(&.{}, q), " }");
+        if (g.chance(12)) return out.formula(try g.print("require {s} {{ ", .{name}), try g.constraint(&.{}, q), " }");
         if (g.chance(15)) if (g.pickRelation(.{ .depth = 0 }, true)) |r| {
             const key: Var = .{ .name = try g.fresh(), .ty = r.columns[0] };
             var body = try g.constraint(&.{key}, q);
@@ -1126,13 +1129,12 @@ const Generator = struct {
         }
         if (q.keys > 0 and (items.items.len == 0 or g.chance(35))) try items.append(g.a, try g.keysCall(&scope, q));
         if (items.items.len == 0) return out.formula(try g.print("require {s} {{ ", .{name}), try g.constraint(&.{}, q), " }");
-        const headed = g.chance(60);
-        const keys = if (headed) try g.domainKeys(scope.items, 2) else try g.headsOf(scope.items, 2, &Ty.all, true);
+        const keys = if (g.chance(60)) try g.domainKeys(scope.items, 2) else try g.headsOf(scope.items, 2, &Ty.all, true);
         const names = try g.namesOf(keys);
         const selecting = try g.quantified(scope.items, names, .{ .conj = items.items });
         if (keys.len == 0) {
             // One instance if the antecedent holds, none otherwise.
-            return out.implication(try g.print("require {s}{s} {{ ", .{ name, if (g.chance(50)) "()" else "" }), selecting, try g.constraint(&.{}, q), " }");
+            return out.implication(try g.print("require {s} {{ ", .{name}), selecting, try g.constraint(&.{}, q), " }");
         }
 
         // A nested `forall` binds more keys, after the outer ones.
@@ -1166,7 +1168,6 @@ const Generator = struct {
             .forall_where => |f| .{ .forall_where = .{ .vars = f.vars, .filter = f.filter, .body = row } },
             else => unreachable,
         } else row.*;
-        if (headed) return out.implication(try g.print("require {s}({s}) {{ ", .{ name, try g.typedVars(keys) }), selecting, body, " }");
         try out.formula(try g.print("require {s} {{ ", .{name}), .{ .forall_where = .{ .vars = names, .filter = try g.node(selecting), .body = try g.node(body) } }, " }");
     }
 
@@ -1184,7 +1185,7 @@ const Generator = struct {
         locals[locals.len - 1] = c.value;
         const body: Node = .{ .reducer = .{ .result = "t", .kind = "sum", .value = try g.term(scope.items, c.value), .vars = locals, .body = try g.node(.{ .conj = parts.items }) } };
         // An objective is a term: it reads the value a relation computes.
-        try out.formula("def oValue(t: f64) { ", body, if (g.chance(50)) " } minimize o { oValue[] }" else " } maximize o { oValue[] }");
+        try out.formula("define oValue -> (t: f64) { ", body, if (g.chance(50)) " } minimize o { oValue }" else " } maximize o { oValue }");
     }
 };
 
@@ -1372,7 +1373,8 @@ test "grammar fuzz deterministic programs" {
         try one(&counts, &smith);
     }
     if (verbose()) std.debug.print("grammar fuzz: {d} matched, {d} unsupported, {d} rejected, {d} skipped, {d} oracle timeouts of {d}\n", .{ counts.matched, counts.unsupported, counts.rejected, counts.skipped, counts.timeouts, programs });
-    // Most programs must reach a real comparison, or the generator has drifted.
+    // Timeouts are counted separately from malformed generated programs.
+    try std.testing.expectEqual(0, counts.skipped);
     try std.testing.expect(counts.matched * 2 >= programs);
 }
 
@@ -1382,10 +1384,10 @@ test "grammar dependency check compares generated and inferred decision dependen
     const a = arena.allocator();
     const source =
         \\use std::{sum};
-        \\def r0 { 1; 2 }
-        \\def r1(x0: i64, x1: f64) { r0(x0) and x1 = 0.5 }
-        \\var q0(x2: i64) -> (v0: continuous) { r0(x2) and v0 >= 0.0 }
-        \\def s0(x3: i64, x4: f64) { r0(x3) and x4 = sum { 2.0 * x5 for x5 where q0(x3, x5) } }
+        \\define r0 { 1; 2 }
+        \\define r1(x0: i64, x1: f64) { r0(x0) and x1 = 0.5 }
+        \\choose q0(x2: i64) -> (v0: continuous) { r0(x2) and v0 >= 0.0 }
+        \\define s0(x3: i64, x4: f64) { r0(x3) and x4 = sum { 2.0 * x5 for x5 where q0(x3, x5) } }
         \\require c0 { forall x6 where s0(x6, _) { exists x7 { s0(x6, x7) and x7 <= 4.0 } } }
         \\minimize o { sum { x9 for x8, x9 where s0(x8, x9) } }
         \\

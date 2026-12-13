@@ -164,8 +164,8 @@ pub const starter =
     \\module source {
     \\    // An entity is a thing with a key: `p.hours` reads a field of the
     \\    // product with key `p`.
-    \\    entity Product { key name: string, margin: f64, hours: f64 }
-    \\    def Product {
+    \\    entity Product(name: string) { margin: f64, hours: f64 }
+    \\    define Product {
     \\        ("widget", 3.0, 2.0);
     \\        ("gizmo", 5.0, 4.0)
     \\    }
@@ -176,14 +176,14 @@ pub const starter =
     \\
     \\    // One decision per product. Individual bounds go directly to the
     \\    // solver as variable bounds.
-    \\    var make(p: Product) -> (units: integer) {
+    \\    choose make(p: Product) -> (units: integer) {
     \\        units >= 0
     \\    }
     \\
     \\    // Requirements express relationships and shared resource limits.
     \\    // This one is a single constraint; `forall p in Product { ... }`
-    \\    // gives one per product. A dot reads only entity fields, so
-    \\    // decisions are read with brackets: `make[p]`.
+    \\    // gives one per product. Read the product's hours with `p.hours`
+    \\    // and its decision with `make[p]`.
     \\    require capacity {
     \\        sum { p.hours * make[p] for p in Product } <= 40.0
     \\    }
@@ -193,8 +193,11 @@ pub const starter =
     \\    }
     \\
     \\    // Printed after the solve, decisions at their values.
-    \\    output production(p, units) {
-    \\        units = make[p]
+    \\    output production {
+    \\        for p in Product {
+    \\            p,
+    \\            units: make[p],
+    \\        }
     \\    }
     \\}
     \\

@@ -6,15 +6,15 @@
 //!   nothing else in its scope binds `v` (no enclosing scope, no positive
 //!   call, no aggregate result, no earlier definition) and `e` does not
 //!   read `v`; otherwise it *tests* (`cmp`);
-//! - decision bounds of a `var` body (`bound`, a comparison of a decision
+//! - decision bounds of a `choose` body (`bound`, a comparison of a decision
 //!   column with a data value);
 //! - groups: a reduce has a result for every binding of its groups that
 //!   the rest of its conjunction or an enclosing scope supplies. A group
 //!   bound by neither (`Reduce.unbound`), or bound only by a projection
 //!   (`Reduce.undomained`), is an error (`decisions`);
-//! - key domains of `var` declarations (`Formula.instDom`): the
+//! - key domains of `choose` declarations (`Formula.instDom`): the
 //!   decision-independent calls connected to the keys and the comparisons
-//!   and definitions among keys, else also the keys of `var` calls.
+//!   and definitions among keys, else also the keys of `choose` calls.
 //!   A requirement or `expect` states its instances instead: its domain is
 //!   the call of its `{name}$domain` relation in its body (`true` when it
 //!   has no `forall`/`implies` chain, so one instance). Data its body reads
@@ -44,7 +44,7 @@ arena: std.heap.ArenaAllocator,
 air: *const Air,
 /// One per AIR definition, in order.
 declarations: []const Declaration,
-/// Per relation: whether it depends on decisions (a `var` relation, or one
+/// Per relation: whether it depends on decisions (a `choose` relation, or one
 /// whose definitions call such a relation; `Program.data` is the negation).
 decision_relations: []const bool,
 
@@ -60,7 +60,7 @@ pub const Atom = struct {
 
 pub const Bind = struct { ref: Ref, variable: Ref, value: Ref };
 pub const Cmp = struct { ref: Ref, op: Comparison, lhs: Ref, rhs: Ref };
-/// A decision bound of a `var` body: AIR writes `column >= endpoint` as the
+/// A decision bound of a `choose` body: AIR writes `column >= endpoint` as the
 /// equality `variable = endpoint` of a fresh bound variable.
 pub const Bound = struct {
     ref: Ref,
@@ -107,19 +107,19 @@ pub const Formula = union(enum) {
     }
 };
 
-/// The instances of a requirement or `expect`, or the keys of a `var`
+/// The instances of a requirement or `expect`, or the keys of a `choose`
 /// declaration.
 pub const Domain = union(enum) {
-    /// Not a requirement, `expect` or `var` declaration.
+    /// Not a requirement, `expect` or `choose` declaration.
     none,
-    /// Only for a `var` body: an `or` where its domain is read
+    /// Only for a `choose` body: an `or` where its domain is read
     /// (`Formula.dom` is none). The planner then takes the keys from the
     /// body's rows.
     unsupported,
     /// For a requirement or `expect`: the call of its `{name}$domain`
     /// relation, a conjunct of its body, or `true` when it states no
-    /// instances. For a `var` declaration: a formula of calls (of data
-    /// relations, and possibly of `var` relations, read at their keys only),
+    /// instances. For a `choose` declaration: a formula of calls (of data
+    /// relations, and possibly of `choose` relations, read at their keys only),
     /// `exists`, and comparisons and definitions among keys.
     formula: *const Formula,
 };
@@ -178,7 +178,7 @@ pub fn elaborate(gpa: Allocator, air: *const Air) Allocator.Error!Core {
 
 /// Per relation: whether it is the instances of a requirement or `expect`
 /// (`{name}$domain`) whose definition binds some column only by a
-/// projection (`Elaborator.domainBinds`), as `forall n where edges(n, ..)`
+/// projection (`Elaborator.domainBinds`), as `forall n where edges(n, _, _)`
 /// does. A call of it is then no domain for its arguments.
 fn projectingInstances(a: Allocator, air: *const Air) Allocator.Error![]const bool {
     const result = try a.alloc(bool, air.relations.len);
@@ -204,7 +204,7 @@ fn decisionRelations(a: Allocator, air: *const Air) Allocator.Error![]const bool
 const Elaborator = struct {
     a: Allocator,
     air: *const Air,
-    /// The `var` declaration being elaborated: its bounds and decision columns.
+    /// The `choose` declaration being elaborated: its bounds and decision columns.
     bounds: []const Air.Definition.Bound = &.{},
     columns: []const Ref = &.{},
     /// Per relation: `projectingInstances`.
@@ -240,6 +240,7 @@ const Elaborator = struct {
             .exists => |q| {
                 var inner: std.ArrayList(Ref) = .empty;
                 try e.binds(q.body, &inner);
+                if (e.air.instructions[ref].domain_projection) try e.equated(q.body, &inner);
                 for (inner.items) |v| if (std.mem.indexOfScalar(Ref, q.variables, v) == null) try out.append(e.a, v);
             },
             .logical_or => |pair| {
@@ -311,7 +312,9 @@ const Elaborator = struct {
                 try inner.appendSlice(e.a, known.items);
                 var quantified: std.ArrayList(Ref) = .empty;
                 try quantified.appendSlice(e.a, hidden);
-                try quantified.appendSlice(e.a, q.variables);
+                // A named comprehension explicitly chooses the set of
+                // projected rows as its domain, including computed columns.
+                if (!e.air.instructions[ref].domain_projection) try quantified.appendSlice(e.a, q.variables);
                 try e.domainBinds(q.body, &inner, quantified.items);
                 for (inner.items[known.items.len..]) |v| {
                     if (!isKnown(q.variables, v) and !isKnown(known.items, v)) try known.append(e.a, v);
@@ -565,6 +568,9 @@ const Elaborator = struct {
                 var inner: std.ArrayList(Ref) = .empty;
                 try inner.appendSlice(e.a, scope);
                 try inner.append(e.a, q.variable);
+                const mark = e.domains.items.len;
+                defer e.domains.shrinkRetainingCapacity(mark);
+                try e.domains.append(e.a, q.variable);
                 break :blk e.new(.{ .forall = .{ .ref = ref, .variable = q.variable, .relation = q.relation, .body = try e.formula(q.body, inner.items) } });
             },
             .unit => e.new(.{ .tt = ref }),
@@ -714,7 +720,7 @@ const Domains = struct {
     }
 
     /// `Formula.dataVars`: arguments of the decision-independent calls in
-    /// the positive scope of `and` and `exists`, and the key columns of `var`
+    /// the positive scope of `and` and `exists`, and the key columns of `choose`
     /// calls with `var_keys`. AIR variables are unique, so scopes need no care.
     fn dataVariables(d: *const Domains, f: *const Formula, var_keys: bool, out: *std.ArrayList(Ref)) Allocator.Error!void {
         switch (f.*) {
@@ -794,7 +800,7 @@ const Domains = struct {
         };
     }
 
-    /// Whether `atom` calls a `var` relation (`varKeys r` is some).
+    /// Whether `atom` calls a `choose` relation (`varKeys r` is some).
     fn varCall(d: *const Domains, atom: Atom) bool {
         return switch (atom.source) {
             .external => false,
@@ -855,7 +861,7 @@ const Domains = struct {
         }
     }
 
-    /// `Formula.callVars`: the call arguments a domain binds (a `var` call
+    /// `Formula.callVars`: the call arguments a domain binds (a `choose` call
     /// binds its keys only), outside the `exists` that binds them.
     fn callVariables(d: *const Domains, f: *const Formula, out: *std.ArrayList(Ref)) Allocator.Error!void {
         switch (f.*) {
@@ -906,7 +912,7 @@ const Domains = struct {
 
     /// `Formula.domain`: comparisons and definitions on data select
     /// instances, and data calls that share no variable with the keys too,
-    /// as in a `def` (it is not pruned).
+    /// as in a `define` (it is not pruned).
     fn domain(d: *Domains, body: *const Formula, var_keys: bool) Allocator.Error!?*const Formula {
         d.selecting = try d.selectingVariables(body, var_keys);
         return d.dom(body, var_keys);
@@ -914,7 +920,7 @@ const Domains = struct {
 };
 
 /// `Formula.instDom`: the data domain when it binds every key, else the
-/// domain with the keys of `var` calls.
+/// domain with the keys of `choose` calls.
 fn instanceDomain(a: Allocator, air: *const Air, decision_relations: []const bool, keys: []const Ref, body: *const Formula) Allocator.Error!Domain {
     var d: Domains = .{ .a = a, .air = air, .decision_relations = decision_relations, .keys = keys };
     // A body that is one data call binding every key is its own domain.
@@ -955,7 +961,7 @@ fn instancesCall(air: *const Air, f: *const Formula) ?*const Formula {
     }
 }
 
-/// Whether a `var` call in a domain binds only its keys there (its decision
+/// Whether a `choose` call in a domain binds only its keys there (its decision
 /// columns are quantified away).
 pub fn keyCall(core: *const Core, atom: Atom) bool {
     return switch (atom.source) {
@@ -985,8 +991,8 @@ fn renderDeclaration(core: *const Core, declaration: Declaration, w: *std.Io.Wri
     const d = declaration.definition;
     const relation = core.air.relations[d.relation];
     try w.print("{s} {s}(", .{ switch (relation.kind) {
-        .relation => "def",
-        .variable => "var",
+        .relation => "define",
+        .variable => "choose",
         .requirement => "require",
         .minimize => "minimize",
         .maximize => "maximize",
@@ -1209,39 +1215,39 @@ fn renderSource(source: [:0]const u8) ![]u8 {
 
 test "equalities define unless something else binds the variable" {
     try snaptest.snapOwned(@src(),
-        \\def t(k0: i64, k1: i64)
+        \\define t(k0: i64, k1: i64)
         \\  facts
         \\
-        \\def defined(x: i64, y: i64)
+        \\define defined(x: i64, y: i64)
         \\  body: exists _ { t(x, _) } and y := (x + 1)
         \\
-        \\def tested(x: i64, y: i64)
+        \\define tested(x: i64, y: i64)
         \\  body: t(x, y) and y = (x + 1)
         \\
-        \\def self(x: i64)
+        \\define self(x: i64)
         \\  body: exists _ { t(x, _) } and x = (x * 1)
         \\
     , renderSource(
-        \\def t { (1, 2) }
-        \\def defined(x: i64, y: i64) { t(x, _) and y = x + 1 }
-        \\def tested(x: i64, y: i64) { t(x, y) and y = x + 1 }
-        \\def self(x: i64) { t(x, _) and x = x * 1 }
+        \\define t { (1, 2) }
+        \\define defined(x: i64, y: i64) { t(x, _) and y = x + 1 }
+        \\define tested(x: i64, y: i64) { t(x, y) and y = x + 1 }
+        \\define self(x: i64) { t(x, _) and x = x * 1 }
     ));
 }
 
 test "an objective is its value, a term" {
     try snaptest.snapOwned(@src(),
-        \\def price(k0: i64, k1: f64)
+        \\define price(k0: i64, k1: f64)
         \\  facts
         \\
-        \\def ok(k0: bool)
+        \\define ok(k0: bool)
         \\  facts
         \\
-        \\var buy(k: i64) -> (x: integer)
+        \\choose buy(k: i64) -> (x: integer)
         \\  body: exists _ { price(k, _) }
         \\  domain: exists _ { price(k, _) }
         \\
-        \\def spend(t: f64)
+        \\define spend(t: f64)
         \\  body: exists @sum { reduce { price(k, c) and buy(k, x) } sum(k, c, (c * x)) -> @sum and t := @sum }
         \\
         \\minimize direct(value: f64)
@@ -1250,10 +1256,10 @@ test "an objective is its value, a term" {
         \\minimize scaled(value: f64)
         \\  body: exists @sum { reduce { buy(k, x) } sum(k, x) -> @sum and value := ((2 * @sum) + 1) }
         \\
-        \\def first(value: f64)
+        \\define first(value: f64)
         \\  body: price(1, value)
         \\
-        \\def zero(value: f64)
+        \\define zero(value: f64)
         \\  body: ok(true) and value := 0
         \\
         \\minimize mixed(value: f64)
@@ -1264,14 +1270,14 @@ test "an objective is its value, a term" {
         \\
     , renderSource(
         \\use std::{sum};
-        \\def price { (1, 2.0); (2, 3.0) }
-        \\def ok { true }
-        \\var buy(k: i64) -> (x: integer) { price(k, _) }
-        \\def spend(t: f64) { t = sum { c * x for k, c, x where price(k, c) and buy(k, x) } }
+        \\define price { (1, 2.0); (2, 3.0) }
+        \\define ok { true }
+        \\choose buy(k: i64) -> (x: integer) { price(k, _) }
+        \\define spend -> (t: f64) { t = sum { c * x for k, c, x where price(k, c) and buy(k, x) } }
         \\minimize direct { sum { x for k, x where buy(k, x) } }
         \\minimize scaled { 2.0 * sum { x for k, x where buy(k, x) } + 1.0 }
-        \\def first(value: f64) { price(1, value) }
-        \\def zero(value: f64) { ok(true) and value = 0.0 }
+        \\define first -> (value: f64) { price(1, value) }
+        \\define zero -> (value: f64) { ok(true) and value = 0.0 }
         \\minimize mixed { spend[] + first[] }
         \\minimize constant { zero[] }
     ));
@@ -1279,230 +1285,230 @@ test "an objective is its value, a term" {
 
 test "a reduce has a result per binding of its groups around it" {
     try snaptest.snapOwned(@src(),
-        \\def edge(k0: i64, k1: u32)
+        \\define edge(k0: i64, k1: u32)
         \\  facts
         \\
-        \\def node(k0: u32)
+        \\define node(k0: u32)
         \\  facts
         \\
-        \\def total(g: u32, t: u32)
+        \\define total(g: u32, t: u32)
         \\  body: node(g) and reduce by g { edge(k, y) and edge(k, g) } sum(k, y, (y - 2)) -> t
         \\
-        \\def big(g: u32)
+        \\define big(g: u32)
         \\  body: exists t { total(g, t) and t > 1 }
         \\
     , renderSource(
         \\use std::{sum};
-        \\def edge { (2, 1); (3, 3); (3, 4) }
-        \\def node { 1; 2; 3; 4 }
-        \\def total(g: u32, t: u32) { node(g) and t = sum { y - 2 for k, y where edge(k, y) and edge(k, g) } }
-        \\def big(g: u32) { exists t { total(g, t) and t > 1 } }
+        \\define edge { (2, 1); (3, 3); (3, 4) }
+        \\define node { 1; 2; 3; 4 }
+        \\define total(g: u32, t: u32) { node(g) and t = sum { y - 2 for k, y where edge(k, y) and edge(k, g) } }
+        \\define big(g: u32) { exists t { total(g, t) and t > 1 } }
     ));
 }
 
 test "a defaulted read defines its value on both sides of its disjunction, so an equation on it tests" {
     try snaptest.snapOwned(@src(),
-        \\def r(k: i64, v: f64)
+        \\define r(k: i64, v: f64)
         \\  facts
         \\
-        \\def d(k0: i64)
+        \\define d(k0: i64)
         \\  facts
         \\
-        \\def equation(k: i64)
+        \\define equation(k: i64)
         \\  body: exists $read { (r(k, $read) or not (exists _ { r(k, _) }) and $read := 0) and d(k) and $read = 2 }
         \\
-        \\def inequality(k: i64)
+        \\define inequality(k: i64)
         \\  body: exists $read { (r(k, $read) or not (exists _ { r(k, _) }) and $read := 0) and d(k) and $read <= 2 }
         \\
-        \\def either(k: i64, v: f64)
+        \\define either(k: i64, v: f64)
         \\  body: d(k) and (v := 1 or v := 2) and v = 2
         \\
     , renderSource(
-        \\def r(key k: i64, v: f64) { (1, 2.0) }
-        \\def d { 1; 2 }
-        \\def equation(k: i64) { d(k) and r[k] else 0.0 = 2.0 }
-        \\def inequality(k: i64) { d(k) and r[k] else 0.0 <= 2.0 }
-        \\def either(k: i64, v: f64) { d(k) and (v = 1.0 or v = 2.0) and v = 2.0 }
+        \\define r(k: i64) -> (v: f64) { (1, 2.0) }
+        \\define d { 1; 2 }
+        \\define equation(k: i64) { d(k) and r[k] orelse 0.0 = 2.0 }
+        \\define inequality(k: i64) { d(k) and r[k] orelse 0.0 <= 2.0 }
+        \\define either(k: i64, v: f64) { d(k) and (v = 1.0 or v = 2.0) and v = 2.0 }
     ));
 }
 
-test "var bodies keep bounds apart from the keys' domain" {
+test "choose bodies keep bounds apart from the keys' domain" {
     try snaptest.snapOwned(@src(),
-        \\def cap(k0: i64, k1: f64)
+        \\define cap(k0: i64, k1: f64)
         \\  facts
         \\
-        \\var x(k: i64) -> (v: integer)
+        \\choose x(k: i64) -> (v: integer)
         \\  body: exists c { cap(k, c) and bound v <= c and bound v >= 0 and c > 0 }
         \\  domain: exists c { cap(k, c) and c > 0 }
         \\
-        \\var fixed() -> (v: continuous)
+        \\choose fixed() -> (v: continuous)
         \\  body: bound v = 3
         \\  domain: true
         \\
     , renderSource(
-        \\def cap { (1, 3.0); (2, 0.0) }
-        \\var x(k: i64) -> (v: integer) { exists c { cap(k, c) and v <= c and v >= 0.0 and c > 0.0 } }
-        \\var fixed -> (v: continuous) { v = 3.0 }
+        \\define cap { (1, 3.0); (2, 0.0) }
+        \\choose x(k: i64) -> (v: integer) { exists c { cap(k, c) and v <= c and v >= 0.0 and c > 0.0 } }
+        \\choose fixed -> (v: continuous) { v = 3.0 }
     ));
 }
 
-test "calls that bind no key select too, as in a def" {
+test "calls that bind no key select too, as in a definition" {
     try snaptest.snapOwned(@src(),
-        \\def r2(k0: i64)
+        \\define r2(k0: i64)
         \\  facts
         \\
-        \\def r3()
+        \\define r3()
         \\  body: r2(8)
         \\
-        \\var q(x: i64) -> (v: integer)
+        \\choose q(x: i64) -> (v: integer)
         \\  body: r3() and r2(x)
         \\  domain: r3() and r2(x)
         \\
-        \\var p(x: i64) -> (v: integer)
+        \\choose p(x: i64) -> (v: integer)
         \\  body: r2(x) and r2(8)
         \\  domain: r2(x) and r2(8)
         \\
     , renderSource(
-        \\def r2 { 9; 5 }
-        \\def r3() { r2(8) }
-        \\var q(x: i64) -> (v: integer) { r3() and r2(x) }
-        \\var p(x: i64) -> (v: integer) { r2(x) and r2(8) }
+        \\define r2 { 9; 5 }
+        \\define r3() { r2(8) }
+        \\choose q(x: i64) -> (v: integer) { r3() and r2(x) }
+        \\choose p(x: i64) -> (v: integer) { r2(x) and r2(8) }
     ));
 }
 
 test "calls, definitions, equalities and comparisons among data connect a call to the keys" {
     try snaptest.snapOwned(@src(),
-        \\def t3(k0: f64, k1: f64, k2: u32)
+        \\define t3(k0: f64, k1: f64, k2: u32)
         \\  facts
         \\
-        \\def r6(k0: f64)
+        \\define r6(k0: f64)
         \\  facts
         \\
-        \\def e(k0: f64)
+        \\define e(k0: f64)
         \\  facts
         \\
-        \\def t(k0: i64)
+        \\define t(k0: i64)
         \\  facts
         \\
-        \\def s(k0: i64)
+        \\define s(k0: i64)
         \\  facts
         \\
-        \\var q1(x16: u32) -> (v0: continuous)
+        \\choose q1(x16: u32) -> (v0: continuous)
         \\  body: exists x14, x15, x18 { t3(x14, x15, x16) and r6(x18) and e(x18) and (x15 / x18) >= 0 }
         \\  domain: exists x14, x15, x18 { t3(x14, x15, x16) and r6(x18) and e(x18) and (x15 / x18) >= 0 }
         \\
-        \\var q(k: i64) -> (v: continuous)
+        \\choose q(k: i64) -> (v: continuous)
         \\  body: exists y { t(k) and y = (k + 1) and s(y) }
         \\  domain: exists y { t(k) and y = (k + 1) and s(y) }
         \\
-        \\var p(k: i64) -> (v: continuous)
+        \\choose p(k: i64) -> (v: continuous)
         \\  body: exists y { t(k) and s(y) and (y - 1) = k }
         \\  domain: exists y { t(k) and s(y) and (y - 1) = k }
         \\
     , renderSource(
-        \\def t3 { (2.5, 0.0, 9) }
-        \\def r6 { 2.0 }
-        \\def e { 1.0 }
-        \\def t { 1; 2; 3 }
-        \\def s { 3; 4 }
-        \\var q1(x16: u32) -> (v0: continuous) { exists x14, x15, x18 { t3(x14, x15, x16) and r6(x18) and e(x18) and (x15 / x18) >= 0.0 } }
-        \\var q(k: i64) -> (v: continuous) { exists y { t(k) and y = k + 1 and s(y) } }
-        \\var p(k: i64) -> (v: continuous) { exists y { t(k) and s(y) and y - 1 = k } }
+        \\define t3 { (2.5, 0.0, 9) }
+        \\define r6 { 2.0 }
+        \\define e { 1.0 }
+        \\define t { 1; 2; 3 }
+        \\define s { 3; 4 }
+        \\choose q1(x16: u32) -> (v0: continuous) { exists x14, x15, x18 { t3(x14, x15, x16) and r6(x18) and e(x18) and (x15 / x18) >= 0.0 } }
+        \\choose q(k: i64) -> (v: continuous) { exists y { t(k) and y = k + 1 and s(y) } }
+        \\choose p(k: i64) -> (v: continuous) { exists y { t(k) and s(y) and y - 1 = k } }
     ));
 }
 
-test "comparisons on data select a var's keys" {
+test "comparisons on data select a choose's keys" {
     try snaptest.snapOwned(@src(),
-        \\def t(k0: i64)
+        \\define t(k0: i64)
         \\  facts
         \\
-        \\def label(k0: i64, k1: string)
+        \\define label(k0: i64, k1: string)
         \\  facts
         \\
-        \\var none(x: i64) -> (v: binary)
+        \\choose none(x: i64) -> (v: binary)
         \\  body: t(x) and x > (10 / 0)
         \\  domain: t(x) and x > (10 / 0)
         \\
-        \\var asserted(x: i64) -> (v: binary)
+        \\choose asserted(x: i64) -> (v: binary)
         \\  body: t(x) and (10 / 0) > 1
         \\  domain: t(x) and (10 / 0) > 1
         \\
-        \\var labelled(x: i64) -> (v: binary)
+        \\choose labelled(x: i64) -> (v: binary)
         \\  body: exists l { t(x) and label(x, l) and l = "a" }
         \\  domain: exists l { t(x) and label(x, l) and l = "a" }
         \\
-        \\var either(x: i64) -> (v: continuous)
+        \\choose either(x: i64) -> (v: continuous)
         \\  body: t(x) and (x = 8 or x = 9) and bound v >= 1
         \\  domain: t(x) and (x = 8 or x = 9)
         \\
     , renderSource(
-        \\def t { 8; 9 }
-        \\def label { (8, "a") }
-        \\var none(x: i64) -> (v: binary) { t(x) and x > 10 / 0 }
-        \\var asserted(x: i64) -> (v: binary) { t(x) and 10 / 0 > 1 }
-        \\var labelled(x: i64) -> (v: binary) { exists l { t(x) and label(x, l) and l = "a" } }
-        \\var either(x: i64) -> (v: continuous) { t(x) and (x = 8 or x = 9) and v >= 1.0 }
+        \\define t { 8; 9 }
+        \\define label { (8, "a") }
+        \\choose none(x: i64) -> (v: binary) { t(x) and x > 10 / 0 }
+        \\choose asserted(x: i64) -> (v: binary) { t(x) and 10 / 0 > 1 }
+        \\choose labelled(x: i64) -> (v: binary) { exists l { t(x) and label(x, l) and l = "a" } }
+        \\choose either(x: i64) -> (v: continuous) { t(x) and (x = 8 or x = 9) and v >= 1.0 }
     ));
 }
 
-test "negation, forall and aggregates on data filter a var's keys" {
+test "negation, forall and aggregates on data filter a choose's keys" {
     try snaptest.snapOwned(@src(),
-        \\def t(k0: i64)
+        \\define t(k0: i64)
         \\  facts
         \\
-        \\def bad(k0: i64)
+        \\define bad(k0: i64)
         \\  facts
         \\
-        \\def w(k0: i64, k1: f64)
+        \\define w(k0: i64, k1: f64)
         \\  facts
         \\
-        \\var x(k: i64) -> (v: continuous)
+        \\choose x(k: i64) -> (v: continuous)
         \\  body: exists s { t(k) and not (bad(k)) and forall j in t { j > 0 } and reduce by k { w(k, y) } sum(y, y) -> s and bound v <= s }
         \\  domain: exists s { t(k) and not (bad(k)) and forall j in t { j > 0 } and reduce by k { w(k, y) } sum(y, y) -> s }
         \\
     , renderSource(
         \\use std::{sum};
-        \\def t { 1; 2 }
-        \\def bad { 2 }
-        \\def w { (1, 5.0); (2, 6.0) }
-        \\var x(k: i64) -> (v: continuous) { exists s { t(k) and not bad(k) and (forall j in t { j > 0 }) and s = sum { y for y where w(k, y) } and v <= s } }
+        \\define t { 1; 2 }
+        \\define bad { 2 }
+        \\define w { (1, 5.0); (2, 6.0) }
+        \\choose x(k: i64) -> (v: continuous) { exists s { t(k) and not bad(k) and (forall j in t { j > 0 }) and s = sum { y for y where w(k, y) } and v <= s } }
     ));
 }
 
 test "a requirement's domain is the call of its stated instances; body data does not select" {
     try snaptest.snapOwned(@src(),
-        \\def t(k0: i64)
+        \\define t(k0: i64)
         \\  facts
         \\
-        \\def label(k0: i64, k1: string)
+        \\define label(k0: i64, k1: string)
         \\  facts
         \\
-        \\var r(x: i64) -> (v: binary)
+        \\choose r(x: i64) -> (v: binary)
         \\  body: t(x)
         \\  domain: t(x)
         \\
-        \\def headed$domain(x: i64)
+        \\define headed$domain(x: i64)
         \\  body: t(x) and x > 8
         \\
         \\require headed(x: i64)
         \\  body: headed$domain(x) and exists l, v { label(x, l) and l = "a" and r(x, v) and v >= 1 }
         \\  domain: headed$domain(x)
         \\
-        \\def ranged$domain(x: i64)
+        \\define ranged$domain(x: i64)
         \\  body: t(x)
         \\
         \\require ranged(x: i64)
         \\  body: ranged$domain(x) and exists v { r(x, v) and v >= 1 }
         \\  domain: ranged$domain(x)
         \\
-        \\def nested$domain(x: i64, l: string)
+        \\define nested$domain(x: i64, l: string)
         \\  body: t(x) and label(x, l)
         \\
         \\require nested(x: i64, l: string)
         \\  body: nested$domain(x, l) and exists v { r(x, v) and v >= 1 }
         \\  domain: nested$domain(x, l)
         \\
-        \\def keysFromDecisions$domain(x: i64)
+        \\define keysFromDecisions$domain(x: i64)
         \\  body: exists _ { r(x, _) }
         \\
         \\require keysFromDecisions(x: i64)
@@ -1514,9 +1520,9 @@ test "a requirement's domain is the call of its stated instances; body data does
         \\  domain: true
         \\
     , renderSource(
-        \\def t { 8; 9 }
-        \\def label { (8, "a") }
-        \\var r(x: i64) -> (v: binary) { t(x) }
+        \\define t { 8; 9 }
+        \\define label { (8, "a") }
+        \\choose r(x: i64) -> (v: binary) { t(x) }
         \\require headed { forall x where t(x) and x > 8 { exists l, v { label(x, l) and l = "a" and r(x, v) and v >= 1 } } }
         \\require ranged { forall x in t { exists v { r(x, v) and v >= 1 } } }
         \\require nested { forall x where t(x) { forall l where label(x, l) { exists v { r(x, v) and v >= 1 } } } }
@@ -1530,57 +1536,57 @@ test "a cast to an entity is checked; its report holds the values reaching it th
     // read of `big` and the decision read of `r` do not guard their casts.
     // A cast of a value already of the entity is the identity.
     try snaptest.snapOwned(@src(),
-        \\def Plant(id: string, cap: f64)
+        \\define Plant(id: string, cap: f64)
         \\  facts
         \\
-        \\def site(id: string, kind: string)
+        \\define site(id: string, kind: string)
         \\  facts
         \\
-        \\def plants(p: string)
+        \\define plants(p: string)
         \\  body: exists id { exists $cast { $cast = id and Plant$as0($cast) and site(id, "plant") and p := $cast } }
         \\
-        \\def big(id: string)
+        \\define big(id: string)
         \\  body: exists $cast, $field { $cast = id and Plant$as1($cast) and Plant($cast, $field) and site(id, "plant") and $field > 6 }
         \\
-        \\def same(p: string)
+        \\define same(p: string)
         \\  body: exists $cast { $cast := p and exists _ { Plant(p, _) } and p = $cast }
         \\
-        \\var x(p: string) -> (v: continuous)
+        \\choose x(p: string) -> (v: continuous)
         \\  body: exists _ { Plant(p, _) }
         \\  domain: exists _ { Plant(p, _) }
         \\
-        \\def r$domain(id: string)
+        \\define r$domain(id: string)
         \\  body: site(id, "plant")
         \\
         \\require r(id: string)
         \\  body: r$domain(id) and exists $cast, $read { $cast = id and Plant$as3($cast) and x($cast, $read) and $read <= 1 }
         \\  domain: r$domain(id)
         \\
-        \\def Plant$as0($key: string)
+        \\define Plant$as0($key: string)
         \\  body: exists $other { Plant($key, $other) }
         \\
-        \\def Plant$as1($key: string)
+        \\define Plant$as1($key: string)
         \\  body: exists $other { Plant($key, $other) }
         \\
-        \\def Plant$as3($key: string)
+        \\define Plant$as3($key: string)
         \\  body: exists $other { Plant($key, $other) }
         \\
-        \\def Plant$as0$missing($value: string)
+        \\define Plant$as0$missing($value: string)
         \\  body: exists id { site(id, "plant") and $value := id and not (Plant$as0($value)) }
         \\
-        \\def Plant$as1$missing($value: string)
+        \\define Plant$as1$missing($value: string)
         \\  body: exists id { site(id, "plant") and $value := id and not (Plant$as1($value)) }
         \\
-        \\def Plant$as3$missing($value: string)
+        \\define Plant$as3$missing($value: string)
         \\  body: exists id { r$domain(id) and $value := id and not (Plant$as3($value)) }
         \\
     , renderSource(
-        \\entity Plant { key id: string, cap: f64 }
-        \\def site(key id: string, kind: string) { ("a", "plant"); ("b", "store") }
-        \\def plants(p: Plant) { exists id { site(id, "plant") and p = id as Plant } }
-        \\def big(id: string) { site(id, "plant") and (id as Plant).cap > 6.0 }
-        \\def same(p: Plant) { Plant(p, _) and p = p as Plant }
-        \\var x(p: Plant) -> (v: continuous) { Plant(p, _) }
+        \\entity Plant(id: string) { cap: f64 }
+        \\define site(id: string) -> (kind: string) { ("a", "plant"); ("b", "store") }
+        \\define plants(p: Plant) { exists id { site(id, "plant") and p = id as Plant } }
+        \\define big(id: string) { site(id, "plant") and (id as Plant).cap > 6.0 }
+        \\define same(p: Plant) { Plant(p, _) and p = p as Plant }
+        \\choose x(p: Plant) -> (v: continuous) { Plant(p, _) }
         \\require r { forall id where site(id, "plant") { x[id as Plant] <= 1.0 } }
     ));
 }
@@ -1589,220 +1595,220 @@ test "a key of an entity with a composite key is one variable per key column" {
     // `j: Op` is the columns `j.order, j.step`; a call, a read, `in`, a
     // field and a comparison take them all; `(o, s) as Op` builds one.
     try snaptest.snapOwned(@src(),
-        \\def Order(id: string, due: f64)
+        \\define Order(id: string, due: f64)
         \\  facts
         \\
-        \\def Op(order: string, step: i64, hours: f64)
+        \\define Op(order: string, step: i64, hours: f64)
         \\  facts
         \\
-        \\def next(j.order: string, j.step: i64, n.order: string, n.step: i64)
+        \\define next(j.order: string, j.step: i64, n.order: string, n.step: i64)
         \\  body: exists $cast, $cast { $cast = j.order and $cast = (j.step + 1) and Op$as0($cast, $cast) and exists $other { Op(j.order, j.step, $other) } and n.order := $cast and n.step := $cast }
         \\
-        \\def pair(i.order: string, i.step: i64, k.order: string, k.step: i64)
+        \\define pair(i.order: string, i.step: i64, k.order: string, k.step: i64)
         \\  body: exists $field, $field { Op(i.order, i.step, $field) and Op(k.order, k.step, $field) and exists $other { Op(i.order, i.step, $other) } and exists $other { Op(k.order, k.step, $other) } and (i.order < k.order or i.order = k.order and i.step < k.step) and $field = $field }
         \\
-        \\def due(j.order: string, j.step: i64, d: f64)
+        \\define due(j.order: string, j.step: i64, d: f64)
         \\  body: exists $read, $read, $field { next(j.order, j.step, $read, $read) and Order($read, $field) and exists $other, $other { next(j.order, j.step, $other, $other) } and d := $field }
         \\
-        \\def Op$as0($key: string, $key: i64)
+        \\define Op$as0($key: string, $key: i64)
         \\  body: exists $other { Op($key, $key, $other) }
         \\
-        \\def Op$as0$missing($value: string, $value: i64)
+        \\define Op$as0$missing($value: string, $value: i64)
         \\  body: exists j.step, j.order { exists $other { Op(j.order, j.step, $other) } and $value := j.order and $value := (j.step + 1) and not (Op$as0($value, $value)) }
         \\
     , renderSource(
-        \\entity Order { key id: string, due: f64 }
-        \\entity Op { key order: Order, key step: i64, hours: f64 }
-        \\def next(key j: Op, n: Op) { j in Op and n = (j.order, j.step + 1) as Op }
-        \\def pair(i: Op, k: Op) { i in Op and k in Op and i < k and i.hours = k.hours }
-        \\def due(j: Op, d: f64) { j in next and d = next[j].order.due }
+        \\entity Order(id: string) { due: f64 }
+        \\entity Op(order: Order, step: i64) { hours: f64 }
+        \\define next(j: Op) -> (n: Op) { j in Op and n = (j.order, j.step + 1) as Op }
+        \\define pair(i: Op, k: Op) { i in Op and k in Op and i < k and i.hours = k.hours }
+        \\define due(j: Op, d: f64) { j in next and d = next[j].order.due }
     ));
 }
 
 test "a read is the value of the row with its keys, joined to the formula around it" {
     try snaptest.snapOwned(@src(),
-        \\def Site(id: string, cap: f64)
+        \\define Site(id: string, cap: f64)
         \\  facts
         \\
-        \\def Site(k0: string, k1: f64)
+        \\define Site(k0: string, k1: f64)
         \\  facts
         \\
-        \\def cost(s: string, c: f64)
+        \\define cost(s: string, c: f64)
         \\  facts
         \\
-        \\def tax(s: string, t: f64)
+        \\define tax(s: string, t: f64)
         \\  facts
         \\
-        \\def base(v: f64)
+        \\define base(v: f64)
         \\  body: v := 1
         \\
-        \\var x(s: string) -> (v: continuous)
+        \\choose x(s: string) -> (v: continuous)
         \\  body: exists $read { cost(s, $read) and Site$keys(s) and bound v <= $read }
         \\  domain: exists $read { cost(s, $read) and Site$keys(s) }
         \\
-        \\def total(s: string, t: f64)
+        \\define total(s: string, t: f64)
         \\  body: exists $read, $read, $read { x(s, $read) and tax(s, $read) and base($read) and Site$keys(s) and t := (($read * $read) + $read) }
         \\
-        \\def cheap(s: string)
+        \\define cheap(s: string)
         \\  body: Site$keys(s) and not (exists $read { cost(s, $read) and $read > 3 })
         \\
-        \\def filled(s: string, c: f64)
+        \\define filled(s: string, c: f64)
         \\  body: exists $cast, $read { $cast := s and (tax($cast, $read) or not (exists _ { tax($cast, _) }) and $read := 0) and Site$keys(s) and c := $read }
         \\
-        \\def root(s: string, r: f64)
+        \\define root(s: string, r: f64)
         \\  body: exists $field, $field { Site(s, $field) and Site(s, $field) and Site$keys(s) and r := (sqrt($field) + max($field, 1)) }
         \\
-        \\def r$domain(s: string)
+        \\define r$domain(s: string)
         \\  body: Site$keys(s)
         \\
         \\require r(s: string)
         \\  body: r$domain(s) and exists $read, $field { total(s, $read) and Site(s, $field) and $read <= $field }
         \\  domain: r$domain(s)
         \\
-        \\def Site$keys($key: string)
+        \\define Site$keys($key: string)
         \\  body: exists $other { Site($key, $other) }
         \\
     , renderSource(
-        \\entity Site { key id: string, cap: f64 }
-        \\def Site { ("n", 4.0) }
-        \\def cost(key s: Site, c: f64) { ("n", 2.0) }
-        \\def tax(key s: Site, t: f64) { ("n", 0.5) }
-        \\def base(v: f64) { v = 1.0 }
-        \\var x(s: Site) -> (v: continuous) { s in Site and v <= cost[s] }
-        \\def total(key s: Site, t: f64) { s in Site and t = x[s] * tax[s] + base[] }
-        \\def cheap(s: Site) { s in Site and not cost[s] > 3.0 }
-        \\def filled(s: Site, c: f64) { s in Site and c = tax[s as Site] else 0.0 }
-        \\def root(s: Site, r: f64) { s in Site and r = std::math::sqrt[s.cap] + std::math::max[s.cap, 1.0] }
+        \\entity Site(id: string) { cap: f64 }
+        \\define Site { ("n", 4.0) }
+        \\define cost(s: Site) -> (c: f64) { ("n", 2.0) }
+        \\define tax(s: Site) -> (t: f64) { ("n", 0.5) }
+        \\define base -> (v: f64) { v = 1.0 }
+        \\choose x(s: Site) -> (v: continuous) { s in Site and v <= cost[s] }
+        \\define total(s: Site) -> (t: f64) { s in Site and t = x[s] * tax[s] + base[] }
+        \\define cheap(s: Site) { s in Site and not cost[s] > 3.0 }
+        \\define filled(s: Site, c: f64) { s in Site and c = tax[s as Site] orelse 0.0 }
+        \\define root(s: Site, r: f64) { s in Site and r = std::math::sqrt[s.cap] + std::math::max[s.cap, 1.0] }
         \\require r { forall s in Site { total[s] <= s.cap } }
     ));
 }
 
 test "`in` binds every column of a relation, or its keys" {
     try snaptest.snapOwned(@src(),
-        \\def $range102($value: i64)
+        \\define $range103($value: i64)
         \\  facts
         \\
-        \\def pair(k0: i64, k1: i64)
+        \\define pair(k0: i64, k1: i64)
         \\  facts
         \\
-        \\def cost(a: i64, b: i64, c: f64)
+        \\define cost(a: i64, b: i64, c: f64)
         \\  facts
         \\
-        \\var x(a: i64, b: i64) -> (v: continuous)
+        \\choose x(a: i64, b: i64) -> (v: continuous)
         \\  body: exists $other { cost(a, b, $other) }
         \\  domain: exists $other { cost(a, b, $other) }
         \\
-        \\def both(a: i64, b: i64)
+        \\define both(a: i64, b: i64)
         \\  body: pair(a, b) and exists $other { cost(a, b, $other) } and exists $other { x(a, b, $other) }
         \\
-        \\def positive$domain(a: i64, b: i64)
+        \\define positive$domain(a: i64, b: i64)
         \\  body: exists $other { cost(a, b, $other) }
         \\
         \\require positive(a: i64, b: i64)
         \\  body: positive$domain(a, b) and exists $read { cost(a, b, $read) and $read > 0 }
         \\  domain: positive$domain(a, b)
         \\
-        \\def positive$left(a: i64, b: i64, value: f64)
+        \\define positive$left(a: i64, b: i64, value: f64)
         \\  body: positive$domain(a, b) and exists $read { cost(a, b, $read) and value := $read }
         \\
-        \\def nested$domain(a: i64, b: i64, c: i64)
-        \\  body: $range102(a) and pair(b, c)
+        \\define nested$domain(a: i64, b: i64, c: i64)
+        \\  body: $range103(a) and pair(b, c)
         \\
         \\require nested(a: i64, b: i64, c: i64)
         \\  body: nested$domain(a, b, c) and (a != b or c > 0)
         \\  domain: nested$domain(a, b, c)
         \\
-        \\def r$domain(a: i64, b: i64)
-        \\  body: exists $other { x(a, b, $other) }
+        \\define r$domain(a: i64, b: i64)
+        \\  body: both(a, b)
         \\
         \\require r(a: i64, b: i64)
         \\  body: r$domain(a, b) and exists $read, $read { x(a, b, $read) and cost(a, b, $read) and $read >= $read }
         \\  domain: r$domain(a, b)
         \\
     , renderSource(
-        \\def pair { (1, 2) }
-        \\def cost(key a: i64, key b: i64, c: f64) { (1, 2, 0.5) }
-        \\var x(a: i64, b: i64) -> (v: continuous) { (a, b) in cost }
-        \\def both(a: i64, b: i64) { (a, b) in pair and (a, b) in cost and (a, b) in x }
+        \\define pair { (1, 2) }
+        \\define cost(a: i64, b: i64) -> (c: f64) { (1, 2, 0.5) }
+        \\choose x(a: i64, b: i64) -> (v: continuous) { (a, b) in cost }
+        \\define both(a: i64, b: i64) { (a, b) in pair and (a, b) in cost and (a, b) in x }
         \\expect positive { forall (a, b) in cost { cost[a, b] > 0.0 } }
         \\expect nested { forall a in 1..3 { forall (b, c) in pair { a != b or c > 0 } } }
-        \\require r { forall (a, b) in x { x[a, b] >= cost[a, b] } }
+        \\require r { forall (a, b) in both { x[a, b] >= cost[a, b] } }
     ));
 }
 
 test "a max or min bounding a requirement is one constraint per element; abs, max and min of two bound by parts" {
     try snaptest.snapOwned(@src(),
-        \\def $range81($value: i64)
+        \\define $range82($value: i64)
         \\  facts
         \\
-        \\def item(i: i64, w: f64)
+        \\define item(i: i64, w: f64)
         \\  facts
         \\
-        \\var x(i: i64) -> (v: continuous)
+        \\choose x(i: i64) -> (v: continuous)
         \\  body: exists $other { item(i, $other) }
         \\  domain: exists $other { item(i, $other) }
         \\
-        \\var peak() -> (v: continuous)
+        \\choose peak() -> (v: continuous)
         \\  body: true
         \\  domain: true
         \\
-        \\def top$domain(i: i64)
+        \\define top$domain(i: i64)
         \\  body: exists $other { item(i, $other) }
         \\
         \\require top(i: i64)
         \\  body: top$domain(i) and exists $read, $read, $read { peak($read) and item(i, $read) and x(i, $read) and $read >= ($read * $read) }
         \\  domain: top$domain(i)
         \\
-        \\def bottom$domain(k: i64, i: i64)
-        \\  body: $range81(k) and exists $other { item(i, $other) } and i != k
+        \\define bottom$domain(k: i64, i: i64)
+        \\  body: $range82(k) and exists $other { item(i, $other) } and i != k
         \\
         \\require bottom(k: i64, i: i64)
         \\  body: bottom$domain(k, i) and exists $read, $read { peak($read) and x(i, $read) and $read <= $read }
         \\  domain: bottom$domain(k, i)
         \\
-        \\def near$domain(i: i64)
+        \\define near$domain(i: i64)
         \\  body: exists $other { item(i, $other) }
         \\
         \\require near(i: i64)
         \\  body: near$domain(i) and exists $read, $read, $read { peak($read) and x(i, $read) and item(i, $read) and $read >= ($read - $read) and $read >= (0 - ($read - $read)) }
         \\  domain: near$domain(i)
         \\
-        \\def under$domain(i: i64)
+        \\define under$domain(i: i64)
         \\  body: exists $other { item(i, $other) }
         \\
         \\require under(i: i64)
         \\  body: under$domain(i) and exists $read, $read, $read { x(i, $read) and item(i, $read) and peak($read) and $read <= $read and $read <= $read }
         \\  domain: under$domain(i)
         \\
-        \\def data(m: f64)
+        \\define data(m: f64)
         \\  body: reduce { item(i, w) } max(i, w, w) -> m else 0
         \\
     , renderSource(
         \\use std::{min, max};
-        \\def item(key i: i64, w: f64) { (1, 2.0); (2, 3.0) }
-        \\var x(i: i64) -> (v: continuous) { i in item }
-        \\var peak -> (v: continuous);
+        \\define item(i: i64) -> (w: f64) { (1, 2.0); (2, 3.0) }
+        \\choose x(i: i64) -> (v: continuous) { i in item }
+        \\choose peak -> (v: continuous);
         \\require top { peak[] >= max { item[i] * x[i] for i where i in item } }
         \\require bottom { forall k in 1..3 { min { x[i] for i where i in item and i != k } >= peak[] } }
         \\require near { forall i in item { peak[] >= std::math::abs[x[i] - item[i]] } }
         \\require under { forall i in item { x[i] <= std::math::min[item[i], peak[]] } }
-        \\def data(m: f64) { m = max { w for i, w where item(i, w) } else 0.0 }
+        \\define data(m: f64) { m = max { w for i, w where item(i, w) } orelse 0.0 }
     ));
 }
 
 test "a change reads the rows it changes by key" {
     try snaptest.snapOwned(@src(),
-        \\def d$base(k: i64, v: f64)
+        \\define d$base(k: i64, v: f64)
         \\  facts
         \\
-        \\def update$0(k: i64, v: f64)
+        \\define update$0(k: i64, v: f64)
         \\  body: exists $other { d$base(k, $other) } and exists $read { d$base(k, $read) and k > 1 and v := (1.1 * $read) }
         \\
-        \\def d(k: i64, v: f64)
+        \\define d(k: i64, v: f64)
         \\  body: (d$base(k, v) and not (exists $other { update$0(k, $other) }) or update$0(k, v) and exists $other { d$base(k, $other) })
         \\
     , renderSource(
-        \\def d(key k: i64, v: f64) { (1, 2.0); (2, 3.0) }
+        \\define d(k: i64) -> (v: f64) { (1, 2.0); (2, 3.0) }
         \\update d(k, v) { k > 1 and v = 1.1 * d[k] }
     ));
 }
@@ -1814,95 +1820,93 @@ test "a head parameter typed by an entity ranges over its keys where nothing els
     // parameters already, and `site` is literal rows, kept as data (its
     // `"c"` is reported).
     try snaptest.snapOwned(@src(),
-        \\def Plant(id: string, cap: f64)
+        \\define Plant(id: string, cap: f64)
         \\  facts
         \\
-        \\def Op(plant: string, step: i64)
+        \\define Op(plant: string, step: i64)
         \\  facts
         \\
-        \\def Plant(k0: string, k1: f64)
+        \\define Plant(k0: string, k1: f64)
         \\  facts
         \\
-        \\def Op(k0: string, k1: i64)
+        \\define Op(k0: string, k1: i64)
         \\  facts
         \\
-        \\def big(p: string)
+        \\define big(p: string)
         \\  body: exists $field { Plant(p, $field) and $field > 5 }
         \\
-        \\def next(j.plant: string, j.step: i64, n.plant: string, n.step: i64)
+        \\define next(j.plant: string, j.step: i64, n.plant: string, n.step: i64)
         \\  body: Op(n.plant, n.step) and Op(j.plant, j.step) and n.plant = j.plant and n.step = (j.step + 1)
         \\
-        \\def site(s: string)
+        \\define site(s: string)
         \\  facts
         \\
-        \\def named(p: string)
+        \\define named(p: string)
         \\  body: site(p)
         \\
-        \\def total(p: string, t: f64)
+        \\define total(p: string, t: f64)
         \\  body: exists $other { Plant(p, $other) } and reduce by p { Plant(p, c) } sum(c, c) -> t
         \\
     , renderSource(
-        \\entity Plant { key id: string, cap: f64 }
-        \\entity Op { key plant: Plant, key step: i64 }
-        \\def Plant { ("a", 9.0); ("b", 1.0) }
-        \\def Op { ("a", 1); ("a", 2) }
-        \\def big(p: Plant) { p.cap > 5.0 }
-        \\def next(key j: Op, n: Op) { n.plant = j.plant and n.step = j.step + 1 }
-        \\def site(s: Plant) { "a"; "c" }
-        \\def named(p: Plant) { site(p) }
-        \\def total(p: Plant, t: f64) { t = std::sum { c for c where Plant(p, c) } }
+        \\entity Plant(id: string) { cap: f64 }
+        \\entity Op(plant: Plant, step: i64);
+        \\define Plant { ("a", 9.0); ("b", 1.0) }
+        \\define Op { ("a", 1); ("a", 2) }
+        \\define big(p: Plant) { p.cap > 5.0 }
+        \\define next(j: Op) -> (n: Op) { n.plant = j.plant and n.step = j.step + 1 }
+        \\define site(s: Plant) { "a"; "c" }
+        \\define named(p: Plant) { site(p) }
+        \\define total(p: Plant, t: f64) { t = std::sum { c for c where Plant(p, c) } }
     ));
 }
 
 test "an expectation in an entity is an expectation of each row, with the fields as variables" {
     try snaptest.snapOwned(@src(),
-        \\def Machine(id: string, cpu: f64, memory: f64)
+        \\define Machine(id: string, cpu: f64, memory: f64)
         \\  facts
         \\
-        \\def Op(machine: string, step: i64)
+        \\define Op(machine: string, step: i64)
         \\  facts
         \\
-        \\def Machine::positiveCpu$domain(id: string)
+        \\define Machine::positiveCpu$domain(id: string)
         \\  body: Machine$keys(id)
         \\
         \\require Machine::positiveCpu(id: string)
         \\  body: Machine::positiveCpu$domain(id) and exists cpu, memory { Machine(id, cpu, memory) and cpu > 0 }
         \\  domain: Machine::positiveCpu$domain(id)
         \\
-        \\def Machine::enoughMemory$domain(id: string)
+        \\define Machine::enoughMemory$domain(id: string)
         \\  body: Machine$keys(id)
         \\
         \\require Machine::enoughMemory(id: string)
         \\  body: Machine::enoughMemory$domain(id) and exists cpu, memory { Machine(id, cpu, memory) and memory >= cpu }
         \\  domain: Machine::enoughMemory$domain(id)
         \\
-        \\def Op::firstStep$domain(machine: string, step: i64)
+        \\define Op::firstStep$domain(machine: string, step: i64)
         \\  body: Op(machine, step)
         \\
         \\require Op::firstStep(machine: string, step: i64)
         \\  body: Op::firstStep$domain(machine, step) and step >= 1
         \\  domain: Op::firstStep$domain(machine, step)
         \\
-        \\def Machine(k0: string, k1: f64, k2: f64)
+        \\define Machine(k0: string, k1: f64, k2: f64)
         \\  facts
         \\
-        \\def Op(k0: string, k1: i64)
+        \\define Op(k0: string, k1: i64)
         \\  facts
         \\
-        \\def Machine$keys($key: string)
+        \\define Machine$keys($key: string)
         \\  body: exists $other, $other { Machine($key, $other, $other) }
         \\
     , renderSource(
-        \\entity Machine {
-        \\    key id: string,
+        \\entity Machine(id: string) {
         \\    cpu: f64,
         \\    memory: f64,
         \\    expect positiveCpu { cpu > 0.0 }
         \\    expect enoughMemory { memory >= cpu }
         \\}
-        \\entity Op { key machine: Machine, key step: i64, expect firstStep { step >= 1 } }
-        \\def Machine { ("a", 2.0, 4.0) }
-        \\def Op { ("a", 1) }
+        \\entity Op(machine: Machine, step: i64) { expect firstStep { step >= 1 } }
+        \\define Machine { ("a", 2.0, 4.0) }
+        \\define Op { ("a", 1) }
     ));
 }
-

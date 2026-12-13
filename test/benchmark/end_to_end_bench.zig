@@ -24,6 +24,111 @@ fn elapsed(start: i128, end: i128) u64 {
     return @intCast(end - start);
 }
 
+// A box LP: HiGHS needs only the sign of each objective coefficient.
+// Time model ingestion separately so it isn't charged to either phase.
+test "benchmark: independent decisions grounding vs solve" {
+    var bench = Bench.init(@src());
+    defer bench.deinit();
+    const source = @embedFile("independent.mica");
+    const n = if (options.benchmark) 100_000 else 100;
+    const pos = comptime std.mem.indexOf(u8, source, "100000").?;
+    const text = if (options.benchmark) source else source[0..pos] ++ "100" ++ source[pos + 6 ..];
+    try measure(&bench, text, n, 0, 0);
+}
+
+// Each group has a budget equal to its size. The sum of the budgets
+// bounds the objective, attained by all ones (not necessarily uniquely).
+test "benchmark: trivial constraint scaling" {
+    const gpa = std.testing.allocator;
+    var bench = Bench.init(@src());
+    defer bench.deinit();
+    const n: usize = if (options.benchmark) 100_000 else 1_000;
+    for ([_]usize{ 1, 10 }) |copies| {
+        const source = try std.fmt.allocPrintSentinel(gpa,
+            \\define site {{ 0..{d} }}
+            \\define extra {{ 0..{d} }}
+            \\choose x(i in site) -> (v: continuous) {{ v >= 0.0 }}
+            \\require cap {{ forall i in site, t in extra {{ x[i] <= 1.0 + (t as f64) }} }}
+            \\maximize total {{ std::sum {{ x[i] for i in site }} }}
+        , .{ n, copies }, 0);
+        defer gpa.free(source);
+        try measure(&bench, source, n, n * copies, 1);
+    }
+    for ([_]usize{ 2, 10, 100, 1000 }) |width| {
+        const source = try std.fmt.allocPrintSentinel(gpa,
+            \\define bucket {{ 0..{d} }}
+            \\define slot {{ 0..{d} }}
+            \\choose x(g in bucket, j in slot) -> (v: continuous) {{ v >= 0.0 }}
+            \\require cap {{ forall g in bucket {{ std::sum {{ x[g,j] for j in slot }} <= {d}.0 }} }}
+            \\maximize total {{ std::sum {{ x[g,j] for g, j }} }}
+        , .{ n / width, width, width }, 0);
+        defer gpa.free(source);
+        try measure(&bench, source, n, n / width, width);
+    }
+    // Same partition as width 10 via sparse membership and keyed weights.
+    for ([_]bool{ false, true }) |weighted| {
+        const sparse = try std.fmt.allocPrintSentinel(gpa,
+            \\define bucket {{ 0..{d} }}
+            \\define site {{ 0..{d} }}
+            \\define edge(g: i64, i: i64) {{ g in bucket and exists j {{ j in 0..10 and i = g * 10 + j }} }}
+            \\{s}
+            \\choose x(i in site) -> (v: continuous) {{ v >= 0.0 }}
+            \\require cap {{ forall g in bucket {{ std::sum {{ {s}x[i] for i where edge(g, i) }} <= 10.0 }} }}
+            \\maximize total {{ std::sum {{ x[i] for i in site }} }}
+        , .{ n / 10, n, if (weighted) "define weight(i in site) -> f64 { 1.0 }" else "", if (weighted) "weight[i] * " else "" }, 0);
+        defer gpa.free(sparse);
+        bench.report("sparse join weighted={}", .{weighted});
+        try measure(&bench, sparse, n, n / 10, 10);
+    }
+}
+
+fn measure(bench: *Bench, text: [:0]const u8, n: usize, rows: usize, width: usize) !void {
+    const gpa = std.testing.allocator;
+    bench.report("rows={d} width={d} nnz={d}", .{ rows, width, rows * width });
+    var tree = try Ast.parse(gpa, text);
+    defer tree.deinit(gpa);
+    var air = try Air.analyzeWithOptions(gpa, &tree, .{ .optimize = true });
+    defer air.deinit();
+    for (air.diagnostics) |diag| std.debug.print("{s}\n{s}\n", .{ text, diag.message });
+    try std.testing.expectEqual(0, air.diagnostics.len);
+    var plan = try Plan.init(gpa, &air);
+    defer plan.deinit();
+    profile.clearProfile();
+    const start = now();
+    var state = try Database.init(gpa, &plan);
+    defer state.deinit(gpa);
+    var grounding = try Grounding.init(gpa);
+    defer grounding.deinit();
+    try Evaluator.execute(gpa, &plan, &state, .{ .grounding = &grounding });
+    const evaluated = now();
+    var model = try model_builder.build(gpa, &plan, &state, &grounding, .{});
+    defer model.deinit();
+    const built = now();
+    var solver = try Highs.init(gpa, model.variables.len);
+    defer solver.deinit();
+    const solution = try gpa.alloc(f64, model.variables.len);
+    defer gpa.free(solution);
+    const ready = now();
+    try solver.load(&model, null);
+    const loaded = now();
+    const result = try solver.run(solution);
+    const finished = now();
+    try std.testing.expectEqual(c.kHighsModelStatusOptimal, result.status);
+    try std.testing.expect(result.has_primal);
+    try std.testing.expectEqual(n, model.variables.len);
+    try std.testing.expectEqual(rows, model.matrix.lower.len);
+    try std.testing.expectEqual(rows * width, model.matrix.values.len);
+    try std.testing.expectEqual(@as(f64, @floatFromInt(n)), result.objective.?);
+    if (width <= 1) for (solution) |v| try std.testing.expectEqual(1.0, v);
+    bench.timing("evaluation", elapsed(start, evaluated));
+    bench.timing("solver model build", elapsed(evaluated, built));
+    bench.timing("grounding total", elapsed(start, built));
+    bench.timing("HiGHS setup", elapsed(built, ready));
+    bench.timing("HiGHS ingestion", elapsed(ready, loaded));
+    bench.timing("HiGHS solve + extraction", elapsed(loaded, finished));
+    if (options.benchmark) profile.report();
+}
+
 // Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
 //     variables=75000, constraints=750000, objectives=1, source bytes=344
 //     HiGHS: 4 threads
@@ -47,8 +152,8 @@ test "benchmark: end-to-end 750k constraints 75k variables" {
     // For each k, x[k] >= 0, ..., x[k] >= 9. Minimizing their sum gives
     // x[k]=9 for every variable, objective=9*variable_count. This validates
     // the full returned assignment, not just a successful API status.
-    const source = try std.fmt.allocPrintSentinel(gpa, "def domain(k: i64) {{ k in 0..{d} }} def threshold(t: f64) {{ exists i {{ i in 0..10 and t = i as f64 }} }} " ++
-        "var x(k: i64) -> (value: integer) {{ domain(k) }} " ++
+    const source = try std.fmt.allocPrintSentinel(gpa, "define domain(k: i64) {{ k in 0..{d} }} define threshold(t: f64) {{ exists i {{ i in 0..10 and t = i as f64 }} }} " ++
+        "choose x(k: i64) -> (value: integer) {{ domain(k) }} " ++
         "require bound {{ forall k, t where domain(k) and threshold(t) {{ exists v {{ x(k,v) and v>=t }} }} }} " ++
         "use std::{{sum}}; minimize total {{ sum {{ v for k, v where x(k,v) }} }}", .{variable_count}, 0);
     defer gpa.free(source);

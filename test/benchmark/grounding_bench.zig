@@ -1,8 +1,54 @@
-//! Benchmarks grounding forms with inexact coefficients.
+//! Benchmarks decision creation and grounding forms with inexact coefficients.
 const std = @import("std");
 const mica = @import("mica");
 const Bench = mica.Bench;
 const Grounding = mica.Grounding;
+const Counting = @import("operator_overhead_bench.zig").Counting;
+
+// Isolate the inner part of Decisions.materialize. Reservation is timed,
+// including the first writes to the reserved pages. Counts are cumulative
+// requests at the backing allocator, not live memory or arena suballocations.
+test "benchmark: grounding decision creation" {
+    var bench = Bench.init(@src());
+    defer bench.deinit();
+    const n: usize = @intCast(bench.parameter("decisions", 100, 100_000));
+    const Mode = enum { keys_only, incremental, reserved };
+    const repeats = 9;
+    var samples: [3][repeats]u64 = undefined;
+    for (0..repeats + 1) |trial| for (0..samples.len) |i| {
+        const index = (i + trial) % samples.len;
+        const mode: Mode = @fromBackingInt(@intCast(index));
+        var counter: Counting = .{ .backing = std.testing.allocator };
+        const a = counter.allocator();
+        var g = try Grounding.init(a);
+        defer g.deinit();
+        counter.calls = 0;
+        counter.bytes = 0;
+        bench.start();
+        if (mode == .reserved) try g.reserveDecisions(n, 1, 1);
+        for (0..n) |k| {
+            const keys = try g.ownKeys(&.{.{ .i64 = @intCast(k) }});
+            if (mode == .keys_only) {
+                std.mem.doNotOptimizeAway(keys.ptr);
+                continue;
+            }
+            _ = try g.addVariableOwned(.{ .declaration = 0, .column = 0, .kind = .continuous, .lower = 0, .upper = 1, .keys = keys });
+        }
+        const ns = bench.stop();
+        if (trial != 0) samples[index][trial - 1] = ns;
+        if (mode != .keys_only) {
+            try std.testing.expectEqual(n, g.variables.items.len);
+            for (g.variables.items, 0..) |v, k| {
+                try std.testing.expectEqual(@as(i64, @intCast(k)), v.keys[0].i64);
+            }
+        }
+        if (trial == repeats) {
+            std.mem.sort(u64, &samples[index], {}, std.sort.asc(u64));
+            const count: f64 = @floatFromInt(n);
+            bench.report("{t}: {d:.1} ns/decision, {d} backing calls, {d:.1} requested bytes/decision", .{ mode, @as(f64, @floatFromInt(samples[index][repeats / 2])) / count, counter.calls, @as(f64, @floatFromInt(counter.bytes)) / count });
+        }
+    };
+}
 
 // Forms whose coefficients no f64 holds, as `sum(c, p, units * season * x)`
 // or `rate * km * units * x` ground them: each column collects several

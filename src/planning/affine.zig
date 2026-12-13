@@ -219,7 +219,7 @@ fn wholeModel(a: A, plan: *const Plan, analysis: Analysis) !?Ineligible {
     for (plan.rules) |rule| {
         if (rule.sink) |sink| {
             if (sink != .requirement and plan.graph.get(rule.root).guarded) {
-                // Point at the cause, often in a def the objective reads,
+                // Point at the cause, often in a definition the objective reads,
                 // rather than at the objective that inherits its guard.
                 const cause = guardSource(plan, rule.root, 256) orelse return .{ .op = rule.root, .reason = "an objective cannot depend on a comparison of decision-dependent values" };
                 return .{ .op = cause, .reason = "an objective cannot depend on this comparison of decision-dependent values; constrain decisions in a `require` instead" };
@@ -253,7 +253,7 @@ fn wholeModel(a: A, plan: *const Plan, analysis: Analysis) !?Ineligible {
             .filter, .guard => |f| {
                 const cols = plan.graph.get(f.input).columns;
                 const symbolic = (f.lhs == .column and cols[f.lhs.column].symbolic) or (f.rhs == .column and cols[f.rhs.column].symbolic);
-                if (symbolic and (op.data != .guard or !in_requirement[id])) return .{ .op = id, .reason = "a comparison of decision-dependent values constrains them, so it belongs in a `require` body, not a `def`" };
+                if (symbolic and (op.data != .guard or !in_requirement[id])) return .{ .op = id, .reason = "a comparison of decision-dependent values constrains them, so it belongs in a `require` body, not a `define`" };
                 if (symbolic and analysis.guards[id] == null) return .{ .op = id, .reason = "this comparison of decision-dependent values is not linear; compare linear expressions" };
             },
             // Projection checks witness agreement during grounding when source
@@ -497,7 +497,7 @@ const Builder = struct {
                 var found = false;
                 for (plan.rules) |rule| {
                     if (rule.target != scan.source.relation) continue;
-                    // A decision value read through a relation (`def s(v) { q(v) }`)
+                    // A decision value read through a relation (`define s(v) { q(v) }`)
                     // is a handle of its rows like any other affine column.
                     if (!plan.graph.get(rule.root).columns[source_col].symbolic) return null;
                     if (!try b.affine(rule.root, @intCast(source_col))) return null;
@@ -602,7 +602,7 @@ fn testEvaluate(expr: Expr) anyerror!f64 {
 test "Plan owns typed affine recipes after source and AIR teardown" {
     const a = std.testing.allocator;
     var plan = blk: {
-        const source = try a.dupeSentinel(u8, "var x -> (v: continuous); require bound { exists v { x(v) and (2.0*v+3.0)/2.0 <= 9.0 } }", 0);
+        const source = try a.dupeSentinel(u8, "choose x -> (v: continuous); require bound { exists v { x(v) and (2.0*v+3.0)/2.0 <= 9.0 } }", 0);
         defer a.free(source);
         var tree = try Ast.parse(a, source);
         defer tree.deinit(a);

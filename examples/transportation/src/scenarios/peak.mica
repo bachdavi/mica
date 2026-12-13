@@ -30,12 +30,15 @@ module peak {
         s = 101 and
         cost = 5.0
     }
-    remove route(w, s, ..) {
+    remove route(w, s, _, _) {
         w = 1 and
         s = 103
     }
 
-    output stores(s, demand) {
-        Store(s, demand)
+    output stores {
+        for s in Store {
+            s,
+            demand: s.demand,
+        }
     }
 }

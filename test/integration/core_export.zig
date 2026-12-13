@@ -6,7 +6,7 @@
 //!
 //! - `forall v in r { φ }` is `not (exists v { r(v) and not φ })`;
 //! - a decision bound is a comparison of its decision column;
-//! - a constant in a decision column of a `var` call is a fresh variable
+//! - a constant in a decision column of a `choose` call is a fresh variable
 //!   tested against it (decision columns hold decisions syntactically);
 //! - a requirement body quantifies its non-key variables;
 //! - quantified variables are nested so that a defined variable is
@@ -88,9 +88,21 @@ pub fn write(a: Allocator, air: *const Air, w: *std.Io.Writer, external: ?Extern
         try writeScan(w, a, external.?, scan, index);
     }
     for (core.declarations) |d| {
+        if (air.relations[d.definition.relation].head_domain) |check| if (air.relations[check.target].kind == .variable) continue;
         if (!first) try w.writeAll(",");
         first = false;
         try e.declaration(d, w);
+    }
+    // Check the promised domain against the oracle's own grounded keys,
+    // without treating the decision values as data.
+    try w.writeAll("],\"domains\":[");
+    first = true;
+    for (air.relations, 0..) |relation, id| {
+        const check = relation.head_domain orelse continue;
+        if (air.relations[check.target].kind != .variable) continue;
+        if (!first) try w.writeAll(",");
+        first = false;
+        try w.print("{{\"rel\":\"r{d}\",\"decision\":\"r{d}\",\"promised\":\"r{d}\",\"complete\":{}}}", .{ id, check.target, check.promised, check.complete });
     }
     try w.writeAll("],\"strata\":[");
     if (scans.items.len != 0) {
@@ -413,7 +425,7 @@ const Elaborator = struct {
                 const called = e.air.relations[relation];
                 // Decision columns hold decisions identified syntactically: a
                 // constant there is a test (well-formedness, `Mica.Syntax`),
-                // `exists f { r(.., f, ..) and f = c }`.
+                // `exists f { r(..., f, ...) and f = c }`.
                 var tests: std.ArrayList(struct { variable: Ref, value: Ref }) = .empty;
                 for (a.args, args, 0..) |arg, *t, i| {
                     if (called.kind == .variable and i >= called.key_count and !e.isVariable(arg)) {

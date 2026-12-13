@@ -72,6 +72,7 @@ pub const Relation = struct {
     names: []const []const u8 = &.{},
     /// `Air.Relation.entity`.
     entity: ?RelationId = null,
+    choice_view: ?RelationId = null,
     /// Whether its rows depend on the latest solve: it belongs to a stage
     /// that is evaluated again after each solve (`Stage.round`). A
     /// requirement that does is lazy: each round adds the instances its
@@ -254,7 +255,7 @@ pub const Rule = struct {
     /// Requirements consume the hidden guard; objectives consume their sole
     /// numeric column. Ordinary relations and variable families have no sink.
     sink: ?enum { requirement, minimize, maximize } = null,
-    /// The instances a requirement states, or the decision keys of a `var`
+    /// The instances a requirement states, or the decision keys of a `choose`
     /// rule (`Core.Domain`).
     domain: Domain = .rows,
     /// The changes (`Air.changes`) whose targets a requirement's `.op`
@@ -268,7 +269,7 @@ pub const Rule = struct {
 };
 /// Where a rule's instances come from.
 pub const Domain = union(enum) {
-    /// The rule's own rows: not a requirement or `var` rule, a `var` body of
+    /// The rule's own rows: not a requirement or `choose` rule, a `choose` body of
     /// calls that all bind keys (its rows are its domain), or a domain that
     /// leaves a key unbound.
     rows,
@@ -368,6 +369,7 @@ pub fn initWithDiagnostic(gpa: Allocator, air: *const Air, diagnostic: ?*Diagnos
             .expect = source.expect,
             .side = source.side,
             .entity = source.entity,
+            .choice_view = source.choice_view,
         };
     }
     profile.endBlock(copy_span);
@@ -889,7 +891,7 @@ const Builder = struct {
         var changes: []const Air.Change = &.{};
         var recompute: []const RelationId = &.{};
         switch (declaration.domain) {
-            // A `var` body with an `or` where its domain is read: its rows
+            // A `choose` body with an `or` where its domain is read: its rows
             // give the decisions.
             .none, .unsupported => {},
             .formula => |formula| {
@@ -982,7 +984,7 @@ const Builder = struct {
         return true;
     }
 
-    /// A scan of `atom`: of a `var` relation, its key columns only.
+    /// A scan of `atom`: of a `choose` relation, its key columns only.
     fn domainScan(b: *Builder, atom: Core.Atom) Error!OpId {
         const relation = switch (atom.source) {
             .external => return b.external(atom.ref),
@@ -1326,8 +1328,8 @@ const Builder = struct {
             else => unreachable,
         };
         const output_count = columns.items.len;
-        // A constant in a decision column of a `var` call tests the decision,
-        // `exists f { r(.., f, ..) and f = c }` (as the Lean export encodes
+        // A constant in a decision column of a `choose` call tests the decision,
+        // `exists f { r(..., f, ...) and f = c }` (as the Lean export encodes
         // it): a temporary column, compared by a guard and projected away
         // below. A constant in another decision-dependent column stays a
         // match, which `affine.wholeModel` rejects.
@@ -1515,7 +1517,7 @@ const Builder = struct {
                     try groups.append(b.gpa, @intCast(i));
                 }
                 for (reduce.aggregates) |agg| for (agg.arguments) |arg| for (outer_decisions.items) |outer| {
-                    if (b.references(arg, outer)) return b.fail(error.SymbolicGroupingKey, ref, "this reducer's contribution uses '{s}', a decision value bound outside it; a reducer can only group by data. Compute the reducer in its own def over data keys, then combine it with '{s}' outside", .{ b.nameOf(outer), b.nameOf(outer) });
+                    if (b.references(arg, outer)) return b.fail(error.SymbolicGroupingKey, ref, "this reducer's contribution uses '{s}', a decision value bound outside it; a reducer can only group by data. Compute the reducer in its own define over data keys, then combine it with '{s}' outside", .{ b.nameOf(outer), b.nameOf(outer) });
                 };
                 const aggregates = try b.gpa.alloc(Operator.Reduce.Aggregate, reduce.aggregates.len);
                 for (reduce.aggregates) |agg| for (agg.arguments) |arg| {
@@ -1608,6 +1610,20 @@ const Builder = struct {
                         if (clause.* == .reduce) if (b.body) |body| if (f == body or (body.* == .exists and body.exists.body == f)) {
                             current = try b.prune(ref, current, clauses, done);
                         };
+                        if (clause.* == .bind and b.partial(clause.bind.value) and !b.requirement and
+                            !b.ops.items[current].guarded and position(columns, clause.bind.variable) == null)
+                        {
+                            // A pending `or` may need this value to test a
+                            // negation, yet have no candidate in either arm.
+                            // Filter on the candidates first, keeping the full
+                            // test pending until the value exists (Lean guardOf).
+                            for (clauses, done) |other, complete| {
+                                if (complete or other.* != .disj or !b.mentions(other, clause.bind.variable)) continue;
+                                if (!b.candidateCalls(other, clause.bind.variable, columns)) continue;
+                                const candidates = try b.generate(other, current);
+                                current = try b.projectDistinct(ref, candidates, columns);
+                            }
+                        }
                         if (keyed) |call| {
                             current = try b.lowerKeyedEquality(clause, clauses[call], current);
                             done[call] = true;
@@ -1615,6 +1631,12 @@ const Builder = struct {
                         } else if (clause.* == .reduce) {
                             // Sibling aggregates over the same rows share one reduce.
                             current = try b.lowerReduces(index, clauses, done, &remaining, current);
+                        } else if ((clause.* == .exists or clause.* == .disj) and b.partialFormula(clause)) {
+                            // An inferred key may first appear inside a nested
+                            // branch. Apply its filter there, before computing
+                            // the value, rather than after the projection.
+                            const guarded = try b.pushValueGuards(clause, clauses, done, &remaining, columns);
+                            current = try b.lower(guarded, current);
                         } else current = try b.lower(clause, current);
                         finished.* = true;
                         remaining -= 1;
@@ -2032,6 +2054,29 @@ const Builder = struct {
         return Air.valueKnown(b.air.instructions, ref, bound);
     }
 
+    /// `generate` implements Formula.candidates exactly for data calls
+    /// independent of the new binding, with negations omitted. Don't run
+    /// dependent calls or other computed values ahead of their definitions.
+    fn candidateCalls(b: *const Builder, f: *const Core.Formula, target: Air.Ref, columns: []const Column) bool {
+        return switch (f.*) {
+            .tt, .neg => true,
+            // A bound comparison cannot generate a binding, so `generate`
+            // ignores it just as it ignores negations.
+            .cmp => |cmp| b.valueReady(cmp.lhs, columns) and b.valueReady(cmp.rhs, columns),
+            .atom => |atom| switch (atom.source) {
+                .external => false,
+                .relation => |id| !b.mentions(f, target) and b.air.relations[id].kind == .relation and
+                    !b.air.relations[id].reads_decisions and !b.air.relations[id].requires_binding,
+            },
+            .conj => |c| for (c.items) |item| {
+                if (!b.candidateCalls(item, target, columns)) break false;
+            } else true,
+            .disj => |pair| b.candidateCalls(pair.lhs, target, columns) and b.candidateCalls(pair.rhs, target, columns),
+            .exists => |q| b.candidateCalls(q.body, target, columns),
+            else => false,
+        };
+    }
+
     /// Finite candidate-domain generation, NOT the truth of the predicate.
     /// Drop negative conditions and comparisons that cannot bind a value. This
     /// is a superset of the satisfying assignments; lower() subsequently checks
@@ -2111,6 +2156,45 @@ const Builder = struct {
             .neg, .forall => return input,
             .ff => unreachable,
         }
+    }
+
+    fn pushValueGuards(b: *Builder, clause: *const Core.Formula, clauses: []const *const Core.Formula, done: []bool, remaining: *usize, columns: []const Column) Allocator.Error!*const Core.Formula {
+        var guards: std.ArrayList(*const Core.Formula) = .empty;
+        for (clauses, done) |guard, *finished| {
+            if (finished.* or guard == clause or !b.air.instructions[guard.ref()].value_guard) continue;
+            if (try b.ready(guard, columns)) continue;
+            const bound = try RefMask.init(b.scratch, b.definition_start, b.definition_end);
+            defer bound.deinit(b.scratch);
+            for (columns) |col| bound.set(col.variable, true);
+            if (!try b.bindings(clause, bound) or !try b.freeBound(guard, bound)) continue;
+            try guards.append(b.scratch, guard);
+            finished.* = true;
+        }
+        if (guards.items.len == 0) return clause;
+        remaining.* -= guards.items.len;
+        // Private variables are fresh. G and (exists x. P) is
+        // exists x. (G and P), and G distributes over both arms of or.
+        const result = try b.scratch.create(Core.Formula);
+        result.* = clause.*;
+        switch (result.*) {
+            .exists => |*q| q.body = try b.withGuards(guards.items, q.body),
+            .disj => |*pair| {
+                pair.lhs = try b.withGuards(guards.items, pair.lhs);
+                pair.rhs = try b.withGuards(guards.items, pair.rhs);
+            },
+            else => unreachable,
+        }
+        return result;
+    }
+
+    fn withGuards(b: *Builder, guards: []const *const Core.Formula, body: *const Core.Formula) Allocator.Error!*const Core.Formula {
+        const parts = if (body.* == .conj) body.conj.items else &[_]*const Core.Formula{body};
+        const items = try b.scratch.alloc(*const Core.Formula, guards.len + parts.len);
+        @memcpy(items[0..guards.len], guards);
+        @memcpy(items[guards.len..], parts);
+        const result = try b.scratch.create(Core.Formula);
+        result.* = .{ .conj = .{ .ref = body.ref(), .items = items } };
+        return result;
     }
 
     fn postpone(b: *Builder, clause: *const Core.Formula, columns: []const Column, clauses: []const *const Core.Formula, done: []const bool) Allocator.Error!bool {
@@ -2256,7 +2340,7 @@ const Builder = struct {
 
     /// Whether `clause` is an equality binding a variable, unbound in
     /// `columns`, that an unfinished sibling call binds as a decision value
-    /// (of a `var` or of a relation derived from one), or that an unfinished
+    /// (of a `choose` or of a relation derived from one), or that an unfinished
     /// decision clause mentions (e.g. as an aggregate of decisions).
     fn bindsDecision(b: *Builder, clause: *const Core.Formula, columns: []const Column, clauses: []const *const Core.Formula, done: []const bool) bool {
         switch (clause.*) {
@@ -2792,10 +2876,10 @@ test "aggregates beside outer decision values group by data and explain misuse" 
     // A decision value bound outside the sum, and a second sum beside the first:
     // both group by data only and plan.
     for ([_][:0]const u8{
-        "use std::{sum}; def area(a: i64) { a in 0..3 } def tower(t: i64) { t in 0..3 } def covers(a: i64, t: i64) { area(a) and tower(t) and t >= a } " ++
-            "var build(t: i64) -> (x: binary) { tower(t) } var cover(a: i64) -> (y: binary) { area(a) } " ++
+        "use std::{sum}; define area(a: i64) { a in 0..3 } define tower(t: i64) { t in 0..3 } define covers(a: i64, t: i64) { area(a) and tower(t) and t >= a } " ++
+            "choose build(t: i64) -> (x: binary) { tower(t) } choose cover(a: i64) -> (y: binary) { area(a) } " ++
             "require coverage { forall a where area(a) { exists y, s { cover(a, y) and s = sum { x for t, x where covers(a, t) and build(t, x) } and y <= s } } }",
-        "use std::{sum}; def item(i: i64) { i in 0..3 } var x(i: i64) -> (v: continuous) { item(i) } var y(i: i64) -> (v: continuous) { item(i) } " ++
+        "use std::{sum}; define item(i: i64) { i in 0..3 } choose x(i: i64) -> (v: continuous) { item(i) } choose y(i: i64) -> (v: continuous) { item(i) } " ++
             "minimize total { sum { v for i, v where x(i, v) } + sum { v for i, v where y(i, v) } }",
     }) |source| {
         var plan = try fromSource(gpa, source);
@@ -2803,8 +2887,8 @@ test "aggregates beside outer decision values group by data and explain misuse" 
         try std.testing.expect(plan.affine.ineligible == null);
     }
     // A contribution that uses the outer decision value cannot be grouped.
-    const source: [:0]const u8 = "use std::{sum}; def area(a: i64) { a in 0..3 } def tower(t: i64) { t in 0..3 } " ++
-        "var build(t: i64) -> (x: binary) { tower(t) } var cover(a: i64) -> (y: binary) { area(a) } " ++
+    const source: [:0]const u8 = "use std::{sum}; define area(a: i64) { a in 0..3 } define tower(t: i64) { t in 0..3 } " ++
+        "choose build(t: i64) -> (x: binary) { tower(t) } choose cover(a: i64) -> (y: binary) { area(a) } " ++
         "require coverage { forall a where area(a) { exists y, s { cover(a, y) and s = sum { x + y for t, x where tower(t) and build(t, x) } and y <= s } } }";
     var tree = try Ast.parse(gpa, source);
     defer tree.deinit(gpa);
@@ -2823,9 +2907,9 @@ fn renderSource(source: [:0]const u8) ![]u8 {
 }
 
 test "disjoint fact intervals prove keys without treating overlapping IDs as unique" {
-    var plan = try fromSource(std.testing.allocator, "def person(k: i64,name: string) { (k=1 and name=\"A\") or (k=2 and name=\"B\") or (k=3 and name=\"C\") } " ++
-        "def repeated(k: i64,rate: i64) { (k=1 and rate=2) or (k=1 and rate=3) } " ++
-        "def overlap(k: i64,value: i64) { (k=1 and value=1) or (k=2 and value=2) or (k=1 and value=3) }");
+    var plan = try fromSource(std.testing.allocator, "define person(k: i64,name: string) { (k=1 and name=\"A\") or (k=2 and name=\"B\") or (k=3 and name=\"C\") } " ++
+        "define repeated(k: i64,rate: i64) { (k=1 and rate=2) or (k=1 and rate=3) } " ++
+        "define overlap(k: i64,value: i64) { (k=1 and value=1) or (k=2 and value=2) or (k=1 and value=3) }");
     defer plan.deinit();
     for (plan.relations, plan.properties.relations) |rel, facts| {
         if (std.mem.eql(u8, rel.name, "person")) {
@@ -2877,7 +2961,7 @@ test "staffing model plans domains decisions guards and objective roots" {
 }
 
 test "constant false requirements retain rows and symbolic arithmetic builds nodes" {
-    var plan = try fromSource(std.testing.allocator, "var x -> (value: continuous); require impossible { exists v { x(v) and 1=2 } } " ++
+    var plan = try fromSource(std.testing.allocator, "choose x -> (value: continuous); require impossible { exists v { x(v) and 1=2 } } " ++
         "require positive { exists v { x(v) and v>=0.0 } } " ++
         "minimize cost { 3.0*x[]+2.0 }");
     defer plan.deinit();
@@ -2896,7 +2980,7 @@ test "constant false requirements retain rows and symbolic arithmetic builds nod
 }
 
 test "symbolic recursion is rejected instead of building an infinite expression graph" {
-    var tree = try Ast.parse(std.testing.allocator, "var x -> (value: integer); def r(v: f64) { x(v) } def r(v: f64) { r(v) }");
+    var tree = try Ast.parse(std.testing.allocator, "choose x -> (value: integer); define r(v: f64) { x(v) } define r(v: f64) { r(v) } require limit { exists v { r(v) and v <= 1.0 } }");
     defer tree.deinit(std.testing.allocator);
     var air = try Air.analyze(std.testing.allocator, &tree);
     defer air.deinit();
@@ -2906,8 +2990,8 @@ test "symbolic recursion is rejected instead of building an infinite expression 
 
 test "a requirement's forall binding decision values of a definition is rejected" {
     const gpa = std.testing.allocator;
-    const source: [:0]const u8 = "var x(i: i64) -> (v: continuous) { i in 0..2 } " ++
-        "def u(key i: i64, a: f64, b: f64) { i in 0..2 and a = x[i] and b = 2.0 * x[i] } " ++
+    const source: [:0]const u8 = "choose x(i: i64) -> (v: continuous) { i in 0..2 } " ++
+        "define u(i: i64) -> (a: f64, b: f64) { i in 0..2 and a = x[i] and b = 2.0 * x[i] } " ++
         "require r { forall i, a, b where u(i, a, b) { a + b <= 1.0 } }";
     var tree = try Ast.parse(gpa, source);
     defer tree.deinit(gpa);
@@ -2924,17 +3008,17 @@ test "relation facts come from the lowered rules: a definition does not guard" {
     // objective reads it as data, and so does an aggregate over `doubled`.
     var plan = try fromSource(std.testing.allocator,
         \\use std::{sum};
-        \\def item { 1; 2 }
-        \\var x(k: i64) -> (v: continuous) { item(k) and v >= 1.0 }
-        \\var y(k: i64) -> (v: continuous) { item(k) and v >= 2.0 }
-        \\def both(t: f64) {
+        \\define item { 1; 2 }
+        \\choose x(k: i64) -> (v: continuous) { item(k) and v >= 1.0 }
+        \\choose y(k: i64) -> (v: continuous) { item(k) and v >= 2.0 }
+        \\define both -> (t: f64) {
         \\    exists a, b {
         \\        a = sum { v for k, v where x(k, v) } and
         \\        b = sum { v for k, v where y(k, v) } and
         \\        t = a + b
         \\    }
         \\}
-        \\def doubled(k: i64, t: f64) { exists v { x(k, v) and t = 2.0 * v } }
+        \\define doubled(k: i64, t: f64) { exists v { x(k, v) and t = 2.0 * v } }
         \\minimize total { both[] + sum { u for k, u where doubled(k, u) } }
     );
     defer plan.deinit();
@@ -2952,9 +3036,9 @@ test "relation facts come from the lowered rules: a definition does not guard" {
 test "model plan owns external names and symbolic metadata after AIR teardown" {
     const Case = struct {
         fn run(gpa: Allocator) !void {
-            var plan = try fromSource(gpa, "def source(k: string) { @\"duckdb://planning.workers\"(k, _) } " ++
-                "var choose(k: string) -> (value: binary) { source(k) } " ++
-                "require selected { forall k where source(k) { exists v { choose(k,v) and v=1 } } }");
+            var plan = try fromSource(gpa, "define source(k: string) { @\"duckdb://planning.workers\"(k, _) } " ++
+                "choose pick(k: string) -> (value: binary) { source(k) } " ++
+                "require selected { forall k where source(k) { exists v { pick(k,v) and v=1 } } }");
             defer plan.deinit();
             const rendered = try plan.renderAlloc(gpa);
             defer gpa.free(rendered);
@@ -3072,8 +3156,8 @@ test "resolves join keys, projects quantified variables, and orders dependencies
         \\    write @0 <- %11
         \\
     , renderSource(
-        \\def result(x: string,z: string) { exists y {z != "none" and edge(x,y) and edge(y,z)} }
-        \\def edge(a: string,b: string) { (a = "a" and b = "b") or (a = "b" and b = "c") }
+        \\define result(x: string,z: string) { exists y {z != "none" and edge(x,y) and edge(y,z)} }
+        \\define edge(a: string,b: string) { (a = "a" and b = "b") or (a = "b" and b = "c") }
     ));
 }
 
@@ -3098,16 +3182,16 @@ test "delays disjunction until branch-specific free bindings are available" {
         \\    write @0 <- %10
         \\
     , renderSource(
-        \\def p(x: i64,y: i64) { (x = 1 or y = 2) and domain(x) and domain(y) }
-        \\def domain(x: i64) { x = 1 or x =  2 or x =  3 }
+        \\define p(x: i64,y: i64) { (x = 1 or y = 2) and domain(x) and domain(y) }
+        \\define domain(x: i64) { x = 1 or x =  2 or x =  3 }
     ));
 }
 
 test "handles mutually correlated scopes without dropping residual predicates" {
     for ([_][:0]const u8{
-        "def p(x: i64,y: i64) { exists z {x = 1 and z = y} and exists w {y = 2 and w = x} }",
-        "def p(x: i64,y: i64) { (x = 1 and not y = 0 or x = 2 and not y = 0) and (y = 1 and not x = 0 or y = 2 and not x = 0) }",
-        "def p(x: i64,y: i64) { ((exists z {x = 1 and z = y}) and (exists w {y = 2 and w = x})) or (x = 3 and y = 4) }",
+        "define p(x: i64,y: i64) { exists z {x = 1 and z = y} and exists w {y = 2 and w = x} }",
+        "define p(x: i64,y: i64) { (x = 1 and not y = 0 or x = 2 and not y = 0) and (y = 1 and not x = 0 or y = 2 and not x = 0) }",
+        "define p(x: i64,y: i64) { ((exists z {x = 1 and z = y}) and (exists w {y = 2 and w = x})) or (x = 3 and y = 4) }",
     }) |source| {
         var plan = try fromSource(std.testing.allocator, source);
         defer plan.deinit();
@@ -3138,22 +3222,22 @@ test "scan binds output positions and enforces repeated variables" {
         \\    write @0 <- %5
         \\
     , renderSource(
-        \\def p(x: i64) { pair(x,x,"s") }
-        \\def pair(a: i64,b: i64,c: string) { a = 1 and b = 1 and c = "s" }
+        \\define p(x: i64) { pair(x,x,"s") }
+        \\define pair(a: i64,b: i64,c: string) { a = 1 and b = 1 and c = "s" }
     ));
 }
 
 test "literals, aliases, repeated scan variables, constants and sibling scopes" {
     for ([_][:0]const u8{
         "",
-        "def p(x: i64) {} def q(x: i64) { x = 1 and p(x) }",
-        "def p(x: i64) { exists y,z {x = y and y = z and z = 1} }",
-        "def p(x: i64) { x = 1 or x = 2 }",
-        "def p(x: i64) { exists y {y = 1} and exists y {y = \"sibling\"} and x = 1 }",
-        "def p(x: i64) { pair(x,x,\"s\") } def pair(a: i64,b: i64,c: string) { a = 1 and b = 1 and c = \"s\" }",
-        "def p(x: i64) { x = 1 and pair(1,1,\"s\") } def pair(a: i64,b: i64,c: string) { a = 1 and b = 1 and c = \"s\" }",
-        "def p(x: i64,y: i64) { x > 0 and y < 2 and y <= x and x >= y and x != 3 and x = 1 and y = 1 }",
-        "def p(x: i64,y: string) { (x = 1 and y = \"a\") or (x = 2 and y = \"b\") } def p(x: i64,y: string) { x = 3 and y = \"c\" }",
+        "define p(x: i64) {} define q(x: i64) { x = 1 and p(x) }",
+        "define p(x: i64) { exists y,z {x = y and y = z and z = 1} }",
+        "define p(x: i64) { x = 1 or x = 2 }",
+        "define p(x: i64) { exists y {y = 1} and exists y {y = \"sibling\"} and x = 1 }",
+        "define p(x: i64) { pair(x,x,\"s\") } define pair(a: i64,b: i64,c: string) { a = 1 and b = 1 and c = \"s\" }",
+        "define p(x: i64) { x = 1 and pair(1,1,\"s\") } define pair(a: i64,b: i64,c: string) { a = 1 and b = 1 and c = \"s\" }",
+        "define p(x: i64,y: i64) { x > 0 and y < 2 and y <= x and x >= y and x != 3 and x = 1 and y = 1 }",
+        "define p(x: i64,y: string) { (x = 1 and y = \"a\") or (x = 2 and y = \"b\") } define p(x: i64,y: string) { x = 3 and y = \"c\" }",
     }) |source| {
         var plan = try fromSource(std.testing.allocator, source);
         defer plan.deinit();
@@ -3184,17 +3268,17 @@ test "negation and universal quantification use correlated anti joins" {
         \\    write @1 <- %13
         \\
     , renderSource(
-        \\def domain(x: i64) { x = 1 or x =  2 }
-        \\def p(x: i64) { not x = 2 and domain(x) and forall y in domain {x <= y} }
+        \\define domain(x: i64) { x = 1 or x =  2 }
+        \\define p(x: i64) { not x = 2 and domain(x) and forall y in domain {x <= y} }
     ));
 }
 
 test "recursive SCCs and semi-naive variants" {
     var plan = try fromSource(std.testing.allocator,
-        \\def out(x: i64,z: i64) { reachable(x,z) and not x = z }
-        \\def reachable(x: i64,y: i64) { edge(x,y) }
-        \\def reachable(x: i64,z: i64) { exists y {reachable(x,y) and reachable(y,z)} }
-        \\def edge(x: i64,y: i64) { (x = 1 and y = 2) or (x = 2 and y = 3) }
+        \\define out(x: i64,z: i64) { reachable(x,z) and not x = z }
+        \\define reachable(x: i64,y: i64) { edge(x,y) }
+        \\define reachable(x: i64,z: i64) { exists y {reachable(x,y) and reachable(y,z)} }
+        \\define edge(x: i64,y: i64) { (x = 1 and y = 2) or (x = 2 and y = 3) }
     );
     defer plan.deinit();
     try std.testing.expectEqual(@as(usize, 3), plan.stages.len);
@@ -3207,7 +3291,7 @@ test "recursive SCCs and semi-naive variants" {
 
     var mutual = try fromSource(
         std.testing.allocator,
-        "def a(x: i64) { b(x) } def b(x: i64) { a(x) } def b(x: i64) { x = 1 } def c(x: i64) { b(x) }",
+        "define a(x: i64) { b(x) } define b(x: i64) { a(x) } define b(x: i64) { x = 1 } define c(x: i64) { b(x) }",
     );
     defer mutual.deinit();
     try std.testing.expectEqualSlices(RelationId, &.{ 0, 1 }, mutual.stages[0].relations);
@@ -3216,9 +3300,9 @@ test "recursive SCCs and semi-naive variants" {
 
 test "uses full rounds for recursive universal conditions and nested negation" {
     for ([_][:0]const u8{
-        "def domain(x: i64) { x = 1 } def p(x: i64) { x = 1 } def p(x: i64) { domain(x) and forall y in domain { p(y) } }",
-        "def p(x: i64) { x = 1 } def p(x: i64) { x = 1 and not not p(x) }",
-        "def domain(x: i64) { x = 1 } def p(x: i64) { x = 1 } def p(x: i64) { domain(x) and not exists y { domain(y) and not p(y) } }",
+        "define domain(x: i64) { x = 1 } define p(x: i64) { x = 1 } define p(x: i64) { domain(x) and forall y in domain { p(y) } }",
+        "define p(x: i64) { x = 1 } define p(x: i64) { x = 1 and not not p(x) }",
+        "define domain(x: i64) { x = 1 } define p(x: i64) { x = 1 } define p(x: i64) { domain(x) and not exists y { domain(y) and not p(y) } }",
     }) |source| {
         var plan = try fromSource(std.testing.allocator, source);
         defer plan.deinit();
@@ -3235,7 +3319,7 @@ test "uses full rounds for recursive universal conditions and nested negation" {
 fn allocationCheck(gpa: Allocator) !void {
     var plan = try fromSource(
         gpa,
-        "def p(x: string) { x = \"a\" } def p(x: string) { exists y { p(y) and x = y } } def q(x: string) { p(x) and not x = \"b\" }",
+        "define p(x: string) { x = \"a\" } define p(x: string) { exists y { p(y) and x = y } } define q(x: string) { p(x) and not x = \"b\" }",
     );
     defer plan.deinit();
     const text = try plan.renderAlloc(gpa);
@@ -3285,10 +3369,10 @@ test "an anchored reduce waits for a group that only candidates bind" {
         \\
     , renderSource(
         \\use std::{sum};
-        \\def a { 1; 2 }
-        \\def b { 2; 4 }
-        \\def e { (1, 2); (2, 3) }
-        \\def p(x: i64) { exists y, t { t = sum { v for v where e(y, v) } and ((a(x) and t > 0) or b(x)) and y = x } }
+        \\define a { 1; 2 }
+        \\define b { 2; 4 }
+        \\define e { (1, 2); (2, 3) }
+        \\define p(x: i64) { exists y, t { t = sum { v for v where e(y, v) } and ((a(x) and t > 0) or b(x)) and y = x } }
     ));
 }
 
@@ -3323,16 +3407,16 @@ test "sibling aggregates over the same rows share one Reduce" {
         \\
     , renderSource(
         \\use std::{sum, count};
-        \\def p(g: string,id: i64,v: i64) { (g = "a" and id = 1 and v = 10) or (g = "a" and id = 2 and v = 10) }
-        \\def group { "a"; "b" }
-        \\def out(g: string,s: i64,n: u64) { (group(g) and s = sum { v for id, v where p(g,id,v) } and n = count { for id, v where p(g,id,v) } and s > 0) }
+        \\define p(g: string,id: i64,v: i64) { (g = "a" and id = 1 and v = 10) or (g = "a" and id = 2 and v = 10) }
+        \\define group { "a"; "b" }
+        \\define out(g: string,s: i64,n: u64) { (group(g) and s = sum { v for id, v where p(g,id,v) } and n = count { for id, v where p(g,id,v) } and s > 0) }
     ));
 }
 
 test "allocation failure cleanup and failed AIR rejection" {
     var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
     try std.testing.checkAllAllocationFailures(backing.allocator(), allocationCheck, .{});
-    var tree = try Ast.parse(std.testing.allocator, "def p(x: i64) { missing(x) }");
+    var tree = try Ast.parse(std.testing.allocator, "define p(x: i64) { missing(x) }");
     defer tree.deinit(std.testing.allocator);
     var air = try Air.analyze(std.testing.allocator, &tree);
     defer air.deinit();
@@ -3363,8 +3447,8 @@ test "join, projection and negation" {
         \\    write @1 <- %13
         \\
     , renderSource(
-        \\def edge(x: i64,y: i64) { (x = 1 and y = 2) or (x = 2 and y = 3) }
-        \\def out(x: i64,z: i64) { exists y {edge(x,y) and edge(y,z) and not x = z} }
+        \\define edge(x: i64,y: i64) { (x = 1 and y = 2) or (x = 2 and y = 3) }
+        \\define out(x: i64,z: i64) { exists y {edge(x,y) and edge(y,z) and not x = z} }
     ));
 }
 
@@ -3396,10 +3480,10 @@ test "recursive scheduling" {
         \\  repeat rule 3 with full snapshot
         \\
     , renderSource(
-        \\def p(x: i64) { x = 1 }
-        \\def p(x: i64) { p(x) }
-        \\def q(x: i64) { x = 1 }
-        \\def q(x: i64) { x = 1 and not not q(x) }
+        \\define p(x: i64) { x = 1 }
+        \\define p(x: i64) { p(x) }
+        \\define q(x: i64) { x = 1 }
+        \\define q(x: i64) { x = 1 and not not q(x) }
     ));
 }
 
@@ -3426,9 +3510,9 @@ test "scalar binding, union and empty relation" {
         \\    write @2 <- %9
         \\
     , renderSource(
-        \\def empty(x: string) {}
-        \\def p(x: string) { x = "a\n" or x = "b\"" }
-        \\def out(x: string) { p(x) and not empty(x) }
+        \\define empty(x: string) {}
+        \\define p(x: string) { x = "a\n" or x = "b\"" }
+        \\define out(x: string) { p(x) and not empty(x) }
     ));
 }
 
@@ -3454,8 +3538,8 @@ test "a correlated aggregate is computed once per group, not once per row of its
         \\
     , renderSource(
         \\use std::sum;
-        \\def item(o: i64, flag: string, q: i64) { (1, "a", 2); (2, "a", 3); (3, "b", 4) }
-        \\def perItem(o: i64, flag: string, q: i64, total: i64) { item(o, flag, q) and total = sum { q2 for o2, q2 where item(o2, flag, q2) } }
+        \\define item(o: i64, flag: string, q: i64) { (1, "a", 2); (2, "a", 3); (3, "b", 4) }
+        \\define perItem(o: i64, flag: string, q: i64, total: i64) { item(o, flag, q) and total = sum { q2 for o2, q2 where item(o2, flag, q2) } }
     ));
 }
 
@@ -3489,9 +3573,9 @@ test "variables nothing reads any more are dropped before an aggregate" {
         \\
     , renderSource(
         \\use std::sum;
-        \\def item(key o: i64, flag: string, q: i64) { (1, "a", 2); (2, "a", 3); (3, "b", 4) }
-        \\def flag(f: string) { f = "a" or f = "b" }
-        \\def total(f: string, t: i64) { exists o, q { item(o, f, q) and flag(f) and t = sum { q2 for o2, q2 where item(o2, f, q2) } } }
+        \\define item(o: i64) -> (flag: string, q: i64) { (1, "a", 2); (2, "a", 3); (3, "b", 4) }
+        \\define flag(f: string) { f = "a" or f = "b" }
+        \\define total(f: string, t: i64) { exists o, q { item(o, f, q) and flag(f) and t = sum { q2 for o2, q2 where item(o2, f, q2) } } }
     ));
 }
 
@@ -3499,12 +3583,12 @@ test "a declared key spares an aggregate's projection its deduplication" {
     // The sum drops `b` (`_`), a projection that removes repeated rows.
     // Only a key of `i` alone (declared, checked by evaluation) shows that
     // the rows it keeps cannot repeat, so it need not sort them.
-    for ([_]struct { key: []const u8, distinct: bool }{ .{ .key = "key ", .distinct = true }, .{ .key = "", .distinct = false } }) |case| {
+    for ([_]struct { separator: []const u8, distinct: bool }{ .{ .separator = ") -> (", .distinct = true }, .{ .separator = ", ", .distinct = false } }) |case| {
         const source = try std.fmt.allocPrintSentinel(std.testing.allocator,
-            \\def item({s}i: i64, g: i64, a: i64, b: i64) {{ (1, 0, 5, 1); (2, 0, 5, 2); (3, 1, 7, 3) }}
-            \\def group(g: i64) {{ g in 0..2 }}
-            \\def total(g: i64, t: i64) {{ group(g) and t = std::sum {{ a for i, a where item(i, g, a, _) }} }}
-        , .{case.key}, 0);
+            \\define item(i: i64{s}g: i64, a: i64, b: i64) {{ (1, 0, 5, 1); (2, 0, 5, 2); (3, 1, 7, 3) }}
+            \\define group(g: i64) {{ g in 0..2 }}
+            \\define total(g: i64, t: i64) {{ group(g) and t = std::sum {{ a for i, a where item(i, g, a, _) }} }}
+        , .{case.separator}, 0);
         defer std.testing.allocator.free(source);
         var plan = try fromSource(std.testing.allocator, source);
         defer plan.deinit();
@@ -3525,10 +3609,10 @@ test "an aggregate's contributions are distinct when its input repeats no row an
     // items share: the projection dropping `i` removes the repeats (it is
     // the one that must), so the reduce need not.
     var plan = try fromSource(std.testing.allocator,
-        \\def item(i: i64, g: i64, a: i64) { i in 0..10 and g = i / 5 and a = i / 3 }
-        \\def group(g: i64) { g in 0..2 }
-        \\def total(g: i64, t: i64) { group(g) and t = std::sum { a for i, a where item(i, g, a) } }
-        \\def values(g: i64, t: i64) { group(g) and t = std::sum { a for a where item(_, g, a) } }
+        \\define item(i: i64, g: i64, a: i64) { i in 0..10 and g = i / 5 and a = i / 3 }
+        \\define group(g: i64) { g in 0..2 }
+        \\define total(g: i64, t: i64) { group(g) and t = std::sum { a for i, a where item(i, g, a) } }
+        \\define values(g: i64, t: i64) { group(g) and t = std::sum { a for a where item(_, g, a) } }
     );
     defer plan.deinit();
     var reduces: usize = 0;

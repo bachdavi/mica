@@ -6,8 +6,7 @@
 use std::sum;
 
 module source {
-    entity Machine {
-        key id: string,
+    entity Machine(id: string) {
         hourly_cost: f64,
         zone: string,
         arch: string,
@@ -16,13 +15,12 @@ module source {
         gpus: f64,
         disk: f64,
     }
-    def Machine(id, hourly_cost, zone, arch, cpu, memory, gpus, disk) {
+    define Machine(id, hourly_cost, zone, arch, cpu, memory, gpus, disk) {
         @"csv://machines"(id, hourly_cost, zone, arch, cpu, memory, gpus, disk)
     }
 
     // zone and arch: a required value, or "any".
-    entity Job {
-        key id: string,
+    entity Job(id: string) {
         team: string,
         zone: string,
         arch: string,
@@ -31,7 +29,7 @@ module source {
         gpus: f64,
         disk: f64,
     }
-    def Job(id, team, zone, arch, cpu, memory, gpus, disk) {
+    define Job(id, team, zone, arch, cpu, memory, gpus, disk) {
         @"csv://jobs"(id, team, zone, arch, cpu, memory, gpus, disk)
     }
 }
@@ -41,7 +39,7 @@ module fit {
 
     // A job may run on a machine in its zone, with its architecture, that
     // could hold it alone.
-    def eligible(j: Job, m: Machine) {
+    define eligible(j: Job, m: Machine) {
         (j.zone = "any" or j.zone = m.zone) and
         (j.arch = "any" or j.arch = m.arch) and
         j.cpu <= m.cpu and
@@ -64,10 +62,10 @@ module plan {
     use source::{Job, Machine};
     use fit::eligible;
 
-    var assign(j: Job, m: Machine) -> (x: binary) {
+    choose assign(j: Job, m: Machine) -> (x: binary) {
         eligible(j, m)
     }
-    var rent(m: Machine) -> (on: binary) {
+    choose rent(m: Machine) -> (on: binary) {
         m in Machine
     }
 
@@ -81,7 +79,7 @@ module plan {
     }
 
     // What the jobs placed on a machine use of each resource.
-    def used(key m: Machine, cpu: f64, memory: f64, gpus: f64, disk: f64) {
+    define used(m: Machine) -> (cpu: f64, memory: f64, gpus: f64, disk: f64) {
         cpu = sum { j.cpu * assign[j, m] for j } and
         memory = sum { j.memory * assign[j, m] for j } and
         gpus = sum { j.gpus * assign[j, m] for j } and
@@ -110,13 +108,20 @@ module plan {
 module report {
     use plan::{assign, rent, used};
 
-    output placement(job, machine) {
-        (job, machine) in assign and
-        assign[job, machine] > 0.5
+    output placement {
+        for (job, machine) in assign where assign[job, machine] > 0.5 {
+            job,
+            machine,
+        }
     }
 
-    output load(machine, cpu, memory, gpus, disk) {
-        rent[machine] > 0.5 and
-        used(machine, cpu, memory, gpus, disk)
+    output load {
+        for machine, cpu, memory, gpus, disk where rent[machine] > 0.5 and used(machine, cpu, memory, gpus, disk) {
+            machine,
+            cpu,
+            memory,
+            gpus,
+            disk,
+        }
     }
 }

@@ -281,7 +281,7 @@ def totalCands (ty : AggTy) (sym : Bool) (q : Lin) : List SV :=
   | _ => []
 
 /-- Values a statistic may take over `C`: its value, or the result of a
-contribution (an `@argmin`'s). -/
+contribution (an `argmin`'s). -/
 def statCandS (a : Agg) (C : List (List SV)) : List SV :=
   match a.kind, datasAll C with
   | .stat s, some L => ((statValueD s L).toList ++ L.filterMap fun c => (last2 c).map (·.1)).map SV.data

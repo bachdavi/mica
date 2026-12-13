@@ -5,18 +5,20 @@ import Mica.Program
 # Sugar and its meaning
 
 Surface Mica has constructs with no core counterpart: `_`, entity fields
-(`t.f`), `else` defaults (of call arguments, fields and reducers), and the
+(`t.f`), `orelse` defaults (of call arguments, fields and reducers), and the
 changes `insert`, `remove` and `update`. Elaboration lowers them to core
 formulas. This file states the formulas and proves what they mean, read off
 the interpretation directly:
 
 * `sat_pattern`: a call with wildcards holds when some row matches its
   other arguments (`Matches`, by column: `matches_iff`);
+* `sat_local`, `sat_record`, `sat_projection`, `projection_unique`: local
+  bindings, keyed reads and projections, including compound keys;
 * `FieldIs`, `sat_field`, `field_unique`: `t.f` is field `f` of the row of
   the entity whose key is `t`, and with the entity's key there is one;
-* `sat_callElse`: `r(k, v else d)` is the call where `r` has a row for `k`,
+* `sat_callElse`: `r(k, v orelse d)` is the call where `r` has a row for `k`,
   and `v = d` where it has none;
-* `sat_reduceElse`: `@agg(... else d)` is the aggregate of a group with
+* `sat_reduceElse`: `agg { ... } orelse d` is the aggregate of a group with
   contributions, and `d` for a group without;
 * `sat_changed`: a changed relation holds
   `(base \ remove \ updated keys) ∪ (update of base keys) ∪ insert`.
@@ -224,7 +226,7 @@ theorem matches_iff {ys : List Var} {ν : Env} : ∀ {args : List Arg} {row : Li
 def FieldIs (I : Interp) (E : Rel) (key col : Nat) (t x : SymVal) : Prop :=
   ∃ row ∈ I E, row[key]? = some t ∧ row[col]? = some x
 
-/-- `t.f`, lowered to `exists others { E(.., t, .., x, ..) }` with the key
+/-- `t.f`, lowered to an existential call of `E` with the key
 column `t`, the field's column `x` and every other column a wildcard, is the
 field of the row of `E` with the key `t` (rows of `E` have its width). -/
 theorem sat_field {E : Rel} {ys : List Var} {args : List Arg} {key col : Nat} {t x : Var} {ν : Env}
@@ -261,11 +263,88 @@ theorem field_unique {E : Rel} {key col : Nat} {t x x' : SymVal} (hu : KeyUnique
   · subst he; rw [hc] at hc'; exact Option.some.inj hc'
   · exact absurd ⟨row, hrow, row', hrow', he, by simp [hk'], by simp [hk]⟩ (hu [some t])
 
-/-! ## `else` defaults -/
+/-! ## Local bindings and keyed records -/
 
-/-- `r(k, v else d)`: the call `value`, or where `witness` (the call with
+/-- At a use site, a fresh `let x = e` binds the value in the outer
+environment. An undefined term supplies no witness. Unused locals generate
+no binding; a use in a branch is scoped under its guard. -/
+theorem sat_local {x : Var} {e : Term} {body : Formula} {ν : Env} (fresh : x ∉ e.vars) :
+    Sat σ I (.ex x (.and (.bind x e) body)) ν ↔
+      ∃ v, evalTerm ν e = some v ∧ Sat σ I body (Function.update ν x v) := by
+  simp only [Sat, Function.update_self]
+  apply exists_congr
+  intro v
+  rw [evalTerm_env_congr (ν := Function.update ν x v) (ν' := ν) e fun z hz =>
+    Function.update_of_ne (show z ≠ x from fun h => fresh (h ▸ hz)) _ _]
+
+/-- `let (x, y) = r[k]; body` and a record local with two named fields
+bind the same tuple. The result variables are fresh for the key arguments.
+The empty key list covers scalar reads. -/
+theorem sat_record {r : Rel} {keys : List Arg} {fields : List Var} {body : Formula} {ν : Env}
+    (fresh : ∀ x ∈ fields, Arg.var x ∉ keys) :
+    Sat σ I (Formula.exs fields (.and (.atom r (keys ++ fields.map Arg.var)) body)) ν ↔
+      ∃ μ, (∀ x, x ∉ fields → μ x = ν x) ∧
+        keys.map (evalArg ν) ++ fields.map μ ∈ I r ∧ Sat σ I body μ := by
+  rw [sat_exs]
+  apply exists_congr
+  intro μ
+  apply and_congr_right
+  intro h
+  have hk : keys.map (evalArg μ) = keys.map (evalArg ν) := by
+    apply List.map_congr_left
+    intro a ha
+    cases a with
+    | const => rfl
+    | var x => exact h x fun hx => fresh x hx ha
+  simp only [Sat, List.map_append, hk, List.map_map]
+  rfl
+
+/-- Project a result column from the row at a (possibly composite) key.
+Indices refer to flattened columns, as in `SharedKey`. -/
+def Projection (I : Interp) (r : Rel) (keys : List Nat) (k : List (Option SymVal))
+    (col : Nat) (v : SymVal) : Prop :=
+  ∃ row ∈ I r, keys.map (row[·]?) = k ∧ row[col]? = some v
+
+/-- `r[k].f` uses an atom with fresh wildcards for all unused fields.
+`layout` states which columns carry the keys and the requested result. -/
+theorem sat_projection {r : Rel} {ys : List Var} {args : List Arg} {ν : Env}
+    {keys : List Nat} {col : Nat} {field : Arg}
+    (hw : (wilds ys args).Nodup) (hf : args[col]? = some field)
+    (layout : ∀ i a, args[i]? = some a → (Arg.wild ys a = none ↔ i ∈ keys ∨ i = col))
+    (width : ∀ row ∈ I r, row.length = args.length) :
+    Sat σ I (Formula.exs ys (.atom r args)) ν ↔
+      Projection I r keys (keys.map fun i => args[i]?.map (evalArg ν)) col (evalArg ν field) := by
+  rw [sat_pattern hw]
+  constructor
+  · rintro ⟨row, hr, hm⟩
+    obtain ⟨len, h⟩ := matches_iff.mp hm
+    refine ⟨row, hr, List.map_congr_left ?_, h col field hf ((layout _ _ hf).mpr (.inr rfl))⟩
+    intro i hi
+    cases ha : args[i]? with
+    | none => exact List.getElem?_eq_none (by rw [len]; exact List.getElem?_eq_none_iff.mp ha)
+    | some a => exact h i a ha ((layout _ _ ha).mpr (.inl hi))
+  · rintro ⟨row, hr, hk, hc⟩
+    refine ⟨row, hr, matches_iff.mpr ⟨width row hr, fun i a ha hwa => ?_⟩⟩
+    rcases (layout _ _ ha).mp hwa with hi | rfl
+    · simpa [ha] using List.map_inj_left.mp hk i hi
+    · rw [hf] at ha; cases ha; exact hc
+
+theorem projection_unique {r : Rel} {keys : List Nat} {k : List (Option SymVal)}
+    {col : Nat} {v w : SymVal} (hu : KeyUnique keys (I r))
+    (h : Projection I r keys k col v) (h' : Projection I r keys k col w) : v = w := by
+  obtain ⟨row, hr, hk, hv⟩ := h
+  obtain ⟨other, ho, hk', hw⟩ := h'
+  have eq : other = row := by
+    by_contra ne
+    exact hu k ⟨row, hr, other, ho, ne, hk', hk⟩
+  subst other
+  exact Option.some.inj (hv.symm.trans hw)
+
+/-! ## `orelse` defaults -/
+
+/-- `r(k, v orelse d)`: the call `value`, or where `witness` (the call with
 the defaulted arguments as wildcards) finds no row, the defaults `fallback`
-(`v = d`). A field's `t.f else d` is the same on its entity. -/
+(`v = d`). A field's `t.f orelse d` is the same on its entity. -/
 def Formula.callElse (ys : List Var) (r : Rel) (args : List Arg) (ys' : List Var) (args' : List Arg)
     (fallback : Formula) : Formula :=
   .or (Formula.exs ys (.atom r args)) (.and (.not (Formula.exs ys' (.atom r args'))) fallback)
@@ -279,13 +358,13 @@ theorem sat_callElse {ys ys' : List Var} {r : Rel} {args args' : List Arg} {fall
         ((¬ ∃ row ∈ I r, Matches ys' ν args' row) ∧ Sat σ I fallback ν) := by
   simp only [Formula.callElse, Sat, sat_pattern hw, sat_pattern hw']
 
-/-- `@agg(value for locals where body else d)`: the aggregate where the
+/-- `agg { value for locals where body } orelse d`: the aggregate where the
 group has contributions, else `fallback` (`result = d`). -/
 def Formula.reduceElse (locals : List Var) (body : Formula) (aggs : List Agg) (fallback : Formula) : Formula :=
   .or (.and (Formula.exs locals body) (.reduce locals body aggs))
     (.and (.not (Formula.exs locals body)) fallback)
 
-/-- A reducer with `else` is the aggregate of a group with a member, and
+/-- A reducer with `orelse` is the aggregate of a group with a member, and
 the default for a group with none. -/
 theorem sat_reduceElse {locals : List Var} {body : Formula} {aggs : List Agg} {fallback : Formula} {ν : Env} :
     Sat σ I (Formula.reduceElse locals body aggs fallback) ν ↔

@@ -11,23 +11,23 @@ use std::sum;
 module source {
     // Cities and products are entities, so a city is never passed where a
     // product belongs.
-    entity City { key name: string }
-    entity Product { key name: string, cost_per_km: f64 }
+    entity City(name: string);
+    entity Product(name: string) { cost_per_km: f64 }
 
-    def City {
+    define City {
         "auckland";
         "waikato";
         "tauranga";
         "wellington";
         "christchurch"
     }
-    def Product {
+    define Product {
         ("milk", 0.001);
         ("kiwifruit", 0.01)
     }
 
     // Routes are product-specific: kiwifruit cannot be shipped into tauranga.
-    def shipping(key origin: City, key destination: City, key product: Product, distance_km: f64) {
+    define shipping(origin: City, destination: City, product: Product) -> (distance_km: f64) {
         ("auckland", "waikato", "milk", 112.0);
         ("auckland", "tauranga", "milk", 225.0);
         ("auckland", "christchurch", "milk", 1070.0);
@@ -46,14 +46,14 @@ module source {
         ("christchurch", "auckland", "kiwifruit", 1070.0)
     }
 
-    def supply(key origin: City, key product: Product, capacity: f64, cost: f64) {
+    define supply(origin: City, product: Product) -> (capacity: f64, cost: f64) {
         ("waikato", "milk", 10.0, 0.5);
         ("tauranga", "milk", 6.0, 1.0);
         ("tauranga", "kiwifruit", 26.0, 1.0);
         ("christchurch", "milk", 10.0, 0.6)
     }
 
-    def demand(key destination: City, key product: Product, quantity: f64) {
+    define demand(destination: City, product: Product) -> (quantity: f64) {
         ("auckland", "milk", 16.0);
         ("auckland", "kiwifruit", 16.0);
         ("tauranga", "milk", 2.0);
@@ -64,16 +64,16 @@ module source {
         ("christchurch", "kiwifruit", 4.0)
     }
 
-    def arc(origin: City, destination: City) {
-        shipping(origin, destination, ..)
+    define arc(origin: City, destination: City) {
+        shipping(origin, destination, _, _)
     }
 
     // Union the source domains, analogous to the tutorial's outer joins.
     // Including supply/demand also preserves obligations for isolated nodes.
-    def nodeProduct(node: City, product: Product) {
+    define nodeProduct(node: City, product: Product) {
         shipping(node, _, product, _) or
         shipping(_, node, product, _) or
-        supply(node, product, ..) or
+        (node, product) in supply or
         demand(node, product, _)
     }
 }
@@ -81,17 +81,12 @@ module source {
 module plan {
     use source::{City, Product, arc, demand, nodeProduct, shipping, supply};
 
-    // Individual bounds go in var bodies and become solver variable bounds.
-    var flow(origin: City, destination: City, product: Product) -> (quantity: continuous) {
-        (origin, destination, product) in shipping and
+    // Individual bounds go in choose bodies and become solver variable bounds.
+    choose flow((origin, destination, product) in shipping) -> (quantity: continuous) {
         quantity >= 0.0
     }
-    var production(node: City, product: Product) -> (quantity: continuous) {
-        exists capacity {
-            supply(node, product, capacity, _) and
-            quantity >= 0.0 and
-            quantity <= capacity
-        }
+    choose production((node, product) in supply) -> (quantity: continuous) {
+        quantity >= 0.0 and quantity <= supply[node, product].capacity
     }
 
     // Capacity is shared by all products on each directed arc, not per product.
@@ -104,39 +99,43 @@ module plan {
     // Anchor every aggregate to the complete node/product domain. Empty sums
     // become zero: Wellington has no outflow, tauranga/kiwifruit no inflow,
     // and nodes absent from the supply or demand tables still balance.
-    def inflow(key node: City, key product: Product, total: f64) {
+    define inflow(node: City, product: Product) -> (total: f64) {
         nodeProduct(node, product) and
         total = sum { flow[origin, node, product] for origin }
     }
-    def outflow(key node: City, key product: Product, total: f64) {
+    define outflow(node: City, product: Product) -> (total: f64) {
         nodeProduct(node, product) and
         total = sum { flow[node, destination, product] for destination }
     }
     // A node that produces nothing has no decision, and one without demand
-    // no row: both read as zero with `else`.
+    // no row: both read as zero with `orelse`.
     require massBalance {
         forall (node, product) in nodeProduct {
-            (production[node, product] else 0.0) + inflow[node, product] - outflow[node, product] = demand[node, product] else 0.0
+            (production[node, product] orelse 0.0) + inflow[node, product] - outflow[node, product] = demand[node, product] orelse 0.0
         }
     }
 
     // The `for` variables name each contribution, so equal costs do not
     // merge. Supply cost is charged on actual output.
-    def shippingCost(total: f64) {
-        total = sum {
+    define shippingCost -> f64 {
+        sum {
             shipping[origin, destination, product] * product.cost_per_km * flow[origin, destination, product]
             for origin, destination, product
         }
     }
-    def supplyCost(total: f64) {
-        total = sum { c * production[n, p] for n, p, c where supply(n, p, _, c) }
+    define supplyCost -> f64 {
+        sum { c * production[n, p] for n, p, c where supply(n, p, _, c) }
     }
     minimize totalCost {
         shippingCost + supplyCost
     }
 
-    output shipments(origin, destination, product, quantity) {
-        quantity = flow[origin, destination, product] and
-        quantity > 0.0
+    output shipments {
+        for (origin, destination, product) in flow where flow[origin, destination, product] > 0.0 {
+            origin,
+            destination,
+            product,
+            quantity: flow[origin, destination, product],
+        }
     }
 }

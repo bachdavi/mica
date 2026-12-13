@@ -6,15 +6,14 @@
 use std::sum;
 
 // Price and nutrients of one serving.
-entity Food {
-    key name: string,
+entity Food(name: string) {
     cost: f64,
     calories: f64,
     protein: f64,
     fat: f64,
     sodium: f64,
 }
-def Food {
+define Food {
     ("hamburger", 2.49, 410, 24, 26, 730);
     ("chicken", 2.89, 420, 32, 10, 1190);
     ("hotdog", 1.50, 560, 20, 32, 1800);
@@ -27,12 +26,11 @@ def Food {
 }
 
 // Daily bounds.
-entity Nutrient {
-    key name: string,
+entity Nutrient(name: string) {
     min: f64,
     max: f64,
 }
-def Nutrient {
+define Nutrient {
     ("calories", 1800, 2200);
     ("protein", 91, 200);
     ("fat", 0, 65);
@@ -41,26 +39,30 @@ def Nutrient {
 
 // Each food's fields as rows, one per nutrient, so a requirement can range
 // over nutrients.
-def contains(key f: Food, key n: Nutrient, v: f64) {
+define contains(f: Food, n: Nutrient) -> (v: f64) {
     (n = "calories" as Nutrient and v = f.calories) or
     (n = "protein" as Nutrient and v = f.protein) or
     (n = "fat" as Nutrient and v = f.fat) or
     (n = "sodium" as Nutrient and v = f.sodium)
 }
 
-var amount(f: Food) -> (x: continuous) {
+choose amount(f in Food) -> (x: continuous) {
     x >= 0
+}
+
+define intake(n in Nutrient) -> f64 {
+    sum { amount[f] * contains[f, n] for f in Food }
 }
 
 require floor {
     forall n in Nutrient {
-        sum { amount[f] * contains[f, n] for f in Food } >= n.min
+        intake[n] >= n.min
     }
 }
 
 require ceiling {
     forall n in Nutrient {
-        sum { amount[f] * contains[f, n] for f in Food } <= n.max
+        intake[n] <= n.max
     }
 }
 
@@ -68,7 +70,9 @@ minimize cost {
     sum { amount[f] * f.cost for f in Food }
 }
 
-output servings(f, x) {
-    x = amount[f] and
-    x > 0.0
+output servings {
+    for f in amount where amount[f] > 0.0 {
+        f,
+        x: amount[f],
+    }
 }

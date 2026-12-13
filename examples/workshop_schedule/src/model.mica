@@ -14,14 +14,14 @@
 use std::sum;
 
 module source {
-    entity Machine { key name: string }
-    def Machine {
+    entity Machine(name: string);
+    define Machine {
         "lathe";
         "mill"
     }
 
-    entity Job { key name: string, machine: Machine, hours: f64, due: f64, weight: f64 }
-    def Job {
+    entity Job(name: string) { machine: Machine, hours: f64, due: f64, weight: f64 }
+    define Job {
         ("shaft", "lathe", 3.0, 4.0, 2.0);
         ("bushing", "lathe", 1.5, 3.0, 1.0);
         ("flange", "lathe", 2.0, 8.0, 1.0);
@@ -30,39 +30,35 @@ module source {
         ("plate", "mill", 1.0, 2.0, 1.0)
     }
     // A job picked up by a courier must start in one of its windows.
-    def window(j: Job, opens: f64, closes: f64) {
+    define window(j: Job, opens: f64, closes: f64) {
         ("housing", 0.0, 1.0);
         ("housing", 4.0, 5.0);
         ("plate", 2.0, 3.0);
         ("plate", 6.0, 7.0)
     }
     // The end of the regular shift, in hours from 8:00.
-    def regular {
-        8.0
-    }
+    let regular = 8.0;
 }
 
 module plan {
     use source::{Job, Machine, regular, window};
 
     // Pairs of jobs that share a machine, each pair once.
-    def pair(i: Job, k: Job) {
+    define pair(i: Job, k: Job) {
         i.machine = k.machine and
         i < k
     }
 
-    var start(j: Job) -> (hour: continuous) {
+    choose start(j in Job) -> (hour: continuous) {
         hour >= 0.0 and
         hour <= 12.0
     }
-    var late(j: Job) -> (hours: continuous) {
+    choose late(j in Job) -> (hours: continuous) {
         hours >= 0.0
     }
-    var overtime(m: Machine) -> (used: binary) {
-        m in Machine
-    }
+    choose overtime(m in Machine) -> binary;
     // The quality inspection starts on the hour.
-    var inspection -> (hour: integer) {
+    choose inspection -> (hour: integer) {
         hour >= 0 and
         hour <= 12
     }
@@ -113,18 +109,22 @@ module plan {
         sum { j.weight * late[j] for j in Job } + sum { 10.0 * overtime[m] for m in Machine } + inspection
     }
 
-    output schedule(j, machine, from, to, lateness) {
-        j in Job and
-        machine = j.machine and
-        from = start[j] and
-        to = from + j.hours and
-        lateness = late[j]
+    output schedule {
+        for j in Job {
+            let from = start[j];
+            j,
+            machine: j.machine,
+            from,
+            to: from + j.hours,
+            lateness: late[j],
+        }
     }
-    output overtimeUsed(m) {
-        m in Machine and
-        overtime[m] > 0.5
+    output overtimeUsed {
+        for m in Machine where overtime[m] > 0.5 {
+            m,
+        }
     }
-    output inspectionHour(h) {
-        h = inspection
+    output inspectionHour {
+        h: inspection,
     }
 }

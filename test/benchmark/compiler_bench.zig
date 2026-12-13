@@ -26,19 +26,19 @@ fn fixture(gpa: std.mem.Allocator, target_bytes: usize) ![:0]u8 {
         try source.writer.print("module model{d} {{\n", .{i});
         try source.writer.writeAll(
             \\use std::{sum};
-            \\def items(id: i64, cost: i64) { (id = 1 and cost =  10) or (id = 2 and cost =  20) or (id = 3 and cost =  20) }
-            \\def blocked(id: i64) { id = 2 }
-            \\def eligible(id: i64, cost: i64) { items(id, cost) and not blocked(id) }
-            \\def adjust(cost: i64, result: i64) { result = cost * 2 + 1 }
-            \\def adjusted(id: i64, cost: i64) {
+            \\define items(id: i64, cost: i64) { (id = 1 and cost =  10) or (id = 2 and cost =  20) or (id = 3 and cost =  20) }
+            \\define blocked(id: i64) { id = 2 }
+            \\define eligible(id: i64, cost: i64) { items(id, cost) and not blocked(id) }
+            \\define adjust(cost: i64, result: i64) { result = cost * 2 + 1 }
+            \\define adjusted(id: i64, cost: i64) {
             \\    exists raw { eligible(id, raw) and adjust(raw, cost) }
             \\}
-            \\def total(value: i64) {
+            \\define total(value: i64) {
             \\    value = sum { cost for id, cost where adjusted(id, cost) }
             \\}
-            \\def worker(w: i64) { @"duckdb://workers"(w, _) }
-            \\var assignment(w: i64) -> (selected: binary, hours: integer) { worker(w) }
-            \\var budget -> (value: integer);
+            \\define worker(w: i64) { @"duckdb://workers"(w, _) }
+            \\choose assignment(w: i64) -> (selected: binary, hours: integer) { worker(w) }
+            \\choose budget -> (value: integer);
             \\require capacity { forall w where
             \\    worker(w) { exists selected, hours, value {
             \\        assignment(w, selected, hours) and budget(value) and hours <= value

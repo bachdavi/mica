@@ -5,6 +5,8 @@ import Mica.Semantics
 import Mica.Program
 import Mica.Check
 import Mica.Sugar
+import Mica.Surface
+import Mica.Choice
 import Mica.Theorems
 import Mica.Reach
 import Mica.Exec
@@ -13,6 +15,7 @@ import Mica.ExecLemmas
 import Mica.ExecCorrect
 import Mica.RunCorrect
 import Mica.ExecSym
+import Mica.ExactDomain
 import Mica.ExecSymCorrect
 import Mica.ExecSymFull
 import Mica.ExecSymModel
