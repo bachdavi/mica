@@ -1,7 +1,7 @@
 # <img src="assets/mica-icon-black.png#gh-light-mode-only" alt="" width="40" align="absmiddle"><img src="assets/mica-icon-white.png#gh-dark-mode-only" alt="" width="40" align="absmiddle"> mica
 Mica is a declarative language for decision problems. 
 
-> **Status:** Mica is at version 0.1.0 and under active development. Expect bugs and
+> **Status:** Mica is at version 0.2.0 and under active development. Expect bugs and
 > rough edges. You are more than welcome to try it out.
 
 ## Installation
