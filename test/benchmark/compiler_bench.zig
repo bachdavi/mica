@@ -160,6 +160,38 @@ test "benchmark: compiler analyze" {
     try run(.analyze, @src());
 }
 
+test "benchmark: compiler analyze entity choices" {
+    var bench = Bench.init(@src());
+    defer bench.deinit();
+    const gpa = std.testing.allocator;
+    var source: std.Io.Writer.Allocating = .init(gpa);
+    defer source.deinit();
+    try source.writer.writeAll(
+        \\entity Job(id: i64);
+        \\define Job { 1; 2 }
+        \\entity Slot(day: i64, hour: i64);
+        \\define Slot { (1, 1); (2, 1) }
+        \\
+    );
+    const count = bench.parameter("choices", 2, 256);
+    for (0..count) |i| try source.writer.print("choose plan{d}(j in Job) -> (s: Slot) {{ j.id <= s.day }}\n", .{i});
+    const text = try gpa.dupeSentinel(u8, source.written(), 0);
+    defer gpa.free(text);
+    var tree = try Ast.parse(gpa, text);
+    defer tree.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), tree.errors.items.len);
+    const iterations = bench.parameter("iterations", 1, 150);
+    var checksum: u64 = 0;
+    bench.start();
+    for (0..iterations) |_| checksum +%= measure(.analyze, text, &tree, null, true) catch |err| {
+        _ = bench.stop();
+        return err;
+    };
+    const elapsed = bench.stop();
+    bench.report("checksum={d}", .{checksum});
+    bench.timing("analyze", elapsed);
+}
+
 // Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
 //     bytes=35651636, checksum=14930954164305082323
 //     format: 476.804 ms

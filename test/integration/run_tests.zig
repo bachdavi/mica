@@ -667,6 +667,43 @@ test "entity choices: sparse joint candidates and composite keys" {
     ).diff(text);
 }
 
+test "entity choices: anonymous result over a composite input survives a saved query" {
+    const a = std.testing.allocator;
+    const source =
+        \\entity Slot(day: i64, hour: i64);
+        \\define Slot { (1, 2); (1, 3) }
+        \\entity Machine(id: string) { rate: f64 }
+        \\define Machine { ("M1", 5.0); ("M2", 2.0) }
+        \\choose assigned(s in Slot) -> Machine;
+        \\minimize cost { std::sum { assigned[s].rate for s in Slot } }
+    ;
+    var db = try Harness.init();
+    defer db.deinit();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const directory = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(directory);
+    const path = try db.solveAndSave(a, directory, source);
+    defer a.free(path);
+    const text = try db.show(a, path, source, &.{ "solution::assigned::value", "cost" });
+    defer a.free(text);
+    try snaptest.snap(@src(),
+        \\solution::assigned::value:
+        \\s_day | s_hour | candidate
+        \\------+--------+----------
+        \\1     | 2      | M2
+        \\1     | 3      | M2
+        \\(2 rows)
+        \\
+        \\model::cost:
+        \\value
+        \\-----
+        \\4
+        \\(1 row)
+        \\
+    ).diff(text);
+}
+
 test "entity choices: required keys and comparisons constrain the same selections" {
     const a = std.testing.allocator;
     var db = try Harness.init();

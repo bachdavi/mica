@@ -721,7 +721,13 @@ const Builder = struct {
                 const found = try b.groups(declared.relation);
                 try keyed.ensureTotalCapacity(a, found.len);
                 switch (declared.part) {
-                    .value => if (loaded.has_primal) for (found) |g| keyed.appendAssumeCapacity(.{ .keys = g.keys, .values = try g.collect(a, loaded.values) }),
+                    .value => if (loaded.has_primal) for (found) |g| {
+                        if (relation.choice_view != null) {
+                            // A choice's full tuple is the key of its selected bit.
+                            if (loaded.values[g.ids[0] orelse continue] < 0.5) continue;
+                            keyed.appendAssumeCapacity(.{ .keys = g.keys, .values = &.{} });
+                        } else keyed.appendAssumeCapacity(.{ .keys = g.keys, .values = try g.collect(a, loaded.values) });
+                    },
                     .reduced_cost => if (loaded.reduced_costs) |costs| for (found) |g| keyed.appendAssumeCapacity(.{ .keys = g.keys, .values = try g.collect(a, costs) }),
                     .contribution => if (loaded.has_primal) {
                         const coefficients_per_objective = (try b.lookup()).coefficients;
@@ -832,6 +838,14 @@ const Builder = struct {
             const names = try parameterNames(a, b.model, id);
             if (relation.kind == .variable) {
                 const keyed: Keyed = .{ .b = b, .keys = relation.columns[0..relation.key_count], .key_names = names[0..relation.key_count] };
+                if (relation.choice_view) |view| {
+                    try keyed.view(try std.fmt.allocPrint(a, "decision_{d}", .{id}), null, &.{}, &.{}, &.{}, .{ .relation = id, .part = .value }, &.{.{
+                        .name = try std.fmt.allocPrint(a, "model::{s}", .{b.model.relations[view].name}),
+                        .description = "entity choice at its saved value",
+                        .needs = .assignment,
+                    }}, &.{});
+                    continue;
+                }
                 const columns = relation.decisions.len;
                 const params = names[relation.key_count..];
                 var kinds: std.Io.Writer.Allocating = .init(a);
@@ -845,7 +859,6 @@ const Builder = struct {
                     .description = try std.fmt.allocPrint(a, "decision ({s}) at its saved value", .{kinds.written()}),
                     .needs = .assignment,
                 }}, &.{});
-                if (relation.choice_view != null) continue;
                 // The same values among the run's results, as the model
                 // itself reads them between solves (`Air.results_scheme`).
                 try keyed.view(try std.fmt.allocPrint(a, "value_{d}", .{id}), null, value_columns, params, f64s, .{ .relation = id, .part = .value }, &.{.{

@@ -19,9 +19,6 @@ pub const NodeList = std.MultiArrayList(Node);
 
 source: [:0]const u8,
 tokens: TokenList = .empty,
-/// Analysis-only expansions borrow spellings from the analysis arena.
-/// Token locations still point into the original source.
-spellings: []const []const u8 = &.{},
 nodes: NodeList = .empty,
 extra_data: std.ArrayList(Node.Index) = .empty,
 errors: std.ArrayList(Error) = .empty,
@@ -240,6 +237,7 @@ pub const Error = struct {
     };
 };
 
+// TODO (dba) Can be removed.
 pub const ParseOptions = struct {
     /// Off only to migrate sources written before head types were required
     /// (`mica fmt --add-types`); analysis then infers the missing types.
@@ -292,7 +290,6 @@ pub fn tokenStart(tree: *const Ast, index: TokenIndex) usize {
 }
 
 pub fn tokenSlice(tree: *const Ast, index: TokenIndex) []const u8 {
-    if (tree.spellings.len != 0) return tree.spellings[index];
     const loc = tree.tokens.items[index].loc;
     return tree.source[loc.start..loc.end];
 }
