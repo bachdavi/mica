@@ -117,12 +117,12 @@ fn builtinReason(function: types.Builtin) []const u8 {
 
 /// Total undefined rows.
 /// Clears the counts of the operators of side relations
-/// (`Plan.Relation.side`). A side shows what a failing expectation instance
+/// (`Plan.Relation.role`). A side shows what a failing expectation instance
 /// compared; where its operand has no result the side has no value, which
 /// is no error of the model (the expectation reports its own rows).
 pub fn ignoreSides(plan: *const Plan, counts: []u64) void {
     for (plan.rules) |rule| {
-        if (plan.relations[rule.target].side) @memset(counts[rule.start..rule.end], 0);
+        if (plan.relations[rule.target].role == .side) @memset(counts[rule.start..rule.end], 0);
     }
 }
 

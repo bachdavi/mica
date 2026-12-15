@@ -43,7 +43,7 @@ pub fn run(scratch: Allocator, owned: Allocator, air: *const Air) Allocator.Erro
     for (air.relations, columns) |relation, *cols| {
         cols.* = try owned.alloc(bool, relation.columns.len);
         @memset(cols.*, false);
-        if (relation.kind == .variable) @memset(cols.*[relation.key_count..], true);
+        if (relation.kind == .variable) @memset(cols.*[relation.kind.variable.key_count..], true);
     }
     var analysis: Analysis = .{
         .air = air,
@@ -84,7 +84,7 @@ pub fn run(scratch: Allocator, owned: Allocator, air: *const Air) Allocator.Erro
         cols.* = try scratch.alloc(bool, relation.columns.len);
         @memset(cols.*, false);
         if (relation.kind != .variable) continue;
-        for (relation.decisions, cols.*[relation.key_count..][0..relation.decisions.len]) |kind, *col| col.* = kind == .continuous;
+        for (relation.kind.variable.decisions, cols.*[relation.kind.variable.key_count..][0..relation.kind.variable.decisions.len]) |kind, *col| col.* = kind == .continuous;
     }
     var reals: Analysis = .{
         .air = air,
@@ -309,14 +309,14 @@ const Analysis = struct {
             const relation = an.air.relations[def.relation];
             if (relation.kind != .variable) continue;
             const body = decl.body orelse continue;
-            const cause = if (an.guardOf(body)) an.membershipCause(body) else for (def.parameters[0..relation.key_count]) |key| {
+            const cause = if (an.guardOf(body)) an.membershipCause(body) else for (def.parameters[0..relation.kind.variable.key_count]) |key| {
                 if (an.term(key)) break body.ref();
             } else continue;
             const inst = an.air.instructions[cause];
-            const name = Air.displayName(an.air.relations[relation.choice_view orelse def.relation].name);
+            const name = Air.displayName(an.air.relations[relation.choiceView() orelse def.relation].name);
             const message = if (inst.data == .call) blk: {
                 const to = an.air.relations[inst.data.call.relation];
-                const target = an.air.relations[to.choice_view orelse inst.data.call.relation];
+                const target = an.air.relations[to.choiceView() orelse inst.data.call.relation];
                 break :blk try std.fmt.allocPrint(owned, "the keys of '{s}' must be data (known before solving), but this reads '{s}', {s}", .{ name, Air.displayName(target.name), if (to.kind == .variable) "a decision" else "which is decision-dependent" });
             } else try std.fmt.allocPrint(owned, "the keys of '{s}' must be data (known before solving), but depend on decision values", .{name});
             return .{
@@ -464,7 +464,7 @@ const Analysis = struct {
                 // Projecting the keys of a choice hides all candidates and
                 // the bit itself. No decision value enters the contribution.
                 if (an.air.instructions[q.ref].domain_projection and q.body.* == .atom and
-                    q.body.atom.source == .relation and an.air.relations[q.body.atom.source.relation].choice_view != null) return;
+                    q.body.atom.source == .relation and an.air.relations[q.body.atom.source.relation].choiceView() != null) return;
                 try an.hiddenKeys(owned, q.body, r, found);
             },
             .forall => |q| try an.hiddenKeys(owned, q.body, r, found),

@@ -338,7 +338,7 @@ fn checkReport(gpa: std.mem.Allocator, plan: *const Plan, counts: []const u64, m
     @memset(oracle, false);
     // As in undefined_rows.ignoreSides, an absent diagnostic operand is
     // not another model error. Still compare the expectation and side rows.
-    for (expected.undefined) |id| oracle[id] = observed(visible, id) and !plan.relations[id].side;
+    for (expected.undefined) |id| oracle[id] = observed(visible, id) and plan.relations[id].role != .side;
     for (plan.relations, native, oracle) |relation, n, o| {
         if (n == o) continue;
         std.debug.print("{s} {s} an undefined operation natively but {s} in the Lean semantics\n", .{ relation.name, if (n) "reaches" else "does not reach", if (o) "does" else "does not" });
@@ -595,7 +595,7 @@ pub fn nativeModelLines(a: std.mem.Allocator, model: *const SolverModel, recorde
 /// An entity choice owns both its candidate bits and its exactly-one
 /// requirement. Only their display names coincide; keep the core IDs.
 fn modelName(plan: *const Plan, id: Plan.RelationId) []const u8 {
-    return plan.relations[plan.relations[id].choice_view orelse id].name;
+    return plan.relations[plan.relations[id].role.choiceView() orelse id].name;
 }
 
 /// Label of a decision the oracle printed, as `nativeModelLines` labels it.

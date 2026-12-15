@@ -62,7 +62,7 @@ const CallMode = enum { value, witness };
 /// quantified around the call.
 pub fn lowerRelationCall(a: *Analyzer, token: Ast.TokenIndex, call: Ast.full.Call, negative: bool, mode: CallMode) Error!Ref {
     const id = try Names.referencedRelation(a, call.name);
-    const cols = a.columns.items[id];
+    const cols = a.inference.columns.items[id];
     const arguments = try alignArguments(a, id, call.arguments, token);
     try a.checkArity(cols.len, arguments.len, token);
     const args = try a.gpa.alloc(Ref, cols.len);
@@ -78,7 +78,7 @@ pub fn lowerRelationCall(a: *Analyzer, token: Ast.TokenIndex, call: Ast.full.Cal
             // fills its columns.
             const key = try entity_analysis.lowerComposite(a, argument);
             for (key.parts, cols[column..][0..key.parts.len], args[column..][0..key.parts.len]) |part, ty, *dest| {
-                try Types.unify(a, ty, a.inst_types.items[part].?, a.tree.firstToken(argument));
+                try Types.unify(a, ty, a.inference.inst_types.items[part].?, a.tree.firstToken(argument));
                 dest.* = part;
             }
             column += key.parts.len - 1;
@@ -102,8 +102,8 @@ pub fn lowerRelationCall(a: *Analyzer, token: Ast.TokenIndex, call: Ast.full.Cal
             continue;
         }
         ref.* = try Lowering.lowerTerm(a, arg);
-        try entity_analysis.unifyColumn(a, id, column, a.inst_types.items[ref.*].?, a.tree.nodeMainToken(arg));
-        if (!safety.isVariable(a, ref.*) and a.instructions.items[ref.*].data != .constant) {
+        try entity_analysis.unifyColumn(a, id, column, a.inference.inst_types.items[ref.*].?, a.tree.nodeMainToken(arg));
+        if (!safety.isVariable(a, ref.*) and a.builder.instructions.items[ref.*].data != .constant) {
             const expression = ref.*;
             ref.* = try a.emit(token, .{ .variable = "$arithmetic" }, col);
             try temporaries.append(a.gpa, ref.*);
@@ -123,16 +123,16 @@ pub fn lowerRelationCall(a: *Analyzer, token: Ast.TokenIndex, call: Ast.full.Cal
 /// key must stand where the relation holds keys of its entity. In
 /// `scratch`; `nodes` itself when every argument is one column.
 fn alignArguments(a: *Analyzer, id: RelationId, nodes: []const Ast.Node.Index, token: Ast.TokenIndex) Error![]const Ast.Node.Index {
-    const width = a.columns.items[id].len;
+    const width = a.inference.columns.items[id].len;
     var composite = false;
     for (nodes) |node| composite = composite or entity_analysis.compositeOf(a, node) != null;
     const groups = entity_analysis.groupsOf(a, id);
     if (!composite and (groups.len == 0 or nodes.len == width)) return nodes;
     var used: usize = 0;
     for (nodes) |node| {
-        used += if (entity_analysis.compositeOf(a, node)) |entity| a.entities.items[entity].width else 1;
+        used += if (entity_analysis.compositeOf(a, node)) |entity| a.entities.types.items[entity].width else 1;
     }
-    if (used > width) return a.fail(.arity_mismatch, token, "'{s}' has {d} columns; these arguments fill {d}", .{ a.relations.items[id].name, width, used });
+    if (used > width) return a.fail(.arity_mismatch, token, "'{s}' has {d} columns; these arguments fill {d}", .{ a.builder.relations.items[id].name, width, used });
     var missing = width - used;
     var aligned: std.ArrayList(Ast.Node.Index) = .empty;
     for (nodes) |node| {
@@ -142,17 +142,17 @@ fn alignArguments(a: *Analyzer, id: RelationId, nodes: []const Ast.Node.Index, t
                 if (g.column == column) break g;
             } else null;
             if (group == null or group.?.entity != entity) {
-                const failure = a.fail(.type_mismatch, a.tree.firstToken(node), "this argument is a key of {s}, but column {d} of '{s}' does not hold keys of {s}", .{ a.entities.items[entity].name, column + 1, a.relations.items[id].name, a.entities.items[entity].name });
+                const failure = a.fail(.type_mismatch, a.tree.firstToken(node), "this argument is a key of {s}, but column {d} of '{s}' does not hold keys of {s}", .{ a.entities.types.items[entity].name, column + 1, a.builder.relations.items[id].name, a.entities.types.items[entity].name });
                 if (group) |g| if (failure == error.AnalysisFailed) {
-                    a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "It holds keys of {s}.", .{a.entities.items[g.entity].name});
+                    a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "It holds keys of {s}.", .{a.entities.types.items[g.entity].name});
                 };
                 return failure;
             }
-            try aligned.appendNTimes(a.scratch, node, a.entities.items[entity].width);
+            try aligned.appendNTimes(a.scratch, node, a.entities.types.items[entity].width);
             continue;
         }
         const group_width: usize = for (groups) |g| {
-            if (g.column == column) break a.entities.items[g.entity].width;
+            if (g.column == column) break a.entities.types.items[g.entity].width;
         } else 1;
         if (Lowering.isAnything(a, node) and group_width > 1 and missing >= group_width - 1) {
             try aligned.appendNTimes(a.scratch, node, group_width);
@@ -162,10 +162,10 @@ fn alignArguments(a: *Analyzer, id: RelationId, nodes: []const Ast.Node.Index, t
         try aligned.append(a.scratch, node);
     }
     if (aligned.items.len != width) {
-        const failure = a.fail(.arity_mismatch, token, "'{s}' has {d} columns; these arguments fill {d}", .{ a.relations.items[id].name, width, aligned.items.len });
+        const failure = a.fail(.arity_mismatch, token, "'{s}' has {d} columns; these arguments fill {d}", .{ a.builder.relations.items[id].name, width, aligned.items.len });
         if (failure == error.AnalysisFailed) {
-            const e = a.entities.items[groups[0].entity];
-            a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "A key of {s} fills {d} columns. A variable holds one when its head states it (`x: {s}`) or `in` ranges it over keys of {s} (`exists x in {s}`, `forall (x, y) in {s}`).", .{ e.name, e.width, e.name, e.name, e.name, a.relations.items[id].name });
+            const e = a.entities.types.items[groups[0].entity];
+            a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "A key of {s} fills {d} columns. A variable holds one when its head states it (`x: {s}`) or `in` ranges it over keys of {s} (`exists x in {s}`, `forall (x, y) in {s}`).", .{ e.name, e.width, e.name, e.name, e.name, a.builder.relations.items[id].name });
         }
         return failure;
     }
@@ -206,7 +206,7 @@ pub fn lowerDefaultedCall(a: *Analyzer, token: Ast.TokenIndex, call: Ast.full.Ca
 /// in `scratch` or borrowed from the relation.
 pub fn readKeys(a: *Analyzer, base: RelationId) Allocator.Error!?[]const u32 {
     if (try declaredKeys(a, base)) |declared| return declared.keys;
-    if (a.columns.items[describedBy(a, base)].len == 1) return &.{};
+    if (a.inference.columns.items[describedBy(a, base)].len == 1) return &.{};
     return null;
 }
 
@@ -216,17 +216,15 @@ pub fn readKeys(a: *Analyzer, base: RelationId) Allocator.Error!?[]const u32 {
 /// borrowed from the relation.
 pub fn declaredKeys(a: *Analyzer, base: RelationId) Allocator.Error!?struct { keys: []const u32, decision: bool } {
     const id = describedBy(a, base);
-    const signature = a.relations.items[id];
-    const leading: ?usize = if (signature.kind == .variable) signature.key_count else for (a.saved_decisions.items) |saved| {
-        if (saved.relation == id) break saved.keys;
-    } else null;
+    const signature = a.builder.relations.items[id];
+    const leading: ?usize = if (signature.kind == .variable) signature.kind.variable.key_count else a.decls.savedKeys(id);
     if (leading) |count| {
         const keys = try a.scratch.alloc(u32, count);
         for (keys, 0..) |*key, i| key.* = @intCast(i);
         return .{ .keys = keys, .decision = true };
     }
-    if (signature.key_columns.len != 0) return .{ .keys = signature.key_columns, .decision = false };
-    if (signature.read_prefix == 0) return .{ .keys = &.{}, .decision = false };
+    if (signature.key == .columns) return .{ .keys = signature.key.columns, .decision = false };
+    if (signature.key.readPrefix() == 0) return .{ .keys = &.{}, .decision = false };
     return null;
 }
 
@@ -234,7 +232,7 @@ pub fn declaredKeys(a: *Analyzer, base: RelationId) Allocator.Error!?struct { ke
 /// a composite key's columns for a key of an entity with one.
 pub fn readWidth(a: *const Analyzer, read: Ast.full.Call) usize {
     var width: usize = 0;
-    for (read.arguments) |node| width += if (entity_analysis.compositeOf(a, node)) |entity| a.entities.items[entity].width else 1;
+    for (read.arguments) |node| width += if (entity_analysis.compositeOf(a, node)) |entity| a.entities.types.items[entity].width else 1;
     return width;
 }
 
@@ -245,7 +243,7 @@ pub fn readWidth(a: *const Analyzer, read: Ast.full.Call) usize {
 /// of these; `readValues` reports why. Allocated in `scratch` or
 /// borrowed from the relation.
 pub fn readColumns(a: *Analyzer, id: RelationId, width: usize) Allocator.Error!?[]const u32 {
-    const count = a.columns.items[id].len;
+    const count = a.inference.columns.items[id].len;
     if (width >= count) return null;
     if (try declaredKeys(a, id)) |declared| {
         if (width == declared.keys.len) return declared.keys;
@@ -260,19 +258,19 @@ pub fn readColumns(a: *Analyzer, id: RelationId, width: usize) Allocator.Error!?
 /// for its base (which a change and the relation's own rules read),
 /// else `id`.
 pub fn describedBy(a: *const Analyzer, id: RelationId) RelationId {
-    for (a.deltas.items) |delta| if (delta.base == id) return delta.target;
+    for (a.changes.deltas.items) |delta| if (delta.base == id) return delta.target;
     return id;
 }
 
 /// The name the head of relation `id` gives `column`, if it has a head.
 pub fn columnName(a: *const Analyzer, base: RelationId, column: usize) ?[]const u8 {
     const id = describedBy(a, base);
-    for (a.entities.items, 0..) |entity, e| if (entity.relation == id) return entity_analysis.entityFields(a, @intCast(e))[column];
-    if (id >= a.head_parameters.items.len) return null;
-    const parameters = a.head_parameters.items[id];
+    for (a.entities.types.items, 0..) |entity, e| if (entity.relation == id) return entity_analysis.entityFields(a, @intCast(e))[column];
+    if (id >= a.decls.heads.items.len) return null;
+    const parameters = a.decls.heads.items[id].parameters;
     var index = column;
     var part: ?usize = null;
-    if (a.layouts.get(id)) |layout| {
+    if (a.entities.layouts.get(id)) |layout| {
         index = for (layout, 0..) |param, i| {
             if (column >= param.column and column < param.column + param.width) break i;
         } else return null;
@@ -285,21 +283,15 @@ pub fn columnName(a: *const Analyzer, base: RelationId, column: usize) ?[]const 
     if (a.tree.nodeTag(node) != .identifier) return null;
     const name = a.tree.tokenSlice(a.tree.nodeMainToken(node));
     const p = part orelse return name;
-    const e = a.entities.items[a.layouts.get(id).?[index].entity];
+    const e = a.entities.types.items[a.entities.layouts.get(id).?[index].entity];
     return std.fmt.allocPrint(a.gpa, "{s}.{s}", .{ name, entity_analysis.entityFields(a, entity_analysis.entityOf(a, e.relation).?)[e.key + p] }) catch name;
-}
-
-/// Records the head of a definition of `id`, for `columnName`.
-pub fn noteHead(a: *Analyzer, id: RelationId, parameters: []const Ast.Node.Index) Allocator.Error!void {
-    while (a.head_parameters.items.len <= id) try a.head_parameters.append(a.scratch, &.{});
-    if (a.head_parameters.items[id].len == 0) a.head_parameters.items[id] = parameters;
 }
 
 /// Reports why the brackets of a read of `width` columns fill no
 /// columns of `id` (`readColumns`).
 fn failRead(a: *Analyzer, id: RelationId, token: Ast.TokenIndex, width: usize) Error {
-    const name = a.relations.items[id].name;
-    const count = a.columns.items[id].len;
+    const name = a.builder.relations.items[id].name;
+    const count = a.inference.columns.items[id].len;
     if (try declaredKeys(a, id)) |declared| {
         const keys = declared.keys.len;
         const keys_plural = if (keys == 1) "" else "s";
@@ -309,7 +301,7 @@ fn failRead(a: *Analyzer, id: RelationId, token: Ast.TokenIndex, width: usize) E
             // of its columns, is the likely cause.
             for (entity_analysis.groupsOf(a, id)) |group| {
                 if (std.mem.indexOfScalar(u32, declared.keys, group.column) == null) continue;
-                if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = try entity_analysis.compositeHelp(a, id, group);
+                if (failure == error.AnalysisFailed) a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try entity_analysis.compositeHelp(a, id, group);
                 break;
             }
             return failure;
@@ -328,7 +320,7 @@ fn failRead(a: *Analyzer, id: RelationId, token: Ast.TokenIndex, width: usize) E
 /// arguments of a call that binds them.
 fn callColumnNames(a: *Analyzer, id: RelationId) Allocator.Error![]const u8 {
     var names: std.Io.Writer.Allocating = .init(a.scratch);
-    for (0..a.columns.items[id].len) |c| {
+    for (0..a.inference.columns.items[id].len) |c| {
         names.writer.print("{s}{s}", .{ if (c == 0) "" else ", ", columnName(a, id, c) orelse "_" }) catch return error.OutOfMemory;
     }
     return names.written();
@@ -338,7 +330,7 @@ fn callColumnNames(a: *Analyzer, id: RelationId) Allocator.Error![]const u8 {
 /// comma separated, in `scratch`.
 fn valueColumnNames(a: *Analyzer, id: RelationId, keys: []const u32) Allocator.Error![]const u8 {
     var names: std.Io.Writer.Allocating = .init(a.scratch);
-    for (0..a.columns.items[id].len) |c| {
+    for (0..a.inference.columns.items[id].len) |c| {
         if (std.mem.indexOfScalar(u32, keys, @intCast(c)) != null) continue;
         names.writer.print("{s}{s}", .{ if (names.written().len == 0) "" else ", ", columnName(a, id, c) orelse "?" }) catch return error.OutOfMemory;
     }
@@ -352,13 +344,13 @@ fn valueColumnNames(a: *Analyzer, id: RelationId, keys: []const u32) Allocator.E
 /// `name[k] orelse default` is the value where the row exists and
 /// `default` where it does not, as for a field.
 pub fn lowerRead(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.Index) Error!Ref {
-    if (a.constants.count() != 0) {
+    if (a.decls.constants.count() != 0) {
         const read = Names.readOf(a, index).?;
         const name = try Names.resolveName(a, read.name);
-        if (a.names.relations.get(name)) |id| if (a.constants.contains(id)) {
+        if (a.names.relations.get(name)) |id| if (a.decls.constants.contains(id)) {
             if (read.arguments.len != 0 or default != null) return a.fail(.invalid_declaration, a.tree.nodeMainToken(index), "a constant has no keys or default", .{});
             const value = try a.constantValue(id);
-            return a.emit(a.tree.nodeMainToken(index), .{ .constant = value }, a.columns.items[id][0]);
+            return a.emit(a.tree.nodeMainToken(index), .{ .constant = value }, a.inference.columns.items[id][0]);
         };
         if (a.lowering.evaluating_constant) return a.fail(.invalid_declaration, a.tree.nodeMainToken(index), "a module let may only reference constants", .{});
     }
@@ -370,19 +362,17 @@ pub fn lowerRead(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.Index) 
 /// such a key (`next[j]`).
 pub fn valueGroup(a: *const Analyzer, id: RelationId) ?Param {
     const target = describedBy(a, id);
-    const signature = a.relations.items[target];
-    const width = a.columns.items[id].len;
-    const leading: usize = if (signature.kind == .variable) signature.key_count else for (a.saved_decisions.items) |saved| {
-        if (saved.relation == target) break saved.keys;
-    } else 0;
-    const layout = a.layouts.get(target) orelse return null;
+    const signature = a.builder.relations.items[target];
+    const width = a.inference.columns.items[id].len;
+    const leading: usize = if (signature.kind == .variable) signature.kind.variable.key_count else a.decls.savedKeys(target) orelse 0;
+    const layout = a.entities.layouts.get(target) orelse return null;
     for (layout) |param| {
-        if (param.entity == no_entity or param.width + (if (leading != 0) leading else signature.key_columns.len) != width) continue;
+        if (param.entity == no_entity or param.width + (if (leading != 0) leading else signature.key.declared().len) != width) continue;
         const keyed = for (param.column..param.column + param.width) |c| {
             if (leading != 0 and c < leading) break true;
-            if (std.mem.indexOfScalar(u32, signature.key_columns, @intCast(c)) != null) break true;
+            if (std.mem.indexOfScalar(u32, signature.key.declared(), @intCast(c)) != null) break true;
         } else false;
-        if (!keyed and (leading != 0 or signature.key_columns.len != 0 or signature.read_prefix == 0)) return param;
+        if (!keyed and (leading != 0 or signature.key.declared().len != 0 or signature.key.readPrefix() == 0)) return param;
     }
     return null;
 }
@@ -404,8 +394,8 @@ pub fn readProjection(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.In
         return a.gpa.dupe(Ref, &.{try a.lowerStandardRead(token, resolved, read.arguments)});
     }
     const id = try Names.referencedRelation(a, read.name);
-    const name = a.relations.items[id].name;
-    const columns = a.columns.items[id];
+    const name = a.builder.relations.items[id].name;
+    const columns = a.inference.columns.items[id];
     if (Names.isBareRead(a, index)) {
         const text = a.tree.tokenSlice(token);
         if (entity_analysis.isEntity(a, id)) return a.fail(.entity, token, "'{s}' is an entity, not a value: range its keys with `x in {s}`, or read a field of a key, `x.field`", .{ text, text });
@@ -416,14 +406,14 @@ pub fn readProjection(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.In
         return a.fail(.unbound_variable, a.tree.nodeMainToken(node), "'_' (any value) cannot select the row of a read, which has at most one value; call '{s}' to take any row, e.g. `{s}(..., _, ...)`", .{ name, name });
     const width = readWidth(a, read);
     const declared = try declaredKeys(a, id);
-    if (declared == null and width < columns.len and a.relations.items[describedBy(a, id)].user_definition)
+    if (declared == null and width < columns.len and a.decls.isUserDefinition(describedBy(a, id)))
         return a.fail(.invalid_declaration, token, "'{s}' is a set; use a relational call or declare its value with `->`", .{name});
     const keys = (try readColumns(a, id, width)) orelse return failRead(a, id, token, width);
     // Generated solution tables carry their key width at the read site.
-    if (declared == null and a.relations.items[id].kind == .relation) {
+    if (declared == null and a.builder.relations.items[id].kind == .relation) {
         const prefix: u32 = @intCast(width);
-        const old = a.relations.items[id].read_prefix;
-        a.relations.items[id].read_prefix = if (old) |o| @min(o, prefix) else prefix;
+        const old = a.builder.relations.items[id].key.readPrefix();
+        a.builder.relations.items[id].key = .{ .prefix = if (old) |o| @min(o, prefix) else prefix };
     }
     // A key of an entity with a composite key fills its key columns.
     var key_nodes: std.ArrayList(Ast.Node.Index) = .empty;
@@ -437,13 +427,13 @@ pub fn readProjection(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.In
             if (g.column == column) break g;
         } else null;
         if (group == null or group.?.entity != entity)
-            return a.fail(.type_mismatch, a.tree.firstToken(node), "this is a key of {s}, but column {d} of '{s}' does not hold keys of {s}", .{ a.entities.items[entity].name, column + 1, name, a.entities.items[entity].name });
-        try key_nodes.appendNTimes(a.scratch, node, a.entities.items[entity].width);
+            return a.fail(.type_mismatch, a.tree.firstToken(node), "this is a key of {s}, but column {d} of '{s}' does not hold keys of {s}", .{ a.entities.types.items[entity].name, column + 1, name, a.entities.types.items[entity].name });
+        try key_nodes.appendNTimes(a.scratch, node, a.entities.types.items[entity].width);
     }
     assert(key_nodes.items.len == keys.len);
     if (value_group) |g| for (g.column..g.column + g.width) |c| {
         if (std.mem.indexOfScalar(u32, keys, @intCast(c)) != null)
-            return a.fail(.entity, token, "'{s}[...]' with {d} column{s} in the brackets reads no key of {s}", .{ name, width, if (width == 1) "" else "s", a.entities.items[g.entity].name });
+            return a.fail(.entity, token, "'{s}[...]' with {d} column{s} in the brackets reads no key of {s}", .{ name, width, if (width == 1) "" else "s", a.entities.types.items[g.entity].name });
     };
     const value_columns: []const usize = if (projection != .scalar) projected: {
         var list: std.ArrayList(usize) = .empty;
@@ -457,7 +447,7 @@ pub fn readProjection(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.In
         if (projection == .position) break :projected list.items[projection.position..][0..1];
         break :projected list.items;
     } else if (value_group) |g| grouped: {
-        if (default) |node| return a.fail(.entity, a.tree.nodeMainToken(node), "a key of {s} read from '{s}' takes no default", .{ a.entities.items[g.entity].name, name });
+        if (default) |node| return a.fail(.entity, a.tree.nodeMainToken(node), "a key of {s} read from '{s}' takes no default", .{ a.entities.types.items[g.entity].name, name });
         const list = try a.scratch.alloc(usize, g.width);
         for (list, g.column..) |*c, column| c.* = column;
         break :grouped list;
@@ -487,14 +477,14 @@ pub fn readProjection(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.In
                 if (next == 1 or key_nodes.items[next - 2] != node) composite = .{ .entity = 0, .parts = (try entity_analysis.lowerComposite(a, node)).parts };
                 const parts = composite.?.parts;
                 const part = parts[parts.len - (std.mem.count(Ast.Node.Index, key_nodes.items[next..], &.{node})) - 1];
-                try Types.unify(a, ty, a.inst_types.items[part].?, a.tree.firstToken(node));
+                try Types.unify(a, ty, a.inference.inst_types.items[part].?, a.tree.firstToken(node));
                 argument.* = part;
                 any.* = part;
                 continue;
             }
             var key = try Lowering.lowerTerm(a, node);
-            try entity_analysis.unifyColumn(a, id, c, a.inst_types.items[key].?, a.tree.firstToken(node));
-            if (!safety.isVariable(a, key) and a.instructions.items[key].data != .constant) {
+            try entity_analysis.unifyColumn(a, id, c, a.inference.inst_types.items[key].?, a.tree.firstToken(node));
+            if (!safety.isVariable(a, key) and a.builder.instructions.items[key].data != .constant) {
                 // A computed key is a temporary equal to it, as for a
                 // call's argument; the witness of `orelse` reuses it.
                 const expression = key;
@@ -548,7 +538,7 @@ pub fn fieldValue(a: *Analyzer, n: Ast.Node, default: ?Ast.Node.Index) Error!Ref
         if (default != null) return (try readProjection(a, binding.local.?.source, default, null, .{ .field = field }))[0];
         const keys = (try declaredKeys(a, id)).?.keys;
         var i: usize = 0;
-        for (0..a.columns.items[id].len) |c| {
+        for (0..a.inference.columns.items[id].len) |c| {
             if (std.mem.indexOfScalar(u32, keys, @intCast(c)) != null) continue;
             if (std.mem.eql(u8, columnName(a, id, c) orelse "", field)) return (try binding.local.?.use(a)).map(binding.parts[i]);
             i += 1;
@@ -562,12 +552,12 @@ pub fn fieldValue(a: *Analyzer, n: Ast.Node, default: ?Ast.Node.Index) Error!Ref
         return entity_analysis.entityField(a, token, key.entity, key.parts, column, default);
     }
     const operand = try Lowering.lowerTerm(a, n.data.node_and_node[0]);
-    const cell = a.inference.info(a.inst_types.items[operand].?).*;
+    const cell = a.inference.info(a.inference.inst_types.items[operand].?).*;
     const entity = cell.entity;
     if (entity == no_entity) {
         if (Names.readOf(a, n.data.node_and_node[0])) |read| if (!isStandard(try Names.resolveName(a, read.name))) {
             const id = try Names.referencedRelation(a, read.name);
-            return a.fail(.entity, token, "'{s}[...]' is already its value, not a key of an entity: a dot reads a field of an entity's key", .{a.relations.items[id].name});
+            return a.fail(.entity, token, "'{s}[...]' is already its value, not a key of an entity: a dot reads a field of an entity's key", .{a.builder.relations.items[id].name});
         };
         if (cell.plain) {
             var name: [maskNameCapacity]u8 = undefined;
@@ -575,8 +565,8 @@ pub fn fieldValue(a: *Analyzer, n: Ast.Node, default: ?Ast.Node.Index) Error!Ref
         }
         return entity_analysis.unknownEntity(a, token, n.data.node_and_node[0], field);
     }
-    const e = a.entities.items[entity];
+    const e = a.entities.types.items[entity];
     const column = entity_analysis.fieldIndex(a, entity, field) orelse return entity_analysis.noField(a, token, entity, field);
-    try Types.unify(a, a.columns.items[e.relation][e.key], a.inst_types.items[operand].?, token);
+    try Types.unify(a, a.inference.columns.items[e.relation][e.key], a.inference.inst_types.items[operand].?, token);
     return entity_analysis.entityField(a, token, entity, &.{operand}, column, default);
 }

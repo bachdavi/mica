@@ -6,7 +6,6 @@ const Analyzer = @import("Analyzer.zig");
 const Names = @import("Names.zig");
 const Types = @import("Types.zig");
 const entity_analysis = @import("entities.zig");
-const lookups = @import("reads.zig");
 const recursion = @import("recursion.zig");
 const assert = std.debug.assert;
 const Error = Analyzer.Error;
@@ -21,7 +20,86 @@ const Type = Air.Type;
 const displayName = Air.displayName;
 const results_scheme = Air.results_scheme;
 
-/// A relation of the run's results (`Relation.results`). `decision` is
+/// Scratch state specific to one analysis mode. Query analysis gets
+/// decisions from the prelude; grounding can read the previous solve.
+pub const Mode = union(enum) {
+    query: struct {
+        skipped_decisions: std.ArrayList(Names.Declaration) = .empty,
+    },
+    grounding: struct {
+        skipped_outputs: std.StringHashMapUnmanaged(void) = .empty,
+        skipped_expects: std.StringHashMapUnmanaged(void) = .empty,
+        usage: enum { none, imported, needed } = .none,
+        results: std.ArrayList(Results) = .empty,
+    },
+
+    pub fn skippedDecisions(mode: *const Mode) []const Names.Declaration {
+        return if (mode.* == .query) mode.query.skipped_decisions.items else &.{};
+    }
+
+    pub fn skippedOutputCount(mode: *const Mode) usize {
+        return if (mode.* == .grounding) mode.grounding.skipped_outputs.count() else 0;
+    }
+
+    pub fn hasDeferredChecks(mode: *const Mode) bool {
+        return mode.* == .grounding and (mode.grounding.skipped_outputs.count() != 0 or mode.grounding.skipped_expects.count() != 0);
+    }
+
+    pub fn resultRelations(mode: *const Mode) []const Results {
+        return if (mode.* == .grounding) mode.grounding.results.items else &.{};
+    }
+};
+
+/// A `use` alone does not require solution tables. Only declarations
+/// evaluated between solves need them, including changes checked for
+/// illegal dependencies by `checkResultsReaders`.
+pub fn noteRead(a: *Analyzer, decl: Ast.Node.Index) void {
+    if (a.mode == .grounding and a.mode.grounding.usage == .imported and readsSolution(a, decl))
+        a.mode.grounding.usage = .needed;
+}
+
+/// Grounding defers outputs and post-solve expectations. A query instead
+/// reads decisions from the prelude and checks only deferred expectations.
+pub fn skipDeclaration(a: *Analyzer, entry: Names.Declaration, def: Ast.full.Definition, name: []const u8) Error!bool {
+    const token = a.tree.nodeMainToken(entry.node);
+    switch (a.mode) {
+        .grounding => |*model| {
+            if (def.kind == .output_decl) {
+                try Names.claimDeclaration(a, name, token);
+                if (a.names.relations.contains(name) or (try model.skipped_outputs.fetchPut(a.scratch, name, {})) != null)
+                    return a.fail(.name, token, "duplicate declaration '{s}'", .{name});
+                return true;
+            }
+            if (def.kind == .expect_decl and readsSolution(a, entry.node)) {
+                if (entry.entity == null) try Names.claimDeclaration(a, name, token);
+                if (a.names.relations.contains(name) or model.skipped_outputs.contains(name) or (try model.skipped_expects.fetchPut(a.scratch, name, {})) != null)
+                    return a.fail(.name, token, "duplicate declaration '{s}'", .{name});
+                try a.builder.after_solve.append(a.gpa, name);
+                return true;
+            }
+            if (model.skipped_outputs.contains(name) or model.skipped_expects.contains(name))
+                return a.fail(.name, token, "duplicate declaration '{s}'", .{name});
+            noteRead(a, entry.node);
+            return false;
+        },
+        .query => |*query| {
+            const in_query = Names.inQuery(a, token);
+            const top = name[0 .. std.mem.indexOf(u8, name, "::") orelse name.len];
+            if (in_query) {
+                if (a.names.reserved.contains(top))
+                    return a.fail(.name, token, "'{s}' belongs to the saved run; expressions may not declare into '{s}'", .{ name, top });
+                try a.names.query_names.put(a.scratch, name, {});
+            } else try a.names.reserved.put(a.scratch, top, {});
+            if (def.kind != .choose_decl and def.kind != .require_decl and def.kind != .expect_decl) return false;
+            if (in_query) return a.fail(.invalid_declaration, token, "expressions may not declare decisions or requirements", .{});
+            if (def.kind == .expect_decl and isAfterSolve(a, name)) return false;
+            if (def.kind == .choose_decl) try query.skipped_decisions.append(a.scratch, entry);
+            return true;
+        },
+    }
+}
+
+/// A relation of the run's results (`RelationMetadata.Role.results`). `decision` is
 /// the `choose` whose solved values it holds, with the head `parameters`
 /// of that declaration: it has the decision's columns, keys first.
 pub const Results = struct { relation: RelationId, table: []const u8, token: Ast.TokenIndex, decision: ?RelationId = null, parameters: []const Ast.Node.Index = &.{} };
@@ -31,7 +109,7 @@ pub const Results = struct { relation: RelationId, table: []const u8, token: Ast
 /// in from `solution` (`Scope.results`). A variable named like one
 /// counts too: its expectation then holds after solving as it would
 /// before.
-pub fn readsSolution(a: *const Analyzer, decl: Ast.Node.Index) bool {
+fn readsSolution(a: *const Analyzer, decl: Ast.Node.Index) bool {
     const first = a.tree.firstToken(decl);
     const last = a.tree.lastToken(decl);
     var token = first;
@@ -59,12 +137,10 @@ pub fn bringsResults(a: *const Analyzer, name: []const u8) bool {
 /// under `model::`.
 pub fn isAfterSolve(a: *const Analyzer, name: []const u8) bool {
     const own = std.mem.cutPrefix(u8, name, "model::") orelse return false;
-    for (a.after_solve_names) |candidate| if (std.mem.eql(u8, candidate, own)) return true;
+    for (a.options.after_solve) |candidate| if (std.mem.eql(u8, candidate, own)) return true;
     return false;
 }
 
-/// `{name}$domain`: an expectation's instances, with the expectation's columns and
-/// so their types.
 /// What a model reads of a run before its last solve, and who reads
 /// the rest.
 pub const results_help = "Between solves a `define` or a `require` reads `solution::<decision>::value`, `solution::round`, `solution::objective` and `solution::status`; the run's other results exist after the last solve, where an `output` or an `expect` reads them.";
@@ -76,30 +152,31 @@ pub const results_help = "Between solves a `define` or a `require` reads `soluti
 /// string)`. Each is defined by one scan of a results source
 /// (`lowerResults`), which has no rows before the first solve.
 pub fn declareResults(a: *Analyzer) Error!void {
-    assert(a.query_start == null and a.results.items.len == 0);
-    for (a.declarations.items) |entry| {
+    if (a.mode != .grounding or a.mode.grounding.usage != .needed) return;
+    assert(a.mode.grounding.results.items.len == 0);
+    for (a.decls.entries.items) |entry| {
         const def = a.tree.fullDefinition(entry.node).?;
         if (def.kind != .choose_decl) continue;
         a.names.scope = entry.scope;
         const token = a.tree.nodeMainToken(entry.node);
         const decision_name = try Names.headName(a, def.name);
         const public = a.names.relations.get(decision_name).?;
-        const decision = a.relations.items[public].choice_bits orelse public;
-        const name = try std.fmt.allocPrint(a.gpa, "solution::{s}::value", .{a.relations.items[public].name});
+        const decision = a.builder.relations.items[public].choiceBits() orelse public;
+        const name = try std.fmt.allocPrint(a.gpa, "solution::{s}::value", .{a.builder.relations.items[public].name});
         if (a.names.relations.contains(name)) continue;
         // The decision's columns for now; `shapeResults` gives it
         // their final layout.
-        const id = try declareResult(a, name, a.columns.items[public]);
-        try a.results.append(a.scratch, .{
+        const id = try declareResult(a, name, a.inference.columns.items[public]);
+        try a.mode.grounding.results.append(a.scratch, .{
             .relation = id,
-            .table = try std.fmt.allocPrint(a.gpa, results_scheme ++ "value/{s}", .{a.relations.items[decision].name}),
+            .table = try std.fmt.allocPrint(a.gpa, results_scheme ++ "value/{s}", .{a.builder.relations.items[decision].name}),
             .token = token,
             .decision = public,
-            .parameters = a.head_parameters.items[public],
+            .parameters = a.decls.heads.items[public].parameters,
         });
     }
-    if (a.declarations.items.len == 0) return;
-    const token = a.tree.nodeMainToken(a.declarations.items[0].node);
+    if (a.decls.entries.items.len == 0) return;
+    const token = a.tree.nodeMainToken(a.decls.entries.items[0].node);
     inline for (.{ .{ "round", Type.i64 }, .{ "objective", Type.f64 }, .{ "status", Type.string } }) |fixed| {
         const name = "solution::" ++ fixed[0];
         if (!a.names.relations.contains(name)) {
@@ -107,16 +184,15 @@ pub fn declareResults(a: *Analyzer) Error!void {
             cols[0] = try Types.newType(a);
             try Types.constrain(a, cols[0], bit(fixed[1]), token);
             const id = try declareResult(a, name, cols);
-            try a.results.append(a.scratch, .{ .relation = id, .table = results_scheme ++ fixed[0], .token = token });
+            try a.mode.grounding.results.append(a.scratch, .{ .relation = id, .table = results_scheme ++ fixed[0], .token = token });
         }
     }
 }
 
 fn declareResult(a: *Analyzer, name: []const u8, cols: []const TypeVar) Error!RelationId {
-    const id: RelationId = @intCast(a.relations.items.len);
+    const id: RelationId = @intCast(a.builder.relations.items.len);
     try a.names.relations.put(a.scratch, name, id);
-    try a.columns.append(a.scratch, cols);
-    try a.relations.append(a.gpa, .{ .name = name, .columns = &.{}, .results = true });
+    try a.addRelation(cols, .{ .name = name, .columns = &.{}, .metadata = .{ .role = .results } });
     return id;
 }
 
@@ -124,23 +200,23 @@ fn declareResult(a: *Analyzer, name: []const u8, cols: []const TypeVar) Error!Re
 /// (after `expandComposites`), so its keys have the decision's types,
 /// entities included, and brackets read it by them (`declaredKeys`).
 pub fn shapeResults(a: *Analyzer) Error!void {
-    for (a.results.items) |result| {
+    for (a.mode.resultRelations()) |result| {
         const decision = result.decision orelse continue;
-        a.columns.items[result.relation] = a.columns.items[decision];
-        if (a.layouts.get(decision)) |layout| try a.layouts.put(a.scratch, result.relation, layout);
-        const signature = a.relations.items[decision];
-        try a.saved_decisions.append(a.scratch, .{ .relation = result.relation, .keys = if (signature.choice_bits != null) signature.key_columns.len else signature.key_count });
-        try lookups.noteHead(a, result.relation, result.parameters);
+        a.inference.columns.items[result.relation] = a.inference.columns.items[decision];
+        if (a.entities.layouts.get(decision)) |layout| try a.entities.layouts.put(a.scratch, result.relation, layout);
+        const signature = a.builder.relations.items[decision];
+        try a.decls.noteHead(a.scratch, result.relation, result.parameters);
+        a.decls.heads.items[result.relation].saved_keys = if (signature.choiceBits() != null) signature.key.declared().len else signature.kind.variable.key_count;
     }
 }
 
 /// Defines each relation of `results` by a scan of its source, every
 /// column read in order.
 pub fn lowerResults(a: *Analyzer) Error!void {
-    for (a.results.items) |result| {
+    for (a.mode.resultRelations()) |result| {
         const id = result.relation;
         a.beginDefinition(id);
-        const cols = a.columns.items[id];
+        const cols = a.inference.columns.items[id];
         const params = try a.gpa.alloc(Ref, cols.len);
         const read = try a.gpa.alloc(u32, cols.len);
         for (params, read, cols, 0..) |*param, *column, ty, i| {
@@ -159,7 +235,7 @@ pub fn checkResultsInScope(a: *Analyzer, index: Ast.Node.Index) Error!void {
     const first = written[0 .. std.mem.indexOf(u8, written, "::") orelse written.len];
     if (bringsResults(a, first)) return;
     const failure = a.fail(.unknown_relation, a.tree.nodeMainToken(index), "unknown relation '{s}'", .{written});
-    if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = "The run's results are no part of the model; add `use solution;` to this file.";
+    if (failure == error.AnalysisFailed) a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = "The run's results are no part of the model; add `use solution;` to this file.";
     return failure;
 }
 
@@ -167,16 +243,16 @@ pub fn checkResultsInScope(a: *Analyzer, index: Ast.Node.Index) Error!void {
 /// first solve, so none of them reads the run's results, through any
 /// number of relations.
 pub fn checkResultsReaders(a: *Analyzer) Error!void {
-    if (a.results.items.len == 0) return;
-    const sources = try a.scratch.alloc(RelationId, a.results.items.len);
-    for (sources, a.results.items) |*source, result| source.* = result.relation;
+    if (a.mode.resultRelations().len == 0) return;
+    const sources = try a.scratch.alloc(RelationId, a.mode.resultRelations().len);
+    for (sources, a.mode.resultRelations()) |*source, result| source.* = result.relation;
     const readers = try (try recursion.dependencies(a, true)).reach(a.scratch, sources);
     // A change first: what reads the changed relation reads the results
     // only through it.
-    for ([_]bool{ true, false }) |changes| for (a.edges.items) |edge| {
+    for ([_]bool{ true, false }) |changes| for (a.builder.edges.items) |edge| {
         if (!readers[edge.to]) continue;
-        const from = a.relations.items[edge.from];
-        const of_change = for (a.delta_declarations.items) |declaration| {
+        const from = a.builder.relations.items[edge.from];
+        const of_change = for (a.changes.declarations.items) |declaration| {
             if (declaration.relation == edge.from) break true;
         } else false;
         if (of_change != changes) continue;
@@ -185,29 +261,29 @@ pub fn checkResultsReaders(a: *Analyzer) Error!void {
             .minimize, .maximize => "an objective is stated",
             .relation, .requirement => continue,
         };
-        const to = a.relations.items[edge.to];
-        try a.diagnostics.append(a.gpa, .{
+        const to = a.builder.relations.items[edge.to];
+        try a.builder.diagnostics.append(a.gpa, .{
             .tag = .stage,
             .location = a.locations[edge.token],
-            .message = try std.fmt.allocPrint(a.gpa, "{s} before the first solve, but this reads '{s}', {s}", .{ what, displayName(to.name), if (to.results) "a result of the run" else "which is computed from the run's results" }),
-            .notes = if (to.results) &.{} else try recursion.edgeChain(a, edge.to),
+            .message = try std.fmt.allocPrint(a.gpa, "{s} before the first solve, but this reads '{s}', {s}", .{ what, displayName(to.name), if (to.metadata.role == .results) "a result of the run" else "which is computed from the run's results" }),
+            .notes = if (to.metadata.role == .results) &.{} else try recursion.edgeChain(a, edge.to),
             .help = "A `define` may read the run's results, and a `require` that reads such a definition adds its instances after each solve.",
         });
         return error.AnalysisFailed;
     };
 }
 
-/// Query mode: fills `saved_decisions` from the decisions the prelude
+/// Query mode: records key widths from the decisions the prelude
 /// redefines as relations of their saved values.
 pub fn noteSavedDecisions(a: *Analyzer) Error!void {
-    for (a.skipped_decisions.items) |entry| {
+    for (a.mode.skippedDecisions()) |entry| {
         a.names.scope = entry.scope;
         const def = a.tree.fullDefinition(entry.node).?;
         const id = a.names.relations.get(try Names.headName(a, def.name)) orelse continue;
         const params = (try entity_analysis.paramColumns(a, id, def.parameters.len)) orelse continue;
         const logical = def.parameters.len - def.decisions.len;
         const keys = if (logical == 0) 0 else params[logical - 1].column + params[logical - 1].width;
-        try a.saved_decisions.append(a.scratch, .{ .relation = id, .keys = keys });
-        try lookups.noteHead(a, id, def.parameters);
+        try a.decls.noteHead(a.scratch, id, def.parameters);
+        a.decls.heads.items[id].saved_keys = keys;
     }
 }

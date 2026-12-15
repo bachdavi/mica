@@ -135,17 +135,17 @@ fn writeCheckSummary(plan: *const Plan, air: *const Air, paths: []const []const 
     var lazy: usize = 0;
     for (plan.relations, air.relations) |relation, analyzed| {
         // The run's results are no declarations of the model.
-        if (analyzed.results) continue;
+        if (analyzed.metadata.role == .results) continue;
         // Internal projections and integrity reports are not declarations.
         if (relation.kind == .relation and std.mem.indexOfScalar(u8, relation.name, '$') != null) continue;
-        if (!relation.expect) {
+        if (relation.role != .expectation) {
             counts.getPtr(relation.kind).* += 1;
             if (relation.kind == .requirement and relation.round) lazy += 1;
         } else if (std.mem.indexOfScalar(u8, relation.name, '$') == null) expectations += 1;
     }
     for (air.after_solve) |name| {
         const declared = for (plan.relations) |relation| {
-            if (relation.expect and std.mem.eql(u8, relation.name, name)) break true;
+            if (relation.role == .expectation and std.mem.eql(u8, relation.name, name)) break true;
         } else false;
         if (!declared) expectations += 1;
     }

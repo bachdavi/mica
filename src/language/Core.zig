@@ -159,12 +159,12 @@ pub fn elaborate(gpa: Allocator, air: *const Air) Allocator.Error!Core {
         for (d.domain_columns) |column| try e.domains.append(a, d.parameters[column]);
         if (relation.kind == .variable) {
             e.bounds = d.bounds;
-            e.columns = d.parameters[@min(relation.key_count, d.parameters.len)..];
+            e.columns = d.parameters[@min(relation.kind.variable.key_count, d.parameters.len)..];
         }
         const body = try e.formula(d.body, &.{});
         const keys: ?[]const Ref = switch (relation.kind) {
             .requirement => d.parameters,
-            .variable => d.parameters[0..@min(relation.key_count, d.parameters.len)],
+            .variable => d.parameters[0..@min(relation.kind.variable.key_count, d.parameters.len)],
             else => null,
         };
         dest.* = .{
@@ -184,7 +184,7 @@ fn projectingInstances(a: Allocator, air: *const Air) Allocator.Error![]const bo
     const result = try a.alloc(bool, air.relations.len);
     @memset(result, false);
     for (air.definitions) |d| {
-        if (!air.relations[d.relation].instances) continue;
+        if (air.relations[d.relation].metadata.role != .instances) continue;
         var e: Elaborator = .{ .a = a, .air = air, .projecting = result };
         try e.domainBinds(d.body, &e.domains, &.{});
         for (d.parameters) |param| {
@@ -194,10 +194,10 @@ fn projectingInstances(a: Allocator, air: *const Air) Allocator.Error![]const bo
     return result;
 }
 
-/// Relations that read decisions (`Air.Relation.reads_decisions`).
+/// Relations that read decisions (`Air.RelationMetadata.Properties.reads_decisions`).
 fn decisionRelations(a: Allocator, air: *const Air) Allocator.Error![]const bool {
     const result = try a.alloc(bool, air.relations.len);
-    for (result, air.relations) |*dest, relation| dest.* = relation.reads_decisions;
+    for (result, air.relations) |*dest, relation| dest.* = relation.metadata.properties.reads_decisions;
     return result;
 }
 
@@ -344,10 +344,12 @@ const Elaborator = struct {
     /// value of the keys. A relation without keys is keyed by every column.
     fn keyColumn(e: *const Elaborator, relation: Air.RelationId, column: usize) bool {
         const r = e.air.relations[relation];
-        if (r.kind == .variable) return column < r.key_count;
-        if (r.key_columns.len != 0) return std.mem.indexOfScalar(u32, r.key_columns, @intCast(column)) != null;
-        if (r.read_prefix) |prefix| return column < prefix;
-        return true;
+        if (r.kind == .variable) return column < r.kind.variable.key_count;
+        return switch (r.key) {
+            .none => true,
+            .columns => |keys| std.mem.indexOfScalar(u32, keys, @intCast(column)) != null,
+            .prefix => |width| column < width,
+        };
     }
 
     /// Whether the value `ref` reads only constants and `known` variables.
@@ -726,7 +728,7 @@ const Domains = struct {
         switch (f.*) {
             .atom => |atom| {
                 if (d.data(atom)) return argVariables(d.air, d.a, atom.args, out);
-                if (var_keys and d.varCall(atom)) return argVariables(d.air, d.a, atom.args[0..d.air.relations[atom.source.relation].key_count], out);
+                if (var_keys and d.varCall(atom)) return argVariables(d.air, d.a, atom.args[0..d.air.relations[atom.source.relation].kind.variable.key_count], out);
             },
             .conj => |c| for (c.items) |item| try d.dataVariables(item, var_keys, out),
             .exists => |q| try d.dataVariables(q.body, var_keys, out),
@@ -866,7 +868,7 @@ const Domains = struct {
     fn callVariables(d: *const Domains, f: *const Formula, out: *std.ArrayList(Ref)) Allocator.Error!void {
         switch (f.*) {
             .atom => |atom| {
-                const args = if (d.varCall(atom)) atom.args[0..d.air.relations[atom.source.relation].key_count] else atom.args;
+                const args = if (d.varCall(atom)) atom.args[0..d.air.relations[atom.source.relation].kind.variable.key_count] else atom.args;
                 try argVariables(d.air, d.a, args, out);
             },
             .conj => |c| for (c.items) |item| try d.callVariables(item, out),
@@ -937,7 +939,7 @@ fn instanceDomain(a: Allocator, air: *const Air, decision_relations: []const boo
 }
 
 /// A requirement or expectation states its domain: the call of its instances
-/// (`Air.Relation.instances`) in its body. One that does not quantify has
+/// (`RelationMetadata.Role.instances`) in its body. One that does not quantify has
 /// the one empty instance.
 fn checkDomain(a: Allocator, air: *const Air, body: *const Formula) Allocator.Error!Domain {
     if (instancesCall(air, body)) |call| return .{ .formula = call };
@@ -949,7 +951,7 @@ fn checkDomain(a: Allocator, air: *const Air, body: *const Formula) Allocator.Er
 fn instancesCall(air: *const Air, f: *const Formula) ?*const Formula {
     switch (f.*) {
         .atom => |atom| return switch (atom.source) {
-            .relation => |r| if (air.relations[r].instances) f else null,
+            .relation => |r| if (air.relations[r].metadata.role == .instances) f else null,
             .external => null,
         },
         .conj => |c| {
@@ -997,7 +999,7 @@ fn renderDeclaration(core: *const Core, declaration: Declaration, w: *std.Io.Wri
         .minimize => "minimize",
         .maximize => "maximize",
     }, relation.name });
-    const keys = if (relation.kind == .variable) @min(relation.key_count, d.parameters.len) else d.parameters.len;
+    const keys = if (relation.kind == .variable) @min(relation.kind.variable.key_count, d.parameters.len) else d.parameters.len;
     for (d.parameters[0..keys], 0..) |param, i| {
         if (i != 0) try w.writeAll(", ");
         try w.print("{s}: {s}", .{ core.name(param), core.air.instructions[param].result_kind.name() });
@@ -1007,7 +1009,7 @@ fn renderDeclaration(core: *const Core, declaration: Declaration, w: *std.Io.Wri
         try w.writeAll(" -> (");
         for (d.parameters[keys..], 0..) |param, i| {
             if (i != 0) try w.writeAll(", ");
-            try w.print("{s}: {s}", .{ core.name(param), if (i < relation.decisions.len) @tagName(relation.decisions[i]) else "continuous" });
+            try w.print("{s}: {s}", .{ core.name(param), if (i < relation.kind.variable.decisions.len) @tagName(relation.kind.variable.decisions[i]) else "continuous" });
         }
         try w.writeAll(")");
     }
@@ -1046,7 +1048,7 @@ fn renderFormula(core: *const Core, f: *const Formula, w: *std.Io.Writer, domain
         .tt => try w.writeAll("true"),
         .ff => try w.writeAll("false"),
         .atom => |atom| {
-            const keys = if (domain and core.keyCall(atom)) core.air.relations[atom.source.relation].key_count else atom.args.len;
+            const keys = if (domain and core.keyCall(atom)) core.air.relations[atom.source.relation].kind.variable.key_count else atom.args.len;
             switch (atom.source) {
                 .relation => |r| try w.writeAll(core.air.relations[r].name),
                 .external => |ref| try w.print("@\"{s}\"", .{core.air.instructions[ref].data.external.table}),

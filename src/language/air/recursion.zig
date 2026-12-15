@@ -17,9 +17,9 @@ const displayName = Air.displayName;
 
 /// The dependency edges collected while lowering, as a graph.
 pub fn dependencies(a: *Analyzer, reverse: bool) Allocator.Error!Calls.Graph {
-    const edges = try a.scratch.alloc(Calls.Edge, a.edges.items.len);
-    for (edges, a.edges.items) |*edge, source| edge.* = .{ .from = source.from, .to = source.to };
-    return .init(a.scratch, a.relations.items.len, edges, reverse);
+    const edges = try a.scratch.alloc(Calls.Edge, a.builder.edges.items.len);
+    for (edges, a.builder.edges.items) |*edge, source| edge.* = .{ .from = source.from, .to = source.to };
+    return .init(a.scratch, a.builder.relations.items.len, edges, reverse);
 }
 
 pub fn checkRecursion(a: *Analyzer) Error!void {
@@ -27,15 +27,15 @@ pub fn checkRecursion(a: *Analyzer) Error!void {
     defer status.end();
     const block = profile.beginBlock("air.check_recursion");
     defer profile.endBlock(block);
-    if (a.edges.items.len == 0) return;
+    if (a.builder.edges.items.len == 0) return;
 
     // A negative edge is illegal exactly when both ends belong to one SCC.
     const components = (try Calls.components(a.scratch, try dependencies(a, false))).of;
     // Preserve the original source-order diagnostic when multiple edges fail.
-    for (a.edges.items) |edge| {
+    for (a.builder.edges.items) |edge| {
         if (!edge.negative or components[edge.from] != components[edge.to]) continue;
-        const from = a.relations.items[edge.from].name;
-        const to = a.relations.items[edge.to].name;
+        const from = a.builder.relations.items[edge.from].name;
+        const to = a.builder.relations.items[edge.to].name;
         if (edge.from == edge.to) return a.fail(.recursion, edge.token, "'{s}' reads itself under a negation or aggregate: such a recursion has no well-defined result; break the cycle", .{from});
         return a.fail(.recursion, edge.token, "'{s}' reads '{s}' under a negation or aggregate, and '{s}' depends on '{s}' again: such a recursion has no well-defined result; break the cycle", .{ from, to, to, from });
     }
@@ -60,7 +60,7 @@ fn checkValueInvention(a: *Analyzer, components: []const RelationId) Error!void 
     // Per relation, over its recursive rules: the columns every rule
     // steps up or down, whether each has one call into the recursion,
     // and the first computed parameter left open.
-    const count = a.relations.items.len;
+    const count = a.builder.relations.items.len;
     const up = try a.scratch.alloc(u64, count);
     defer a.scratch.free(up);
     const down = try a.scratch.alloc(u64, count);
@@ -75,9 +75,9 @@ fn checkValueInvention(a: *Analyzer, components: []const RelationId) Error!void 
     @memset(open, null);
     var conjuncts: std.ArrayList(Ref) = .empty;
     defer conjuncts.deinit(a.scratch);
-    for (a.definitions.items) |definition| {
+    for (a.builder.definitions.items) |definition| {
         const component = components[definition.relation];
-        const instructions = a.instructions.items[definition.start..definition.end];
+        const instructions = a.builder.instructions.items[definition.start..definition.end];
         const recursive = for (instructions) |inst| {
             if (inst.data == .call and components[inst.data.call.relation] == component and inCycle(a, inst.data.call.relation, definition.relation)) break true;
         } else false;
@@ -159,9 +159,9 @@ fn checkValueInvention(a: *Analyzer, components: []const RelationId) Error!void 
         var steps_up: u64 = 0;
         var steps_down: u64 = 0;
         if (calls == 1 and self != null and std.mem.indexOfScalar(Ref, conjuncts.items, self.?) != null) {
-            const previous = a.instructions.items[self.?].data.call.arguments;
+            const previous = a.builder.instructions.items[self.?].data.call.arguments;
             for (conjuncts.items) |conjunct| {
-                const pair = switch (a.instructions.items[conjunct].data) {
+                const pair = switch (a.builder.instructions.items[conjunct].data) {
                     .equal => |pair| pair,
                     else => continue,
                 };
@@ -170,7 +170,7 @@ fn checkValueInvention(a: *Analyzer, components: []const RelationId) Error!void 
                     const column = std.mem.indexOfScalar(Ref, definition.parameters, target) orelse continue;
                     if (column >= 64 or !fenced.get(target)) continue;
                     const flag = @as(u64, 1) << @intCast(column);
-                    switch (a.instructions.items[source].data) {
+                    switch (a.builder.instructions.items[source].data) {
                         .add => |sum| {
                             if ((sum.lhs == previous[column] and positive(a, sum.rhs)) or (sum.rhs == previous[column] and positive(a, sum.lhs))) steps_up |= flag;
                         },
@@ -190,15 +190,15 @@ fn checkValueInvention(a: *Analyzer, components: []const RelationId) Error!void 
         var members: u32 = 0;
         for (components) |member| members += @intFromBool(member == components[id]);
         if (members == 1 and linear[id] and (up[id] | down[id]) != 0) continue;
-        const name = a.instructions.items[invented].data.arg;
-        const failure = a.failAt(.unsafe_variable, a.instructions.items[invented].location, "recursive '{s}' computes '{s}' from its own rows, so each round can make a new value and the recursion need not end", .{ a.relations.items[id].name, name });
-        if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "Hold it to a relation or range outside the recursion: `define steps {{ 0..100 }}` and `steps({s})` in this rule. A computed value may stay open only when every recursive rule of '{s}' calls it once and steps one such column by a positive constant (`h = h0 + 1 and steps(h)`).", .{ name, a.relations.items[id].name });
+        const name = a.builder.instructions.items[invented].data.arg;
+        const failure = a.failAt(.unsafe_variable, a.builder.instructions.items[invented].location, "recursive '{s}' computes '{s}' from its own rows, so each round can make a new value and the recursion need not end", .{ a.builder.relations.items[id].name, name });
+        if (failure == error.AnalysisFailed) a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "Hold it to a relation or range outside the recursion: `define steps {{ 0..100 }}` and `steps({s})` in this rule. A computed value may stay open only when every recursive rule of '{s}' calls it once and steps one such column by a positive constant (`h = h0 + 1 and steps(h)`).", .{ name, a.builder.relations.items[id].name });
         return failure;
     }
 }
 
 fn positive(a: *const Analyzer, ref: Ref) bool {
-    return switch (a.instructions.items[ref].data) {
+    return switch (a.builder.instructions.items[ref].data) {
         .constant => |value| switch (value) {
             .string, .bool => false,
             inline else => |number| number > 0,
@@ -210,7 +210,7 @@ fn positive(a: *const Analyzer, ref: Ref) bool {
 /// Appends the atoms of the conjunction at `ref`: what holds of every row
 /// of the rule, reached through `and` and `exists` only.
 fn conjunctsOf(a: *Analyzer, ref: Ref, out: *std.ArrayList(Ref)) Allocator.Error!void {
-    switch (a.instructions.items[ref].data) {
+    switch (a.builder.instructions.items[ref].data) {
         .logical_and => |pair| {
             try conjunctsOf(a, pair.lhs, out);
             try conjunctsOf(a, pair.rhs, out);
@@ -228,7 +228,7 @@ fn conjunctsOf(a: *Analyzer, ref: Ref, out: *std.ArrayList(Ref)) Allocator.Error
 fn fence(a: *Analyzer, ref: Ref, component: RelationId, components: []const RelationId, fenced: RefMask) Allocator.Error!bool {
     const end = fenced.start + fenced.bits.bit_length;
     var changed = false;
-    switch (a.instructions.items[ref].data) {
+    switch (a.builder.instructions.items[ref].data) {
         .logical_and => |pair| {
             changed = try fence(a, pair.lhs, component, components, fenced);
             changed = try fence(a, pair.rhs, component, components, fenced) or changed;
@@ -249,7 +249,7 @@ fn fence(a: *Analyzer, ref: Ref, component: RelationId, components: []const Rela
             }
         },
         .call, .external => {
-            const arguments = switch (a.instructions.items[ref].data) {
+            const arguments = switch (a.builder.instructions.items[ref].data) {
                 .call => |call| if (components[call.relation] == component) return false else call.arguments,
                 .external => |external| external.arguments,
                 else => unreachable,
@@ -274,7 +274,7 @@ fn fence(a: *Analyzer, ref: Ref, component: RelationId, components: []const Rela
 
 /// Whether the term at `ref` takes finitely many values given `fenced`.
 fn finite(a: *const Analyzer, ref: Ref, fenced: RefMask) bool {
-    return switch (a.instructions.items[ref].data) {
+    return switch (a.builder.instructions.items[ref].data) {
         .constant => true,
         .arg, .variable => ref >= fenced.start and ref < fenced.start + fenced.bits.bit_length and fenced.get(ref),
         .add, .subtract, .multiply, .divide, .remainder => |pair| finite(a, pair.lhs, fenced) and finite(a, pair.rhs, fenced),
@@ -291,7 +291,7 @@ fn finite(a: *const Analyzer, ref: Ref, fenced: RefMask) bool {
 /// connected component, which for a single relation needs a self call.
 fn inCycle(a: *const Analyzer, from: RelationId, to: RelationId) bool {
     if (from != to) return true;
-    for (a.edges.items) |edge| if (edge.from == from and edge.to == to) return true;
+    for (a.builder.edges.items) |edge| if (edge.from == from and edge.to == to) return true;
     return false;
 }
 
@@ -299,15 +299,15 @@ fn inCycle(a: *const Analyzer, from: RelationId, to: RelationId) bool {
 /// reads (`edges`) from it to a decision; `Air.decisionChain` before AIR
 /// exists. Notes are owned by AIR.
 pub fn edgeChain(a: *Analyzer, start: RelationId) Error![]const Diagnostic.Note {
-    const parents = try a.scratch.alloc(?Edge, a.relations.items.len);
+    const parents = try a.scratch.alloc(?Edge, a.builder.relations.items.len);
     @memset(parents, null);
     var queue: std.ArrayList(RelationId) = .empty;
     try queue.append(a.scratch, start);
     var head: usize = 0;
     const found: ?RelationId = search: while (head < queue.items.len) : (head += 1) {
         const id = queue.items[head];
-        if (a.relations.items[id].kind == .variable) break :search id;
-        for (a.edges.items) |edge| {
+        if (a.builder.relations.items[id].kind == .variable) break :search id;
+        for (a.builder.edges.items) |edge| {
             if (edge.from != id or edge.to == start or parents[edge.to] != null) continue;
             parents[edge.to] = edge;
             try queue.append(a.scratch, edge.to);
@@ -317,8 +317,8 @@ pub fn edgeChain(a: *Analyzer, start: RelationId) Error![]const Diagnostic.Note 
     var notes: std.ArrayList(Diagnostic.Note) = .empty;
     var to = decision;
     while (parents[to]) |edge| : (to = edge.from) {
-        const from_name = displayName(a.relations.items[edge.from].name);
-        const to_name = displayName(a.relations.items[to].name);
+        const from_name = displayName(a.builder.relations.items[edge.from].name);
+        const to_name = displayName(a.builder.relations.items[to].name);
         if (from_name.len == 0 or std.mem.eql(u8, from_name, to_name)) continue;
         try notes.append(a.gpa, .{ .location = a.locations[edge.token], .message = if (to == decision)
             try std.fmt.allocPrint(a.gpa, "'{s}' reads '{s}', a decision", .{ from_name, to_name })

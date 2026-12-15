@@ -19,7 +19,13 @@ const Type = Air.Type;
 const Value = Air.Value;
 const Types = @This();
 
+/// Provisional symbolic columns from syntax, before lowering and checking.
+symbolic_heads: []const []const bool = &.{},
 cells: std.ArrayList(Cell) = .empty,
+/// Scratch schemas by relation and scalar type variables by instruction.
+/// The latter grows in lockstep with the builder's instruction buffer.
+columns: std.ArrayList([]const TypeVar) = .empty,
+inst_types: std.ArrayList(?TypeVar) = .empty,
 /// Every read external column, in lowering order; typed by
 /// `typeExternalColumns` once all definitions are lowered.
 external_columns: std.ArrayList(ExternalColumn) = .empty,
@@ -42,7 +48,16 @@ pub const numeric_types: Mask = integer_types | float_types;
 /// `entity` is the nominal type of an entity's key (an index into
 /// `entities`, `no_entity` otherwise); `plain` marks a type a head states
 /// as a scalar type, which never becomes an entity's.
-const Cell = struct { parent: TypeVar, rank: u8 = 0, mask: Mask = all_types, integer_literal: bool = false, entity: u32 = no_entity, plain: bool = false, counted: bool = false, rows: bool = false };
+const Cell = struct {
+    parent: TypeVar,
+    rank: u8 = 0,
+    mask: Mask = all_types,
+    integer_literal: bool = false,
+    entity: u32 = no_entity,
+    plain: bool = false,
+    counted: bool = false,
+    rows: bool = false,
+};
 
 /// A column an external reference reads. Its term carries no type; the
 /// column takes the type inference gives the term. Strings borrow the
@@ -68,7 +83,7 @@ pub fn finishTypes(a: *Analyzer) Error!void {
         const name = a.tree.tokenSlice(missing.token);
         const cell = a.inference.info(missing.ty).*;
         if (!inferred(cell)) return a.fail(.syntax_error, missing.token, "head parameter '{s}' needs an explicit type; its type cannot be inferred", .{name});
-        const ty = if (cell.entity != no_entity) a.entities.items[cell.entity].name else @tagName(try resolvedType(a, missing.ty, a.locations[missing.token]));
+        const ty = if (cell.entity != no_entity) a.entities.types.items[cell.entity].name else @tagName(try resolvedType(a, missing.ty, a.locations[missing.token]));
         return a.fail(.syntax_error, missing.token, "head parameter '{s}' needs a type; write `{s}: {s}` or run `mica fmt --add-types`", .{ name, name, ty });
     }
     try resolveTypes(a);
@@ -151,8 +166,8 @@ pub fn constrain(a: *Analyzer, id: TypeVar, mask: Mask, token: Ast.TokenIndex) E
         // Integer data meeting real values is the common case; name the
         // fix. In a definition computed from decisions the integer may
         // be its head's type instead.
-        const marks: []const bool = if (a.lowering.relation < a.symbolic_heads.len) a.symbolic_heads[a.lowering.relation] else &.{};
-        const computed = a.relations.items[a.lowering.relation].kind == .relation and std.mem.indexOfScalar(bool, marks, true) != null;
+        const marks: []const bool = if (a.lowering.relation < a.inference.symbolic_heads.len) a.inference.symbolic_heads[a.lowering.relation] else &.{};
+        const computed = a.builder.relations.items[a.lowering.relation].kind == .relation and std.mem.indexOfScalar(bool, marks, true) != null;
         const hint = if (!integer_and_float)
             ""
         else if (computed)
@@ -219,7 +234,7 @@ pub fn unify(a: *Analyzer, left: TypeVar, right: TypeVar, token: Ast.TokenIndex)
         const other = if (a.inference.cells.items[l].counted) a.inference.cells.items[r] else a.inference.cells.items[l];
         var name: [maskNameCapacity]u8 = undefined;
         const failure = a.fail(.type_mismatch, token, "incompatible scalar types: count is a u64, and this is {s}", .{maskName(&name, other.mask)});
-        if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = "Declare the column `u64`, or convert the count: `c = count { ... } as i64` (`as f64` for a real).";
+        if (failure == error.AnalysisFailed) a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = "Declare the column `u64`, or convert the count: `c = count { ... } as i64` (`as f64` for a real).";
         return failure;
     }
     // A column of a table of literal rows has the type its rows state.
@@ -228,7 +243,7 @@ pub fn unify(a: *Analyzer, left: TypeVar, right: TypeVar, token: Ast.TokenIndex)
         var left_name: [maskNameCapacity]u8 = undefined;
         var right_name: [maskNameCapacity]u8 = undefined;
         const failure = a.fail(.type_mismatch, token, "incompatible scalar types: {s} and {s}", .{ maskName(&left_name, a.inference.cells.items[l].mask), maskName(&right_name, a.inference.cells.items[r].mask) });
-        if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = "A table of literal rows without a head takes its columns' kinds from the rows: `2` is an integer and `2.0` a real, whatever reads them. Write the literals in the kind you need, give the table a head (`define cap(k: i64, c: f64) { ... }`), or convert with `as f64`.";
+        if (failure == error.AnalysisFailed) a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = "A table of literal rows without a head takes its columns' kinds from the rows: `2` is an integer and `2.0` a real, whatever reads them. Write the literals in the kind you need, give the table a head (`define cap(k: i64, c: f64) { ... }`), or convert with `as f64`.";
         return failure;
     }
     try constrain(a, l, a.inference.cells.items[r].mask, token);
@@ -265,14 +280,14 @@ fn checkNominal(a: *Analyzer, l: TypeVar, r: TypeVar, token: Ast.TokenIndex) Err
 /// Helps the last diagnostic, a clash of a key of `entity` with a value
 /// of a stated scalar type (`mask`): how the two meet.
 fn helpKeyType(a: *Analyzer, entity: u32, mask: Mask) Allocator.Error!void {
-    const name = a.entities.items[entity].name;
+    const name = a.entities.types.items[entity].name;
     var buffer: [maskNameCapacity]u8 = undefined;
     const scalar = maskName(&buffer, mask);
-    a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "A {s} column never holds keys of '{s}', even with the same text. State '{s}' as the column's type where it is declared, e.g. `n: {s}` in a head, also for data read from a file (a run reports values that are no key); or convert where the two meet: `s as {s}`, or `n as {s}`.", .{ scalar, name, name, name, name, scalar });
+    a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "A {s} column never holds keys of '{s}', even with the same text. State '{s}' as the column's type where it is declared, e.g. `n: {s}` in a head, also for data read from a file (a run reports values that are no key); or convert where the two meet: `s as {s}`, or `n as {s}`.", .{ scalar, name, name, name, name, scalar });
 }
 
 fn typeName(a: *const Analyzer, buffer: *[maskNameCapacity]u8, cell: Cell) []const u8 {
-    if (cell.entity != no_entity) return a.entities.items[cell.entity].name;
+    if (cell.entity != no_entity) return a.entities.types.items[cell.entity].name;
     return maskName(buffer, cell.mask);
 }
 
@@ -284,8 +299,8 @@ pub fn annotate(a: *Analyzer, ty: TypeVar, type_node: Ast.Node.Index, own_key: ?
     const token = a.tree.nodeMainToken(type_node);
     const text = entity_analysis.typeText(a, type_node);
     if (entity_analysis.findEntity(a, text)) |entity| {
-        const key = a.entities.items[entity];
-        return unify(a, ty, a.columns.items[key.relation][key.key], token);
+        const key = a.entities.types.items[entity];
+        return unify(a, ty, a.inference.columns.items[key.relation][key.key], token);
     }
     const mask = typeMask(a, type_node, type_names) catch |err| {
         if (err == error.AnalysisFailed) try Names.helpUse(a, text);
@@ -296,7 +311,7 @@ pub fn annotate(a: *Analyzer, ty: TypeVar, type_node: Ast.Node.Index, own_key: ?
     const r = a.inference.root(ty);
     if (a.inference.cells.items[r].entity != no_entity) {
         var name: [maskNameCapacity]u8 = undefined;
-        const failure = a.fail(.type_mismatch, token, "incompatible types: {s} and {s}", .{ a.entities.items[a.inference.cells.items[r].entity].name, maskName(&name, a.inference.cells.items[r].mask) });
+        const failure = a.fail(.type_mismatch, token, "incompatible types: {s} and {s}", .{ a.entities.types.items[a.inference.cells.items[r].entity].name, maskName(&name, a.inference.cells.items[r].mask) });
         if (failure == error.AnalysisFailed) try helpKeyType(a, a.inference.cells.items[r].entity, a.inference.cells.items[r].mask);
         return failure;
     }
@@ -313,26 +328,26 @@ pub fn annotate(a: *Analyzer, ty: TypeVar, type_node: Ast.Node.Index, own_key: ?
 /// have typed heads elsewhere.
 pub fn pinRowTypes(a: *Analyzer) Error!void {
     const Seen = struct { integer: bool = false, float: bool = false, other: bool = false };
-    const headless = try a.scratch.alloc(bool, a.relations.items.len);
+    const headless = try a.scratch.alloc(bool, a.builder.relations.items.len);
     @memset(headless, true);
-    for (a.declarations.items) |entry| {
+    for (a.decls.entries.items) |entry| {
         a.names.scope = entry.scope;
         const def = a.tree.fullDefinition(entry.node).?;
         if (def.kind != .definition) continue;
         const id = try Names.relation(a, def.name);
         if (!def.headless or entity_analysis.isEntity(a, id) or change_analysis.findDelta(a, id) != null) headless[id] = false;
     }
-    const seen = try a.scratch.alloc([]Seen, a.relations.items.len);
+    const seen = try a.scratch.alloc([]Seen, a.builder.relations.items.len);
     @memset(seen, &.{});
-    const first = try a.scratch.alloc(Ast.TokenIndex, a.relations.items.len);
-    for (a.declarations.items) |entry| {
+    const first = try a.scratch.alloc(Ast.TokenIndex, a.builder.relations.items.len);
+    for (a.decls.entries.items) |entry| {
         a.names.scope = entry.scope;
         const def = a.tree.fullDefinition(entry.node).?;
         if (def.kind != .definition or !def.headless) continue;
         const id = try Names.relation(a, def.name);
         if (!headless[id]) continue;
         if (seen[id].len == 0) {
-            seen[id] = try a.scratch.alloc(Seen, a.columns.items[id].len);
+            seen[id] = try a.scratch.alloc(Seen, a.inference.columns.items[id].len);
             @memset(seen[id], .{});
             first[id] = a.tree.nodeMainToken(entry.node);
         }
@@ -352,7 +367,7 @@ pub fn pinRowTypes(a: *Analyzer) Error!void {
         }
     }
     for (seen, 0..) |columns, id| for (columns, 0..) |column, index| {
-        const ty = a.columns.items[id][index];
+        const ty = a.inference.columns.items[id][index];
         if (column.other or !(column.integer or column.float)) continue;
         try constrain(a, ty, if (column.float) float_types else integer_types, first[id]);
         a.inference.info(ty).rows = true;
@@ -424,23 +439,23 @@ fn typeExternalColumns(a: *Analyzer) Error!void {
 }
 
 fn resolveTypes(a: *Analyzer) Error!void {
-    assert(a.instructions.items.len == a.inst_types.items.len);
-    assert(a.relations.items.len == a.columns.items.len);
+    assert(a.builder.instructions.items.len == a.inference.inst_types.items.len);
+    assert(a.builder.relations.items.len == a.inference.columns.items.len);
     const status = progress.start("Resolving types", 0);
     defer status.end();
     const block = profile.beginBlock("air.resolve_types");
     defer profile.endBlock(block);
-    for (a.instructions.items, a.inst_types.items) |*inst, ty| {
+    for (a.builder.instructions.items, a.inference.inst_types.items) |*inst, ty| {
         if (ty) |id| {
             inst.result_kind = .{ .scalar = try resolvedType(a, id, inst.location) };
             if (inst.data == .constant) inst.data.constant = coerceConstant(inst.data.constant, inst.result_kind.scalar);
         }
     }
     // A constant `orelse` takes the type of its aggregate's result.
-    for (a.instructions.items) |inst| if (inst.data == .reduce) for (@constCast(inst.data.reduce.aggregates)) |*agg| {
-        if (agg.default) |value| agg.default = coerceConstant(value, try resolvedType(a, a.inst_types.items[agg.result].?, inst.location));
+    for (a.builder.instructions.items) |inst| if (inst.data == .reduce) for (@constCast(inst.data.reduce.aggregates)) |*agg| {
+        if (agg.default) |value| agg.default = coerceConstant(value, try resolvedType(a, a.inference.inst_types.items[agg.result].?, inst.location));
     };
-    for (a.relations.items, a.columns.items) |*relation_item, cols| {
+    for (a.builder.relations.items, a.inference.columns.items) |*relation_item, cols| {
         const schema = try a.gpa.alloc(Type, cols.len);
         for (cols, schema) |col, *ty| ty.* = try resolvedType(a, col, a.locations[0]);
         relation_item.columns = schema;

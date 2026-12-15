@@ -2015,7 +2015,7 @@ pub const Decisions = struct {
             while (try decisions.input.next(graph)) |batch| try input.appendBatch(gpa, batch);
             try input.sortAndDeduplicate(gpa);
         }
-        const kinds = decisions.relation.decisions;
+        const kinds = decisions.relation.kind.variable.decisions;
         const arena = graph.arena.allocator();
         const values = try arena.alloc(Relation.Value, d.key_count);
         const lower = try arena.alloc(f64, kinds.len);

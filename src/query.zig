@@ -593,9 +593,9 @@ const Builder = struct {
         const a = b.a;
         const relation = b.model.relations[id];
         assert(relation.kind == .variable);
-        const columns = relation.decisions.len;
+        const columns = relation.kind.variable.decisions.len;
         const variables = b.loaded.model.variables;
-        const name = b.model.relations[relation.choice_view orelse id].name;
+        const name = b.model.relations[relation.choiceView() orelse id].name;
         var matching: u32 = 0;
         for (variables) |v| matching += @intFromBool(std.mem.eql(u8, v.name, name));
         var result: std.ArrayList(Group) = try .initCapacity(a, matching);
@@ -666,18 +666,21 @@ const Builder = struct {
     }
 
     fn fillSource(b: *Builder, view: *View) !void {
+        // Definitions need not occur in relation order. Index the source
+        // once rather than walking from its beginning for every relation.
+        const lines = try b.a.alloc([]const u8, 1 + std.mem.count(u8, b.source, "\n"));
+        defer b.a.free(lines);
+        var it = std.mem.splitScalar(u8, b.source, '\n');
+        for (lines) |*text| text.* = it.next().?;
         for (b.model.relations, 0..) |relation, id| {
-            if (!nameable(relation.name) or relation.choice_view != null) continue;
-            const line = for (b.model.definitions) |definition| {
-                if (definition.relation == id and definition.start < definition.end) break b.model.instructions[definition.start].location.line;
-            } else continue;
-            var lines = std.mem.splitScalar(u8, b.source, '\n');
-            for (0..line) |_| _ = lines.next();
+            if (!nameable(relation.name) or relation.choiceView() != null) continue;
+            const line = definitionLine(b.model, @intCast(id)) orelse continue;
             const kind: []const u8 = switch (relation.kind) {
                 .variable => "decision",
-                else => if (relation.choice_bits != null) "decision" else @tagName(relation.kind),
+                else => if (relation.choiceBits() != null) "decision" else @tagName(relation.kind),
             };
-            try b.views.row(view, &.{ .{ .string = relation.name }, .{ .string = kind }, .{ .i64 = @intCast(line + 1) }, .{ .string = std.mem.trim(u8, lines.next() orelse "", " \t\r") } });
+            const text = if (line < lines.len) lines[line] else "";
+            try b.views.row(view, &.{ .{ .string = relation.name }, .{ .string = kind }, .{ .i64 = @intCast(line + 1) }, .{ .string = std.mem.trim(u8, text, " \t\r") } });
         }
     }
 
@@ -717,12 +720,12 @@ const Builder = struct {
             },
             .value, .reduced_cost, .contribution => {
                 assert(relation.kind == .variable);
-                const columns = relation.decisions.len;
+                const columns = relation.kind.variable.decisions.len;
                 const found = try b.groups(declared.relation);
                 try keyed.ensureTotalCapacity(a, found.len);
                 switch (declared.part) {
                     .value => if (loaded.has_primal) for (found) |g| {
-                        if (relation.choice_view != null) {
+                        if (relation.choiceView() != null) {
                             // A choice's full tuple is the key of its selected bit.
                             if (loaded.values[g.ids[0] orelse continue] < 0.5) continue;
                             keyed.appendAssumeCapacity(.{ .keys = g.keys, .values = &.{} });
@@ -833,12 +836,12 @@ const Builder = struct {
         for (b.model.relations, 0..) |relation, index| {
             if (relation.kind != .variable and relation.kind != .requirement) continue;
             // An expectation constrains nothing: it has no solver rows.
-            if (relation.expect or (relation.kind == .requirement and relation.choice_view != null)) continue;
+            if (relation.metadata.role == .expectation or (relation.kind == .requirement and relation.choiceView() != null)) continue;
             const id: Air.RelationId = @intCast(index);
             const names = try parameterNames(a, b.model, id);
             if (relation.kind == .variable) {
-                const keyed: Keyed = .{ .b = b, .keys = relation.columns[0..relation.key_count], .key_names = names[0..relation.key_count] };
-                if (relation.choice_view) |view| {
+                const keyed: Keyed = .{ .b = b, .keys = relation.columns[0..relation.kind.variable.key_count], .key_names = names[0..relation.kind.variable.key_count] };
+                if (relation.choiceView()) |view| {
                     try keyed.view(try std.fmt.allocPrint(a, "decision_{d}", .{id}), null, &.{}, &.{}, &.{}, .{ .relation = id, .part = .value }, &.{.{
                         .name = try std.fmt.allocPrint(a, "model::{s}", .{b.model.relations[view].name}),
                         .description = "entity choice at its saved value",
@@ -846,10 +849,10 @@ const Builder = struct {
                     }}, &.{});
                     continue;
                 }
-                const columns = relation.decisions.len;
-                const params = names[relation.key_count..];
+                const columns = relation.kind.variable.decisions.len;
+                const params = names[relation.kind.variable.key_count..];
                 var kinds: std.Io.Writer.Allocating = .init(a);
-                for (relation.decisions, 0..) |kind, d| try kinds.writer.print("{s}{t}", .{ if (d == 0) "" else ", ", kind });
+                for (relation.kind.variable.decisions, 0..) |kind, d| try kinds.writer.print("{s}{t}", .{ if (d == 0) "" else ", ", kind });
                 const value_columns = try a.alloc([]const u8, columns);
                 for (value_columns, 0..) |*column, d| column.* = try std.fmt.allocPrint(a, "d{d}", .{d});
                 const f64s = try a.alloc(types.Type, columns);
@@ -1290,13 +1293,13 @@ const Session = struct {
             failure.reads = reads;
             failure.sides = try model_build.expectationSides(self.a, &grounded.plan, &grounded.state, expectation.relation, failure.samples);
             var message: std.Io.Writer.Allocating = .init(self.a);
-            try failure.write(&message.writer, relation.names, if (relation.entity) |entity| air.relations[entity].name else null);
+            try failure.write(&message.writer, relation.metadata.names, if (relation.metadata.role.expectation.entity) |entity| air.relations[entity].name else null);
             // Where a run reports it before solving (`main.reportExpectFailures`).
             const location = for (grounded.plan.rules) |rule| {
                 if (rule.target == expectation.relation) break grounded.plan.graph.get(rule.root).location;
             } else unreachable;
             try analyzed.located.render(err, location.start, location.end, message.written(), &.{}, null);
-            try failure.writeTable(self.a, err, relation.names);
+            try failure.writeTable(self.a, err, relation.metadata.names);
             held = false;
         }
         if (unchecked.items.len != 0) {
@@ -1937,10 +1940,10 @@ pub fn catalog(a: Allocator, air: *const Air, model: *const Air, generated: []co
     try listed.ensureTotalCapacity(a, model.relations.len + air.outputs.len + generated.len);
     for (model.relations, 0..) |relation, model_id| {
         // Synthesized relations (e.g. inline range domains) are not nameable.
-        if (!nameable(relation.name) or relation.module_constant or relation.choice_view != null) continue;
+        if (!nameable(relation.name) or relation.metadata.role == .module_constant or relation.choiceView() != null) continue;
         const name = try std.fmt.allocPrint(a, "model::{s}", .{relation.name});
         const entry: Entry = switch (relation.kind) {
-            .relation => if (relation.choice_bits != null) .{ .name = name, .description = "entity choice at its saved value", .needs = .assignment } else .{ .name = name, .description = "relation" },
+            .relation => if (relation.choiceBits() != null) .{ .name = name, .description = "entity choice at its saved value", .needs = .assignment } else .{ .name = name, .description = "relation" },
             .minimize, .maximize => .{ .name = name, .description = try std.fmt.allocPrint(a, "objective ({t}), one value", .{relation.kind}), .needs = .assignment },
             .variable => for (generated) |entry| {
                 if (std.mem.eql(u8, entry.name, name)) break entry;
@@ -1948,9 +1951,7 @@ pub fn catalog(a: Allocator, air: *const Air, model: *const Air, generated: []co
             .requirement => continue,
         };
         const id = ids.get(name) orelse continue;
-        const line: ?usize = for (model.definitions) |definition| {
-            if (definition.relation == model_id and definition.start < definition.end) break model.instructions[definition.start].location.line;
-        } else null;
+        const line = definitionLine(model, @intCast(model_id));
         listed.appendAssumeCapacity(.{ .entry = entry, .id = id, .columns = try parameterNames(a, air, id), .types = air.relations[id].columns, .line = line });
     }
     // Outputs are skipped in the model's own analysis (`model`).
@@ -1962,7 +1963,7 @@ pub fn catalog(a: Allocator, air: *const Air, model: *const Air, generated: []co
         const id = ids.get(entry.name).?;
         listed.appendAssumeCapacity(.{ .entry = entry, .id = id, .columns = try parameterNames(a, air, id), .types = air.relations[id].columns });
     };
-    for (model.relations) |relation| if (relation.choice_bits != null) {
+    for (model.relations) |relation| if (relation.choiceBits() != null) {
         const id = ids.get(try std.fmt.allocPrint(a, "model::{s}", .{relation.name})) orelse continue;
         const name = try std.fmt.allocPrint(a, "solution::{s}::value", .{relation.name});
         try listed.append(a, .{ .entry = .{ .name = name, .description = "selected entity tuple", .needs = .assignment }, .id = id, .columns = try parameterNames(a, air, id), .types = air.relations[id].columns });
@@ -2112,23 +2113,25 @@ pub const Needs = enum {
 /// query arena.
 pub const Entry = struct { name: []const u8, description: []const u8, needs: Needs = .nothing };
 
+fn definitionLine(air: *const Air, id: Air.RelationId) ?usize {
+    for (air.definitionsOf(id)) |i| {
+        const d = air.definitions[i];
+        if (d.start < d.end) return air.instructions[d.start].location.line;
+    }
+    return null;
+}
+
 /// Source parameter names of a declaration's first definition, or `k<i>`.
 /// A column of a key of an entity with a composite key (`j.order`) is named
 /// `j_order`, so the prelude can declare it.
 pub fn parameterNames(a: Allocator, air: *const Air, id: Air.RelationId) ![]const []const u8 {
-    const names = try a.alloc([]const u8, air.relations[id].columns.len);
-    for (names, 0..) |*name, i| name.* = try std.fmt.allocPrint(a, "k{d}", .{i});
-    for (air.definitions) |definition| if (definition.relation == id) {
-        for (names, definition.parameters) |*name, parameter| switch (air.instructions[parameter].data) {
-            .arg => |text| name.* = if (std.mem.indexOfScalar(u8, text, '.') == null) text else blk: {
-                const copy = try a.dupe(u8, text);
-                std.mem.replaceScalar(u8, copy, '.', '_');
-                break :blk copy;
-            },
-            else => {},
-        };
-        break;
-    };
+    const names = try air.columnNames(a, id);
+    for (names, 0..) |text, i| {
+        if (std.mem.indexOfScalar(u8, text, '.') == null) continue;
+        const copy = try a.dupe(u8, text);
+        std.mem.replaceScalar(u8, copy, '.', '_');
+        names[i] = copy;
+    }
     return names;
 }
 
@@ -2166,7 +2169,7 @@ const Expectation = struct {
     /// Its instances, `{name}$domain`; null when it quantifies nothing, so
     /// it has one instance, which holds when the relation has its row.
     domain: ?Air.RelationId,
-    /// The sides of the comparison it checks (`Air.Relation.side`), for
+    /// The sides of the comparison it checks (`RelationMetadata.Role.side`), for
     /// reporting its failing instances.
     sides: [2]?Air.RelationId = .{ null, null },
     /// Whether it reads a decision's saved values, which a run without an
@@ -2187,7 +2190,7 @@ fn expectationRelations(a: Allocator, air: *const Air, model: *const Air) ![]con
     for (air.relations, 0..) |relation, index| {
         const id: Air.RelationId = @intCast(index);
         const own = std.mem.cutPrefix(u8, relation.name, "model::") orelse continue;
-        if (relation.expect) try expectations.append(a, .{ .relation = id, .domain = null, .reads_decisions = false });
+        if (relation.metadata.role == .expectation) try expectations.append(a, .{ .relation = id, .domain = null, .reads_decisions = false });
         if (decision_names.contains(own)) try decisions.append(a, id);
     }
     const reads = try air.calls.callers.reach(a, decisions.items);
@@ -2195,10 +2198,10 @@ fn expectationRelations(a: Allocator, air: *const Air, model: *const Air) ![]con
         const name = air.relations[expectation.relation].name;
         expectation.reads_decisions = reads[expectation.relation];
         for (air.relations, 0..) |relation, id| {
-            if (relation.instances) {
+            if (relation.metadata.role == .instances) {
                 const of = std.mem.cutSuffix(u8, relation.name, "$domain") orelse continue;
                 if (std.mem.eql(u8, of, name)) expectation.domain = @intCast(id);
-            } else if (relation.side) for ([_][]const u8{ "$left", "$right" }, &expectation.sides) |suffix, *side| {
+            } else if (relation.metadata.role == .side) for ([_][]const u8{ "$left", "$right" }, &expectation.sides) |suffix, *side| {
                 const of = std.mem.cutSuffix(u8, relation.name, suffix) orelse continue;
                 if (std.mem.eql(u8, of, name)) side.* = @intCast(id);
             };

@@ -65,16 +65,16 @@ fn markHeld(a: *Analyzer, body: *SymbolicBody, name: []const u8) Allocator.Error
 /// `decisions` infers from the lowered program (asserted there), and a
 /// mark too many only makes `reducerEquation` compare.
 pub fn markSymbolicHeads(a: *Analyzer) Error!void {
-    const heads = try a.scratch.alloc([]bool, a.relations.items.len);
-    for (heads, a.columns.items, a.relations.items) |*marks, columns, signature| {
+    const heads = try a.scratch.alloc([]bool, a.builder.relations.items.len);
+    for (heads, a.inference.columns.items, a.builder.relations.items) |*marks, columns, signature| {
         marks.* = try a.scratch.alloc(bool, columns.len);
         @memset(marks.*, false);
-        if (signature.kind == .variable) @memset(marks.*[signature.key_count..], true);
+        if (signature.kind == .variable) @memset(marks.*[signature.kind.variable.key_count..], true);
     }
     // A chosen entity is represented by guarded data columns, but a
     // numeric field read from it can become a symbolic weighted sum.
-    for (a.relations.items, heads) |signature, marks| if (signature.choice_bits != null) {
-        @memset(marks[signature.key_columns.len..], true);
+    for (a.builder.relations.items, heads) |signature, marks| if (signature.choiceBits() != null) {
+        @memset(marks[signature.key.declared().len..], true);
     };
     const Site = struct { token: Ast.TokenIndex, node: Ast.Node.Index };
     var call_sites: std.ArrayList(Site) = .empty;
@@ -96,8 +96,8 @@ pub fn markSymbolicHeads(a: *Analyzer) Error!void {
             }
         }.less);
     }
-    var bodies: std.ArrayList(SymbolicBody) = try .initCapacity(a.scratch, a.declarations.items.len);
-    for (a.declarations.items) |entry| {
+    var bodies: std.ArrayList(SymbolicBody) = try .initCapacity(a.scratch, a.decls.entries.items.len);
+    for (a.decls.entries.items) |entry| {
         a.names.scope = entry.scope;
         const def = a.tree.fullDefinition(entry.node).?;
         if (def.headless) continue;
@@ -182,12 +182,12 @@ pub fn markSymbolicHeads(a: *Analyzer) Error!void {
         if (helpers) break;
         helpers = true;
     }
-    a.symbolic_heads = heads;
+    a.inference.symbolic_heads = heads;
 }
 
 /// The declaration holding `node`: the first at or after it.
 pub fn declarationOf(a: *const Analyzer, node: Ast.Node.Index) ?Declaration {
-    const entries = a.declarations.items;
+    const entries = a.decls.entries.items;
     var low: usize = 0;
     var high: usize = entries.len;
     while (low < high) {
@@ -286,8 +286,8 @@ fn boundSymbolically(a: *Analyzer, name: []const u8) Error!bool {
         if (tags[index] != .call) continue;
         const call = a.tree.fullCall(index).?;
         const id = a.names.relations.get(try Names.resolveName(a, call.name)) orelse continue;
-        if (id >= a.symbolic_heads.len) continue;
-        const marks = a.symbolic_heads[id];
+        if (id >= a.inference.symbolic_heads.len) continue;
+        const marks = a.inference.symbolic_heads[id];
         const arguments = call.arguments;
         if (marks.len != arguments.len) continue;
         for (arguments, marks) |argument, symbolic| {

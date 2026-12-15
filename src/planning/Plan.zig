@@ -48,31 +48,14 @@ pub const Column = struct { variable: VariableId, type: types.Type, symbolic: bo
 pub const Relation = struct {
     name: []const u8,
     columns: []const types.Type,
+    kind: Air.Relation.Kind,
+    key: Air.Key = .none,
+    role: Air.RelationMetadata.Role = .ordinary,
+    entities: Air.RelationMetadata.Entities = .{},
+    names: []const []const u8 = &.{},
     requires_binding: bool = false,
-    kind: Air.DeclarationKind,
-    key_count: usize,
-    decisions: []const Air.DecisionType,
     symbolic: []const bool,
     guarded: bool,
-    /// `Air.Relation.key_columns`: evaluation fails on two rows with the
-    /// same values in these columns.
-    key_columns: []const u32 = &.{},
-    /// `Air.Relation.read_prefix`: evaluation fails on two rows with the
-    /// same values in the first `read_prefix` columns, as for a key of them.
-    read_prefix: ?u32 = null,
-    /// `Air.Relation.key_of`.
-    key_of: []const ?RelationId = &.{},
-    /// `Air.Relation.key_groups`.
-    key_groups: []const Air.KeyGroup = &.{},
-    /// `Air.Relation.expect`.
-    expect: bool = false,
-    /// `Air.Relation.side`.
-    side: bool = false,
-    /// `Air.Relation.names`.
-    names: []const []const u8 = &.{},
-    /// `Air.Relation.entity`.
-    entity: ?RelationId = null,
-    choice_view: ?RelationId = null,
     /// Whether its rows depend on the latest solve: it belongs to a stage
     /// that is evaluated again after each solve (`Stage.round`). A
     /// requirement that does is lazy: each round adds the instances its
@@ -343,33 +326,38 @@ pub fn initWithDiagnostic(gpa: Allocator, air: *const Air, diagnostic: ?*Diagnos
     const copy_span = profile.beginBlock("plan.copy_relations");
     const relations = try builder.gpa.alloc(Relation, air.relations.len);
     for (air.relations, relations, 0..) |source, *dest, id| {
-        const names = try builder.gpa.alloc([]const u8, source.names.len);
-        for (names, source.names) |*name, text| name.* = try builder.gpa.dupe(u8, text);
+        const names = try builder.gpa.alloc([]const u8, source.metadata.names.len);
+        for (names, source.metadata.names) |*name, text| name.* = try builder.gpa.dupe(u8, text);
         dest.* = .{
             .name = try builder.gpa.dupe(u8, source.name),
             .columns = try builder.gpa.dupe(types.Type, source.columns),
             .names = names,
-            .requires_binding = source.requires_binding,
-            .kind = source.kind,
-            .key_count = source.key_count,
-            .decisions = try builder.gpa.dupe(Air.DecisionType, source.decisions),
+            .requires_binding = source.metadata.properties.requires_binding,
+            .kind = switch (source.kind) {
+                .variable => |v| .{ .variable = .{
+                    .key_count = v.key_count,
+                    .decisions = try builder.gpa.dupe(Air.DecisionType, v.decisions),
+                } },
+                else => source.kind,
+            },
             .symbolic = blk: {
                 // The plan's facts are those of its operators: exact, after
                 // the planner's own simplifications. Analysis (`decisions`)
                 // decided what the model may do from facts that cover them.
-                for (builder.symbolic_columns[id], source.symbolic) |planned, analyzed| assert(!planned or analyzed);
-                assert(!builder.guarded_relations[id] or source.guarded or source.kind == .requirement);
+                for (builder.symbolic_columns[id], source.metadata.properties.symbolic) |planned, analyzed| assert(!planned or analyzed);
+                assert(!builder.guarded_relations[id] or source.metadata.properties.guarded or source.kind == .requirement);
                 break :blk try builder.gpa.dupe(bool, builder.symbolic_columns[id]);
             },
             .guarded = builder.guarded_relations[id],
-            .key_columns = try builder.gpa.dupe(u32, source.key_columns),
-            .read_prefix = source.read_prefix,
-            .key_of = try builder.gpa.dupe(?RelationId, source.key_of),
-            .key_groups = try builder.gpa.dupe(Air.KeyGroup, source.key_groups),
-            .expect = source.expect,
-            .side = source.side,
-            .entity = source.entity,
-            .choice_view = source.choice_view,
+            .key = switch (source.key) {
+                .columns => |cols| .{ .columns = try builder.gpa.dupe(u32, cols) },
+                else => source.key,
+            },
+            .entities = .{
+                .key_of = try builder.gpa.dupe(?RelationId, source.metadata.entities.key_of),
+                .key_groups = try builder.gpa.dupe(Air.KeyGroup, source.metadata.entities.key_groups),
+            },
+            .role = source.metadata.role,
         };
     }
     profile.endBlock(copy_span);
@@ -397,9 +385,7 @@ pub fn initWithDiagnostic(gpa: Allocator, air: *const Air, diagnostic: ?*Diagnos
     for (stages) |stage| if (stage.recursive) {
         for (stage.relations) |id| {
             if (relations[id].guarded or std.mem.indexOfScalar(bool, relations[id].symbolic, true) != null) {
-                const body = for (air.definitions) |definition| {
-                    if (definition.relation == id) break definition.body;
-                } else unreachable;
+                const body = air.firstDefinition(id).?.body;
                 return builder.fail(error.SymbolicRecursion, body, "recursive relation '{s}' depends on decision values; recursion is supported over data only", .{relations[id].name});
             }
         }
@@ -678,17 +664,18 @@ const Builder = struct {
         for (relations, b.symbolic_columns, b.guarded_relations) |relation, *columns, *guarded| {
             columns.* = try b.scratch.alloc(bool, relation.columns.len);
             @memset(columns.*, false);
-            if (relation.kind == .variable) @memset(columns.*[relation.key_count..], true);
+            if (relation.kind == .variable) @memset(columns.*[relation.kind.variable.key_count..], true);
             guarded.* = relation.kind == .requirement;
         }
-        // Each relation's declarations, in source order.
-        const by_relation = try b.scratch.alloc(std.ArrayList(*const Core.Declaration), relations.len);
-        for (by_relation) |*list| list.* = .empty;
-        for (b.core.declarations) |*declaration| try by_relation[declaration.definition.relation].append(b.scratch, declaration);
+        // Core elaborates one declaration per AIR definition, in the same order.
+        assert(b.core.declarations.len == b.air.definitions.len);
         const components = try Calls.components(b.scratch, b.air.calls.callees);
         for (components.members) |members| {
             const first_rule = b.rules.items.len;
-            for (members) |id| for (by_relation[id].items) |declaration| try b.lowerRule(declaration.*);
+            for (members) |id| for (b.air.definitionsOf(id)) |i| {
+                assert(b.core.declarations[i].definition.relation == id);
+                try b.lowerRule(b.core.declarations[i]);
+            };
             for (b.rules.items[first_rule..]) |rule| {
                 const root = b.ops.items[rule.root];
                 if (root.guarded) b.guarded_relations[rule.target] = true;
@@ -815,20 +802,20 @@ const Builder = struct {
         const root = if (relation.kind == .variable) variable: {
             const unit = try b.add(definition.body, &.{}, .{ .scan = .{ .source = .unit } });
             const domain = try b.lower(declaration.body.?, unit);
-            const inputs = try b.scratch.alloc(Column, relation.key_count + definition.bounds.len);
-            @memcpy(inputs[0..relation.key_count], columns[0..relation.key_count]);
+            const inputs = try b.scratch.alloc(Column, relation.kind.variable.key_count + definition.bounds.len);
+            @memcpy(inputs[0..relation.kind.variable.key_count], columns[0..relation.kind.variable.key_count]);
             const bounds = try b.gpa.alloc(Operator.Decisions.Bound, definition.bounds.len);
-            for (definition.bounds, inputs[relation.key_count..], bounds) |bound, *input, *out| {
+            for (definition.bounds, inputs[relation.kind.variable.key_count..], bounds) |bound, *input, *out| {
                 input.* = b.variable(bound.value);
                 out.* = .{ .decision = bound.decision, .lower = bound.side != .upper, .upper = bound.side != .lower };
             }
             const keys = try b.project(definition.body, domain, inputs);
             if (b.ops.items[keys].guarded) return b.fail(error.ConditionalDecisionDomain, definition.body, "the domain of decision '{s}' depends on a comparison of decision values; derive decision keys from data only", .{relation.name});
             for (b.ops.items[keys].columns, 0..) |col, i| if (col.symbolic) {
-                if (i >= relation.key_count) return b.fail(error.ConditionalDecisionDomain, col.variable, "decision bounds must be data", .{});
+                if (i >= relation.kind.variable.key_count) return b.fail(error.ConditionalDecisionDomain, col.variable, "decision bounds must be data", .{});
                 return b.fail(error.ConditionalDecisionDomain, definition.body, "decision '{s}' has key '{s}' bound to a decision value; keys must be data", .{ relation.name, b.nameOf(col.variable) });
             };
-            break :variable try b.add(definition.body, columns, .{ .decisions = .{ .input = keys, .relation = definition.relation, .key_count = relation.key_count, .bounds = bounds } });
+            break :variable try b.add(definition.body, columns, .{ .decisions = .{ .input = keys, .relation = definition.relation, .key_count = relation.kind.variable.key_count, .bounds = bounds } });
         } else switch (b.air.instructions[definition.body].data) {
             .facts => |rows| blk: {
                 const has_ranges = for (rows) |row| {
@@ -879,7 +866,7 @@ const Builder = struct {
         // A requirement's instances (`{name}$domain`) are the same under
         // every assignment: they may read which keys a decision has, never
         // its values.
-        if (relation.instances) {
+        if (relation.metadata.role == .instances) {
             const name = relation.name[0 .. relation.name.len - "$domain".len];
             for (b.ops.items[root].columns) |col| if (col.symbolic) return b.fail(error.ConditionalDecisionDomain, definition.body, "requirement '{s}' has key '{s}' bound to a decision value; write `_` for decision columns where the instances are selected", .{ name, b.nameOf(col.variable) });
             if (b.ops.items[root].guarded) return b.fail(error.ConditionalDecisionDomain, definition.body, "the instances of requirement '{s}' depend on a comparison of decision values; select instances from data and the keys of decisions, and compare decision values in the body", .{name});
@@ -895,7 +882,7 @@ const Builder = struct {
             // give the decisions.
             .none, .unsupported => {},
             .formula => |formula| {
-                const keys = definition.parameters[0..if (relation.kind == .variable) relation.key_count else definition.parameters.len];
+                const keys = definition.parameters[0..if (relation.kind == .variable) relation.kind.variable.key_count else definition.parameters.len];
                 if (relation.kind == .requirement or !try b.callsOnly(declaration.body.?, formula)) {
                     // Without one, the rows give the instances.
                     if (try b.lowerDomain(formula, keys)) |op| domain = .{ .op = op };
@@ -993,7 +980,7 @@ const Builder = struct {
         if (!b.core.keyCall(atom)) return b.scan(atom.ref, relation, atom.args);
         // Decision columns get columns of their own, projected away: a
         // constant there would be a test of the decision, not of the keys.
-        const key_count = b.air.relations[relation].key_count;
+        const key_count = b.air.relations[relation].kind.variable.key_count;
         const arguments = try b.gpa.alloc(Scalar, atom.args.len);
         var columns: std.ArrayList(Column) = .empty;
         for (atom.args, arguments, 0..) |arg, *dest, i| {
@@ -1334,7 +1321,7 @@ const Builder = struct {
         // below. A constant in another decision-dependent column stays a
         // match, which `affine.wholeModel` rejects.
         if (source == .relation and b.air.relations[source.relation].kind == .variable) {
-            const key_count = b.air.relations[source.relation].key_count;
+            const key_count = b.air.relations[source.relation].kind.variable.key_count;
             try columns.ensureTotalCapacity(b.gpa, output_count + args.len);
             for (args, arguments, b.symbolic_columns[source.relation], 0..) |arg, *argument, symbolic, i| {
                 if (i < key_count or !symbolic or argument.* != .constant) continue;
@@ -2066,7 +2053,7 @@ const Builder = struct {
             .atom => |atom| switch (atom.source) {
                 .external => false,
                 .relation => |id| !b.mentions(f, target) and b.air.relations[id].kind == .relation and
-                    !b.air.relations[id].reads_decisions and !b.air.relations[id].requires_binding,
+                    !b.air.relations[id].metadata.properties.reads_decisions and !b.air.relations[id].metadata.properties.requires_binding,
             },
             .conj => |c| for (c.items) |item| {
                 if (!b.candidateCalls(item, target, columns)) break false;
@@ -2768,7 +2755,7 @@ pub fn render(plan: *const Plan, w: *std.Io.Writer) std.Io.Writer.Error!void {
                     },
                     .decisions => |data| {
                         try w.print("%{d}; @{d}; keys={d}", .{ data.input, data.relation, data.key_count });
-                        for (plan.relations[data.relation].decisions) |kind| {
+                        for (plan.relations[data.relation].kind.variable.decisions) |kind| {
                             const bounds = kind.defaultBounds();
                             try w.print("; {s}[{d},{d}]", .{ @tagName(kind), bounds.lower, bounds.upper });
                         }
@@ -2930,12 +2917,12 @@ test "staffing model plans domains decisions guards and objective roots" {
         if (op.data == .decisions) {
             const d = op.data.decisions;
             const relation = plan.relations[d.relation];
-            try std.testing.expectEqual(Air.DeclarationKind.variable, relation.kind);
+            try std.testing.expect(relation.kind == .variable);
             // Bound expressions may retain data columns after the domain keys.
             try std.testing.expect(d.key_count <= plan.graph.get(d.input).columns.len);
             try std.testing.expect(!plan.graph.get(d.input).guarded);
             for (op.columns[d.key_count..]) |col| try std.testing.expect(col.symbolic);
-            variables += relation.decisions.len;
+            variables += relation.kind.variable.decisions.len;
         }
         if (op.data == .filter) {
             const f = op.data.filter;

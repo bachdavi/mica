@@ -49,7 +49,7 @@ pub fn collectDeclarations(a: *Analyzer) Error!void {
     @memset(a.names.resolved_names, null);
     // One root scope per file, as names are scoped per file: a file
     // brings into scope what it names.
-    const file_count = if (a.files) |files| files.paths.len else 1;
+    const file_count = if (a.options.files) |files| files.paths.len else 1;
     const root_scopes = try a.scratch.alloc(*Scope, file_count);
     for (root_scopes) |*scope| {
         scope.* = try a.scratch.create(Scope);
@@ -123,7 +123,7 @@ pub fn registerModulePrefixes(a: *Analyzer, name: []const u8, token: Ast.TokenIn
 /// in the source is reported. A query nests the model under a module
 /// of its own, and the model was checked when it ran.
 pub fn checkModuleShadowing(a: *Analyzer) Error!void {
-    if (a.query_start != null) return;
+    if (a.mode == .query) return;
     var first: ?struct { path: []const u8, token: Ast.TokenIndex } = null;
     var entries = a.names.modules.iterator();
     while (entries.next()) |entry| {
@@ -137,13 +137,13 @@ pub fn checkModuleShadowing(a: *Analyzer) Error!void {
     const outer = found.path[0..split];
     const inner = found.path[split + 2 ..];
     const failure = a.fail(.name, found.token, "this declares the module '{s}', which would hide the module '{s}' inside '{s}'; a name cannot shadow another", .{ found.path, inner, outer });
-    if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "To add to '{s}', declare it inside `module {s}` in the file that owns it; otherwise rename one of the two.", .{ inner, inner });
+    if (failure == error.AnalysisFailed) a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "To add to '{s}', declare it inside `module {s}` in the file that owns it; otherwise rename one of the two.", .{ inner, inner });
     return failure;
 }
 
 /// The file holding `token`; null without `files`.
 fn fileOf(a: *Analyzer, token: Ast.TokenIndex) ?u32 {
-    const files = a.files orelse return null;
+    const files = a.options.files orelse return null;
     const offset = a.tree.tokens.items[token].loc.start;
     // The last file starting at or before `offset`; starts ascend.
     var low: usize = 1;
@@ -182,7 +182,7 @@ fn ownedModule(path: []const u8, file_module: []const u8) []const u8 {
 /// around a file's own (`data` around `data::inputs`) are its wrapper.
 fn claimModule(a: *Analyzer, path: []const u8, token: Ast.TokenIndex) Error!void {
     const file = fileOf(a, token) orelse return;
-    const files = a.files.?;
+    const files = a.options.files.?;
     const own = files.modules[file];
     if (own.len > path.len and std.mem.startsWith(u8, own, path) and std.mem.startsWith(u8, own[path.len..], "::")) return;
     const owned = ownedModule(path, own);
@@ -199,11 +199,11 @@ fn claimModule(a: *Analyzer, path: []const u8, token: Ast.TokenIndex) Error!void
     if (file_of) |module_file| {
         const other = if (module_file == file) first.token else token;
         const failure = a.fail(.name, other, "'{s}' is the module of the file '{s}', so it is declared there", .{ owned, files.paths[module_file] });
-        if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "Move these declarations into '{s}', or rename this module.", .{files.paths[module_file]});
+        if (failure == error.AnalysisFailed) a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "Move these declarations into '{s}', or rename this module.", .{files.paths[module_file]});
         return failure;
     }
     const failure = a.fail(.name, token, "module '{s}' is declared in '{s}'; a module belongs to one file", .{ owned, files.paths[first.file] });
-    if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = "Declare these names in a module of this file, or in that file.";
+    if (failure == error.AnalysisFailed) a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = "Declare these names in a module of this file, or in that file.";
     return failure;
 }
 
@@ -214,7 +214,7 @@ pub fn claimDeclaration(a: *Analyzer, name: []const u8, token: Ast.TokenIndex) E
     if (!entry.found_existing) {
         entry.value_ptr.* = file;
     } else if (entry.value_ptr.* != file) {
-        return a.fail(.name, token, "'{s}' is declared in '{s}'; a declaration belongs to one file", .{ name, a.files.?.paths[entry.value_ptr.*] });
+        return a.fail(.name, token, "'{s}' is declared in '{s}'; a declaration belongs to one file", .{ name, a.options.files.?.paths[entry.value_ptr.*] });
     }
 }
 
@@ -240,7 +240,7 @@ fn collect(a: *Analyzer, nodes: []const Ast.Node.Index, scope: *Scope) Error!voi
         },
         .use_decl => try a.names.uses.append(a.scratch, .{ .node = index, .scope = scope }),
         .entity_decl => {
-            try a.entity_declarations.append(a.scratch, .{ .node = index, .scope = scope });
+            try a.entities.declarations.append(a.scratch, .{ .node = index, .scope = scope });
             // Its expectations (`Parse.expectEntityExpectation`) precede it, as a
             // parent follows its children. Their names are in a scope
             // of the entity, so entities may name their checks alike.
@@ -248,13 +248,13 @@ fn collect(a: *Analyzer, nodes: []const Ast.Node.Index, scope: *Scope) Error!voi
             if (checks.len != 0) {
                 const inner = try a.scratch.create(Scope);
                 inner.* = .{ .path = try qualify(a, scope.path, try qualifiedName(a, a.tree.nodeData(index).definition.name)), .parent = scope, .root = scope.root, .entity = true };
-                for (checks) |check| try a.declarations.append(a.scratch, .{ .node = check, .scope = inner, .entity = index });
+                for (checks) |check| try a.decls.entries.append(a.scratch, .{ .node = check, .scope = inner, .entity = index });
             }
         },
         // The file is already part of this source, wrapped in its
         // module (`file_modules.zig`).
         .file_module => {},
-        .definition, .choose_decl, .require_decl, .minimize_decl, .maximize_decl, .output_decl, .insert_decl, .remove_decl, .update_decl, .expect_decl => try a.declarations.append(a.scratch, .{ .node = index, .scope = scope }),
+        .definition, .choose_decl, .require_decl, .minimize_decl, .maximize_decl, .output_decl, .insert_decl, .remove_decl, .update_decl, .expect_decl => try a.decls.entries.append(a.scratch, .{ .node = index, .scope = scope }),
         else => unreachable,
     };
 }
@@ -263,7 +263,7 @@ fn collect(a: *Analyzer, nodes: []const Ast.Node.Index, scope: *Scope) Error!voi
 /// model { ... }` a query wraps the saved model in: the root its paths
 /// start from.
 fn isSavedModel(a: *const Analyzer, parent: *const Scope, node: Ast.Node.Index) bool {
-    const start = a.prelude_start orelse a.query_start orelse return false;
+    const start = a.options.prelude_start orelse a.options.query_start orelse return false;
     if (parent.parent != null or parent.path.len != 0) return false;
     const token = a.tree.nodeMainToken(node);
     return a.tree.tokens.items[token].loc.start < start;
@@ -433,7 +433,7 @@ pub fn visibleName(a: *Analyzer, name: []const u8, token: Ast.TokenIndex) Error!
     // The generated prelude names what it means, with brackets.
     if (inPrelude(a, token)) return null;
     const resolved = try resolveText(a, name);
-    if (a.query_start) |start| if (a.tree.tokens.items[token].loc.start < start and a.names.query_names.contains(resolved)) return null;
+    if (a.options.query_start) |start| if (a.tree.tokens.items[token].loc.start < start and a.names.query_names.contains(resolved)) return null;
     if (isStandard(resolved)) return resolved;
     if (!a.names.relations.contains(resolved)) return null;
     return resolved;
@@ -599,7 +599,7 @@ fn aggregateKind(a: *Analyzer, index: Ast.Node.Index) Error!Aggregate.Kind {
     if (aggregateNamed(resolved)) |kind| return kind;
     if (std.meta.stringToEnum(Aggregate.Kind, text) != null and !isStandard(resolved) and !a.names.relations.contains(resolved)) {
         const failure = a.fail(.invalid_aggregate, token, "the aggregate '{s}' is not in scope", .{text});
-        if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "Add `use std::{s};` to this file, or write std::{s}.", .{ text, text });
+        if (failure == error.AnalysisFailed) a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "Add `use std::{s};` to this file, or write std::{s}.", .{ text, text });
         return failure;
     }
     const names = comptime std.meta.fieldNames(Aggregate.Kind);
@@ -656,7 +656,7 @@ pub fn resolveUses(a: *Analyzer, which: enum { standard, declared }) Error!void 
             const standard = isStandard(leaf.path);
             if (which == .standard and isSolution(leaf.path)) {
                 try entry.scope.results.put(a.scratch, leaf.local, {});
-                a.uses_results = true;
+                if (a.mode == .grounding) a.mode.grounding.usage = .imported;
             }
             if (standard != (which == .standard)) {
                 // Resolved before; a local definition of the name is known now.
@@ -673,7 +673,7 @@ pub fn resolveUses(a: *Analyzer, which: enum { standard, declared }) Error!void 
             const full = try usePath(a, entry.scope, leaf.path) orelse full: {
                 // The run's results are declared for the outputs alone
                 // (`query.zig`), whose analysis checks the path.
-                if (a.query_start == null and isSolution(leaf.path)) break :full try a.gpa.dupe(u8, leaf.path);
+                if (a.mode == .grounding and isSolution(leaf.path)) break :full try a.gpa.dupe(u8, leaf.path);
                 return a.fail(.unknown_relation, leaf.token, "`use` names '{s}', which does not exist", .{leaf.path});
             };
             const local = try qualify(a, entry.scope.path, leaf.local);
@@ -736,10 +736,10 @@ fn useLeaves(a: *Analyzer, index: Ast.Node.Index, prefix: []const u8, out: *std.
 pub fn relation(a: *Analyzer, index: Ast.Node.Index) Error!RelationId {
     const name = try resolveName(a, index);
     if (a.names.relations.get(name)) |id| {
-        if (a.relations.items[id].results) try solution.checkResultsInScope(a, index);
+        if (a.builder.relations.items[id].metadata.role == .results) try solution.checkResultsInScope(a, index);
         return id;
     }
-    if (a.skipped_outputs.contains(name)) return outputCalled(a, index, name);
+    if (a.mode == .grounding and a.mode.grounding.skipped_outputs.contains(name)) return outputCalled(a, index, name);
     const written = try qualifiedName(a, index);
     const failure = a.fail(.unknown_relation, a.tree.nodeMainToken(index), "unknown relation '{s}'", .{written});
     if (failure == error.AnalysisFailed) {
@@ -749,7 +749,7 @@ pub fn relation(a: *Analyzer, index: Ast.Node.Index) Error!RelationId {
     }
     // Queries see the run's model under a module such as `model::`, and
     // the run's results under `solution::`, beside it.
-    if (a.query_start != null) {
+    if (a.mode == .query) {
         const query = inQuery(a, a.tree.nodeMainToken(index));
         var reserved = a.names.reserved.keyIterator();
         while (reserved.next()) |top| {
@@ -757,7 +757,7 @@ pub fn relation(a: *Analyzer, index: Ast.Node.Index) Error!RelationId {
             // `model::solution::status` written in the query itself.
             const outside = if (query and std.mem.startsWith(u8, name, top.*) and std.mem.startsWith(u8, name[top.len..], "::")) name[top.len + 2 ..] else "";
             const found = if (a.names.relations.contains(candidate)) candidate else if (a.names.relations.contains(outside)) outside else continue;
-            a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "did you mean '{s}'?", .{found});
+            a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "did you mean '{s}'?", .{found});
             break;
         }
     }
@@ -777,7 +777,7 @@ pub fn helpUse(a: *Analyzer, text: []const u8) Error!void {
         const full = try qualify(a, scope.path, text);
         if (!a.names.relations.contains(full)) continue;
         const shown = if (module.root.len == 0) full else full[module.root.len + 2 ..];
-        a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "'{s}' is declared in a module around this one; add `use {s};` to this file.", .{ text, shown });
+        a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "'{s}' is declared in a module around this one; add `use {s};` to this file.", .{ text, shown });
         return;
     }
 }
@@ -787,7 +787,7 @@ pub fn helpUse(a: *Analyzer, text: []const u8) Error!void {
 /// it in, as for an aggregate (`aggregateKind`).
 pub fn helpStandard(a: *Analyzer, text: []const u8) Error!void {
     if (std.mem.indexOf(u8, text, "::") != null) return;
-    const last = &a.diagnostics.items[a.diagnostics.items.len - 1];
+    const last = &a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1];
     if (last.help != null) return;
     for (std.meta.tags(types.Builtin.Module)) |module| {
         const full = try std.fmt.allocPrint(a.scratch, "std::{t}::{s}", .{ module, text });
@@ -805,21 +805,21 @@ pub fn helpStandard(a: *Analyzer, text: []const u8) Error!void {
 fn helpResults(a: *Analyzer, written: []const u8, name: []const u8) void {
     const first = written[0 .. std.mem.indexOf(u8, written, "::") orelse written.len];
     const help: []const u8 = if (solution.bringsResults(a, first)) help: {
-        if (a.query_start != null or !isSolution(name)) return;
+        if (a.mode == .query or !isSolution(name)) return;
         break :help results_help;
     } else help: {
         if (first.len == written.len or !std.mem.eql(u8, first, "solution")) return;
         break :help "The run's results are no part of the model; add `use solution;` to this file.";
     };
-    a.diagnostics.items[a.diagnostics.items.len - 1].help = help;
+    a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = help;
 }
 
 pub fn referencedRelation(a: *Analyzer, index: Ast.Node.Index) Error!RelationId {
-    if (a.range_domains.get(index)) |id| return id;
+    if (a.decls.range_domains.get(index)) |id| return id;
     const id = try relation(a, index);
-    const name = a.relations.items[id].name;
-    const kind = a.relations.items[id].kind;
-    if (a.relations.items[id].module_constant)
+    const name = a.builder.relations.items[id].name;
+    const kind = a.builder.relations.items[id].kind;
+    if (a.builder.relations.items[id].metadata.role == .module_constant)
         return a.fail(.invalid_declaration, a.tree.nodeMainToken(index), "'{s}' is a constant, not a relation", .{name});
     if (kind == .requirement or kind == .minimize or kind == .maximize)
         return a.fail(.invalid_declaration, a.tree.nodeMainToken(index), "'{s}' is a requirement or objective, not a callable relation", .{name});
@@ -834,17 +834,17 @@ pub fn referencedRelation(a: *Analyzer, index: Ast.Node.Index) Error!RelationId 
 }
 
 pub fn isOutput(a: *const Analyzer, id: RelationId) bool {
-    for (a.outputs.items) |output| if (output.relation == id) return true;
+    for (a.builder.outputs.items) |output| if (output.relation == id) return true;
     return false;
 }
 
 fn isQueryOutput(a: *const Analyzer, id: RelationId) bool {
-    for (a.outputs.items) |output| if (output.relation == id) return output.in_query;
+    for (a.builder.outputs.items) |output| if (output.relation == id) return output.in_query;
     return false;
 }
 
 pub fn inQuery(a: *const Analyzer, token: Ast.TokenIndex) bool {
-    const start = a.query_start orelse return false;
+    const start = a.options.query_start orelse return false;
     return a.tree.tokens.items[token].loc.start >= start;
 }
 
@@ -853,7 +853,7 @@ fn outputCalled(a: *Analyzer, index: Ast.Node.Index, name: []const u8) Error {
 }
 
 pub fn inPrelude(a: *const Analyzer, token: Ast.TokenIndex) bool {
-    const start = a.prelude_start orelse return false;
+    const start = a.options.prelude_start orelse return false;
     const offset = a.tree.tokens.items[token].loc.start;
-    return offset >= start and offset < a.query_start.?;
+    return offset >= start and offset < a.options.query_start.?;
 }

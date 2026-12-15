@@ -143,19 +143,19 @@ fn lowerContribution(a: *Analyzer, r: @FieldType(Ast.Node.Data, "reducer"), valu
     const rows = try projectionRows(a, r, keys, binder, mark);
     const input = rows.input;
     var locals = rows.locals;
-    if (sum and a.choices.items.len != 0) if (binder) |filter| {
-        const mask = a.inference.info(a.inst_types.items[value.?].?).mask;
+    if (sum and a.choices.declarations.items.len != 0) if (binder) |filter| {
+        const mask = a.inference.info(a.inference.inst_types.items[value.?].?).mask;
         if (mask & bit(.f64) != 0 and choice_analysis.selectionCount(a, filter) == 1) if (try choice_analysis.weightSelection(a, filter, &locals)) |weight| {
             const token = a.tree.nodeMainToken(value_node);
-            const ty = a.inst_types.items[weight].?;
-            try Types.unify(a, ty, a.inst_types.items[value.?].?, token);
+            const ty = a.inference.inst_types.items[weight].?;
+            try Types.unify(a, ty, a.inference.inst_types.items[value.?].?, token);
             value = try a.emit(token, .{ .multiply = .{ .lhs = value.?, .rhs = weight } }, ty);
         };
     };
     // With no relational projection the binder itself is the input.
     // Scalar operations report undefined results at evaluation time.
     const exact = binder != null and Lowering.mayDrop(a, mark) and try rangesAll(a, binder.?, keys);
-    const used = try RefMask.init(a.scratch, a.lowering.start, @intCast(a.instructions.items.len));
+    const used = try RefMask.init(a.scratch, a.lowering.start, @intCast(a.builder.instructions.items.len));
     defer used.deinit(a.scratch);
     try Lowering.freeVariables(a, input, used);
     if (value) |v| try Lowering.freeVariables(a, v, used);
@@ -170,12 +170,12 @@ fn lowerContribution(a: *Analyzer, r: @FieldType(Ast.Node.Data, "reducer"), valu
 /// A decision value bound in the binder is determined by its data
 /// keys. It can be used in the value, but cannot identify a missing row.
 fn decisionBinding(a: *Analyzer, binder: Ref, key: Ref) bool {
-    switch (a.instructions.items[binder].data) {
+    switch (a.builder.instructions.items[binder].data) {
         .logical_and => |pair| return decisionBinding(a, pair.lhs, key) or decisionBinding(a, pair.rhs, key),
         .exists => |q| return decisionBinding(a, q.body, key),
         .call => |call| {
-            if (call.relation >= a.symbolic_heads.len) return false;
-            const marks = a.symbolic_heads[call.relation];
+            if (call.relation >= a.inference.symbolic_heads.len) return false;
+            const marks = a.inference.symbolic_heads[call.relation];
             if (marks.len != call.arguments.len) return false;
             for (call.arguments, marks) |arg, symbolic| if (arg == key and symbolic) return true;
         },
@@ -185,20 +185,19 @@ fn decisionBinding(a: *Analyzer, binder: Ref, key: Ref) bool {
 }
 
 fn declareCoverage(a: *Analyzer, rows: Contribution, token: Ast.TokenIndex) Error!*const Coverage {
-    const id: RelationId = @intCast(a.relations.items.len);
+    const id: RelationId = @intCast(a.builder.relations.items.len);
     var columns: std.ArrayList(TypeVar) = try .initCapacity(a.scratch, rows.groups.len + rows.keys.len);
-    for (rows.groups) |group| columns.appendAssumeCapacity(a.inst_types.items[group].?);
-    const binder = a.instructions.items[rows.input].data.logical_and.lhs;
+    for (rows.groups) |group| columns.appendAssumeCapacity(a.inference.inst_types.items[group].?);
+    const binder = a.builder.instructions.items[rows.input].data.logical_and.lhs;
     var positions: std.ArrayList(usize) = try .initCapacity(a.scratch, rows.keys.len);
     for (rows.keys, 0..) |key, i| {
         if (decisionBinding(a, binder, key)) continue;
         positions.appendAssumeCapacity(i);
-        columns.appendAssumeCapacity(a.inst_types.items[key].?);
+        columns.appendAssumeCapacity(a.inference.inst_types.items[key].?);
     }
-    const name = try std.fmt.allocPrint(a.gpa, "{s}$contribution{d}", .{ a.relations.items[a.lowering.relation].name, id });
-    try a.columns.append(a.scratch, columns.items);
-    try a.relations.append(a.gpa, .{ .name = name, .columns = &.{} });
-    a.has_coverage = true;
+    const name = try std.fmt.allocPrint(a.gpa, "{s}$contribution{d}", .{ a.builder.relations.items[a.lowering.relation].name, id });
+    try a.addRelation(columns.items, .{ .name = name, .columns = &.{} });
+    a.casts.has_coverage = true;
     // Keep site metadata out of the instruction union. Bound expansion
     // can share it: positions in the key list survive variable renaming.
     const site = try a.gpa.create(Coverage);
@@ -266,11 +265,11 @@ pub fn lowerReducer(a: *Analyzer, index: Ast.Node.Index, into: ?Ref, negative: b
     if (zero and r.default != 0) return a.fail(.invalid_aggregate, a.tree.firstToken(r.default) - 1, "{s} of a group without contributions is 0, so it takes no `orelse`", .{name});
     if (!zero and r.default == 0) {
         const failure = a.fail(.invalid_aggregate, token, "{s} of a group without contributions has no value: give it one with `orelse`", .{name});
-        if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "Write the value of an empty group after the braces, e.g. `{s} {{ ... }} orelse 0.0`.", .{name});
+        if (failure == error.AnalysisFailed) a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "Write the value of an empty group after the braces, e.g. `{s} {{ ... }} orelse 0.0`.", .{name});
         return failure;
     }
     const result = into orelse try a.emit(token, .{ .variable = try std.fmt.allocPrint(a.gpa, "@{s}", .{name}) }, try Types.newType(a));
-    const result_type = a.inst_types.items[result].?;
+    const result_type = a.inference.inst_types.items[result].?;
     const rows = try lowerContribution(a, r, value_node, if (kind == .argmin or kind == .argmax) second_node else 0, negative, kind == .sum);
     const value = rows.value;
     const criterion = rows.criterion;
@@ -282,27 +281,27 @@ pub fn lowerReducer(a: *Analyzer, index: Ast.Node.Index, into: ?Ref, negative: b
             if (cell.mask & bit(.u64) == 0 and cell.mask & ~numeric_types == 0) {
                 var type_name: [maskNameCapacity]u8 = undefined;
                 const failure = a.fail(.type_mismatch, token, "incompatible scalar types: count is a u64, and this is {s}", .{maskName(&type_name, cell.mask)});
-                if (failure == error.AnalysisFailed) a.diagnostics.items[a.diagnostics.items.len - 1].help = "Declare the column `u64`, or convert the count: `c = count { ... } as i64` (`as f64` for a real).";
+                if (failure == error.AnalysisFailed) a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = "Declare the column `u64`, or convert the count: `c = count { ... } as i64` (`as f64` for a real).";
                 return failure;
             }
             try Types.constrain(a, result_type, bit(.u64), token);
             a.inference.info(result_type).counted = true;
         },
         .sum, .min, .max => {
-            const value_type = a.inst_types.items[value.?].?;
+            const value_type = a.inference.inst_types.items[value.?].?;
             try Types.constrain(a, value_type, numeric_types, token);
             try Types.unify(a, value_type, result_type, token);
         },
         .avg, .median, .quantile, .stddev => {
-            try Types.constrain(a, a.inst_types.items[value.?].?, numeric_types, token);
+            try Types.constrain(a, a.inference.inst_types.items[value.?].?, numeric_types, token);
             try Types.constrain(a, result_type, bit(.f64), token);
         },
         .argmin, .argmax => {
-            try Types.unify(a, a.inst_types.items[value.?].?, result_type, token);
-            try Types.constrain(a, a.inst_types.items[criterion.?].?, all_types & ~bit(.bool), token);
+            try Types.unify(a, a.inference.inst_types.items[value.?].?, result_type, token);
+            try Types.constrain(a, a.inference.inst_types.items[criterion.?].?, all_types & ~bit(.bool), token);
         },
         .stringAgg => {
-            try Types.constrain(a, a.inst_types.items[value.?].?, bit(.string), token);
+            try Types.constrain(a, a.inference.inst_types.items[value.?].?, bit(.string), token);
             try Types.constrain(a, result_type, bit(.string), token);
         },
     }
@@ -320,11 +319,11 @@ pub fn lowerReducer(a: *Analyzer, index: Ast.Node.Index, into: ?Ref, negative: b
     const default_mark = a.lowering.pending_base;
     const default: ?Ref = if (r.default == 0) null else try Lowering.lowerTerm(a, r.default);
     const may_drop = Lowering.mayDrop(a, default_mark);
-    if (default) |d| try Types.unify(a, a.inst_types.items[d].?, result_type, a.tree.nodeMainToken(r.default));
+    if (default) |d| try Types.unify(a, a.inference.inst_types.items[d].?, result_type, a.tree.nodeMainToken(r.default));
     // A constant default is the reduce's own: it gives empty groups
     // their value as `sum` gives them 0.
-    const constant = if (default) |d| a.instructions.items[d].data == .constant else false;
-    if (constant) aggregates[0].default = a.instructions.items[default.?].data.constant;
+    const constant = if (default) |d| a.builder.instructions.items[d].data == .constant else false;
+    if (constant) aggregates[0].default = a.builder.instructions.items[default.?].data.constant;
     const reduce = try a.emit(token, .{ .reduce = .{
         .input = rows.input,
         .post = null,
@@ -340,7 +339,7 @@ pub fn lowerReducer(a: *Analyzer, index: Ast.Node.Index, into: ?Ref, negative: b
         // the reads too, since those can supply the iteration keys.
         const witness = try a.emit(token, .{ .exists = .{
             .variables = if (rows.exact) rows.keys else rows.locals,
-            .body = if (rows.exact) a.instructions.items[rows.input].data.logical_and.lhs else rows.input,
+            .body = if (rows.exact) a.builder.instructions.items[rows.input].data.logical_and.lhs else rows.input,
         } }, null);
         const some = try a.emit(token, .{ .logical_and = .{ .lhs = witness, .rhs = reduce } }, null);
         const none = try a.emit(token, .{ .logical_not = witness }, null);
@@ -353,13 +352,13 @@ pub fn lowerReducer(a: *Analyzer, index: Ast.Node.Index, into: ?Ref, negative: b
 }
 
 pub fn projectionBounds(a: *Analyzer, binder: Ref, variables: []const Ref) Error!RefMask {
-    const bound = try RefMask.init(a.scratch, a.lowering.start, @intCast(a.instructions.items.len));
+    const bound = try RefMask.init(a.scratch, a.lowering.start, @intCast(a.builder.instructions.items.len));
     errdefer bound.deinit(a.scratch);
     // The enclosing formula supplies the groups. `where i = group`
     // therefore states a singleton domain for each group.
     try Lowering.freeVariables(a, binder, bound);
     for (variables) |v| bound.set(v, false);
-    try safety.saturate(a, binder, bound);
+    try safety.init(a).saturate(binder, bound);
     return bound;
 }
 
@@ -418,7 +417,7 @@ fn typeReadKeys(a: *Analyzer, index: Ast.Node.Index) Error!void {
             if (a.tree.nodeTag(argument) != .identifier) continue;
             const token = a.tree.nodeMainToken(argument);
             const variable = a.lookup(a.tree.tokenSlice(token)) orelse continue;
-            try entity_analysis.unifyColumn(a, id, key, a.inst_types.items[variable].?, token);
+            try entity_analysis.unifyColumn(a, id, key, a.inference.inst_types.items[variable].?, token);
         }
     }
 }

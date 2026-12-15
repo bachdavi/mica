@@ -22,9 +22,15 @@ const Ref = Air.Ref;
 const RelationId = Air.RelationId;
 const Type = Air.Type;
 
-/// A variable in scope. A variable of an entity with a composite key
-/// (`entity`) is one variable per key column, `parts`, in key order;
-/// `ref` is the first.
+pub const State = struct {
+    /// Unused local expressions still need type validation, but only
+    /// instantiated casts have checks that may need rewriting.
+    constraints: std.ArrayList(struct { lhs: TypeVar, rhs: TypeVar, token: Ast.TokenIndex, site: ?u32 = null }) = .empty,
+    checks: std.ArrayList(CastCheck) = .empty,
+    sites: std.ArrayList(CastSite) = .empty,
+    has_coverage: bool = false,
+};
+
 pub const CastCheck = struct { site: u32, formula: Ref };
 
 /// A cast `x as E` to an entity: `check` holds the keys of `E`
@@ -40,21 +46,20 @@ pub const CastSite = struct { node: Ast.Node.Index, entity: u32, check: Relation
 /// which makes its keys.
 pub fn declareCastSite(a: *Analyzer, node: Ast.Node.Index, type_node: Ast.Node.Index, holder: Declaration) Error!void {
     const entity = entity_analysis.findEntity(a, entity_analysis.typeText(a, type_node)) orelse return;
-    const e = a.entities.items[entity];
+    const e = a.entities.types.items[entity];
     const definition = a.tree.fullDefinition(holder.node).?;
     if (a.names.relations.get(try Names.headName(a, definition.name))) |defined| if (defined == e.relation) return;
-    const number = a.cast_sites.items.len;
-    const ids = [2]RelationId{ @intCast(a.relations.items.len), @intCast(a.relations.items.len + 1) };
+    const number = a.casts.sites.items.len;
+    const ids = [2]RelationId{ @intCast(a.builder.relations.items.len), @intCast(a.builder.relations.items.len + 1) };
     for (ids, [_][]const u8{ "", "$missing" }) |id, suffix| {
-        assert(id == a.relations.items.len);
-        try a.columns.append(a.scratch, try a.scratch.dupe(TypeVar, a.columns.items[e.relation][e.key..][0..e.width]));
-        try a.relations.append(a.gpa, .{ .name = try std.fmt.allocPrint(a.gpa, "{s}$as{d}{s}", .{ e.name, number, suffix }), .columns = &.{} });
+        assert(id == a.builder.relations.items.len);
+        try a.addRelation(try a.scratch.dupe(TypeVar, a.inference.columns.items[e.relation][e.key..][0..e.width]), .{ .name = try std.fmt.allocPrint(a.gpa, "{s}$as{d}{s}", .{ e.name, number, suffix }), .columns = &.{} });
     }
-    try a.cast_sites.append(a.scratch, .{ .node = node, .entity = entity, .check = ids[0], .report = ids[1], .token = a.tree.nodeMainToken(node) });
+    try a.casts.sites.append(a.scratch, .{ .node = node, .entity = entity, .check = ids[0], .report = ids[1], .token = a.tree.nodeMainToken(node) });
 }
 
 pub fn castSite(a: *const Analyzer, node: Ast.Node.Index) ?u32 {
-    for (a.cast_sites.items, 0..) |site, i| if (site.node == node) return @intCast(i);
+    for (a.casts.sites.items, 0..) |site, i| if (site.node == node) return @intCast(i);
     return null;
 }
 
@@ -68,7 +73,7 @@ pub fn lowerCast(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
     const n = a.tree.node(index);
     const token = n.main_token;
     if (entity_analysis.compositeType(a, n.data.node_and_node[1])) |entity| {
-        const e = a.entities.items[entity];
+        const e = a.entities.types.items[entity];
         return a.fail(.type_mismatch, token, "a key of {s} is {d} values, not one; pass it whole to a relation, compare it, or read a field, e.g. `(({s}) as {s}).{s}`", .{ e.name, e.width, try entity_analysis.keyFieldNames(a, entity), e.name, entity_analysis.entityFields(a, entity)[e.key] });
     }
     const operand = try Lowering.lowerTerm(a, n.data.node_and_node[0]);
@@ -80,27 +85,27 @@ pub fn lowerCast(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
         // A value already of a `string` or `bool` type, such as an
         // entity's key, is cast as to an entity: it keeps its value
         // and loses the entity.
-        const operand_mask = a.inference.info(a.inst_types.items[operand].?).mask;
+        const operand_mask = a.inference.info(a.inference.inst_types.items[operand].?).mask;
         if (target.isNumeric() or operand_mask != bit(target)) {
             try Types.annotate(a, ty, type_node, null);
             return a.emit(token, .{ .convert = .{ .function = .into(target), .input = operand } }, ty);
         }
     }
     try Types.annotate(a, ty, type_node, null);
-    const operand_type = a.inst_types.items[operand].?;
+    const operand_type = a.inference.inst_types.items[operand].?;
     try Types.constrain(a, ty, a.inference.info(operand_type).mask, token);
     try Types.constrain(a, operand_type, a.inference.info(ty).mask, token);
     const result = try a.emit(token, .{ .variable = "$cast" }, ty);
     var formula = try a.emit(token, .{ .equal = .{ .lhs = result, .rhs = operand } }, null);
     const site = castSite(a, index);
     if (site) |i| {
-        const id = a.cast_sites.items[i].check;
+        const id = a.casts.sites.items[i].check;
         try Lowering.dependency(a, id, false, token);
         const check = try a.emit(token, .{ .call = .{ .relation = id, .arguments = try a.gpa.dupe(Ref, &.{result}) } }, null);
         formula = try a.emit(token, .{ .logical_and = .{ .lhs = formula, .rhs = check } }, null);
-        try a.cast_checks.append(a.scratch, .{ .site = i, .formula = formula });
+        try a.casts.checks.append(a.scratch, .{ .site = i, .formula = formula });
     }
-    try a.casts.append(a.scratch, .{ .lhs = ty, .rhs = operand_type, .token = token, .site = site });
+    try a.casts.constraints.append(a.scratch, .{ .lhs = ty, .rhs = operand_type, .token = token, .site = site });
     try a.lowering.pending.append(a.scratch, .{ .formula = formula, .result = result, .token = token, .floats = true });
     return result;
 }
@@ -120,7 +125,7 @@ pub fn scalarTarget(a: *const Analyzer, type_node: Ast.Node.Index) ?Type {
 /// entity needs no check (the cast is the identity), and one of another
 /// entity is an error, since the keys of two entities are unrelated.
 pub fn checkCasts(a: *Analyzer) Error!void {
-    for (a.casts.items) |cast| {
+    for (a.casts.constraints.items) |cast| {
         const lhs = try Types.resolvedType(a, cast.lhs, a.locations[cast.token]);
         const rhs = try Types.resolvedType(a, cast.rhs, a.locations[cast.token]);
         if (lhs != rhs) return a.fail(.type_mismatch, cast.token, "a key of this entity is {t}, not {t}; convert the value first: `x as {t} as ...`", .{ lhs, rhs, lhs });
@@ -129,44 +134,44 @@ pub fn checkCasts(a: *Analyzer) Error!void {
             const into = a.inference.info(cast.lhs).entity;
             const from = a.inference.info(cast.rhs).entity;
             if (into != no_entity and from != no_entity and into != from)
-                return a.fail(.type_mismatch, cast.token, "`as` does not turn a key of {s} into a key of {s}; convert through its scalar type: `x as {t} as {s}`", .{ a.entities.items[from].name, a.entities.items[into].name, rhs, a.entities.items[into].name });
+                return a.fail(.type_mismatch, cast.token, "`as` does not turn a key of {s} into a key of {s}; convert through its scalar type: `x as {t} as {s}`", .{ a.entities.types.items[from].name, a.entities.types.items[into].name, rhs, a.entities.types.items[into].name });
             continue;
         };
-        const site = &a.cast_sites.items[index];
+        const site = &a.casts.sites.items[index];
         const from = a.inference.info(cast.rhs).entity;
         if (from == no_entity) continue;
-        if (from != site.entity) return a.fail(.type_mismatch, cast.token, "`as` does not turn a key of {s} into a key of {s}; convert through its scalar type: `x as {t} as {s}`", .{ a.entities.items[from].name, a.entities.items[site.entity].name, rhs, a.entities.items[site.entity].name });
+        if (from != site.entity) return a.fail(.type_mismatch, cast.token, "`as` does not turn a key of {s} into a key of {s}; convert through its scalar type: `x as {t} as {s}`", .{ a.entities.types.items[from].name, a.entities.types.items[site.entity].name, rhs, a.entities.types.items[site.entity].name });
         site.redundant = true;
     }
-    for (a.cast_checks.items) |cast| {
-        if (!a.cast_sites.items[cast.site].redundant) continue;
+    for (a.casts.checks.items) |cast| {
+        if (!a.casts.sites.items[cast.site].redundant) continue;
         // `r = x and check(r)` becomes `r = x`; the call is unused.
-        const pair = a.instructions.items[cast.formula].data.logical_and;
-        const equation = a.instructions.items[pair.lhs].data;
-        a.instructions.items[cast.formula].data = equation;
-        a.instructions.items[pair.rhs].data = equation;
+        const pair = a.builder.instructions.items[cast.formula].data.logical_and;
+        const equation = a.builder.instructions.items[pair.lhs].data;
+        a.builder.instructions.items[cast.formula].data = equation;
+        a.builder.instructions.items[pair.rhs].data = equation;
     }
     var kept: usize = 0;
-    for (a.definitions.items) |definition| {
-        const unused = for (a.cast_sites.items) |site| {
+    for (a.builder.definitions.items) |definition| {
+        const unused = for (a.casts.sites.items) |site| {
             if (site.redundant and site.check == definition.relation) break true;
         } else false;
         if (unused) continue;
-        a.definitions.items[kept] = definition;
+        a.builder.definitions.items[kept] = definition;
         kept += 1;
     }
-    a.definitions.shrinkRetainingCapacity(kept);
+    a.builder.definitions.shrinkRetainingCapacity(kept);
 }
 
 /// Per relation: whether it reads a decision, through any number of
 /// calls (`edges`).
 fn decisionReaders(a: *Analyzer) Allocator.Error![]bool {
-    const reads = try a.scratch.alloc(bool, a.relations.items.len);
-    for (reads, a.relations.items) |*read, signature| read.* = signature.kind == .variable;
+    const reads = try a.scratch.alloc(bool, a.builder.relations.items.len);
+    for (reads, a.builder.relations.items) |*read, signature| read.* = signature.kind == .variable;
     var changed = true;
     while (changed) {
         changed = false;
-        for (a.edges.items) |edge| if (edge.from < reads.len and reads[edge.to] and !reads[edge.from]) {
+        for (a.builder.edges.items) |edge| if (edge.from < reads.len and reads[edge.to] and !reads[edge.from]) {
             reads[edge.from] = true;
             changed = true;
         };
@@ -188,14 +193,14 @@ fn decisionReaders(a: *Analyzer) Allocator.Error![]bool {
 /// conjunct binds. Built after bound relations are inlined, so a cast
 /// in a helper is reported in the context of each caller.
 pub fn buildCastReports(a: *Analyzer) Error!void {
-    if (a.cast_sites.items.len == 0 and !a.has_coverage) return;
-    const owners = try a.scratch.alloc(std.ArrayList(RelationId), a.relations.items.len);
+    if (a.casts.sites.items.len == 0 and !a.casts.has_coverage) return;
+    const owners = try a.scratch.alloc(std.ArrayList(RelationId), a.builder.relations.items.len);
     @memset(owners, .empty);
     var reports: CastReports = .{ .a = a, .decisions = try decisionReaders(a), .owners = owners };
-    const count = a.definitions.items.len;
+    const count = a.builder.definitions.items.len;
     for (0..count) |i| {
-        const definition = a.definitions.items[i];
-        switch (a.instructions.items[definition.body].data) {
+        const definition = a.builder.definitions.items[i];
+        switch (a.builder.instructions.items[definition.body].data) {
             .facts, .empty, .unit => continue,
             else => {},
         }
@@ -205,7 +210,7 @@ pub fn buildCastReports(a: *Analyzer) Error!void {
         reports.end = definition.end;
         try reports.find(definition.body);
     }
-    for (a.integrity_checks.items) |*check| check.owners = try a.gpa.dupe(RelationId, owners[check.report].items);
+    for (a.builder.integrity_checks.items) |*check| check.owners = try a.gpa.dupe(RelationId, owners[check.report].items);
 }
 
 const CastReports = struct {
@@ -229,7 +234,7 @@ const CastReports = struct {
     };
 
     fn castSiteFor(r: *const CastReports, id: RelationId) ?*const CastSite {
-        for (r.a.cast_sites.items) |*s| if (s.check == id and !s.redundant) return s;
+        for (r.a.casts.sites.items) |*s| if (s.check == id and !s.redundant) return s;
         return null;
     }
 
@@ -237,7 +242,7 @@ const CastReports = struct {
     fn find(r: *CastReports, ref: Ref) Error!void {
         try r.path.append(r.a.scratch, ref);
         defer _ = r.path.pop();
-        switch (r.a.instructions.items[ref].data) {
+        switch (r.a.builder.instructions.items[ref].data) {
             .call => |call| if (r.castSiteFor(call.relation)) |s| {
                 try r.build(s.*);
             },
@@ -259,7 +264,7 @@ const CastReports = struct {
 
     /// The conjuncts of the formula at `ref`, through `and`.
     fn conjuncts(r: *CastReports, ref: Ref, atoms: *std.ArrayList(Atom)) Error!void {
-        switch (r.a.instructions.items[ref].data) {
+        switch (r.a.builder.instructions.items[ref].data) {
             .logical_and => |pair| {
                 try r.conjuncts(pair.lhs, atoms);
                 try r.conjuncts(pair.rhs, atoms);
@@ -272,7 +277,7 @@ const CastReports = struct {
     /// conjunction on the path, the domains of `forall`s, and a
     /// reducer's input around its `post`.
     fn context(r: *CastReports) Error!std.ArrayList(Atom) {
-        const insts = r.a.instructions.items;
+        const insts = r.a.builder.instructions.items;
         const path = r.path.items;
         var atoms: std.ArrayList(Atom) = .empty;
         for (path[0 .. path.len - 1], path[1..]) |ref, child| switch (insts[ref].data) {
@@ -288,7 +293,7 @@ const CastReports = struct {
     /// `definition`.
     fn build(r: *CastReports, s: CastSite) Error!void {
         const a = r.a;
-        const insts = a.instructions.items;
+        const insts = a.builder.instructions.items;
         const target = r.path.items[r.path.items.len - 1];
         // One result per key column of the entity.
         const results = insts[target].data.call.arguments;
@@ -312,7 +317,7 @@ const CastReports = struct {
     fn coverage(r: *CastReports, reduce: @FieldType(Inst.Data, "reduce")) Error!void {
         const a = r.a;
         const site = reduce.coverage.?;
-        const pair = a.instructions.items[reduce.input.?].data.logical_and;
+        const pair = a.builder.instructions.items[reduce.input.?].data.logical_and;
         var atoms = try r.context();
         // The binder selects contributions, including a decision's key
         // projection. It is not an optional guard of the surrounding rule.
@@ -334,7 +339,7 @@ const CastReports = struct {
     /// result of the site (`results`) or a decision is no context.
     fn report(r: *CastReports, atoms: []Atom, results: []const Ref, values: []const Ref, test_for: Check, report_id: RelationId, token: Ast.TokenIndex) Error!void {
         const a = r.a;
-        const insts = a.instructions.items;
+        const insts = a.builder.instructions.items;
         // Emitting below may move the instructions. A parameter has the
         // type of the check's column: a cast's result, else the value.
         const at = insts[r.path.items[r.path.items.len - 1]];
@@ -370,7 +375,7 @@ const CastReports = struct {
                 grew = false;
                 for (atoms) |atom| {
                     if (!atom.kept) continue;
-                    const added = if (atom.formula) |f| try safety.propagate(a, f, bound) else safety.bind(a, atom.variable, bound);
+                    const added = if (atom.formula) |f| try safety.init(a).propagate(f, bound) else safety.bind(a, atom.variable, bound);
                     grew = grew or added;
                 }
             }
@@ -391,18 +396,18 @@ const CastReports = struct {
         for (operand_variables.items) |variable| if (!bound.get(variable)) return;
 
         const owners = &r.owners[report_id];
-        if (owners.items.len == 0) try a.integrity_checks.append(a.gpa, .{
+        if (owners.items.len == 0) try a.builder.integrity_checks.append(a.gpa, .{
             .report = report_id,
             .location = a.locations[token],
             .kind = switch (test_for) {
-                .relation => |id| .{ .cast = a.entities.items[r.castSiteFor(id).?.entity].relation },
+                .relation => |id| .{ .cast = a.entities.types.items[r.castSiteFor(id).?.entity].relation },
                 .projection => .contribution,
             },
             .owners = &.{},
         });
         if (std.mem.indexOfScalar(RelationId, owners.items, r.owner) == null) try owners.append(a.scratch, r.owner);
         a.lowering.relation = report_id;
-        const start: Ref = @intCast(a.instructions.items.len);
+        const start: Ref = @intCast(a.builder.instructions.items.len);
         var mapping: std.AutoHashMapUnmanaged(Ref, Ref) = .empty;
         const parameters = try a.gpa.alloc(Ref, values.len);
         for (parameters, typed) |*parameter, inst| parameter.* = try r.emit(inst, .{ .arg = "$value" });
@@ -437,7 +442,7 @@ const CastReports = struct {
         const missing = try r.emit(at, .{ .logical_not = check });
         var body = try r.emit(at, .{ .logical_and = .{ .lhs = formula.?, .rhs = missing } });
         if (outer.items.len != 0) body = try r.emit(at, .{ .exists = .{ .variables = try a.gpa.dupe(Ref, outer.items), .body = body } });
-        try a.definitions.append(a.gpa, .{ .relation = report_id, .parameters = parameters, .start = start, .end = @intCast(a.instructions.items.len), .body = body });
+        try a.builder.definitions.append(a.gpa, .{ .relation = report_id, .parameters = parameters, .start = start, .end = @intCast(a.builder.instructions.items.len), .body = body });
     }
 
     fn contains(refs: []const Ref, ref: Ref) bool {
@@ -454,7 +459,7 @@ const CastReports = struct {
     /// The variables `ref` mentions (`free`, once each) and those it
     /// quantifies (`inner`).
     fn variables(r: *CastReports, ref: Ref, free: *std.ArrayList(Ref), inner: *std.ArrayList(Ref)) Error!void {
-        const data = r.a.instructions.items[ref].data;
+        const data = r.a.builder.instructions.items[ref].data;
         switch (data) {
             .arg, .variable => if (!contains(free.items, ref)) try free.append(r.a.scratch, ref),
             .exists => |q| try inner.appendSlice(r.a.scratch, q.variables),
@@ -490,7 +495,7 @@ const CastReports = struct {
                 if (!s.found) s.found = s.r.readsDecisions(operand);
             }
         };
-        const data = r.a.instructions.items[ref].data;
+        const data = r.a.builder.instructions.items[ref].data;
         switch (data) {
             .call => |call| if (r.decisions[call.relation]) return true,
             .forall => |q| if (r.decisions[q.relation]) return true,
@@ -504,7 +509,7 @@ const CastReports = struct {
     /// A variable of the report's outer `exists` for `variable`.
     fn hoist(r: *CastReports, variable: Ref, mapping: *std.AutoHashMapUnmanaged(Ref, Ref), outer: *std.ArrayList(Ref)) Error!void {
         if (mapping.contains(variable)) return;
-        const inst = r.a.instructions.items[variable];
+        const inst = r.a.builder.instructions.items[variable];
         const name = switch (inst.data) {
             .arg => |text| text,
             .variable => |text| text,
@@ -516,14 +521,10 @@ const CastReports = struct {
     }
 
     fn emit(r: *CastReports, like: Inst, data: Inst.Data) Allocator.Error!Ref {
-        const a = r.a;
-        const ref: Ref = @intCast(a.instructions.items.len);
         var inst = like;
         inst.data = data;
         if (data != .arg and data != .variable and data != .constant and !isTerm(data)) inst.result_kind = .formula;
-        try a.instructions.append(a.gpa, inst);
-        try a.inst_types.append(a.scratch, null);
-        return ref;
+        return r.a.appendInstruction(inst, null);
     }
 
     fn isTerm(data: Inst.Data) bool {
@@ -537,7 +538,7 @@ const CastReports = struct {
     /// are copied too, those in `mapping` are replaced.
     fn clone(r: *CastReports, ref: Ref, mapping: *std.AutoHashMapUnmanaged(Ref, Ref)) Error!Ref {
         if (mapping.get(ref)) |done| return done;
-        const inst = r.a.instructions.items[ref];
+        const inst = r.a.builder.instructions.items[ref];
         const Map = struct {
             r: *CastReports,
             mapping: *std.AutoHashMapUnmanaged(Ref, Ref),

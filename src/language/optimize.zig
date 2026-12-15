@@ -116,9 +116,7 @@ fn transform(gpa: Allocator, air: *Air, keep: []const bool, rewritable: []const 
         if (window.formula()) window = try mergeKeyedCalls(local, window, air.relations);
         definitions.appendAssumeCapacity(try window.commit(owned, &instructions, definition.relation));
     }
-    air.instructions = instructions.items;
-    air.definitions = definitions.items;
-    air.calls = try .init(owned, air.relations.len, air.definitions, air.instructions);
+    try air.setDefinitions(definitions.items, instructions.items);
 }
 
 /// Relations whose definitions may be rewritten, indexed by relation ID:
@@ -126,7 +124,7 @@ fn transform(gpa: Allocator, air: *Air, keep: []const bool, rewritable: []const 
 /// requirement or objective is involved.
 fn rewritableRelations(scratch: Allocator, air: *const Air) Allocator.Error![]bool {
     const result = try scratch.alloc(bool, air.relations.len);
-    for (air.relations, result) |relation, *ok| ok.* = relation.kind == .relation and !relation.reads_decisions;
+    for (air.relations, result) |relation, *ok| ok.* = relation.kind == .relation and !relation.metadata.properties.reads_decisions;
     return result;
 }
 
@@ -149,10 +147,6 @@ const Inlined = struct {
     /// assert or constrain, so nothing is inlined into them.
     fn find(scratch: Allocator, air: *const Air, keep: []const bool, rewritable: []const bool) Allocator.Error!Inlined {
         const relations = air.relations.len;
-        const count = try scratch.alloc(u32, relations);
-        @memset(count, 0);
-        const sole = try scratch.alloc(?u32, relations);
-        @memset(sole, null);
         const uses = try scratch.alloc(u32, relations);
         @memset(uses, 0);
         const eligible = try scratch.alloc(bool, relations);
@@ -160,10 +154,8 @@ const Inlined = struct {
         // Callees per definition, for the recursion check.
         const callees = try scratch.alloc(std.ArrayList(Air.RelationId), relations);
         for (callees) |*list| list.* = .empty;
-        for (air.definitions, 0..) |definition, index| {
+        for (air.definitions) |definition| {
             if (!keep[definition.relation]) continue;
-            count[definition.relation] += 1;
-            sole[definition.relation] = @intCast(index);
             const consumer = definition.relation;
             const into = rewritable[consumer] and air.relations[consumer].kind == .relation;
             var walk: UseWalk = .{ .air = air, .uses = uses, .eligible = eligible, .into = into, .consumer = consumer, .callees = &callees[consumer], .scratch = scratch };
@@ -174,15 +166,17 @@ const Inlined = struct {
         @memset(result, null);
         const seen = try scratch.alloc(bool, relations);
         for (air.relations, 0..) |relation, id| {
-            if (relation.kind != .relation or !rewritable[id] or relation.requires_binding or relation.instances) continue;
+            if (relation.kind != .relation or !rewritable[id] or relation.metadata.properties.requires_binding or relation.metadata.role == .instances) continue;
             // A run checks the rows of these (`Air.observable`), so they
             // stay materialized: a duplicate key, a second row of a relation
             // read by value, a value that is not a key of its entity.
-            if (relation.key_columns.len != 0 or relation.read_prefix != null or relation.key_of.len != 0) continue;
+            if (relation.key != .none or relation.metadata.entities.key_of.len != 0) continue;
             // Grounding reads both sides of a change (`Air.changes`).
             if (changed(air, @intCast(id))) continue;
-            if (count[id] != 1 or uses[id] != 1 or !eligible[id]) continue;
-            const index = sole[id].?;
+            if (!keep[id] or uses[id] != 1 or !eligible[id]) continue;
+            const indices = air.definitionsOf(@intCast(id));
+            if (indices.len != 1) continue;
+            const index = indices[0];
             const definition = air.definitions[index];
             if (definition.bounds.len != 0) continue;
             switch (air.instructions[definition.body].data) {
@@ -516,9 +510,7 @@ pub fn retain(air: *Air, keep: []const bool) Allocator.Error![]Inst {
         next_definition += 1;
     }
     assert(next_instruction == instruction_count and next_definition == definition_count);
-    air.instructions = instructions;
-    air.definitions = definitions;
-    air.calls = try .init(owned, air.relations.len, air.definitions, air.instructions);
+    try air.setDefinitions(definitions, instructions);
     return instructions;
 }
 
@@ -1298,7 +1290,7 @@ fn mergeKeyedCalls(local: Allocator, window: Window, relations: []const Air.Rela
     return merger.rewrite(compacted);
 }
 
-/// Merges calls of a keyed relation (`Air.Relation.key_columns`).
+/// Merges calls of a keyed relation (`Air.Key.columns`).
 /// Such a relation has at most one row per key (evaluation fails on a
 /// duplicate, and a keyed relation is always evaluated), so two calls with
 /// equal key arguments in one conjunction read the same row:
@@ -1435,13 +1427,13 @@ const Merger = struct {
         };
         const call = m.input[call_ref].data.call;
         const relation = m.relations[call.relation];
-        if (relation.kind != .relation or relation.key_columns.len == 0) return null;
+        if (relation.kind != .relation or relation.key.declared().len == 0) return null;
         if (m.claimed.isSet(call_ref)) return null;
         for (call.arguments) |argument| if (!isLeaf(m.input[argument].data)) return null;
         for (unread) |variable| if (std.mem.count(Ref, call.arguments, &.{variable}) != 1) return null;
         const wild = try m.local.alloc(bool, call.arguments.len);
         for (wild, call.arguments) |*w, argument| w.* = contains(unread, argument);
-        for (relation.key_columns) |column| if (wild[column]) return null;
+        for (relation.key.declared()) |column| if (wild[column]) return null;
         m.claimed.set(call_ref);
         return .{ .call = call_ref, .relation = call.relation, .arguments = try m.local.dupe(Ref, call.arguments), .wild = wild };
     }
@@ -1487,7 +1479,7 @@ const Merger = struct {
     /// columns agree or unify. Nothing changes when it returns false.
     fn absorb(m: *Merger, group: *Atom, other: Atom, locals: []const Ref) Allocator.Error!bool {
         if (group.relation != other.relation) return false;
-        for (m.relations[group.relation].key_columns) |column| {
+        for (m.relations[group.relation].key.declared()) |column| {
             if (!m.same(group.arguments[column], other.arguments[column])) return false;
         }
         var unifications: std.ArrayList(Unification) = try .initCapacity(m.local, group.arguments.len);

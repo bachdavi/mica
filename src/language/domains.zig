@@ -75,8 +75,8 @@ fn scan(air: *const Air, body: Ref, keys: []const Ref) ?Id {
     const data = air.instructions[body].data;
     if (data != .call or keys.len == 0 or !std.mem.eql(Ref, data.call.arguments, keys)) return null;
     const relation = air.relations[data.call.relation];
-    if (relation.kind != .relation or relation.reads_decisions or relation.reads_results or
-        relation.requires_binding or relation.columns.len != keys.len) return null;
+    if (relation.kind != .relation or relation.metadata.properties.reads_decisions or relation.metadata.properties.reads_results or
+        relation.metadata.properties.requires_binding or relation.columns.len != keys.len) return null;
     return data.call.relation;
 }
 
@@ -85,32 +85,27 @@ fn scan(air: *const Air, body: Ref, keys: []const Ref) ?Id {
 pub fn analyze(a: Allocator, air: *const Air, keep: []bool) Allocator.Error!?[]const bool {
     const n = air.relations.len;
     for (air.relations) |r| {
-        if (r.head_domain != null) break;
+        if (r.headDomain() != null) break;
     } else return null;
     const counts = try a.alloc(usize, n);
-    @memset(counts, 0);
-    const defs = try a.alloc(Air.Definition, n);
-    for (air.definitions) |d| {
-        counts[d.relation] += 1;
-        defs[d.relation] = d;
-    }
+    for (counts, 0..) |*count, id| count.* = air.definitionCount(@intCast(id));
     for (air.changes) |change| counts[change.target] = 0;
     const facts = try a.alloc(?Coverage, n);
     @memset(facts, null);
     for (air.relations) |r| {
-        const check = r.head_domain orelse continue;
-        if (!check.complete or !r.expect or counts[check.promised] != 1 or counts[check.target] != 1) continue;
-        const promised = defs[check.promised];
+        const check = r.headDomain() orelse continue;
+        if (!check.complete or counts[check.promised] != 1 or counts[check.target] != 1) continue;
+        const promised = air.firstDefinition(check.promised).?;
         const domain = scan(air, promised.body, promised.parameters) orelse continue;
         const target = air.relations[check.target];
-        if (target.choice_bits != null or target.choice_view != null or target.reads_results or
-            (target.kind != .variable and target.reads_decisions)) continue;
+        if (target.choiceBits() != null or target.choiceView() != null or target.metadata.properties.reads_results or
+            (target.kind != .variable and target.metadata.properties.reads_decisions)) continue;
         const width = promised.parameters.len;
         if (target.kind == .variable) {
-            if (target.key_count != width) continue;
+            if (target.kind.variable.key_count != width) continue;
         } else {
-            if (target.key_columns.len != width) continue;
-            for (target.key_columns, 0..) |col, i| {
+            if (target.key.declared().len != width) continue;
+            for (target.key.declared(), 0..) |col, i| {
                 if (col != i) break;
             } else {
                 facts[check.target] = .{ .domain = domain, .width = width };
@@ -127,7 +122,7 @@ pub fn analyze(a: Allocator, air: *const Air, keep: []bool) Allocator.Error!?[]c
         for (facts, 0..) |*slot, id| {
             const fact = if (slot.*) |*f| f else continue;
             if (fact.complete) continue;
-            const d = defs[id];
+            const d = air.firstDefinition(@intCast(id)).?;
             if (d.parameters.len < fact.width) continue;
             bound.setRangeValue(.{ .start = d.start, .end = d.end }, false);
             var p: Proof = .{ .air = air, .facts = facts, .domain = fact.domain, .keys = d.parameters[0..fact.width], .bound = &bound };
@@ -140,12 +135,12 @@ pub fn analyze(a: Allocator, air: *const Air, keep: []bool) Allocator.Error!?[]c
         if (!changed) break;
     }
     for (air.relations, 0..) |r, id| {
-        const check = r.head_domain orelse continue;
+        const check = r.headDomain() orelse continue;
         const fact = facts[check.target] orelse continue;
-        if (!r.expect or !(if (check.complete) fact.complete else fact.within)) continue;
+        if (!(if (check.complete) fact.complete else fact.within)) continue;
         keep[id] = false;
         for (air.calls.callees.get(@intCast(id))) |dep| {
-            if (air.relations[dep].instances and air.calls.callers.get(dep).len == 1) keep[dep] = false;
+            if (air.relations[dep].metadata.role == .instances and air.calls.callers.get(dep).len == 1) keep[dep] = false;
         }
     }
     const elide = try a.alloc(bool, n);

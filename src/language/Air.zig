@@ -41,6 +41,8 @@ const optimize = @import("optimize.zig");
 arena: std.heap.ArenaAllocator,
 relations: []const Relation = &.{},
 definitions: []const Definition = &.{},
+/// Arena-owned, in sync with `definitions` through `setDefinitions`.
+definition_index: DefinitionIndex = .{},
 instructions: []const Inst = &.{},
 diagnostics: []const Diagnostic = &.{},
 /// Whether this compilation is optimized (`Options.optimize`); `Plan` and
@@ -76,7 +78,7 @@ output_count: usize = 0,
 /// (`Options.after_solve`). Owned by the arena.
 after_solve: []const []const u8 = &.{},
 /// Literals compared with, or passed as, keys of an entity in formulas
-/// (not literal rows, whose columns `Relation.key_of` covers): a run reports
+/// (not literal rows, whose columns `RelationMetadata.Entities.key_of` covers): a run reports
 /// those that are not keys of the entity, e.g. a misspelled id.
 entity_literals: []const EntityLiteral = &.{},
 /// Each report is a relation of counterexamples and must be empty.
@@ -136,77 +138,116 @@ pub const KeyGroup = struct { column: u32, entity: RelationId };
 pub const Relation = struct {
     name: []const u8,
     columns: []const Type,
-    requires_binding: bool = false,
-    kind: DeclarationKind = .relation,
-    /// Decision columns follow key_count keys in variable declarations.
-    key_count: usize = 0,
-    decisions: []const DecisionType = &.{},
-    /// The public relation of a candidate family or exactly-one requirement.
-    choice_view: ?RelationId = null,
-    /// Backing candidate relation of a finite choice, when grounding.
-    choice_bits: ?RelationId = null,
-    /// An `expect` (kind `requirement`): an expectation, a formula that must
-    /// hold. Its columns are the variables its leading `forall`s quantify;
-    /// its body calls the relation of its instances (`instances`) and states
-    /// what they must satisfy. Its false instances are reported instead of
-    /// making the model infeasible.
-    expect: bool = false,
-    /// Generated expectations on the final keys of an exact head. The
-    /// promised domain is the instance relation of the completeness check.
-    head_domain: ?struct { target: RelationId, promised: RelationId, complete: bool } = null,
-    /// The instances of a quantified expectation or requirement, `{name}$domain`:
-    /// the rows its `forall` ranges and `implies` antecedents select. Never
-    /// inlined, so the body keeps the call that names its domain.
-    instances: bool = false,
-    /// One side of the comparison an expectation checks, `{name}$left` or
-    /// `{name}$right`: the instance keys, then the side's value, so a run
-    /// shows what a failing instance compared. `names` ends with the side's
-    /// source text. Evaluated with its expectation, never read.
-    side: bool = false,
-    /// An expectation declared in an entity: the entity, whose keys its instances
-    /// are, so a run reports them as keys of it (`Job "j"`).
-    entity: ?RelationId = null,
-    /// An expectation's variable per column, to name the instances a run reports.
-    /// Empty otherwise.
+    kind: Kind = .relation,
+    key: Key = .none,
+    metadata: RelationMetadata = .{},
+
+    pub const Kind = union(DeclarationKind) {
+        relation,
+        /// Each tuple of leading keys identifies one family of solver variables.
+        /// Unlike `key`, this split does not request a uniqueness check on rows.
+        variable: struct { key_count: usize, decisions: []const DecisionType },
+        requirement,
+        minimize,
+        maximize,
+    };
+
+    pub fn choiceBits(r: *const Relation) ?RelationId {
+        return if (r.metadata.role == .choice_view) r.metadata.role.choice_view else null;
+    }
+
+    pub fn choiceView(r: *const Relation) ?RelationId {
+        return r.metadata.role.choiceView();
+    }
+
+    pub fn headDomain(r: *const Relation) ?RelationMetadata.HeadDomain {
+        return if (r.metadata.role == .expectation) r.metadata.role.expectation.head_domain else null;
+    }
+};
+
+/// At most one row per key. Keep declared columns distinct from a prefix
+/// required by a value read: they have different read syntax and diagnostics.
+pub const Key = union(enum) {
+    none,
+    columns: []const u32,
+    /// Zero for a scalar; otherwise the leading columns of a solution table.
+    prefix: u32,
+
+    pub fn declared(key: Key) []const u32 {
+        return if (key == .columns) key.columns else &.{};
+    }
+
+    pub fn readPrefix(key: Key) ?u32 {
+        return if (key == .prefix) key.prefix else null;
+    }
+};
+
+pub const RelationMetadata = struct {
+    role: Role = .ordinary,
+    /// Labels for reported instances and comparison sides, in column order.
     names: []const []const u8 = &.{},
-    /// The input columns of an arrow or an entity: at most one
-    /// row per value of these columns. Empty without a key.
-    key_columns: []const u32 = &.{},
-    /// Empty key (0) for a declared scalar, or leading key width for a
-    /// generated solution table. Ordinary sets have no such constraint.
-    read_prefix: ?u32 = null,
-    /// Module constants share the declaration namespace but have no rows.
-    module_constant: bool = false,
-    /// A source definition requires explicit keys for a value read.
-    user_definition: bool = false,
-    /// Per column of a data relation (one defined by literal rows or
-    /// external data): the entity relation whose keys the column holds, so
-    /// a run can report values that are not keys of it. Empty otherwise. An
-    /// entity's own key column is null: its rows define those keys.
-    key_of: []const ?RelationId = &.{},
-    /// Of a data relation, as `key_of`: the columns holding keys of an
-    /// entity with a composite key, one group per key (as many columns as
-    /// the entity has key columns, from `column`).
-    key_groups: []const KeyGroup = &.{},
-    /// Per column: whether its values depend on a decision, inferred by
-    /// `decisions` (empty when analysis failed first). Decision value
-    /// columns are symbolic. Relations inlined at their calls
-    /// (`requires_binding`) have no column of their own and none is symbolic.
-    symbolic: []const bool = &.{},
-    /// Whether a row holds depends on decision values (`decisions.zig`).
-    guarded: bool = false,
-    /// Whether it is a `choose` relation or reads one, through any number of
-    /// relations (`Program.data` in Lean is the negation). Optimization
-    /// rewrites only relations that do not, so it never changes this.
-    reads_decisions: bool = false,
-    /// A relation of a run's results that the model itself reads, such as
-    /// `solution::plan::make::value` (`results_scheme`): its rows come from
-    /// the latest solve, none before the first.
-    results: bool = false,
-    /// Whether it is such a relation or reads one, through any number of
-    /// relations: its rows depend on the latest solve, so a run evaluates
-    /// it again after each one. A requirement that does is lazy.
-    reads_results: bool = false,
+    entities: Entities = .{},
+    properties: Properties = .{},
+
+    /// Independent of declaration kind: an expectation is a requirement
+    /// when solving and an ordinary relation when querying saved results.
+    pub const Role = union(enum) {
+        ordinary,
+        module_constant,
+        /// Supplied by the latest solve, empty before the first.
+        results,
+        /// Public entity choice: the backing binary relation.
+        choice_view: RelationId,
+        /// Candidate bits or their exactly-one requirement: the public view.
+        choice_member: RelationId,
+        /// False instances are reported rather than making the model infeasible.
+        expectation: struct {
+            /// Report the instance as a key of its enclosing entity.
+            entity: ?RelationId = null,
+            head_domain: ?HeadDomain = null,
+        },
+        /// The quantified domain of a check. Never inline its identifying call.
+        instances,
+        /// Instance keys followed by one operand of a reported comparison.
+        side,
+
+        pub fn choiceView(role: Role) ?RelationId {
+            return if (role == .choice_member) role.choice_member else null;
+        }
+    };
+
+    /// Generated check on the final keys of an exact head. The promised
+    /// domain is the instance relation of the completeness check.
+    pub const HeadDomain = struct { target: RelationId, promised: RelationId, complete: bool };
+
+    pub const Entities = struct {
+        /// Per column of a data relation (one defined by literal rows or
+        /// external data): the entity relation whose keys the column holds, so
+        /// a run can report values that are not keys of it. Empty otherwise. An
+        /// entity's own key column is null: its rows define those keys.
+        key_of: []const ?RelationId = &.{},
+        /// Of a data relation, as `key_of`: the columns holding keys of an
+        /// entity with a composite key, one group per key (as many columns as
+        /// the entity has key columns, from `column`).
+        key_groups: []const KeyGroup = &.{},
+    };
+
+    pub const Properties = struct {
+        requires_binding: bool = false,
+        /// Per column: whether its values depend on a decision, inferred by
+        /// `decisions` (empty when analysis failed first). Decision value
+        /// columns are symbolic. Relations inlined at their calls
+        /// (`requires_binding`) have no column of their own and none is symbolic.
+        symbolic: []const bool = &.{},
+        /// Whether a row holds depends on decision values (`decisions.zig`).
+        guarded: bool = false,
+        /// Whether it is a `choose` relation or reads one, through any number of
+        /// relations (`Program.data` in Lean is the negation). Optimization
+        /// rewrites only relations that do not, so it never changes this.
+        reads_decisions: bool = false,
+        /// Reads the latest solve, directly or transitively. Such a requirement is lazy.
+        reads_results: bool = false,
+    };
 };
 /// The scheme of the external sources that hold a run's results
 /// (`connector/external.zig`). A model reads `<scheme>value/<decision>`,
@@ -234,6 +275,69 @@ pub const Definition = struct {
     /// (`optimize`) copy them unchanged.
     domain_columns: []const u32 = &.{},
 };
+
+/// Compressed rows of indices into `definitions`, preserving their order.
+/// A relation with no definitions has two equal consecutive offsets.
+pub const DefinitionIndex = struct {
+    offsets: []const u32 = &.{0},
+    indices: []const u32 = &.{},
+
+    pub fn init(a: Allocator, relation_count: usize, definitions: []const Definition) Allocator.Error!DefinitionIndex {
+        const offsets = try a.alloc(u32, relation_count + 1);
+        errdefer a.free(offsets);
+        const indices = try a.alloc(u32, definitions.len);
+        @memset(offsets, 0);
+        for (definitions) |d| offsets[d.relation] += 1;
+        // Inclusive sums give the end of each row. Fill backwards so the
+        // ends become starts without allocating a separate cursor array.
+        for (1..offsets.len) |i| offsets[i] += offsets[i - 1];
+        assert(offsets[relation_count] == definitions.len);
+        var i = definitions.len;
+        while (i != 0) {
+            i -= 1;
+            const id = definitions[i].relation;
+            offsets[id] -= 1;
+            indices[offsets[id]] = @intCast(i);
+        }
+        assert(offsets[0] == 0);
+        return .{ .offsets = offsets, .indices = indices };
+    }
+
+    pub fn get(index: DefinitionIndex, id: RelationId) []const u32 {
+        assert(id < index.offsets.len - 1);
+        return index.indices[index.offsets[id]..index.offsets[id + 1]];
+    }
+};
+
+/// Indices into `air.definitions`, also into the corresponding Core declarations.
+pub fn definitionsOf(air: *const Air, id: RelationId) []const u32 {
+    return air.definition_index.get(id);
+}
+
+pub fn definitionCount(air: *const Air, id: RelationId) usize {
+    return air.definitionsOf(id).len;
+}
+
+pub fn firstDefinition(air: *const Air, id: RelationId) ?*const Definition {
+    const indices = air.definitionsOf(id);
+    return if (indices.len == 0) null else &air.definitions[indices[0]];
+}
+
+/// Install arena-owned slices together with both derived indexes. If an
+/// allocation fails, the previous definitions and indexes still agree.
+pub fn setDefinitions(air: *Air, definitions: []const Definition, instructions: []const Inst) Allocator.Error!void {
+    const owned = air.arena.allocator();
+    const index = try DefinitionIndex.init(owned, air.relations.len, definitions);
+    const calls: Calls = if (air.diagnostics.len == 0)
+        try .init(owned, air.relations.len, definitions, instructions)
+    else
+        .{};
+    air.definitions = definitions;
+    air.instructions = instructions;
+    air.definition_index = index;
+    air.calls = calls;
+}
+
 pub const Value = types.Value;
 /// The columns of an external source one scan reads: of `width` source
 /// columns, column `columns[i]` as `types[i]`.
@@ -505,33 +609,28 @@ pub fn analyzeWithOptions(gpa: Allocator, tree: *const Ast, options: Options) Al
     var a = Analyzer.init(result.arena.allocator(), scratch.allocator(), tree, options);
     try a.analyze(&result);
     if (result.diagnostics.len == 0) {
-        {
-            const span = profile.beginBlock("air.calls");
-            defer profile.endBlock(span);
-            result.calls = try Calls.init(result.arena.allocator(), result.relations.len, result.definitions, result.instructions);
-        }
         var decisions: std.ArrayList(RelationId) = .empty;
-        for (a.relations.items, 0..) |relation, id| if (relation.kind == .variable) try decisions.append(scratch.allocator(), @intCast(id));
+        for (a.builder.relations.items, 0..) |relation, id| if (relation.kind == .variable) try decisions.append(scratch.allocator(), @intCast(id));
         {
             const span = profile.beginBlock("air.reads_decisions");
             defer profile.endBlock(span);
-            for (a.relations.items, try result.calls.callers.reach(scratch.allocator(), decisions.items)) |*relation, reads| relation.reads_decisions = reads;
+            for (a.builder.relations.items, try result.calls.callers.reach(scratch.allocator(), decisions.items)) |*relation, reads| relation.metadata.properties.reads_decisions = reads;
         }
-        if (a.results.items.len != 0) {
-            const sources = try scratch.allocator().alloc(RelationId, a.results.items.len);
-            for (sources, a.results.items) |*source, declared| source.* = declared.relation;
-            for (a.relations.items, try result.calls.callers.reach(scratch.allocator(), sources)) |*relation, reads| relation.reads_results = reads;
+        if (a.mode.resultRelations().len != 0) {
+            const sources = try scratch.allocator().alloc(RelationId, a.mode.resultRelations().len);
+            for (sources, a.mode.resultRelations()) |*source, declared| source.* = declared.relation;
+            for (a.builder.relations.items, try result.calls.callers.reach(scratch.allocator(), sources)) |*relation, reads| relation.metadata.properties.reads_results = reads;
         }
         // The passes below rewrite instructions in place.
-        var instructions: []Inst = a.instructions.items;
+        var instructions: []Inst = a.builder.instructions.items;
         if (options.query_start == null) {
-            if (try groundingSlice(scratch.allocator(), a.gpa, &result, &a.after_solve)) |keep| {
+            if (try groundingSlice(scratch.allocator(), a.gpa, &result, &a.builder.after_solve)) |keep| {
                 // A later query can use a definition no solver root reads.
                 result.unoptimized_sources = try optimize.externalSources(a.gpa, &result);
                 instructions = try optimize.retain(&result, keep);
             }
         }
-        result.after_solve = a.after_solve.items;
+        result.after_solve = a.builder.after_solve.items;
         {
             const span = profile.beginBlock("air.constant_fold");
             defer profile.endBlock(span);
@@ -540,16 +639,16 @@ pub fn analyzeWithOptions(gpa: Allocator, tree: *const Ast, options: Options) Al
         const decisions_span = profile.beginBlock("air.decision_analysis");
         const checked = try decision_analysis.run(scratch.allocator(), result.arena.allocator(), &result);
         profile.endBlock(decisions_span);
-        for (a.relations.items, checked.symbolic, checked.guarded) |*relation, symbolic, guarded| {
-            relation.symbolic = symbolic;
-            relation.guarded = guarded;
+        for (a.builder.relations.items, checked.symbolic, checked.guarded) |*relation, symbolic, guarded| {
+            relation.metadata.properties.symbolic = symbolic;
+            relation.metadata.properties.guarded = guarded;
         }
         // Lowering relied on `symbolic_heads` covering the inferred columns.
         // A requirement's keys and instances are not marked: planning
         // rejects a decision value bound there.
-        for (a.symbolic_heads, checked.symbolic[0..a.symbolic_heads.len], a.relations.items[0..a.symbolic_heads.len]) |marks, symbolic, relation| {
+        for (a.inference.symbolic_heads, checked.symbolic[0..a.inference.symbolic_heads.len], a.builder.relations.items[0..a.inference.symbolic_heads.len]) |marks, symbolic, relation| {
             if (marks.len != symbolic.len) continue;
-            if (relation.kind == .requirement or relation.instances or checked.diagnostic != null) continue;
+            if (relation.kind == .requirement or relation.metadata.role == .instances or checked.diagnostic != null) continue;
             for (marks, symbolic) |mark, inferred| assert(mark or !inferred);
         }
         {
@@ -558,14 +657,14 @@ pub fn analyzeWithOptions(gpa: Allocator, tree: *const Ast, options: Options) Al
             try dropDecisionIdentities(result.arena.allocator(), instructions, checked.variables);
         }
         if (checked.diagnostic) |diagnostic| {
-            try a.diagnostics.append(a.gpa, diagnostic);
-            result.diagnostics = a.diagnostics.items;
+            try a.builder.diagnostics.append(a.gpa, diagnostic);
+            result.diagnostics = a.builder.diagnostics.items;
         } else if (options.query_start == null) {
             const span = profile.beginBlock("air.decision_use");
             defer profile.endBlock(span);
             if (try decisionUse(&result, checked.symbolic)) |diagnostic| {
-                try a.diagnostics.append(a.gpa, diagnostic);
-                result.diagnostics = a.diagnostics.items;
+                try a.builder.diagnostics.append(a.gpa, diagnostic);
+                result.diagnostics = a.builder.diagnostics.items;
             }
         }
     }
@@ -588,18 +687,22 @@ fn groundingSlice(scratch: Allocator, owned: Allocator, air: *const Air, after_s
     // a decision, all of them hold after solving.
     var names: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (air.relations) |relation| {
-        if (relation.head_domain) |check| if (air.relations[check.target].kind == .variable) continue;
-        if (relation.expect and relation.kind == .requirement and (relation.reads_decisions or relation.reads_results)) try names.put(scratch, displayName(relation.name), {});
+        if (relation.headDomain()) |check| if (air.relations[check.target].kind == .variable) continue;
+        const props = relation.metadata.properties;
+        if (relation.metadata.role == .expectation and relation.kind == .requirement and (props.reads_decisions or props.reads_results))
+            try names.put(scratch, displayName(relation.name), {});
     }
     for (names.keys()) |name| try after_solve.append(owned, name);
     var roots: std.ArrayList(RelationId) = try .initCapacity(scratch, air.relations.len);
     for (air.relations, 0..) |relation, id| {
-        if ((relation.expect or relation.instances or relation.side) and names.contains(displayName(relation.name))) continue;
+        const role = relation.metadata.role;
+        const props = relation.metadata.properties;
+        if ((role == .expectation or role == .instances or role == .side) and names.contains(displayName(relation.name))) continue;
         // Keep data definitions (including their independent checks) and
         // all solver declarations, including lazy requirements. A report
         // belongs to its use site, even when its own body is data-only.
-        if (relation.kind == .relation and !relation.instances and !relation.side and
-            (relation.reads_decisions or relation.reads_results or isIntegrityReport(air, @intCast(id)))) continue;
+        if (relation.kind == .relation and role != .instances and role != .side and
+            (props.reads_decisions or props.reads_results or isIntegrityReport(air, @intCast(id)))) continue;
         roots.appendAssumeCapacity(@intCast(id));
     }
     if (roots.items.len == air.relations.len) return null;
@@ -630,14 +733,14 @@ fn decisionUse(air: *Air, symbolic: []const []const bool) Allocator.Error!?Diagn
             if (inst.data != .call) continue;
             const callee = inst.data.call.relation;
             // A relation whose rows hold under decision values reads them too.
-            if (std.mem.indexOfScalar(bool, symbolic[callee], true) != null or air.relations[callee].guarded) {
+            if (std.mem.indexOfScalar(bool, symbolic[callee], true) != null or air.relations[callee].metadata.properties.guarded) {
                 reads[id] = true;
                 break;
             }
         }
     }
     for (air.relations, 0..) |relation, id| {
-        if (relation.kind != .requirement or relation.expect or reads[id]) continue;
+        if (relation.kind != .requirement or relation.metadata.role == .expectation or reads[id]) continue;
         const location = firsts[id] orelse continue;
         return .{
             .tag = .stage,
@@ -671,8 +774,8 @@ pub fn decisionChain(air: *const Air, a: Allocator, scratch: Allocator, start: R
     const found: ?RelationId = search: while (head < queue.items.len) : (head += 1) {
         const id = queue.items[head];
         if (air.relations[id].kind == .variable) break :search id;
-        for (air.definitions) |definition| {
-            if (definition.relation != id) continue;
+        for (air.definitionsOf(id)) |i| {
+            const definition = air.definitions[i];
             for (air.instructions[definition.start..definition.end]) |inst| {
                 const callee = switch (inst.data) {
                     .call => |c| c.relation,
@@ -750,7 +853,7 @@ pub fn observable(air: *const Air, gpa: Allocator) Allocator.Error![]bool {
         // reads them, so a duplicate key, a second row, or a value that is
         // no key of its entity never goes unnoticed (the entity is keyed, so
         // it is a root too).
-        .relation => if (relation.side or relation.key_columns.len != 0 or relation.read_prefix != null or relation.key_of.len != 0 or relation.key_groups.len != 0 or isIntegrityReport(air, @intCast(id))) roots.appendAssumeCapacity(@intCast(id)),
+        .relation => if (relation.metadata.role == .side or relation.key != .none or relation.metadata.entities.key_of.len != 0 or relation.metadata.entities.key_groups.len != 0 or isIntegrityReport(air, @intCast(id))) roots.appendAssumeCapacity(@intCast(id)),
     };
     return air.reachable(gpa, roots.items);
 }
@@ -777,10 +880,10 @@ pub fn includeIntegrityRoots(air: *const Air, arena: Allocator, roots: *std.Arra
     for (air.integrity_checks) |check| for (check.owners) |owner|
         try edges.append(arena, .{ .from = owner, .to = check.report });
     for (air.relations, 0..) |relation, id| {
-        for (relation.key_of) |key| if (key) |entity| {
+        for (relation.metadata.entities.key_of) |key| if (key) |entity| {
             try edges.append(arena, .{ .from = @intCast(id), .to = entity });
         };
-        for (relation.key_groups) |group| try edges.append(arena, .{ .from = @intCast(id), .to = group.entity });
+        for (relation.metadata.entities.key_groups) |group| try edges.append(arena, .{ .from = @intCast(id), .to = group.entity });
     }
     if (edges.items.len == 0) return;
     const checks = try Calls.Graph.init(arena, air.relations.len, edges.items, false);
@@ -823,18 +926,38 @@ pub fn retainReachable(air: *Air, gpa: Allocator, roots: []const RelationId) All
 
 /// Column names of relation `id` for table headings: the parameter names of
 /// its first definition, or `k0`, `k1`, ... when it has none (an external
-/// or generated relation). Names point into `air` or are allocated in `a`.
-pub fn columnNames(air: *const Air, a: Allocator, id: RelationId) Allocator.Error![]const []const u8 {
+/// or generated relation). The outer slice belongs to `a`; names point
+/// into `air` or are allocated in `a`.
+pub fn columnNames(air: *const Air, a: Allocator, id: RelationId) Allocator.Error![][]const u8 {
     const width = air.relations[id].columns.len;
     const names = try a.alloc([]const u8, width);
-    const parameters: []const Ref = for (air.definitions) |definition| {
-        if (definition.relation == id) break definition.parameters;
-    } else &.{};
+    const parameters: []const Ref = if (air.firstDefinition(id)) |d| d.parameters else &.{};
     for (names, 0..) |*name, i| name.* = if (parameters.len == width) switch (air.instructions[parameters[i]].data) {
         .arg => |text| text,
         else => try std.fmt.allocPrint(a, "k{d}", .{i}),
     } else try std.fmt.allocPrint(a, "k{d}", .{i});
     return names;
+}
+
+test "definition index preserves interleaved heads and follows reachability compaction" {
+    const gpa = std.testing.allocator;
+    var air = try analyzeSource(gpa,
+        \\define item(x: i64) { x = 1 }
+        \\define unused(x: i64) { x = 2 }
+        \\define item(y: i64) { y = 3 }
+        \\define picked(x: i64) { item(x) }
+    );
+    defer air.deinit();
+    try std.testing.expectEqual(0, air.diagnostics.len);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, air.definitionsOf(0));
+    try air.retainReachable(gpa, &.{2});
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, air.definitionsOf(0));
+    try std.testing.expectEqual(0, air.definitionCount(1));
+    try std.testing.expect(air.firstDefinition(1) == null);
+    try std.testing.expectEqual(2, air.firstDefinition(2).?.relation);
+    const names = try air.columnNames(gpa, 0);
+    defer gpa.free(names);
+    try std.testing.expectEqualStrings("x", names[0]);
 }
 
 test "observable relations include the dependencies of disconnected decisions" {
@@ -1170,8 +1293,8 @@ pub fn render(air: *const Air, w: *std.Io.Writer) std.Io.Writer.Error!void {
         }
         try w.writeAll(")");
         if (relation.kind == .variable) {
-            try w.print(" keys={d} decisions=", .{relation.key_count});
-            for (relation.decisions, 0..) |decision, i| {
+            try w.print(" keys={d} decisions=", .{relation.kind.variable.key_count});
+            for (relation.kind.variable.decisions, 0..) |decision, i| {
                 if (i != 0) try w.writeAll(",");
                 try w.writeAll(@tagName(decision));
             }
@@ -2095,6 +2218,8 @@ test "keys, entities, and updates: diagnostics" {
         \\4: syntax_error: 1:29: head parameter 'cost' needs a type, e.g. cost: i64; `mica fmt --add-types` adds inferred ones
         \\5: type_mismatch: 1:87: incompatible types: E and F
         \\6: type_mismatch: 1:95: incompatible types: string and E
+        \\7: invalid_declaration: 1:41: conflicting keys for 'r'
+        \\8: invalid_declaration: 1:41: conflicting keys for 'r'
         \\
     , diagnosticsFor(&.{
         "define r(a: i64) -> (b: i64, c: i64) { (1, 2, 3) } define r(a: i64, b: i64) -> i64 { (2, 3, 4) }",
@@ -2105,6 +2230,9 @@ test "keys, entities, and updates: diagnostics" {
         "entity E(id: string) { cost }",
         "entity E(id: string); entity F(id: string); define same(e: E) { exists f { F(f) and e = f } }",
         "entity E(id: string); define plain(s: string) { s = \"a\" } define mixed(e: E) { E(e) and plain(e) }",
+        // A scalar and a keyed head disagree in either declaration order.
+        "define r -> (a: i64, b: i64) { (1, 2) } define r(a: i64) -> (b: i64) { (2, 3) }",
+        "define r(a: i64) -> (b: i64) { (1, 2) } define r -> (a: i64, b: i64) { (2, 3) }",
     }));
 }
 
@@ -2306,11 +2434,8 @@ test "expectations that read a decision or the solution hold after solving" {
     for (air.after_solve) |name| try out.writer.print(" {s}", .{name});
     try out.writer.writeAll("\nbefore solving:");
     for (air.relations, 0..) |relation, id| {
-        if (!relation.expect and !relation.instances) continue;
-        const defined = for (air.definitions) |definition| {
-            if (definition.relation == id) break true;
-        } else false;
-        if (defined) try out.writer.print(" {s}", .{relation.name});
+        if (relation.metadata.role != .expectation and relation.metadata.role != .instances) continue;
+        if (air.definitionCount(@intCast(id)) != 0) try out.writer.print(" {s}", .{relation.name});
     }
     try out.writer.writeByte('\n');
     try snaptest.snap(@src(),
@@ -2434,11 +2559,11 @@ test "defs and requirements read the run's results between solves" {
     try out.writer.writeAll("after solving:");
     for (air.after_solve) |name| try out.writer.print(" {s}", .{name});
     try out.writer.writeAll("\nresults:");
-    for (air.relations) |relation| if (relation.results) {
+    for (air.relations) |relation| if (relation.metadata.role == .results) {
         try out.writer.print(" {s}/{d}", .{ relation.name, relation.columns.len });
     };
     try out.writer.writeAll("\nreads results:");
-    for (air.relations) |relation| if (relation.reads_results and !relation.results) try out.writer.print(" {s}", .{relation.name});
+    for (air.relations) |relation| if (relation.metadata.properties.reads_results and relation.metadata.role != .results) try out.writer.print(" {s}", .{relation.name});
     try out.writer.writeByte('\n');
     try snaptest.snap(@src(),
         \\after solving: low
@@ -3073,7 +3198,7 @@ test "a definition of a decision value does not select rows" {
     );
     defer air.deinit();
     try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
-    try std.testing.expectEqualSlices(bool, &.{ false, true }, air.relations[2].symbolic);
+    try std.testing.expectEqualSlices(bool, &.{ false, true }, air.relations[2].metadata.properties.symbolic);
     var tested = try analyzeSource(std.testing.allocator,
         \\use std::{sum};
         \\define item { 1; 2 }
@@ -3150,9 +3275,9 @@ test "columns that hold decision values are read off the syntax before lowering,
         try writer.writer.writeByte('\n');
     }
     for (air.relations) |relation| {
-        if (relation.symbolic.len == 0) continue;
+        if (relation.metadata.properties.symbolic.len == 0) continue;
         try writer.writer.print("{s}:", .{relation.name});
-        for (relation.symbolic) |symbolic| try writer.writer.print(" {s}", .{if (symbolic) "symbolic" else "data"});
+        for (relation.metadata.properties.symbolic) |symbolic| try writer.writer.print(" {s}", .{if (symbolic) "symbolic" else "data"});
         try writer.writer.writeByte('\n');
     }
     try snaptest.snap(@src(),
@@ -3184,9 +3309,9 @@ test "the columns that depend on decisions are inferred" {
     var writer: std.Io.Writer.Allocating = .init(gpa);
     defer writer.deinit();
     for (air.relations) |relation| {
-        if (relation.symbolic.len == 0) continue;
+        if (relation.metadata.properties.symbolic.len == 0) continue;
         try writer.writer.print("{s}:", .{relation.name});
-        for (relation.symbolic) |symbolic| try writer.writer.print(" {s}", .{if (symbolic) "symbolic" else "data"});
+        for (relation.metadata.properties.symbolic) |symbolic| try writer.writer.print(" {s}", .{if (symbolic) "symbolic" else "data"});
         try writer.writer.writeByte('\n');
     }
     try snaptest.snap(@src(),

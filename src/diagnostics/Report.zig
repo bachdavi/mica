@@ -134,7 +134,7 @@ pub fn falseInstances(self: Report, model: *const SolverModel) !void {
         if (count > report_limit) continue;
         const instance = model.roots[root];
         message.clearRetainingCapacity();
-        if (self.plan.relations[instance.declaration].choice_view != null) {
+        if (self.plan.relations[instance.declaration].role.choiceView() != null) {
             try message.writer.writeAll("choice ");
             try writeTuple(&message.writer, instance.name, instance.keys);
             try message.writer.writeAll(" has no admissible candidate, so the model is infeasible");
@@ -171,7 +171,7 @@ pub fn recursiveChanges(self: Report, air: *const Air) !void {
 pub fn emptyRequirements(self: Report, model: *const SolverModel) !void {
     const plan = self.plan;
     for (plan.rules, 0..) |rule, i| {
-        if (rule.sink != .requirement or plan.relations[rule.target].expect) continue;
+        if (rule.sink != .requirement or plan.relations[rule.target].role == .expectation) continue;
         // A lazy requirement selects its instances after each solve.
         if (plan.relations[rule.target].round) continue;
         const repeated = for (plan.rules[0..i]) |earlier| {
@@ -208,7 +208,7 @@ pub fn expectFailures(self: Report, model: *const SolverModel) !bool {
     for (model.expect_failures) |failure| {
         message.clearRetainingCapacity();
         const relation = self.plan.relations[failure.declaration];
-        const entity: ?[]const u8 = if (relation.entity) |id| self.plan.relations[id].name else null;
+        const entity: ?[]const u8 = if (relation.role.expectation.entity) |id| self.plan.relations[id].name else null;
         try failure.write(&message.writer, relation.names, entity);
         try self.atDeclaration(failure.declaration, .err, message.written());
         try failure.writeTable(std.heap.page_allocator, self.err, relation.names);
@@ -254,14 +254,14 @@ fn missingKeys(sink: anytype, gpa: std.mem.Allocator, plan: *const Plan, state: 
     var any = false;
     for (plan.relations, 0..) |relation, id| {
         if (!is_evaluated[id]) continue;
-        const groups = try gpa.alloc(Air.KeyGroup, relation.key_of.len + relation.key_groups.len);
+        const groups = try gpa.alloc(Air.KeyGroup, relation.entities.key_of.len + relation.entities.key_groups.len);
         defer gpa.free(groups);
         var count: usize = 0;
-        for (relation.key_of, 0..) |maybe_entity, column| if (maybe_entity) |entity| {
+        for (relation.entities.key_of, 0..) |maybe_entity, column| if (maybe_entity) |entity| {
             groups[count] = .{ .column = @intCast(column), .entity = entity };
             count += 1;
         };
-        for (relation.key_groups) |group| {
+        for (relation.entities.key_groups) |group| {
             groups[count] = group;
             count += 1;
         }
@@ -269,7 +269,7 @@ fn missingKeys(sink: anytype, gpa: std.mem.Allocator, plan: *const Plan, state: 
             const entity = group.entity;
             const column = group.column;
             if (!is_evaluated[entity]) continue;
-            const keys = plan.relations[entity].key_columns;
+            const keys = plan.relations[entity].key.columns;
             const columns = try gpa.alloc(u32, keys.len);
             defer gpa.free(columns);
             for (columns, 0..) |*target, i| target.* = column + @as(u32, @intCast(i));
@@ -359,7 +359,7 @@ fn integrityMessage(gpa: std.mem.Allocator, plan: *const Plan, state: *const Dat
 pub fn entityLiterals(self: Report, air: *const Air, state: *const Database) !void {
     const plan = self.plan;
     for (air.entity_literals) |literal| {
-        const keys = plan.relations[literal.entity].key_columns;
+        const keys = plan.relations[literal.entity].key.columns;
         if (keys.len != 1) continue;
         if (!evaluated(plan, literal.entity)) continue;
         const relation = &state.relations[literal.entity];
@@ -486,9 +486,9 @@ pub fn duplicateMessage(buffer: []u8, plan: *const Plan, duplicate: evaluator.Du
         "keep one"
     else
         "keep one per key";
-    const prefix = plan.relations[duplicate.relation].read_prefix;
+    const prefix = plan.relations[duplicate.relation].key.readPrefix();
     if (prefix == 0)
-        // Read by value (`Plan.Relation.read_prefix`): a key of no columns.
+        // Read by value (`Air.Key.prefix`): a key of no columns.
         return std.fmt.bufPrint(buffer, "grounding failed: '{s}' has several rows, but it is read as a value (`{s}`), which needs at most one; keep one, or join its rows with a call, e.g. `exists v {{ {s}(v) and ... }}`", .{ name, name, name });
     if (prefix) |width| {
         // Read by a prefix of its columns: a key of them.

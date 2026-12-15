@@ -160,6 +160,39 @@ test "benchmark: compiler analyze" {
     try run(.analyze, @src());
 }
 
+test "benchmark: compiler definition index" {
+    var bench = Bench.init(@src());
+    defer bench.deinit();
+    const gpa = std.testing.allocator;
+    const relations = bench.parameter("relations", 16, 16384);
+    const iterations = bench.parameter("iterations", 1, 6500);
+    // Interleave two definitions per relation so each lookup gathers
+    // nonadjacent definitions, as when separate files extend a relation.
+    const definitions = try gpa.alloc(Air.Definition, 2 * relations);
+    defer gpa.free(definitions);
+    for (definitions, 0..) |*d, i| d.* = .{
+        .relation = @intCast(i % relations),
+        .parameters = &.{},
+        .start = @intCast(i),
+        .end = @intCast(i + 1),
+        .body = @intCast(i),
+    };
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var checksum: u64 = 0;
+    bench.start();
+    for (0..iterations) |_| {
+        _ = scratch.reset(.retain_capacity);
+        const index = try Air.DefinitionIndex.init(scratch.allocator(), relations, definitions);
+        for (0..relations) |id| {
+            for (index.get(@intCast(id))) |i| checksum +%= definitions[i].body;
+        }
+    }
+    const elapsed = bench.stop();
+    bench.report("checksum={d}", .{checksum});
+    bench.timing("build and traverse", elapsed);
+}
+
 test "benchmark: compiler analyze entity choices" {
     var bench = Bench.init(@src());
     defer bench.deinit();

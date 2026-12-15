@@ -408,7 +408,7 @@ fn variableOrigin(plan: *const Plan, id: Plan.OpId, col: u32, depth: usize) ?Ori
             if (s.source != .relation) return null;
             const rel = plan.relations[s.source.relation];
             if (rel.kind != .variable) return null;
-            for (s.arguments, 0..) |arg, i| if (arg == .column and arg.column == col) return if (i >= rel.key_count) .{ .relation = s.source.relation, .column = i - rel.key_count, .scan = id } else null;
+            for (s.arguments, 0..) |arg, i| if (arg == .column and arg.column == col) return if (i >= rel.kind.variable.key_count) .{ .relation = s.source.relation, .column = i - rel.kind.variable.key_count, .scan = id } else null;
             return null;
         },
         .project => |p| return variableOrigin(plan, p.input, p.indices[col], depth - 1),

@@ -237,7 +237,7 @@ fn permute(gpa: Allocator, relation: *Relation, order: ?[]const u32) Relation.Er
 
 /// Records each keyed relation of `stage` with two rows of the same key in
 /// `duplicates`, or without it fails with `DuplicateKey`, setting `failed`.
-/// A relation read by value without keys (`Plan.Relation.read_prefix`) has
+/// A relation read by value without keys (`Air.Key.prefix`) has
 /// a key of the prefix it is read by: of no columns for `fee`, so any two
 /// rows share it. Rows of guarded relations hold under conditions on
 /// decisions, so their keys are not compared.
@@ -245,15 +245,13 @@ fn checkKeys(gpa: Allocator, plan: *const Plan, state: *const Database, stage: P
     for (stage.relations) |id| {
         const plan_relation = plan.relations[id];
         if (plan_relation.guarded) continue;
-        // Analysis records a prefix only for relations without keys.
-        assert(plan_relation.read_prefix == null or plan_relation.key_columns.len == 0);
-        const prefix = if (plan_relation.read_prefix) |width| try gpa.alloc(u32, width) else null;
+        if (plan_relation.key == .none) continue;
+        const prefix = if (plan_relation.key.readPrefix()) |width| try gpa.alloc(u32, width) else null;
         defer if (prefix) |columns| gpa.free(columns);
         if (prefix) |columns| for (columns, 0..) |*column, c| {
             column.* = @intCast(c);
         };
-        const keys = prefix orelse plan_relation.key_columns;
-        if (keys.len == 0 and prefix == null) continue;
+        const keys = prefix orelse plan_relation.key.columns;
         const relation = &state.relations[id];
         const found = try duplicateKeys(gpa, relation, keys) orelse continue;
         const list = duplicates orelse {

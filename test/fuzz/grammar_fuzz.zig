@@ -1266,8 +1266,8 @@ fn checkDependencies(a: Allocator, source: [:0]const u8, columns: []const Column
     for (air.definitions) |definition| {
         const relation = air.relations[definition.relation];
         // A relation inlined at its calls has no columns of its own.
-        if (relation.symbolic.len != definition.parameters.len) continue;
-        for (definition.parameters, relation.symbolic) |parameter, inferred| {
+        if (relation.metadata.properties.symbolic.len != definition.parameters.len) continue;
+        for (definition.parameters, relation.metadata.properties.symbolic) |parameter, inferred| {
             const name = switch (air.instructions[parameter].data) {
                 .arg => |text| text,
                 else => continue,

@@ -264,7 +264,7 @@ const Compiled = struct {
         return state;
     }
 
-    /// One line per entity-typed column (`Plan.Relation.key_of`) with values
+    /// One line per entity-typed column (`Plan.Relation.entities.key_of`) with values
     /// that are not keys of its entity, as `mica build run` reports them.
     fn missingKeys(self: *const Compiled, a: std.mem.Allocator, directory: []const u8) ![]u8 {
         var grounding = try Grounding.init(a);
@@ -276,14 +276,14 @@ const Compiled = struct {
         var out: std.Io.Writer.Allocating = .init(a);
         errdefer out.deinit();
         for (self.plan.relations, 0..) |relation, id| {
-            for (relation.key_of, 0..) |maybe_entity, column| {
+            for (relation.entities.key_of, 0..) |maybe_entity, column| {
                 const entity = maybe_entity orelse continue;
-                const missing = try Evaluator.missingKeys(a, &state.relations[id], &.{@intCast(column)}, &state.relations[entity], self.plan.relations[entity].key_columns) orelse continue;
+                const missing = try Evaluator.missingKeys(a, &state.relations[id], &.{@intCast(column)}, &state.relations[entity], self.plan.relations[entity].key.columns) orelse continue;
                 defer a.free(missing.sample);
                 try out.writer.print("{s} column {d}: {d} no key of {s}, e.g. {s}\n", .{ relation.name, column + 1, missing.count, self.plan.relations[entity].name, missing.sample });
             }
-            for (relation.key_groups) |group| {
-                const keys = self.plan.relations[group.entity].key_columns;
+            for (relation.entities.key_groups) |group| {
+                const keys = self.plan.relations[group.entity].key.columns;
                 const columns = try a.alloc(u32, keys.len);
                 defer a.free(columns);
                 for (columns, 0..) |*column, i| column.* = group.column + @as(u32, @intCast(i));
@@ -294,7 +294,7 @@ const Compiled = struct {
         }
         for (self.air.integrity_checks) |cast| {
             if (cast.kind != .cast) continue;
-            const keys = self.plan.relations[cast.kind.cast].key_columns;
+            const keys = self.plan.relations[cast.kind.cast].key.columns;
             const columns = try a.alloc(u32, keys.len);
             defer a.free(columns);
             for (columns, 0..) |*column, i| column.* = @intCast(i);

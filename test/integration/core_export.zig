@@ -88,7 +88,7 @@ pub fn write(a: Allocator, air: *const Air, w: *std.Io.Writer, external: ?Extern
         try writeScan(w, a, external.?, scan, index);
     }
     for (core.declarations) |d| {
-        if (air.relations[d.definition.relation].head_domain) |check| if (air.relations[check.target].kind == .variable) continue;
+        if (air.relations[d.definition.relation].headDomain()) |check| if (air.relations[check.target].kind == .variable) continue;
         if (!first) try w.writeAll(",");
         first = false;
         try e.declaration(d, w);
@@ -98,7 +98,7 @@ pub fn write(a: Allocator, air: *const Air, w: *std.Io.Writer, external: ?Extern
     try w.writeAll("],\"domains\":[");
     first = true;
     for (air.relations, 0..) |relation, id| {
-        const check = relation.head_domain orelse continue;
+        const check = relation.headDomain() orelse continue;
         if (air.relations[check.target].kind != .variable) continue;
         if (!first) try w.writeAll(",");
         first = false;
@@ -120,18 +120,18 @@ pub fn write(a: Allocator, air: *const Air, w: *std.Io.Writer, external: ?Extern
         try w.writeAll("]");
     }
     // `key` columns: at most one row per key (`Program.KeyViolated`). A
-    // relation read by value without keys (`Air.Relation.read_prefix`) has
+    // relation read by value without keys (`Air.Key.prefix`) has
     // a key of that prefix: of no columns for `fee`, at most one row.
     try w.writeAll("],\"keys\":[");
     var first_key = true;
     for (air.relations, 0..) |relation, id| {
-        if (relation.kind != .relation or (relation.key_columns.len == 0 and relation.read_prefix == null)) continue;
+        if (relation.kind != .relation or relation.key == .none) continue;
         if (!first_key) try w.writeAll(",");
         first_key = false;
         try w.print("{{\"rel\":\"r{d}\",\"cols\":[", .{id});
-        if (relation.read_prefix) |width| {
+        if (relation.key.readPrefix()) |width| {
             for (0..width) |column| try w.print("{s}{d}", .{ if (column == 0) "" else ",", column });
-        } else for (relation.key_columns, 0..) |column, i| try w.print("{s}{d}", .{ if (i == 0) "" else ",", column });
+        } else for (relation.key.declared(), 0..) |column, i| try w.print("{s}{d}", .{ if (i == 0) "" else ",", column });
         try w.writeAll("]}");
     }
     try w.writeAll("]}");
@@ -189,13 +189,13 @@ const Elaborator = struct {
                 try w.writeAll("}}");
             },
             .variable => {
-                const keys = d.parameters[0..@min(relation.key_count, d.parameters.len)];
+                const keys = d.parameters[0..@min(relation.kind.variable.key_count, d.parameters.len)];
                 try w.print("{{\"var\":{{\"rel\":\"r{d}\",\"keys\":", .{d.relation});
                 try writeVars(w, keys);
                 try w.writeAll(",\"cols\":[");
                 for (d.parameters[keys.len..], 0..) |col, i| {
                     if (i != 0) try w.writeAll(",");
-                    const kind = if (i < relation.decisions.len) @tagName(relation.decisions[i]) else "continuous";
+                    const kind = if (i < relation.kind.variable.decisions.len) @tagName(relation.kind.variable.decisions[i]) else "continuous";
                     try w.print("[\"v{d}\",\"{s}\"]", .{ col, kind });
                 }
                 try w.writeAll("],\"body\":");
@@ -203,7 +203,7 @@ const Elaborator = struct {
                 try w.writeAll("}}");
             },
             .requirement => {
-                const keyword = if (relation.expect) "check" else "require";
+                const keyword = if (relation.metadata.role == .expectation) "check" else "require";
                 try w.print("{{\"{s}\":{{\"rel\":\"r{d}\",\"keys\":", .{ keyword, d.relation });
                 try writeVars(w, d.parameters);
                 var hidden: std.ArrayList(Ref) = .empty;
@@ -218,9 +218,9 @@ const Elaborator = struct {
                 try writeFormula(w, closed);
                 try w.writeAll("}}");
             },
-            .minimize, .maximize => |sense| {
+            .minimize, .maximize => {
                 if (d.parameters.len == 0) return error.Unsupported;
-                try w.print("{{\"objective\":{{\"sense\":\"{s}\",\"rel\":\"r{d}\",\"result\":\"v{d}\",\"body\":", .{ @tagName(sense), d.relation, d.parameters[d.parameters.len - 1] });
+                try w.print("{{\"objective\":{{\"sense\":\"{s}\",\"rel\":\"r{d}\",\"result\":\"v{d}\",\"body\":", .{ @tagName(relation.kind), d.relation, d.parameters[d.parameters.len - 1] });
                 try writeFormula(w, body);
                 try w.writeAll("}}");
             },
@@ -428,7 +428,7 @@ const Elaborator = struct {
                 // `exists f { r(..., f, ...) and f = c }`.
                 var tests: std.ArrayList(struct { variable: Ref, value: Ref }) = .empty;
                 for (a.args, args, 0..) |arg, *t, i| {
-                    if (called.kind == .variable and i >= called.key_count and !e.isVariable(arg)) {
+                    if (called.kind == .variable and i >= called.kind.variable.key_count and !e.isVariable(arg)) {
                         const fresh: Ref = @intCast(e.air.instructions.len + e.fresh);
                         e.fresh += 1;
                         t.* = .{ .variable = fresh };

@@ -736,7 +736,7 @@ pub fn addTypes(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnost
         const relation = air.relations[definition.relation];
         // Instance and comparison-side relations reuse the `forall`
         // binders of a check. None of these are typed head parameters.
-        if (relation.instances or relation.side or relation.kind == .requirement) continue;
+        if (relation.metadata.role == .instances or relation.metadata.role == .side or relation.kind == .requirement) continue;
         const columns = relation.columns;
         for (definition.parameters, columns[0..definition.parameters.len]) |ref, ty| {
             const inst = air.instructions[ref];

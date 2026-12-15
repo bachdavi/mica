@@ -111,12 +111,12 @@ pub fn declare(a: *Analyzer, index: Ast.Node.Index, scope_start: usize, ty: Type
         return a.fail(.duplicate_variable, token, "variable '{s}' is already declared in an enclosing scope, and a variable cannot shadow another; rename this one", .{name});
     }
     for (a.lowering.decision_params) |param| {
-        if (std.mem.eql(u8, a.instructions.items[param].data.arg, name))
+        if (std.mem.eql(u8, a.builder.instructions.items[param].data.arg, name))
             return a.fail(.duplicate_variable, token, "variable '{s}' is already declared as a decision column, and a variable cannot shadow another; rename this one", .{name});
     }
     const owned = try a.gpa.dupe(u8, name);
     const label = if (synthetic and a.tree.tokenTag(token) != .identifier) label: {
-        if (!head or a.relations.items[a.lowering.relation].choice_view == null) break :label "value";
+        if (!head or a.builder.relations.items[a.lowering.relation].choiceView() == null) break :label "value";
         // An unnamed entity result still needs a column label for saved
         // rows. It is not a source binding.
         var candidate: []const u8 = "candidate";
@@ -132,18 +132,18 @@ pub fn declare(a: *Analyzer, index: Ast.Node.Index, scope_start: usize, ty: Type
 /// one variable per key column, typed `types`, named after the key
 /// fields (`j.order`). Returns them.
 pub fn declareComposite(a: *Analyzer, index: Ast.Node.Index, scope_start: usize, entity: u32, column_types: []const TypeVar, head: bool) Error![]const Ref {
-    const e = a.entities.items[entity];
+    const e = a.entities.types.items[entity];
     assert(column_types.len == e.width);
     const token = a.tree.nodeMainToken(index);
     const first = try declare(a, index, scope_start, column_types[0], head);
     const binding = &a.lowering.bindings.items[a.lowering.bindings.items.len - 1];
     const parts = try a.gpa.alloc(Ref, e.width);
     const fields = entity_analysis.entityFields(a, entity_analysis.entityOf(a, e.relation).?);
-    const base = if (head) a.instructions.items[first].data.arg else binding.name;
+    const base = if (head) a.builder.instructions.items[first].data.arg else binding.name;
     for (parts, column_types, 0..) |*part, ty, i| {
         const name = try std.fmt.allocPrint(a.gpa, "{s}.{s}", .{ base, fields[e.key + i] });
         const data: Inst.Data = if (head) .{ .arg = name } else .{ .variable = name };
-        if (i == 0) a.instructions.items[first].data = data;
+        if (i == 0) a.builder.instructions.items[first].data = data;
         part.* = if (i == 0) first else try a.emit(token, data, ty);
     }
     binding.parts = parts;
@@ -164,11 +164,11 @@ pub fn declareBinders(a: *Analyzer, nodes: []const Ast.Node.Index, domain: ?Ast.
             try variables.append(a.gpa, try declare(a, node, scope_start, try Types.newType(a), false));
             continue;
         }
-        const e = a.entities.items[entity];
+        const e = a.entities.types.items[entity];
         const column_types = try a.scratch.alloc(TypeVar, e.width);
         for (column_types, 0..) |*ty, part| {
             ty.* = try Types.newType(a);
-            try Types.unify(a, ty.*, a.columns.items[e.relation][e.key + part], a.tree.nodeMainToken(node));
+            try Types.unify(a, ty.*, a.inference.columns.items[e.relation][e.key + part], a.tree.nodeMainToken(node));
         }
         try variables.appendSlice(a.gpa, try declareComposite(a, node, scope_start, entity, column_types, false));
     }
@@ -208,18 +208,18 @@ pub fn recordRead(a: *Analyzer, index: Ast.Node.Index) Error!?RelationId {
     const read = Names.readOf(a, index) orelse return null;
     const name = try Names.resolveName(a, read.name);
     if (isStandard(name)) return null;
-    if (a.names.relations.get(name)) |id| if (a.constants.contains(id)) return null;
+    if (a.names.relations.get(name)) |id| if (a.decls.constants.contains(id)) return null;
     const id = try Names.referencedRelation(a, read.name);
     const keys = (try lookups.declaredKeys(a, id)) orelse return null;
-    if (a.columns.items[id].len <= keys.keys.len + 1 or lookups.valueGroup(a, id) != null) return null;
+    if (a.inference.columns.items[id].len <= keys.keys.len + 1 or lookups.valueGroup(a, id) != null) return null;
     return id;
 }
 
 fn checkConstantShadow(a: *Analyzer, token: Ast.TokenIndex, name: []const u8) Error!void {
-    if (a.constants.count() == 0) return;
+    if (a.decls.constants.count() == 0) return;
     const resolved = try Names.visibleName(a, name, token) orelse return;
     const id = a.names.relations.get(resolved) orelse return;
-    if (a.constants.contains(id)) return a.fail(.duplicate_variable, token, "'{s}' cannot shadow a module constant", .{name});
+    if (a.decls.constants.contains(id)) return a.fail(.duplicate_variable, token, "'{s}' cannot shadow a module constant", .{name});
 }
 
 fn localName(a: *Analyzer, node: Ast.Node.Index) Error![]const u8 {
@@ -257,17 +257,17 @@ pub const Local = struct {
         // Multiple fields or references in one expression share the read.
         for (a.lowering.pending.items[a.lowering.pending_base..]) |p| if (p.local == local)
             return .{ .start = local.start, .offset = p.result - local.reads[0].result };
-        const shift = Shift{ .start = local.start, .offset = @as(Ref, @intCast(a.instructions.items.len)) - local.start };
-        try a.instructions.ensureUnusedCapacity(a.gpa, local.instructions.len);
-        try a.inst_types.appendSlice(a.scratch, local.types);
+        const shift = Shift{ .start = local.start, .offset = @as(Ref, @intCast(a.builder.instructions.items.len)) - local.start };
+        try a.builder.instructions.ensureUnusedCapacity(a.gpa, local.instructions.len);
+        try a.inference.inst_types.appendSlice(a.scratch, local.types);
         for (local.instructions) |original| {
             var inst = original;
             if (shift.offset != 0) inst.data = try optimize.mapData(a.gpa, original.data, shift);
-            a.instructions.appendAssumeCapacity(inst);
+            a.builder.instructions.appendAssumeCapacity(inst);
         }
-        try a.edges.appendSlice(a.scratch, local.edges);
-        try a.cast_checks.ensureUnusedCapacity(a.scratch, local.checks.len);
-        for (local.checks) |check| a.cast_checks.appendAssumeCapacity(.{ .site = check.site, .formula = try shift.map(check.formula) });
+        try a.builder.edges.appendSlice(a.scratch, local.edges);
+        try a.casts.checks.ensureUnusedCapacity(a.scratch, local.checks.len);
+        for (local.checks) |check| a.casts.checks.appendAssumeCapacity(.{ .site = check.site, .formula = try shift.map(check.formula) });
         try a.lowering.pending.ensureUnusedCapacity(a.scratch, local.reads.len);
         for (local.reads, 0..) |read, i| {
             var p = read;
@@ -283,9 +283,9 @@ pub const Local = struct {
     /// Formula and domain uses have independent witnesses and inherit
     /// the polarity of the use, not the position of the `let`.
     pub fn predicate(local: *const Local, a: *Analyzer, negative: bool, token: Ast.TokenIndex) Error!Shift {
-        const edges = a.edges.items.len;
+        const edges = a.builder.edges.items.len;
         const shift = try local.use(a);
-        if (negative) for (a.edges.items[edges..]) |*edge| {
+        if (negative) for (a.builder.edges.items[edges..]) |*edge| {
             edge.negative = !edge.negative;
         };
         if (local.bounds.len != 0 and a.lowering.bounds_forbidden)
@@ -302,9 +302,9 @@ pub const Local = struct {
 pub fn lowerLocals(a: *Analyzer, items: Ast.Node.SubRange) Error!void {
     for (a.tree.span(items)) |item| {
         const top = a.lowering.bindings.items.len;
-        const start = a.instructions.items.len;
-        const edges = a.edges.items.len;
-        const checks = a.cast_checks.items.len;
+        const start = a.builder.instructions.items.len;
+        const edges = a.builder.edges.items.len;
+        const checks = a.casts.checks.items.len;
         const bounds = a.lowering.decision_bounds.items.len;
         const base = enterPending(a);
         defer a.lowering.pending_base = base;
@@ -317,19 +317,18 @@ pub fn lowerLocals(a: *Analyzer, items: Ast.Node.SubRange) Error!void {
         local.* = .{
             .source = a.ungrouped(a.tree.nodeData(item).binding.value),
             .start = @intCast(start),
-            .instructions = try a.scratch.dupe(Inst, a.instructions.items[start..]),
-            .types = try a.scratch.dupe(?TypeVar, a.inst_types.items[start..]),
+            .instructions = try a.scratch.dupe(Inst, a.builder.instructions.items[start..]),
+            .types = try a.scratch.dupe(?TypeVar, a.inference.inst_types.items[start..]),
             .reads = try a.scratch.dupe(Pending, a.lowering.pending.items[mark..]),
-            .edges = try a.scratch.dupe(Edge, a.edges.items[edges..]),
-            .checks = try a.scratch.dupe(CastCheck, a.cast_checks.items[checks..]),
+            .edges = try a.scratch.dupe(Edge, a.builder.edges.items[edges..]),
+            .checks = try a.scratch.dupe(CastCheck, a.casts.checks.items[checks..]),
             .bounds = try a.scratch.dupe(Definition.Bound, a.lowering.decision_bounds.items[bounds..]),
         };
         for (a.lowering.bindings.items[top..]) |*binding| binding.local = local;
-        a.instructions.shrinkRetainingCapacity(start);
-        a.inst_types.shrinkRetainingCapacity(start);
+        a.rewindInstructions(start);
         a.lowering.pending.shrinkRetainingCapacity(mark);
-        a.edges.shrinkRetainingCapacity(edges);
-        a.cast_checks.shrinkRetainingCapacity(checks);
+        a.builder.edges.shrinkRetainingCapacity(edges);
+        a.casts.checks.shrinkRetainingCapacity(checks);
         a.lowering.decision_bounds.shrinkRetainingCapacity(bounds);
     }
 }
@@ -360,11 +359,11 @@ fn namedDomain(a: *Analyzer, node: Ast.Node.Index) Error!?Ast.Node.Index {
     const read = Names.readOf(a, node) orelse return null;
     if (read.arguments.len != 0 or a.tree.tokenTag(a.tree.lastToken(node)) == .bracket_close) return null;
     const id = a.names.relations.get(try Names.resolveName(a, read.name)) orelse return null;
-    const signature = a.relations.items[id];
-    if (signature.module_constant) return null;
+    const signature = a.builder.relations.items[id];
+    if (signature.metadata.role == .module_constant) return null;
     if (try lookups.declaredKeys(a, id)) |declared| {
         if (declared.keys.len == 0) return null;
-    } else if (!signature.user_definition and !entity_analysis.isEntity(a, id)) return null;
+    } else if (!a.decls.isUserDefinition(id) and !entity_analysis.isEntity(a, id)) return null;
     _ = try Names.referencedRelation(a, read.name);
     return read.name;
 }
@@ -396,7 +395,7 @@ pub fn lowerDomain(a: *Analyzer, name: []const u8, index: Ast.Node.Index, negati
     // like `1 in xs` must not supply a range for `{ x for x }`.
     const bound = try reducers.projectionBounds(a, rows.input, rows.locals.items);
     defer bound.deinit(a.scratch);
-    for (keys) |key| try safety.requireBound(a, key, bound);
+    for (keys) |key| try safety.init(a).requireBound(key, bound);
     return .{ .name = name, .ref = rows.input, .parts = parts.items, .domain = .{ .layout = layout, .witnesses = rows.locals.items } };
 }
 
@@ -456,7 +455,7 @@ fn lowerLocal(a: *Analyzer, item: Ast.Node.Index) Error!void {
         return;
     }
     const value = try lowerTerm(a, b.value);
-    const ty = a.inst_types.items[value].?;
+    const ty = a.inference.inst_types.items[value].?;
     if (typed) try Types.annotate(a, ty, a.tree.nodeData(b.name).binding.value, null) else if (inferred(a.inference.info(ty).*)) try Types.constrain(a, ty, bit(try Types.resolvedType(a, ty, a.locations[token])), token);
     try a.lowering.bindings.append(a.scratch, .{ .name = name, .ref = value });
 }
@@ -464,7 +463,7 @@ fn lowerLocal(a: *Analyzer, item: Ast.Node.Index) Error!void {
 /// Conjunctions are flattened before planning. Keep the filter on
 /// each conjunct so it can follow an inferred key into a nested branch.
 fn markValueGuard(a: *Analyzer, guard: Ref) void {
-    const inst = &a.instructions.items[guard];
+    const inst = &a.builder.instructions.items[guard];
     if (inst.value_guard) return;
     inst.value_guard = true;
     if (inst.data == .logical_and) {
@@ -489,7 +488,7 @@ fn lowerConditional(a: *Analyzer, n: Ast.Node) Error!Ref {
     const result = try a.emit(token, .{ .variable = "$if" }, try Types.newType(a));
     const condition = try lowerGuard(a, c.condition);
     const negated = try a.emit(token, .{ .logical_not = condition }, null);
-    a.instructions.items[negated].conditional_guard = a.query_start == null;
+    a.builder.instructions.items[negated].conditional_guard = a.mode == .grounding;
     var branches: [2]Ref = undefined;
     for (&branches, [_]Ref{ condition, negated }, [_]Ast.Node.Index{ c.yes, c.no }) |*branch, guard, expr| {
         const base = enterPending(a);
@@ -542,14 +541,14 @@ pub fn lowerTerm(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
         .add, .subtract, .multiply, .divide, .remainder => |tag| {
             const lhs = try lowerTerm(a, n.data.node_and_node[0]);
             const rhs = try lowerTerm(a, n.data.node_and_node[1]);
-            const ty = a.inst_types.items[lhs].?;
+            const ty = a.inference.inst_types.items[lhs].?;
             if (tag == .remainder) for ([_]Ref{ lhs, rhs }) |operand| {
-                const mask = a.inference.info(a.inst_types.items[operand].?).mask;
+                const mask = a.inference.info(a.inference.inst_types.items[operand].?).mask;
                 var name: [maskNameCapacity]u8 = undefined;
                 if (mask & integer_types == 0) return a.fail(.type_mismatch, n.main_token, "'%' takes integer operands, found {s}", .{maskName(&name, mask)});
             };
             try Types.constrain(a, ty, if (tag == .remainder) integer_types else numeric_types, n.main_token);
-            try Types.unify(a, ty, a.inst_types.items[rhs].?, n.main_token);
+            try Types.unify(a, ty, a.inference.inst_types.items[rhs].?, n.main_token);
             const pair: Inst.Binary = .{ .lhs = lhs, .rhs = rhs };
             return a.emit(n.main_token, switch (tag) {
                 .add => .{ .add = pair },
@@ -583,7 +582,7 @@ pub fn lowerTerm(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
                 return a.emit(n.main_token, .{ .constant = .{ .f64 = if (magnitude == 0) 0 else -magnitude } }, ty);
             }
             const rhs = try lowerTerm(a, n.data.node);
-            const ty = a.inst_types.items[rhs].?;
+            const ty = a.inference.inst_types.items[rhs].?;
             try Types.constrain(a, ty, numeric_types, n.main_token);
             const zero = try a.emit(n.main_token, .{ .constant = .{ .u64 = 0 } }, ty);
             return a.emit(n.main_token, .{ .subtract = .{ .lhs = zero, .rhs = rhs } }, ty);
@@ -613,7 +612,7 @@ pub fn lowerTerm(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
                 if (binding.local) |local| return (try local.use(a)).map(binding.ref);
                 return binding.ref;
             }
-            const e = a.entities.items[binding.entity];
+            const e = a.entities.types.items[binding.entity];
             return a.fail(.type_mismatch, n.main_token, "'{s}' is a key of {s}, which has {d} key columns, so it is not one value here; pass it whole to a relation, compare it, or read a field, e.g. `{s}.{s}`", .{ text, e.name, e.width, text, entity_analysis.entityFields(a, entity_analysis.entityOf(a, e.relation).?)[e.key] });
         }
         const failure = a.fail(.unbound_variable, n.main_token, "variable '{s}' is not declared; use a head parameter or quantifier", .{text});
@@ -665,7 +664,7 @@ pub fn lowerTerm(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
 pub fn literalValue(a: *Analyzer, index: Ast.Node.Index) Error!?Value {
     if (Names.readOf(a, index)) |read| {
         const id = a.names.relations.get(try Names.resolveName(a, read.name)) orelse return null;
-        if (read.arguments.len == 0 and a.constants.contains(id)) return try a.constantValue(id);
+        if (read.arguments.len == 0 and a.decls.constants.contains(id)) return try a.constantValue(id);
         return null;
     }
     switch (a.tree.nodeTag(index)) {
@@ -673,11 +672,11 @@ pub fn literalValue(a: *Analyzer, index: Ast.Node.Index) Error!?Value {
         else => return null,
     }
     const ref = try lowerTerm(a, index);
-    return a.instructions.items[ref].data.constant;
+    return a.builder.instructions.items[ref].data.constant;
 }
 
 pub fn dependency(a: *Analyzer, id: RelationId, negative: bool, token: Ast.TokenIndex) Allocator.Error!void {
-    try a.edges.append(a.scratch, .{ .from = a.lowering.relation, .to = id, .negative = negative, .token = token });
+    try a.builder.edges.append(a.scratch, .{ .from = a.lowering.relation, .to = id, .negative = negative, .token = token });
 }
 
 /// A reducer lowered inside a term, waiting for the innermost formula
@@ -764,7 +763,7 @@ fn wrapOperand(a: *Analyzer, mark: usize, formula: Ref, guard: bool) Error!Ref {
     var floating: std.ArrayList(Pending) = .empty;
     var kept = mark;
     for (a.lowering.pending.items[mark..]) |pending| {
-        const carry = if (guard) a.instructions.items[pending.formula].data == .reduce else pending.floats;
+        const carry = if (guard) a.builder.instructions.items[pending.formula].data == .reduce else pending.floats;
         if (carry) {
             // The conditional itself floats through enclosing `and`s.
             // Its aggregate result must remain in scope wherever it goes.
@@ -814,8 +813,8 @@ pub fn lowerComparison(a: *Analyzer, tag: Ast.Node.Tag, token: Ast.TokenIndex, l
     if (left != null or right != null) {
         if (left != right) {
             const entity = (left orelse right).?;
-            if (left != null and right != null) return a.fail(.type_mismatch, token, "a key of {s} is compared with a key of {s}", .{ a.entities.items[left.?].name, a.entities.items[right.?].name });
-            return a.fail(.type_mismatch, token, "a key of {s} is {d} values and compares only with another key of {s}; compare a field, e.g. `x.{s}`", .{ a.entities.items[entity].name, a.entities.items[entity].width, a.entities.items[entity].name, entity_analysis.entityFields(a, entity)[a.entities.items[entity].key] });
+            if (left != null and right != null) return a.fail(.type_mismatch, token, "a key of {s} is compared with a key of {s}", .{ a.entities.types.items[left.?].name, a.entities.types.items[right.?].name });
+            return a.fail(.type_mismatch, token, "a key of {s} is {d} values and compares only with another key of {s}; compare a field, e.g. `x.{s}`", .{ a.entities.types.items[entity].name, a.entities.types.items[entity].width, a.entities.types.items[entity].name, entity_analysis.entityFields(a, entity)[a.entities.types.items[entity].key] });
         }
         const lhs = try entity_analysis.lowerComposite(a, lhs_node);
         const rhs = try entity_analysis.lowerComposite(a, rhs_node);
@@ -859,8 +858,8 @@ fn compareKeys(a: *Analyzer, tag: Ast.Node.Tag, token: Ast.TokenIndex, lhs: []co
 }
 
 fn compare(a: *Analyzer, tag: Ast.Node.Tag, token: Ast.TokenIndex, lhs: Ref, rhs: Ref) Error!Ref {
-    try Types.unify(a, a.inst_types.items[lhs].?, a.inst_types.items[rhs].?, token);
-    if (tag != .equal and tag != .not_equal) try Types.constrain(a, a.inst_types.items[lhs].?, all_types & ~bit(.bool), token);
+    try Types.unify(a, a.inference.inst_types.items[lhs].?, a.inference.inst_types.items[rhs].?, token);
+    if (tag != .equal and tag != .not_equal) try Types.constrain(a, a.inference.inst_types.items[lhs].?, all_types & ~bit(.bool), token);
     const binary: Inst.Binary = .{ .lhs = lhs, .rhs = rhs };
     const data: Inst.Data = switch (tag) {
         .equal => .{ .equal = binary },
@@ -888,7 +887,7 @@ fn functionBound(a: *Analyzer, n: Ast.Node) Error!?Ref {
         if (function != (if (upper) types.Builtin.max else types.Builtin.min) and !(upper and function == .abs)) continue;
         if (read.arguments.len != function.arity().?) continue;
         const bound = try lowerTerm(a, if (upper) larger else smaller);
-        const bound_type = a.inst_types.items[bound].?;
+        const bound_type = a.inference.inst_types.items[bound].?;
         var formula: ?Ref = null;
         for (read.arguments) |argument| {
             const input = try lowerTerm(a, argument);
@@ -919,17 +918,17 @@ fn membershipTerms(a: *Analyzer, token: Ast.TokenIndex, target: Ast.Node.Index, 
         if (given != null or expected != no_entity) {
             if (given != expected) {
                 const name = a.tree.tokenSlice(a.tree.nodeMainToken(target));
-                if (expected == no_entity) return a.fail(.type_mismatch, a.tree.firstToken(node), "this is a key of {s}, but '{s}' does not hold keys of {s} here", .{ a.entities.items[given.?].name, name, a.entities.items[given.?].name });
-                if (given == null) return a.fail(.type_mismatch, a.tree.firstToken(node), "'{s}' holds keys of {s} here, which are {d} values: bind a variable of {s} (`x in {s}`), or one variable per column", .{ name, a.entities.items[expected].name, a.entities.items[expected].width, a.entities.items[expected].name, name });
-                return a.fail(.type_mismatch, a.tree.firstToken(node), "this is a key of {s}, but '{s}' holds keys of {s} here", .{ a.entities.items[given.?].name, name, a.entities.items[expected].name });
+                if (expected == no_entity) return a.fail(.type_mismatch, a.tree.firstToken(node), "this is a key of {s}, but '{s}' does not hold keys of {s} here", .{ a.entities.types.items[given.?].name, name, a.entities.types.items[given.?].name });
+                if (given == null) return a.fail(.type_mismatch, a.tree.firstToken(node), "'{s}' holds keys of {s} here, which are {d} values: bind a variable of {s} (`x in {s}`), or one variable per column", .{ name, a.entities.types.items[expected].name, a.entities.types.items[expected].width, a.entities.types.items[expected].name, name });
+                return a.fail(.type_mismatch, a.tree.firstToken(node), "this is a key of {s}, but '{s}' holds keys of {s} here", .{ a.entities.types.items[given.?].name, name, a.entities.types.items[expected].name });
             }
             try values.appendSlice(a.scratch, (try entity_analysis.lowerComposite(a, node)).parts);
             continue;
         }
         var value = try lowerTerm(a, node);
-        if (!safety.isVariable(a, value) and a.instructions.items[value].data != .constant) {
+        if (!safety.isVariable(a, value) and a.builder.instructions.items[value].data != .constant) {
             const expression = value;
-            value = try a.emit(token, .{ .variable = "$arithmetic" }, a.inst_types.items[expression].?);
+            value = try a.emit(token, .{ .variable = "$arithmetic" }, a.inference.inst_types.items[expression].?);
             try temporaries.append(a.gpa, value);
             try computed.append(a.scratch, try a.emit(token, .{ .equal = .{ .lhs = value, .rhs = expression } }, null));
         }
@@ -967,10 +966,10 @@ fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
         .external => {
             const external = n.data.external;
             const table_ref = try lowerTerm(a, external.table);
-            const table = a.instructions.items[table_ref].data.constant.string;
+            const table = a.builder.instructions.items[table_ref].data.constant.string;
             const table_token = a.tree.nodeMainToken(external.table);
             if (table.len == 0) return a.fail(.invalid_literal, n.main_token, "external table name must not be empty", .{});
-            const schema: ?[]const Catalog.Column = if (a.catalog) |catalog| switch (try catalog.resolve(a.scratch, table)) {
+            const schema: ?[]const Catalog.Column = if (a.options.catalog) |catalog| switch (try catalog.resolve(a.scratch, table)) {
                 .columns => |cols| cols,
                 .failure => |failure| return a.fail(switch (failure.kind) {
                     .invalid_name => .invalid_literal,
@@ -999,7 +998,7 @@ fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
                 if (schema) |source_columns| try lookups.checkColumnOrder(a, table, source_columns, term, i);
                 const value = try lowerTerm(a, term);
                 a.inference.external_columns.appendAssumeCapacity(.{
-                    .type_var = a.inst_types.items[value].?,
+                    .type_var = a.inference.inst_types.items[value].?,
                     .source = source,
                     .source_name = if (schema) |source_columns| source_columns[i].name else "",
                     .source_type_name = if (schema) |source_columns| source_columns[i].type_name else "",
@@ -1034,8 +1033,8 @@ fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
                     try a.checkArity(2, call.arguments.len, n.main_token);
                     const lhs = try lowerTerm(a, call.arguments[0]);
                     const rhs = try lowerTerm(a, call.arguments[1]);
-                    try Types.constrain(a, a.inst_types.items[lhs].?, bit(.string), n.main_token);
-                    try Types.constrain(a, a.inst_types.items[rhs].?, bit(.string), n.main_token);
+                    try Types.constrain(a, a.inference.inst_types.items[lhs].?, bit(.string), n.main_token);
+                    try Types.constrain(a, a.inference.inst_types.items[rhs].?, bit(.string), n.main_token);
                     const ty = try Types.newType(a);
                     try Types.constrain(a, ty, bit(.bool), n.main_token);
                     const expression = try a.emit(n.main_token, .{ .string_match = .{ .function = function, .lhs = lhs, .rhs = rhs } }, ty);
@@ -1046,7 +1045,7 @@ fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
                     try a.checkArity(1, call.arguments.len, n.main_token);
                     const result = try lowerTerm(a, call.arguments[0]);
                     if (!safety.isVariable(a, result)) return a.fail(.invalid_declaration, n.main_token, "the result of a std::math function goes in a variable, e.g. `std::math::sqrt(x, root)`", .{});
-                    const ty = a.inst_types.items[result].?;
+                    const ty = a.inference.inst_types.items[result].?;
                     try Types.constrain(a, ty, bit(.f64), n.main_token);
                     const value = try a.emit(n.main_token, .{ .constant = .{ .f64 = std.math.pi } }, ty);
                     return a.emit(n.main_token, .{ .equal = .{ .lhs = result, .rhs = value } }, null);
@@ -1056,8 +1055,8 @@ fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
                     const input = try lowerTerm(a, call.arguments[0]);
                     const result = try lowerTerm(a, call.arguments[1]);
                     if (!safety.isVariable(a, result)) return a.fail(.invalid_declaration, n.main_token, "the result of a std::math function goes in a variable, e.g. `std::math::sqrt(x, root)`", .{});
-                    try Types.constrain(a, a.inst_types.items[input].?, numeric_types, n.main_token);
-                    const result_type = a.inst_types.items[result].?;
+                    try Types.constrain(a, a.inference.inst_types.items[input].?, numeric_types, n.main_token);
+                    const result_type = a.inference.inst_types.items[result].?;
                     try Types.constrain(a, result_type, bit(.f64), n.main_token);
                     const expression = try a.emit(n.main_token, .{ .math = .{ .function = function, .input = input } }, result_type);
                     return a.emit(n.main_token, .{ .equal = .{ .lhs = result, .rhs = expression } }, null);
@@ -1112,7 +1111,7 @@ fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
             const direct = if (q.relation) |relation_node| unary: {
                 if (a.tree.nodeTag(relation_node) == .comprehension or localDomain(a, relation_node) != null) break :unary false;
                 const named = try Names.referencedRelation(a, domainSource(a, relation_node));
-                break :unary variables.len == 1 and (entity_analysis.isEntity(a, named) or a.columns.items[named].len == 1);
+                break :unary variables.len == 1 and (entity_analysis.isEntity(a, named) or a.inference.columns.items[named].len == 1);
             } else false;
             if (n.tag == .exists) {
                 // `exists x in r where f { b }` is `exists x { x in r and f and b }`.
@@ -1144,8 +1143,8 @@ fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
             const relation_node = q.relation.?;
             const named = try Names.referencedRelation(a, domainSource(a, relation_node));
             const id = if (entity_analysis.isEntity(a, named)) entity_analysis.keysOf(a, named).? else named;
-            try a.checkArity(1, a.columns.items[id].len, a.tree.nodeMainToken(relation_node));
-            try Types.unify(a, a.inst_types.items[variables[0]].?, a.columns.items[id][0], n.main_token);
+            try a.checkArity(1, a.inference.columns.items[id].len, a.tree.nodeMainToken(relation_node));
+            try Types.unify(a, a.inference.inst_types.items[variables[0]].?, a.inference.columns.items[id][0], n.main_token);
             // forall is antitone in its domain, monotone in its body.
             try dependency(a, id, !negative, a.tree.nodeMainToken(relation_node));
             const body = try lowerPredicate(a, q.body, negative);
@@ -1177,7 +1176,7 @@ fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
                     (n.tag != .equal and n.tag != .less_equal and n.tag != .greater_equal))
                     return a.fail(.invalid_declaration, n.main_token, "a `choose` body bounds its decisions with `=`, `<=` or `>=` comparisons against data, joined by `and`; state other conditions in a `require`", .{});
                 const endpoint = try lowerTerm(a, operands[@intFromBool(left != null)]);
-                const ty = a.inst_types.items[endpoint].?;
+                const ty = a.inference.inst_types.items[endpoint].?;
                 try Types.constrain(a, ty, numeric_types, n.main_token);
                 // A fresh, free output carries the endpoint out of any enclosing exists.
                 const value = try a.emit(n.main_token, .{ .variable = "$bound" }, ty);
@@ -1196,7 +1195,7 @@ fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
 }
 
 pub fn freeVariables(a: *Analyzer, ref: Ref, used: RefMask) Allocator.Error!void {
-    switch (a.instructions.items[ref].data) {
+    switch (a.builder.instructions.items[ref].data) {
         .math => |math| try freeVariables(a, math.input, used),
         .convert => |conv| try freeVariables(a, conv.input, used),
         .builtin => |b| for (b.inputs) |input| try freeVariables(a, input, used),

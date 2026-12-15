@@ -7,9 +7,10 @@ const RefMask = @import("../RefMask.zig");
 const progress = @import("../../diagnostics/progress.zig");
 const types = @import("../../types.zig");
 const constant_fold = @import("../constant_fold.zig");
-const Catalog = @import("../Catalog.zig");
 const optimize = @import("../optimize.zig");
 const conversion = @import("../../evaluation/conversion.zig");
+const Builder = @import("Builder.zig");
+const Declarations = @import("Declarations.zig");
 const Lowering = @import("Lowering.zig");
 const Names = @import("Names.zig");
 const Types = @import("Types.zig");
@@ -31,15 +32,7 @@ const Mask = Types.Mask;
 const all_types = Types.all_types;
 const integer_types = Types.integer_types;
 const numeric_types = Types.numeric_types;
-const Entity = entity_analysis.Entity;
-const DefinitionIndex = safety.DefinitionIndex;
-const CastCheck = cast_analysis.CastCheck;
-const Param = entity_analysis.Param;
-const CastSite = cast_analysis.CastSite;
 const Declaration = Names.Declaration;
-const Results = solution.Results;
-const DeltaDeclaration = change_analysis.DeltaDeclaration;
-const Delta = change_analysis.Delta;
 const solution_reserved = Names.solution_reserved;
 const hasStandardSegment = Names.hasStandardSegment;
 const hasSegment = Names.hasSegment;
@@ -48,19 +41,12 @@ const stringFunction = Names.stringFunction;
 const builtinFunction = Names.builtinFunction;
 const mathFunction = Names.mathFunction;
 const bit = Types.bit;
-const Choice = choice_analysis.Choice;
 const Local = Lowering.Local;
 const coerceConstant = Types.coerceConstant;
 const DecisionType = Air.DecisionType;
-const DeclarationKind = Air.DeclarationKind;
-const Definition = Air.Definition;
 const Diagnostic = Air.Diagnostic;
-const EntityLiteral = Air.EntityLiteral;
-const Files = Air.Files;
 const Inst = Air.Inst;
-const IntegrityCheck = Air.IntegrityCheck;
 const Location = Air.Location;
-const Output = Air.Output;
 const Ref = Air.Ref;
 const Relation = Air.Relation;
 const RelationId = Air.RelationId;
@@ -74,101 +60,29 @@ gpa: Allocator,
 /// Analysis-only storage. Never used for a slice retained by an instruction.
 scratch: Allocator,
 tree: *const Ast,
-catalog: ?Catalog = null,
-query_start: ?usize = null,
-prelude_start: ?usize = null,
-require_types: bool = true,
-/// Query mode: `Options.after_solve`, borrowed.
-after_solve_names: []const []const u8 = &.{},
-/// Outside query mode: `Air.after_solve` (in the result arena), and the
-/// skipped ones among them, which read `solution::` relations.
-after_solve: std.ArrayList([]const u8) = .empty,
-skipped_expects: std.StringHashMapUnmanaged(void) = .empty,
-/// Query mode: `Air.outputs`, owned by the result arena.
-outputs: std.ArrayList(Output) = .empty,
-/// Outside query mode: names of the skipped `output` declarations, so a
-/// call to one is explained rather than reported as unknown.
-skipped_outputs: std.StringHashMapUnmanaged(void) = .empty,
-/// Query mode: the model's `choose` declarations, whose saved values the
-/// prelude defines under the same names with scalar key columns.
-skipped_decisions: std.ArrayList(Declaration) = .empty,
-/// Query mode: the relations holding decisions' saved values, and how
-/// many leading columns are the decision's keys (`readKeys`).
-saved_decisions: std.ArrayList(struct { relation: RelationId, keys: usize }) = .empty,
-/// Outside query mode: whether a `use` brings in a name from `solution`.
-uses_results: bool = false,
-/// Outside query mode: whether a declaration other than an output or an
-/// expectation names the run's results, so they are declared
-/// (`declareResults`).
-needs_results: bool = false,
-/// Outside query mode: the `solution::` relations declared for the
-/// model to read, each defined by one scan of `table`.
-results: std.ArrayList(Results) = .empty,
-relations: std.ArrayList(Relation) = .empty,
-definitions: std.ArrayList(Definition) = .empty,
-instructions: std.ArrayList(Inst) = .empty,
-diagnostics: std.ArrayList(Diagnostic) = .empty,
-definition_index: DefinitionIndex = .{},
-columns: std.ArrayList([]const TypeVar) = .empty,
-inst_types: std.ArrayList(?TypeVar) = .empty,
-edges: std.ArrayList(Edge) = .empty,
-locations: []Location = &.{},
-/// Per relation: the parameters of its first head, for `columnName`.
-/// Scratch-owned; shorter than `relations` when the last have no head.
-head_parameters: std.ArrayList([]const Ast.Node.Index) = .empty,
-constants: std.AutoHashMapUnmanaged(RelationId, Constant) = .empty,
-/// Parameters of helpers expanded at their calls (`BoundExpansion`),
-/// to explain one a call leaves unbound.
-expanded_formals: std.AutoHashMapUnmanaged(Ref, void) = .empty,
-/// Per relation, the columns that hold decision values, as
-/// `markSymbolicHeads` reads them off the syntax. Covers the relations
-/// declared before it. Scratch-owned.
-symbolic_heads: []const []const bool = &.{},
-/// Every node, ordered by main token: the nodes of a body are those of
-/// its tokens (`nodesBetween`), found without a scan of the program.
-/// Scratch.
-nodes_by_token: []const Ast.Node.Index = &.{},
-declarations: std.ArrayList(Declaration) = .empty,
-/// With `files`: the file each top-level module, and each declaration
-/// outside any module, belongs to.
-files: ?Files = null,
-range_domains: std.AutoHashMapUnmanaged(Ast.Node.Index, RelationId) = .empty,
-bound_relations: []bool = &.{},
-binding_active: []bool = &.{},
-/// Few per model, so lookups scan these lists.
-delta_declarations: std.ArrayList(DeltaDeclaration) = .empty,
-deltas: std.ArrayList(Delta) = .empty,
-entity_declarations: std.ArrayList(Declaration) = .empty,
-entities: std.ArrayList(Entity) = .empty,
-/// The unary relation of an entity's keys, `{entity}$keys`, for each
-/// entity a `forall` ranges over.
-entity_keys: std.ArrayList(struct { entity: RelationId, relation: RelationId, token: Ast.TokenIndex }) = .empty,
-entity_literals: std.ArrayList(EntityLiteral) = .empty,
-/// Validate types even for unused local expressions. Only instantiated
-/// casts have instructions whose redundant key checks need rewriting.
-casts: std.ArrayList(struct { lhs: TypeVar, rhs: TypeVar, token: Ast.TokenIndex, site: ?u32 = null }) = .empty,
-cast_checks: std.ArrayList(CastCheck) = .empty,
-/// Every `x as E` to an entity `E`, by its AST node (`declareEntityKeys`).
-cast_sites: std.ArrayList(CastSite) = .empty,
-integrity_checks: std.ArrayList(IntegrityCheck) = .empty,
-has_coverage: bool = false,
-/// The parameters of each relation with a parameter of an entity with
-/// a composite key (`expandComposites`); absent when every parameter is
-/// one column.
-layouts: std.AutoHashMapUnmanaged(RelationId, []const Param) = .empty,
-choices: std.ArrayList(Choice) = .empty,
-/// Grounding only: direct choices and definitions that forward their
-/// entire tuple in order share the same selection, even across modules.
-selections: []?RelationId = &.{},
+options: Air.Options,
+mode: solution.Mode,
+
+builder: Builder = .{},
+decls: Declarations = .{},
 names: Names = .{},
 inference: Types = .{},
 lowering: Lowering = .{},
+
+entities: entity_analysis.State = .{},
+choices: choice_analysis.State = .{},
+changes: change_analysis.State = .{},
+casts: cast_analysis.State = .{},
+
+/// Indexed by token, then AST node indices sorted by main token.
+locations: []Location = &.{},
+nodes_by_token: []const Ast.Node.Index = &.{},
 
 pub const Error = Allocator.Error || error{AnalysisFailed};
 
 pub const no_entity = std.math.maxInt(u32);
 
-pub const Edge = struct { from: RelationId, to: RelationId, negative: bool, token: Ast.TokenIndex };
+pub const Edge = Builder.Edge;
 
 pub fn init(owned: Allocator, scratch: Allocator, tree: *const Ast, options: Air.Options) Analyzer {
     if (options.files) |files| {
@@ -179,12 +93,8 @@ pub fn init(owned: Allocator, scratch: Allocator, tree: *const Ast, options: Air
         .gpa = owned,
         .scratch = scratch,
         .tree = tree,
-        .catalog = options.catalog,
-        .query_start = options.query_start,
-        .prelude_start = options.prelude_start,
-        .require_types = options.require_types,
-        .after_solve_names = options.after_solve,
-        .files = options.files,
+        .options = options,
+        .mode = if (options.query_start == null) .{ .grounding = .{} } else .{ .query = .{} },
     };
 }
 
@@ -199,23 +109,19 @@ pub fn analyze(a: *Analyzer, result: *Air) Allocator.Error!void {
             error.OutOfMemory => return error.OutOfMemory,
         };
     }
-    result.relations = a.relations.items;
-    result.definitions = a.definitions.items;
-    result.instructions = a.instructions.items;
-    result.diagnostics = a.diagnostics.items;
+    {
+        const span = profile.beginBlock("air.calls");
+        defer profile.endBlock(span);
+        try a.builder.publish(result, a.mode.skippedOutputCount());
+    }
     try change_analysis.recordChanges(a, result);
-    result.outputs = a.outputs.items;
-    result.entity_literals = a.entity_literals.items;
-    result.integrity_checks = a.integrity_checks.items;
-    result.output_count = a.outputs.items.len + a.skipped_outputs.count();
-    result.after_solve = a.after_solve.items;
 }
 
 fn run(a: *Analyzer) Error!void {
     try a.prepareSyntax();
     try Names.collectDeclarations(a);
     // Even declarations skipped in query mode participate in name resolution.
-    const all_declarations = try a.scratch.dupe(Declaration, a.declarations.items);
+    const all_declarations = try a.scratch.dupe(Declaration, a.decls.entries.items);
     try a.registerSignatures();
     try a.declareRelations();
     try choice_analysis.aliasSavedChoices(a);
@@ -276,66 +182,25 @@ fn declareRelations(a: *Analyzer) Error!void {
     {
         const block = profile.beginBlock("air.declare");
         defer profile.endBlock(block);
-        for (a.declarations.items) |entry| {
+        for (a.decls.entries.items) |entry| {
             const decl = entry.node;
             a.names.scope = entry.scope;
             const def = a.tree.fullDefinition(decl).?;
             if (def.kind == .insert_decl or def.kind == .remove_decl or def.kind == .update_decl) {
                 // Declared so that the change is told it cannot read them
                 // (`checkResultsReaders`).
-                if (a.query_start == null and a.uses_results and !a.needs_results and solution.readsSolution(a, decl)) a.needs_results = true;
+                solution.noteRead(a, decl);
                 try change_analysis.collectChange(a, entry, def);
-                a.declarations.items[kept] = entry;
+                a.decls.entries.items[kept] = entry;
                 kept += 1;
                 continue;
             }
             const name = try Names.headName(a, def.name);
             const token = a.tree.nodeMainToken(decl);
-            const offset = a.tree.tokens.items[token].loc.start;
-            const in_query = if (a.query_start) |start| offset >= start else false;
-            const top = name[0 .. std.mem.indexOf(u8, name, "::") orelse name.len];
-            if (in_query and a.names.reserved.contains(top))
-                return a.fail(.name, token, "'{s}' belongs to the saved run; expressions may not declare into '{s}'", .{ name, top });
-            if (a.query_start != null and !in_query) try a.names.reserved.put(a.scratch, top, {});
-            if (in_query) try a.names.query_names.put(a.scratch, name, {});
-            if (def.kind == .output_decl and a.query_start == null) {
-                try Names.claimDeclaration(a, name, token);
-                if (a.names.relations.contains(name) or (try a.skipped_outputs.fetchPut(a.scratch, name, {})) != null)
-                    return a.fail(.name, token, "duplicate declaration '{s}'", .{name});
-                continue;
-            }
-            // An expectation that reads the solution holds after solving:
-            // it is analyzed with the outputs (`query.zig`).
-            if (def.kind == .expect_decl and a.query_start == null and solution.readsSolution(a, decl)) {
-                if (entry.entity == null) try Names.claimDeclaration(a, name, token);
-                if (a.names.relations.contains(name) or a.skipped_outputs.contains(name) or (try a.skipped_expects.fetchPut(a.scratch, name, {})) != null)
-                    return a.fail(.name, token, "duplicate declaration '{s}'", .{name});
-                try a.after_solve.append(a.gpa, name);
-                continue;
-            }
-            if (a.skipped_outputs.contains(name) or a.skipped_expects.contains(name)) return a.fail(.name, token, "duplicate declaration '{s}'", .{name});
-            // Any other declaration that names the run's results reads
-            // them between solves (`declareResults`).
-            if (a.query_start == null and a.uses_results and !a.needs_results and solution.readsSolution(a, decl)) a.needs_results = true;
-            const after_solve = def.kind == .expect_decl and !in_query and solution.isAfterSolve(a, name);
-            if (a.query_start != null and !after_solve and (def.kind == .choose_decl or def.kind == .require_decl or def.kind == .expect_decl)) {
-                if (in_query) return a.fail(.invalid_declaration, token, "expressions may not declare decisions or requirements", .{});
-                if (def.kind == .choose_decl) try a.skipped_decisions.append(a.scratch, entry);
-                continue;
-            }
-            a.declarations.items[kept] = entry;
+            if (try solution.skipDeclaration(a, entry, def, name)) continue;
+            a.decls.entries.items[kept] = entry;
             kept += 1;
             try a.names.families.put(a.scratch, name, {});
-            const kind: DeclarationKind = switch (def.kind) {
-                .definition, .output_decl => .relation,
-                .choose_decl => .variable,
-                .require_decl => .requirement,
-                .expect_decl => requirements.expectKind(a),
-                // Objective values are ordinary relations in a query.
-                .minimize_decl => if (a.query_start != null) .relation else .minimize,
-                .maximize_decl => if (a.query_start != null) .relation else .maximize,
-                else => unreachable,
-            };
             if (hasStandardSegment(name)) return a.fail(.name, a.tree.nodeMainToken(decl), "'std' is reserved for the standard library; rename '{s}'", .{name});
             if (Names.declaresResults(a, name, a.tree.nodeMainToken(decl))) return a.fail(.name, a.tree.nodeMainToken(decl), solution_reserved, .{name});
             if (hasSegment(name, "super")) return a.fail(.name, a.tree.nodeMainToken(decl), "'super' names the module around this one; rename '{s}'", .{name});
@@ -348,24 +213,33 @@ fn declareRelations(a: *Analyzer) Error!void {
             }
             if (choice_analysis.entityChoice(a, def)) {
                 if (a.names.relations.contains(name)) return a.fail(.name, token, "duplicate declaration '{s}'", .{name});
-                a.declarations.items[kept - 1].choice = try choice_analysis.declareChoice(a, entry, def, name);
+                a.decls.entries.items[kept - 1].choice = try choice_analysis.declareChoice(a, entry, def, name);
                 continue;
             }
+            const decisions = try a.gpa.alloc(DecisionType, def.decisions.len);
+            const kind: Relation.Kind = switch (def.kind) {
+                .definition, .output_decl => .relation,
+                .choose_decl => .{ .variable = .{ .key_count = def.parameters.len - decisions.len, .decisions = decisions } },
+                .require_decl => .requirement,
+                .expect_decl => requirements.expectKind(a),
+                // Objective values are ordinary relations in a query.
+                .minimize_decl => if (a.mode == .query) .relation else .minimize,
+                .maximize_decl => if (a.mode == .query) .relation else .maximize,
+                else => unreachable,
+            };
             if (a.names.relations.get(name)) |id| {
-                if (a.tree.tokenTag(token) == .keyword_let or a.constants.contains(id)) return a.fail(.name, token, "duplicate declaration '{s}'", .{name});
-                if (kind != .relation or a.relations.items[id].kind != .relation or def.kind == .output_decl or Names.isOutput(a, id) or a.relations.items[id].choice_bits != null)
+                if (a.tree.tokenTag(token) == .keyword_let or a.decls.constants.contains(id)) return a.fail(.name, token, "duplicate declaration '{s}'", .{name});
+                if (kind != .relation or a.builder.relations.items[id].kind != .relation or def.kind == .output_decl or Names.isOutput(a, id) or a.builder.relations.items[id].choiceBits() != null)
                     return a.fail(.name, token, "duplicate declaration '{s}'", .{name});
-                try a.checkArity(a.columns.items[id].len, a.arity(def), a.tree.nodeMainToken(decl));
+                try a.checkArity(a.inference.columns.items[id].len, a.arity(def), a.tree.nodeMainToken(decl));
             } else {
-                const id: RelationId = @intCast(a.relations.items.len);
+                const id: RelationId = @intCast(a.builder.relations.items.len);
                 // An expectation of several conjuncts is one expectation per conjunct:
                 // this relation is the first, `{name}${i}` the others.
                 const parts = try requirements.checkParts(a, def);
                 const cols = try a.scratch.alloc(TypeVar, if (parts) |list| requirements.chainWidth(a, list[0].chain, false) else a.arity(def));
                 for (cols) |*col| col.* = try Types.newType(a);
                 try a.names.relations.put(a.scratch, name, id);
-                try a.columns.append(a.scratch, cols);
-                const decisions = try a.gpa.alloc(DecisionType, def.decisions.len);
                 const keys = cols.len - decisions.len;
                 // `choose x(k: T) -> (v: continuous) {}` has no domain either.
                 if (def.kind == .choose_decl and def.body == null and keys != 0 and def.domain_checks[0] == 0)
@@ -389,29 +263,30 @@ fn declareRelations(a: *Analyzer) Error!void {
                 // (`Parse.expectEntityExpectation`), so its parts are of the entity
                 // too; its scope is named like the entity.
                 const entity: ?RelationId = if (entry.entity != null) a.names.relations.get(entry.scope.path).? else null;
-                try a.relations.append(a.gpa, .{ .name = name, .columns = &.{}, .kind = kind, .key_count = keys, .decisions = decisions, .expect = def.kind == .expect_decl, .entity = entity });
+                try a.addRelation(cols, .{
+                    .name = name,
+                    .columns = &.{},
+                    .kind = kind,
+                    .metadata = .{ .role = if (def.kind == .expect_decl) .{ .expectation = .{ .entity = entity } } else .ordinary },
+                });
                 if ((def.kind == .expect_decl or def.kind == .require_decl) and def.body != null) {
                     if (requirements.chained(a, if (parts) |list| list[0].chain else def.body.?, def.kind == .require_decl)) try requirements.declareInstances(a, name, cols);
                     if (parts) |list| for (list[1..], 2..) |part, number| try requirements.declarePart(a, try std.fmt.allocPrint(a.gpa, "{s}${d}", .{ name, number }), part.chain, entity);
                 }
-                if (def.kind == .output_decl) try a.outputs.append(a.gpa, .{ .relation = id, .in_query = in_query });
+                if (def.kind == .output_decl) try a.builder.outputs.append(a.gpa, .{ .relation = id, .in_query = Names.inQuery(a, token) });
             }
             const id = a.names.relations.get(name).?;
-            try a.declareKeys(id, def);
-            if (def.kind == .definition and a.tree.tokenTag(token) == .keyword_define)
-                a.relations.items[id].user_definition = !Names.inPrelude(a, token);
-            if (a.tree.nodeData(decl).definition.scalar_arrow)
-                a.relations.items[id].read_prefix = 0;
-            if (a.relations.items[id].read_prefix != null and a.relations.items[id].key_columns.len != 0)
-                return a.fail(.invalid_declaration, token, "conflicting keys for '{s}'", .{name});
+            try a.declareKeys(id, decl, def);
+            const define = def.kind == .definition and a.tree.tokenTag(token) == .keyword_define;
+            if (define or !def.headless) try a.decls.noteHead(a.scratch, id, if (def.headless) &.{} else def.parameters);
+            if (define) a.decls.heads.items[id].user_definition = !Names.inPrelude(a, token);
             if (a.tree.tokenTag(token) == .keyword_let) {
-                a.relations.items[id].module_constant = true;
-                try a.constants.put(a.scratch, id, .{ .entry = entry });
+                a.builder.relations.items[id].metadata.role = .module_constant;
+                try a.decls.constants.put(a.scratch, id, .{ .entry = entry });
             }
-            if (!def.headless) try lookups.noteHead(a, id, def.parameters);
         }
     }
-    a.declarations.shrinkRetainingCapacity(kept);
+    a.decls.entries.shrinkRetainingCapacity(kept);
 }
 
 fn resolveDeclarations(a: *Analyzer) Error!void {
@@ -420,7 +295,7 @@ fn resolveDeclarations(a: *Analyzer) Error!void {
         defer profile.endBlock(block);
         try Names.checkModuleShadowing(a);
     }
-    if (a.needs_results) try solution.declareResults(a);
+    try solution.declareResults(a);
     try Names.resolveUses(a, .declared);
 }
 
@@ -430,7 +305,7 @@ fn shapeRelations(a: *Analyzer) Error!void {
         defer profile.endBlock(block);
         try entity_analysis.expandComposites(a);
     }
-    for (a.choices.items) |choice| try choice_analysis.shapeChoice(a, choice);
+    for (a.choices.declarations.items) |choice| try choice_analysis.shapeChoice(a, choice);
     try solution.shapeResults(a);
 }
 
@@ -487,8 +362,8 @@ fn prepareHeads(a: *Analyzer) Error!void {
     }
     // Membership unifies the head columns with their domains before
     // lowering any field access, even across forward references.
-    for (a.declarations.items) |entry| try requirements.lowerHeadChecks(a, entry);
-    for (a.skipped_decisions.items) |entry| try requirements.lowerHeadChecks(a, entry);
+    for (a.decls.entries.items) |entry| try requirements.lowerHeadChecks(a, entry);
+    for (a.mode.skippedDecisions()) |entry| try requirements.lowerHeadChecks(a, entry);
 }
 
 fn lowerDefinitions(a: *Analyzer) Error!void {
@@ -497,14 +372,14 @@ fn lowerDefinitions(a: *Analyzer) Error!void {
     {
         const block = profile.beginBlock("air.lower_definitions");
         defer profile.endBlock(block);
-        var constants = a.constants.keyIterator();
+        var constants = a.decls.constants.keyIterator();
         while (constants.next()) |id| _ = try a.constantValue(id.*);
-        for ([_]bool{ false, true }) |changes| for (a.declarations.items) |entry| {
+        for ([_]bool{ false, true }) |changes| for (a.decls.entries.items) |entry| {
             a.names.scope = entry.scope;
             if (a.tree.tokenTag(a.tree.nodeMainToken(entry.node)) == .keyword_let) continue;
-            if (a.delta_declarations.items.len != 0 and change_analysis.isDeltaRelation(a, try Names.relation(a, a.tree.fullDefinition(entry.node).?.name)) != changes) continue;
-            if (a.delta_declarations.items.len == 0 and changes) break;
-            if (entry.choice) |i| try choice_analysis.lowerChoice(a, a.choices.items[i]) else try a.lowerDefinition(entry.node);
+            if (a.changes.declarations.items.len != 0 and change_analysis.isDeltaRelation(a, try Names.relation(a, a.tree.fullDefinition(entry.node).?.name)) != changes) continue;
+            if (a.changes.declarations.items.len == 0 and changes) break;
+            if (entry.choice) |i| try choice_analysis.lowerChoice(a, a.choices.declarations.items[i]) else try a.lowerDefinition(entry.node);
         };
     }
     try solution.lowerResults(a);
@@ -535,15 +410,14 @@ fn validateDefinitions(a: *Analyzer) Error!void {
         defer profile.endBlock(block);
         try cast_analysis.checkCasts(a);
     }
-    try safety.inlineBoundRelations(a);
-    for (a.deltas.items) |delta| if (a.bound_relations.len != 0 and a.bound_relations[delta.base])
-        return a.fail(.change, delta.token, "'{s}' is not a finite relation, so insert, remove and update cannot change it", .{a.relations.items[delta.target].name});
+    var bindings = safety.init(a);
+    try bindings.inlineBoundRelations();
     {
         const block = profile.beginBlock("air.build_cast_reports");
         defer profile.endBlock(block);
         try cast_analysis.buildCastReports(a);
     }
-    try safety.checkSafety(a);
+    try bindings.checkSafety();
     try recursion.checkRecursion(a);
 }
 
@@ -574,7 +448,7 @@ pub fn fail(a: *Analyzer, tag: Diagnostic.Tag, token: Ast.TokenIndex, comptime f
 }
 
 pub fn failAt(a: *Analyzer, tag: Diagnostic.Tag, loc: Location, comptime fmt: []const u8, args: anytype) Error {
-    try a.diagnostics.append(a.gpa, .{ .tag = tag, .location = loc, .message = try std.fmt.allocPrint(a.gpa, fmt, args) });
+    try a.builder.diagnostics.append(a.gpa, .{ .tag = tag, .location = loc, .message = try std.fmt.allocPrint(a.gpa, fmt, args) });
     return error.AnalysisFailed;
 }
 
@@ -583,7 +457,7 @@ pub fn failAt(a: *Analyzer, tag: Diagnostic.Tag, loc: Location, comptime fmt: []
 pub fn keyCall(a: *Analyzer, id: RelationId, params: []const Ref, keys: []const u32, negative: bool, token: Ast.TokenIndex) Error!Ref {
     const arguments = try a.gpa.alloc(Ref, params.len);
     var fresh: std.ArrayList(Ref) = .empty;
-    for (arguments, params, a.columns.items[id], 0..) |*argument, param, ty, column| {
+    for (arguments, params, a.inference.columns.items[id], 0..) |*argument, param, ty, column| {
         if (std.mem.indexOfScalar(u32, keys, @intCast(column)) != null) {
             argument.* = param;
             continue;
@@ -614,7 +488,7 @@ pub fn lowerBuiltin(a: *Analyzer, token: Ast.TokenIndex, function: types.Builtin
     for (inputs, arguments[0..inputs.len]) |*input, argument| input.* = try Lowering.lowerTerm(a, argument);
     const result = try Lowering.lowerTerm(a, arguments[arguments.len - 1]);
     if (!safety.isVariable(a, result)) return a.fail(.invalid_declaration, token, "the output of std::{t}::{t} (its last argument) must be a variable", .{ function.module(), function });
-    const expression = try a.builtinExpression(token, function, inputs, a.inst_types.items[result].?);
+    const expression = try a.builtinExpression(token, function, inputs, a.inference.inst_types.items[result].?);
     return a.emit(token, .{ .equal = .{ .lhs = result, .rhs = expression } }, null);
 }
 
@@ -626,8 +500,8 @@ fn builtinExpression(a: *Analyzer, token: Ast.TokenIndex, function: types.Builti
     const signature: struct { inputs: []const Mask, result: Mask } = switch (function) {
         .abs, .min, .max => blk: {
             // The result has the inputs' type.
-            for (inputs[1..]) |input| try Types.unify(a, a.inst_types.items[inputs[0]].?, a.inst_types.items[input].?, token);
-            try Types.unify(a, a.inst_types.items[inputs[0]].?, result_type, token);
+            for (inputs[1..]) |input| try Types.unify(a, a.inference.inst_types.items[inputs[0]].?, a.inference.inst_types.items[input].?, token);
+            try Types.unify(a, a.inference.inst_types.items[inputs[0]].?, result_type, token);
             break :blk .{ .inputs = &.{ if (function == .abs) numeric_types else ordered, ordered }, .result = ordered };
         },
         .pow, .atan2 => .{ .inputs = &.{ numeric_types, numeric_types }, .result = bit(.f64) },
@@ -642,7 +516,7 @@ fn builtinExpression(a: *Analyzer, token: Ast.TokenIndex, function: types.Builti
     };
     for (inputs, 0..) |input, i| {
         const accepted = if (function == .concat) bit(.string) else signature.inputs[i];
-        try Types.constrain(a, a.inst_types.items[input].?, accepted, token);
+        try Types.constrain(a, a.inference.inst_types.items[input].?, accepted, token);
     }
     try Types.constrain(a, result_type, signature.result, token);
     return a.emit(token, .{ .builtin = .{ .function = function, .inputs = inputs } }, result_type);
@@ -668,7 +542,7 @@ pub fn lowerStandardRead(a: *Analyzer, token: Ast.TokenIndex, name: []const u8, 
     const result_type = try Types.newType(a);
     if (mathFunction(name)) |function| {
         try a.checkInputs(name, 1, arguments.len, token);
-        try Types.constrain(a, a.inst_types.items[inputs[0]].?, numeric_types, token);
+        try Types.constrain(a, a.inference.inst_types.items[inputs[0]].?, numeric_types, token);
         try Types.constrain(a, result_type, bit(.f64), token);
         return a.emit(token, .{ .math = .{ .function = function, .input = inputs[0] } }, result_type);
     }
@@ -689,7 +563,14 @@ pub fn checkArity(a: *Analyzer, expected: usize, actual: usize, token: Ast.Token
 
 /// Records the columns before the arrow in a `define` head. Every head that
 /// marks keys marks the same columns.
-fn declareKeys(a: *Analyzer, id: RelationId, def: Ast.full.Definition) Error!void {
+fn declareKeys(a: *Analyzer, id: RelationId, decl: Ast.Node.Index, def: Ast.full.Definition) Error!void {
+    const relation = &a.builder.relations.items[id];
+    if (a.tree.nodeData(decl).definition.scalar_arrow) {
+        if (relation.key == .columns)
+            return a.fail(.invalid_declaration, a.tree.nodeMainToken(decl), "conflicting keys for '{s}'", .{relation.name});
+        relation.key = .{ .prefix = 0 };
+        return;
+    }
     var keys: std.ArrayList(u32) = .empty;
     var first: ?Ast.TokenIndex = null;
     for (def.parameters, 0..) |param, column| if (a.tree.nodeTag(param) == .key_binding) {
@@ -698,30 +579,51 @@ fn declareKeys(a: *Analyzer, id: RelationId, def: Ast.full.Definition) Error!voi
     };
     const token = first orelse return;
     if (def.kind != .definition) return a.fail(.invalid_declaration, token, "only 'define' heads and entities mark key columns", .{});
-    const existing = a.relations.items[id].key_columns;
-    if (existing.len == 0) {
-        a.relations.items[id].key_columns = try a.gpa.dupe(u32, keys.items);
-    } else if (!std.mem.eql(u32, existing, keys.items)) {
-        return a.fail(.invalid_declaration, token, "'{s}' has other key columns in another definition", .{a.relations.items[id].name});
+    switch (relation.key) {
+        .none => relation.key = .{ .columns = try a.gpa.dupe(u32, keys.items) },
+        .prefix => return a.fail(.invalid_declaration, a.tree.nodeMainToken(decl), "conflicting keys for '{s}'", .{relation.name}),
+        .columns => |existing| if (!std.mem.eql(u32, existing, keys.items))
+            return a.fail(.invalid_declaration, token, "'{s}' has other key columns in another definition", .{relation.name}),
     }
 }
 
+/// Before type resolution, every relation has a scratch schema at the same ID.
+pub fn addRelation(a: *Analyzer, columns: []const TypeVar, relation: Relation) Allocator.Error!void {
+    assert(relation.columns.len == 0);
+    assert(a.builder.relations.items.len == a.inference.columns.items.len);
+    try a.builder.relations.ensureUnusedCapacity(a.gpa, 1);
+    try a.inference.columns.ensureUnusedCapacity(a.scratch, 1);
+    a.builder.relations.appendAssumeCapacity(relation);
+    a.inference.columns.appendAssumeCapacity(columns);
+}
+
 pub fn emit(a: *Analyzer, token: Ast.TokenIndex, data: Inst.Data, ty: ?TypeVar) Allocator.Error!Ref {
-    assert(a.instructions.items.len == a.inst_types.items.len);
-    const ref: Ref = @intCast(a.instructions.items.len);
     // Scalar kinds are filled in by resolveTypes after inference.
     const result_kind: ResultKind = switch (data) {
         .row => .tuple,
         .facts, .range, .empty, .unit => .relation,
         else => .formula,
     };
-    // Reserve both exact additions before mutating either parallel array.
-    try a.instructions.ensureUnusedCapacity(a.gpa, 1);
-    try a.inst_types.ensureUnusedCapacity(a.scratch, 1);
-    a.instructions.appendAssumeCapacity(.{ .result_kind = result_kind, .location = a.locations[token], .data = data });
-    a.inst_types.appendAssumeCapacity(ty);
-    assert(a.instructions.items.len == a.inst_types.items.len);
+    return a.appendInstruction(.{ .result_kind = result_kind, .location = a.locations[token], .data = data }, ty);
+}
+
+/// New instructions and copies share the same index space as their type
+/// variables. After resolution, copies carry their type and pass null.
+pub fn appendInstruction(a: *Analyzer, inst: Inst, ty: ?TypeVar) Allocator.Error!Ref {
+    assert(a.builder.instructions.items.len == a.inference.inst_types.items.len);
+    const ref: Ref = @intCast(a.builder.instructions.items.len);
+    try a.builder.instructions.ensureUnusedCapacity(a.gpa, 1);
+    try a.inference.inst_types.ensureUnusedCapacity(a.scratch, 1);
+    a.builder.instructions.appendAssumeCapacity(inst);
+    a.inference.inst_types.appendAssumeCapacity(ty);
+    assert(a.builder.instructions.items.len == a.inference.inst_types.items.len);
     return ref;
+}
+
+pub fn rewindInstructions(a: *Analyzer, start: usize) void {
+    assert(a.builder.instructions.items.len == a.inference.inst_types.items.len);
+    a.builder.instructions.shrinkRetainingCapacity(start);
+    a.inference.inst_types.shrinkRetainingCapacity(start);
 }
 
 /// Columns a definition declares: its parameters, or for a headless
@@ -754,84 +656,72 @@ pub fn membership(a: *Analyzer, target: Ast.Node.Index, variables: []const Ref, 
         var body = try shift.map(binding.ref);
         for (variables, binding.parts) |variable, part| {
             const value = try shift.map(part);
-            try Types.unify(a, a.inst_types.items[variable].?, a.inst_types.items[value].?, token);
+            try Types.unify(a, a.inference.inst_types.items[variable].?, a.inference.inst_types.items[value].?, token);
             const eq = try a.emit(token, .{ .equal = .{ .lhs = variable, .rhs = value } }, null);
             body = try a.emit(token, .{ .logical_and = .{ .lhs = body, .rhs = eq } }, null);
         }
         body = try Lowering.wrapPending(a, a.lowering.pending_base, body);
         const projected = try a.emit(token, .{ .exists = .{ .variables = try optimize.mapRefs(a.gpa, domain.witnesses, shift), .body = body } }, null);
-        a.instructions.items[projected].domain_projection = true;
+        a.builder.instructions.items[projected].domain_projection = true;
         return projected;
     }
     const named = try Names.referencedRelation(a, node);
     if (entity_analysis.entityOf(a, named)) |entity| {
-        const e = a.entities.items[entity];
+        const e = a.entities.types.items[entity];
         if (e.composite()) {
             // The key's columns, given by a variable of the entity or
             // one variable per key field.
-            if (variables.len != e.width) return a.fail(.arity_mismatch, token, "'{s}' has a key of {d} columns; `in` binds a variable of it, or one variable per key field", .{ a.relations.items[named].name, e.width });
-            const row = try a.scratch.alloc(Ref, a.columns.items[named].len);
+            if (variables.len != e.width) return a.fail(.arity_mismatch, token, "'{s}' has a key of {d} columns; `in` binds a variable of it, or one variable per key field", .{ a.builder.relations.items[named].name, e.width });
+            const row = try a.scratch.alloc(Ref, a.inference.columns.items[named].len);
             @memset(row, variables[0]);
-            const keys = a.relations.items[named].key_columns;
+            const keys = a.builder.relations.items[named].key.declared();
             for (keys, variables) |key, variable| {
-                try Types.unify(a, a.inst_types.items[variable].?, a.columns.items[named][key], token);
+                try Types.unify(a, a.inference.inst_types.items[variable].?, a.inference.columns.items[named][key], token);
                 row[key] = variable;
             }
             return a.keyCall(named, row, keys, negative, token);
         }
         const id = entity_analysis.keysOf(a, named).?;
-        if (variables.len != 1) return a.fail(.arity_mismatch, token, "'{s}' is an entity with one key; `in` binds one variable to it", .{a.relations.items[named].name});
-        try Types.unify(a, a.inst_types.items[variables[0]].?, a.columns.items[id][0], token);
+        if (variables.len != 1) return a.fail(.arity_mismatch, token, "'{s}' is an entity with one key; `in` binds one variable to it", .{a.builder.relations.items[named].name});
+        try Types.unify(a, a.inference.inst_types.items[variables[0]].?, a.inference.columns.items[id][0], token);
         return a.deltaCall(id, variables, negative, token);
     }
-    const columns = a.columns.items[named];
+    const columns = a.inference.columns.items[named];
     if (variables.len == columns.len) {
-        for (variables, columns) |variable, column| try Types.unify(a, a.inst_types.items[variable].?, column, token);
+        for (variables, columns) |variable, column| try Types.unify(a, a.inference.inst_types.items[variable].?, column, token);
         return a.deltaCall(named, variables, negative, token);
     }
     const keys = (try lookups.readKeys(a, named)) orelse &[_]u32{};
     if (keys.len != variables.len or keys.len == 0) {
-        const name = a.relations.items[named].name;
+        const name = a.builder.relations.items[named].name;
         const given = if (variables.len == 1) "variable is" else "variables are";
         if (keys.len == 0) return a.fail(.arity_mismatch, token, "'{s}' has {d} columns and declares no keys, but {d} {s} bound with `in`; bind every column, declare keys with `->`, or use `where {s}(...)`", .{ name, columns.len, variables.len, given, name });
         return a.fail(.arity_mismatch, token, "'{s}' has {d} columns, {d} of them keys, but {d} {s} bound with `in`; bind its keys or every column", .{ name, columns.len, keys.len, variables.len, given });
     }
     const source = choice_analysis.selection(a, named) orelse named;
-    const row = try a.scratch.alloc(Ref, a.columns.items[source].len);
+    const row = try a.scratch.alloc(Ref, a.inference.columns.items[source].len);
     @memset(row, variables[0]);
     for (keys, variables) |key, variable| {
-        try Types.unify(a, a.inst_types.items[variable].?, columns[key], token);
+        try Types.unify(a, a.inference.inst_types.items[variable].?, columns[key], token);
         row[key] = variable;
     }
     const result = try a.keyCall(source, row, keys, negative, token);
-    if (source != named) a.instructions.items[result].domain_projection = true;
+    if (source != named) a.builder.instructions.items[result].domain_projection = true;
     return result;
 }
 
 pub fn beginDefinition(a: *Analyzer, id: RelationId) void {
-    a.lowering.begin(id, @intCast(a.instructions.items.len), a.edges.items.len);
+    a.lowering.begin(id, @intCast(a.builder.instructions.items.len), a.builder.edges.items.len);
 }
 
 /// The parameter and domain slices are already result-owned. Copy bounds
 /// out of the reusable lowering buffer before starting the next definition.
 pub fn finishDefinition(a: *Analyzer, params: []const Ref, domain_columns: []const u32, body: Ref) Error!void {
     const l = &a.lowering;
-    assert(l.start <= body and body < a.instructions.items.len);
-    assert(params.len == a.columns.items[l.relation].len);
+    assert(l.start <= body and body < a.builder.instructions.items.len);
+    assert(params.len == a.inference.columns.items[l.relation].len);
     if (a.lowering.pending.items.len != 0) return a.fail(.invalid_aggregate, a.lowering.pending.items[0].token, "an aggregate is a value: read it in a formula, e.g. `total = sum {{ ... }}`; it cannot stand in a row or range", .{});
-    for (a.instructions.items[l.start..]) |inst| if (inst.data == .reduce) {
-        for (a.edges.items[l.edges_start..]) |*edge| edge.negative = true;
-        break;
-    };
-    try a.definitions.append(a.gpa, .{
-        .relation = l.relation,
-        .parameters = params,
-        .bounds = try a.gpa.dupe(Definition.Bound, l.decision_bounds.items),
-        .start = l.start,
-        .end = @intCast(a.instructions.items.len),
-        .body = body,
-        .domain_columns = domain_columns,
-    });
+    try a.builder.finishDefinition(a.gpa, l, params, domain_columns, body);
 }
 
 /// `minimize name { term }`: the relation `name(value)` with body
@@ -839,13 +729,13 @@ pub fn finishDefinition(a: *Analyzer, params: []const Ref, domain_columns: []con
 /// no scope.
 fn lowerObjective(a: *Analyzer, index: Ast.Node.Index, def: Ast.full.Definition, id: RelationId) Error!void {
     const token = a.tree.nodeMainToken(index);
-    const status = progress.start(a.relations.items[id].name, 0);
+    const status = progress.start(a.builder.relations.items[id].name, 0);
     defer status.end();
     a.beginDefinition(id);
     const body = def.body.?;
     assert(a.tree.nodeTag(body) == .objective_value);
     a.lowering.body_tokens = .{ a.tree.firstToken(body), a.tree.lastToken(body) };
-    const ty = a.columns.items[id][0];
+    const ty = a.inference.columns.items[id][0];
     try Types.constrain(a, ty, bit(.f64), token);
     const params = try a.gpa.alloc(Ref, 1);
     params[0] = try a.emit(token, .{ .arg = "value" }, ty);
@@ -856,7 +746,7 @@ fn lowerObjective(a: *Analyzer, index: Ast.Node.Index, def: Ast.full.Definition,
     const term_token = a.tree.firstToken(parts.value);
     var formula = if (a.tree.nodeTag(term) == .reducer) try reducers.lowerReducer(a, term, params[0], false) else equation: {
         const value = try Lowering.lowerTerm(a, parts.value);
-        try Types.unify(a, ty, a.inst_types.items[value].?, term_token);
+        try Types.unify(a, ty, a.inference.inst_types.items[value].?, term_token);
         break :equation try a.emit(term_token, .{ .equal = .{ .lhs = params[0], .rhs = value } }, null);
     };
     formula = try Lowering.wrapPending(a, mark, formula);
@@ -870,11 +760,11 @@ fn lowerDefinition(a: *Analyzer, index: Ast.Node.Index) Error!void {
     const def = a.tree.fullDefinition(index).?;
     const token = a.tree.nodeMainToken(index);
     const named = try Names.relation(a, def.name);
-    if (def.kind == .expect_decl and def.body == null) return a.fail(.invalid_declaration, token, "expectation '{s}' is empty; an expectation is a formula that must hold", .{a.relations.items[named].name});
+    if (def.kind == .expect_decl and def.body == null) return a.fail(.invalid_declaration, token, "expectation '{s}' is empty; an expectation is a formula that must hold", .{a.builder.relations.items[named].name});
     if (def.kind == .expect_decl and def.body != null) {
         if (try requirements.checkParts(a, def)) |parts| {
             for (parts, 1..) |part, number| {
-                const id = if (number == 1) named else a.names.relations.get(try std.fmt.allocPrint(a.scratch, "{s}${d}", .{ a.relations.items[named].name, number })).?;
+                const id = if (number == 1) named else a.names.relations.get(try std.fmt.allocPrint(a.scratch, "{s}${d}", .{ a.builder.relations.items[named].name, number })).?;
                 if (requirements.quantified(a, part.chain)) try requirements.lowerCheck(a, index, id, part.chain, part.conjunct) else try requirements.lowerClosedCheck(a, id, part.conjunct);
             }
             return;
@@ -892,7 +782,7 @@ fn lowerDefinition(a: *Analyzer, index: Ast.Node.Index) Error!void {
         var conjuncts: std.ArrayList(Ast.Node.Index) = .empty;
         try requirements.splitConjuncts(a, body, &conjuncts);
         if (conjuncts.items.len > 1) for (conjuncts.items) |part| if (requirements.quantified(a, part)) {
-            return a.fail(.invalid_declaration, a.tree.nodeMainToken(part), "requirement '{s}' states instances more than once; a requirement has one `forall` chain, so declare one requirement for each", .{a.relations.items[named].name});
+            return a.fail(.invalid_declaration, a.tree.nodeMainToken(part), "requirement '{s}' states instances more than once; a requirement has one `forall` chain, so declare one requirement for each", .{a.builder.relations.items[named].name});
         };
     };
     if (def.kind == .minimize_decl or def.kind == .maximize_decl) return a.lowerObjective(index, def, named);
@@ -905,15 +795,15 @@ pub fn lowerHead(a: *Analyzer, def: Ast.full.Definition, token: Ast.TokenIndex, 
     const allow_anything = change_analysis.removing(a, id) != null or change_analysis.updating(a, id) != null;
     if (def.headless) {
         // Rows bind no variables; positional names label the columns.
-        for (params, a.columns.items[id], 0..) |*ref, ty, i| ref.* = try a.emit(token, .{ .arg = try std.fmt.allocPrint(a.gpa, "k{d}", .{i}) }, ty);
-    } else if (a.layouts.get(id) != null and def.parameters.len <= a.layouts.get(id).?.len) {
+        for (params, a.inference.columns.items[id], 0..) |*ref, ty, i| ref.* = try a.emit(token, .{ .arg = try std.fmt.allocPrint(a.gpa, "k{d}", .{i}) }, ty);
+    } else if (a.entities.layouts.get(id) != null and def.parameters.len <= a.entities.layouts.get(id).?.len) {
         // A head of one parameter per key of an entity with a composite
         // key; a head may also list every column.
-        for (def.parameters, a.layouts.get(id).?[0..def.parameters.len]) |marked, param| {
+        for (def.parameters, a.entities.layouts.get(id).?[0..def.parameters.len]) |marked, param| {
             const inner = if (a.tree.nodeTag(marked) == .key_binding) a.tree.nodeData(marked).node else marked;
             const typed = a.tree.nodeTag(inner) == .typed_binding;
             const variable = if (typed) a.tree.nodeData(inner).binding.name else inner;
-            const columns = a.columns.items[id][param.column..][0..param.width];
+            const columns = a.inference.columns.items[id][param.column..][0..param.width];
             if (param.entity == no_entity) {
                 if (typed) {
                     const ty = a.tree.nodeData(inner).binding.value;
@@ -925,21 +815,21 @@ pub fn lowerHead(a: *Analyzer, def: Ast.full.Definition, token: Ast.TokenIndex, 
                 continue;
             }
             if (typed and entity_analysis.compositeType(a, a.tree.nodeData(inner).binding.value) != param.entity)
-                return a.fail(.type_mismatch, a.tree.nodeMainToken(a.tree.nodeData(inner).binding.value), "parameter '{s}' of '{s}' holds keys of {s} in its first head", .{ a.tree.tokenSlice(a.tree.nodeMainToken(variable)), a.relations.items[id].name, a.entities.items[param.entity].name });
+                return a.fail(.type_mismatch, a.tree.nodeMainToken(a.tree.nodeData(inner).binding.value), "parameter '{s}' of '{s}' holds keys of {s} in its first head", .{ a.tree.tokenSlice(a.tree.nodeMainToken(variable)), a.builder.relations.items[id].name, a.entities.types.items[param.entity].name });
             const parts = try Lowering.declareComposite(a, variable, 0, param.entity, columns, true);
             @memcpy(params[param.column..][0..param.width], parts);
             if (typed) try ranged.append(a.scratch, .{ .entity = param.entity, .column = param.column, .token = a.tree.nodeMainToken(variable) });
         }
-    } else for (def.parameters, a.columns.items[id][0..params.len], params, 0..) |marked, ty, *ref, column| {
+    } else for (def.parameters, a.inference.columns.items[id][0..params.len], params, 0..) |marked, ty, *ref, column| {
         const param = if (a.tree.nodeTag(marked) == .key_binding) a.tree.nodeData(marked).node else marked;
         const variable = if (a.tree.nodeTag(param) == .typed_binding) blk: {
             const binding = a.tree.nodeData(param).binding;
             try Types.annotate(a, ty, binding.value, entity_analysis.entityKey(a, named, column));
-            if (entity_analysis.findEntity(a, entity_analysis.typeText(a, binding.value))) |entity| if (!a.entities.items[entity].composite())
+            if (entity_analysis.findEntity(a, entity_analysis.typeText(a, binding.value))) |entity| if (!a.entities.types.items[entity].composite())
                 try ranged.append(a.scratch, .{ .entity = entity, .column = @intCast(column), .token = a.tree.nodeMainToken(binding.name) });
             break :blk binding.name;
         } else untyped: {
-            if (def.kind == .definition and a.require_types and a.tree.nodeData(param) != .binding and !entity_analysis.isEntity(a, named) and a.tree.tokenTag(token) != .keyword_let and a.inference.missing_head_type == null)
+            if (def.kind == .definition and a.options.require_types and a.tree.nodeData(param) != .binding and !entity_analysis.isEntity(a, named) and a.tree.tokenTag(token) != .keyword_let and a.inference.missing_head_type == null)
                 a.inference.missing_head_type = .{ .token = a.tree.nodeMainToken(param), .ty = ty };
             break :untyped param;
         };
@@ -954,14 +844,14 @@ fn lowerBody(a: *Analyzer, def: Ast.full.Definition, token: Ast.TokenIndex, name
     // `update`, where `_` keeps the base row's value.
     const removes = change_analysis.removing(a, id);
     const updates = change_analysis.updating(a, id);
-    const status = progress.start(a.relations.items[id].name, 0);
+    const status = progress.start(a.builder.relations.items[id].name, 0);
     defer status.end();
     a.beginDefinition(id);
-    const params = try a.gpa.alloc(Ref, a.columns.items[id].len);
+    const params = try a.gpa.alloc(Ref, a.inference.columns.items[id].len);
     var ranged: std.ArrayList(RangedParam) = .empty;
     try a.lowerHead(def, token, named, id, params, &ranged);
     if (def.kind == .choose_decl) {
-        const keys = a.relations.items[id].key_count;
+        const keys = a.builder.relations.items[id].kind.variable.key_count;
         a.lowering.decision_params = params[keys..];
         a.lowering.bindings.shrinkRetainingCapacity(def.parameters.len - def.decisions.len);
     }
@@ -977,8 +867,8 @@ fn lowerBody(a: *Analyzer, def: Ast.full.Definition, token: Ast.TokenIndex, name
                 // values, and keys it lacks are not updated.
                 var keep: std.ArrayList(u32) = .empty;
                 for (params, 0..) |param, column| {
-                    const key = std.mem.indexOfScalar(u32, a.relations.items[delta.target].key_columns, @intCast(column)) != null;
-                    if (key or std.mem.eql(u8, a.instructions.items[param].data.arg, "_")) try keep.append(a.scratch, @intCast(column));
+                    const key = std.mem.indexOfScalar(u32, a.builder.relations.items[delta.target].key.declared(), @intCast(column)) != null;
+                    if (key or std.mem.eql(u8, a.builder.instructions.items[param].data.arg, "_")) try keep.append(a.scratch, @intCast(column));
                 }
                 formula = try a.emit(token, .{ .logical_and = .{ .lhs = try a.keyCall(delta.base, params, keep.items, false, token), .rhs = formula } }, null);
             }
@@ -995,19 +885,19 @@ fn lowerBody(a: *Analyzer, def: Ast.full.Definition, token: Ast.TokenIndex, name
                 const endpoints = a.tree.nodeData(row).node_and_node;
                 const lhs = try Lowering.lowerTerm(a, endpoints[0]);
                 const rhs = try Lowering.lowerTerm(a, endpoints[1]);
-                const ty = a.columns.items[id][0];
+                const ty = a.inference.columns.items[id][0];
                 try Types.constrain(a, ty, integer_types, range_token);
-                try Types.unify(a, ty, a.inst_types.items[lhs].?, range_token);
-                try Types.unify(a, ty, a.inst_types.items[rhs].?, range_token);
+                try Types.unify(a, ty, a.inference.inst_types.items[lhs].?, range_token);
+                try Types.unify(a, ty, a.inference.inst_types.items[rhs].?, range_token);
                 ref.* = try a.emit(range_token, .{ .range = .{ .lhs = lhs, .rhs = rhs } }, null);
                 continue;
             }
             const items = a.tree.listItems(row).?;
             try a.checkArity(params.len, items.len, a.tree.nodeMainToken(row));
             const values = try a.gpa.alloc(Ref, items.len);
-            for (items, a.columns.items[id], values) |item, ty, *value| {
+            for (items, a.inference.columns.items[id], values) |item, ty, *value| {
                 value.* = try Lowering.lowerTerm(a, item);
-                try Types.unify(a, ty, a.inst_types.items[value.*].?, a.tree.nodeMainToken(item));
+                try Types.unify(a, ty, a.inference.inst_types.items[value.*].?, a.tree.nodeMainToken(item));
             }
             ref.* = try a.emit(a.tree.nodeMainToken(row), .{ .row = values }, null);
         }
@@ -1017,7 +907,7 @@ fn lowerBody(a: *Analyzer, def: Ast.full.Definition, token: Ast.TokenIndex, name
     else
         try a.emit(token, if (def.kind == .choose_decl) .unit else .empty, null);
     var domain_columns: std.ArrayList(u32) = .empty;
-    for (ranged.items) |param| for (0..a.entities.items[param.entity].width) |offset| try domain_columns.append(a.gpa, param.column + @as(u32, @intCast(offset)));
+    for (ranged.items) |param| for (0..a.entities.types.items[param.entity].width) |offset| try domain_columns.append(a.gpa, param.column + @as(u32, @intCast(offset)));
     try a.finishDefinition(params, domain_columns.items, body);
 }
 
@@ -1043,14 +933,14 @@ pub fn rangeHeads(a: *Analyzer, def: Ast.full.Definition, named: RelationId, par
         else => return formula,
     }
     if (entity_analysis.isEntity(a, named)) return formula;
-    for (a.instructions.items[start..]) |inst| if (inst.data == .external) return formula;
-    const bound = try RefMask.init(a.scratch, start, @intCast(a.instructions.items.len));
+    for (a.builder.instructions.items[start..]) |inst| if (inst.data == .external) return formula;
+    const bound = try RefMask.init(a.scratch, start, @intCast(a.builder.instructions.items.len));
     defer bound.deinit(a.scratch);
     // Bound outside aggregates: a parameter only an aggregate's rows
     // bind is a group the aggregate reads, which the conjunct anchors.
     a.lowering.ranging_heads = true;
     defer a.lowering.ranging_heads = false;
-    try safety.saturate(a, formula, bound);
+    try safety.init(a).saturate(formula, bound);
     var result = formula;
     if (explicit) {
         // A body that produces its own keys must keep unexpected rows:
@@ -1074,20 +964,20 @@ pub fn rangeHeads(a: *Analyzer, def: Ast.full.Definition, named: RelationId, par
         }
     }
     for (ranged) |param| {
-        const e = a.entities.items[param.entity];
+        const e = a.entities.types.items[param.entity];
         const parts = params[param.column..][0..e.width];
         const unbound = for (parts) |part| {
             if (!bound.get(part)) break true;
         } else false;
-        if (!unbound and a.relations.items[named].choice_bits == null) continue;
-        const columns = a.columns.items[e.relation];
+        if (!unbound and a.builder.relations.items[named].choiceBits() == null) continue;
+        const columns = a.inference.columns.items[e.relation];
         const row = try a.scratch.alloc(Ref, columns.len);
         @memset(row, params[param.column]);
         for (row[e.key..][0..e.width], parts, columns[e.key..][0..e.width]) |*slot, variable, ty| {
-            try Types.unify(a, a.inst_types.items[variable].?, ty, param.token);
+            try Types.unify(a, a.inference.inst_types.items[variable].?, ty, param.token);
             slot.* = variable;
         }
-        const member = try a.keyCall(e.relation, row, a.relations.items[e.relation].key_columns, false, param.token);
+        const member = try a.keyCall(e.relation, row, a.builder.relations.items[e.relation].key.declared(), false, param.token);
         result = try a.emit(param.token, .{ .logical_and = .{ .lhs = member, .rhs = result } }, null);
     }
     return result;
@@ -1100,20 +990,19 @@ fn lowerRangeDomains(a: *Analyzer) Error!void {
         if (tag != .range_domain) continue;
         const node = a.tree.node(@intCast(index));
         const token = node.main_token;
-        const id: RelationId = @intCast(a.relations.items.len);
+        const id: RelationId = @intCast(a.builder.relations.items.len);
         const ty = try Types.newType(a);
         const cols = try a.scratch.dupe(TypeVar, &.{ty});
-        try a.columns.append(a.scratch, cols);
         const name = try std.fmt.allocPrint(a.gpa, "$range{d}", .{index});
-        try a.relations.append(a.gpa, .{ .name = name, .columns = &.{} });
-        try a.range_domains.put(a.scratch, @intCast(index), id);
+        try a.addRelation(cols, .{ .name = name, .columns = &.{} });
+        try a.decls.range_domains.put(a.scratch, @intCast(index), id);
         a.beginDefinition(id);
         const param = try a.emit(token, .{ .arg = "$value" }, ty);
         const lhs = try Lowering.lowerTerm(a, node.data.node_and_node[0]);
         const rhs = try Lowering.lowerTerm(a, node.data.node_and_node[1]);
         try Types.constrain(a, ty, integer_types, token);
-        try Types.unify(a, ty, a.inst_types.items[lhs].?, token);
-        try Types.unify(a, ty, a.inst_types.items[rhs].?, token);
+        try Types.unify(a, ty, a.inference.inst_types.items[lhs].?, token);
+        try Types.unify(a, ty, a.inference.inst_types.items[rhs].?, token);
         const range = try a.emit(token, .{ .range = .{ .lhs = lhs, .rhs = rhs } }, null);
         const body = try a.emit(token, .{ .facts = try a.gpa.dupe(Ref, &.{range}) }, null);
         try a.finishDefinition(try a.gpa.dupe(Ref, &.{param}), &.{}, body);
@@ -1123,7 +1012,7 @@ fn lowerRangeDomains(a: *Analyzer) Error!void {
 /// Evaluate a module constant with the ordinary scalar type checker. The
 /// temporary instructions are not part of any relation's instruction span.
 pub fn constantValue(a: *Analyzer, id: RelationId) Error!Value {
-    const constant = a.constants.getPtr(id).?;
+    const constant = a.decls.constants.getPtr(id).?;
     if (constant.value) |v| return v;
     const token = a.tree.nodeMainToken(constant.entry.node);
     if (constant.evaluating) return a.fail(.invalid_declaration, token, "cyclic constant definition", .{});
@@ -1137,34 +1026,29 @@ pub fn constantValue(a: *Analyzer, id: RelationId) Error!Value {
         a.names.scope = previous;
         a.lowering.evaluating_constant = evaluating;
     }
-    const start = a.instructions.items.len;
-    defer {
-        a.instructions.shrinkRetainingCapacity(start);
-        a.inst_types.shrinkRetainingCapacity(start);
-    }
+    const start = a.builder.instructions.items.len;
+    defer a.rewindInstructions(start);
     const def = a.tree.fullDefinition(constant.entry.node).?;
     const ref = try Lowering.lowerTerm(a, a.tree.nodeData(def.body.?).node_and_node[1]);
-    const ty = a.columns.items[id][0];
+    const ty = a.inference.columns.items[id][0];
     if (a.tree.nodeTag(def.parameters[0]) == .typed_binding) try Types.annotate(a, ty, a.tree.nodeData(def.parameters[0]).binding.value, null);
-    try Types.unify(a, ty, a.inst_types.items[ref].?, token);
-    for (start..a.instructions.items.len) |i| {
-        const inst = &a.instructions.items[i];
-        const cell = a.inst_types.items[i].?;
+    try Types.unify(a, ty, a.inference.inst_types.items[ref].?, token);
+    for (start..a.builder.instructions.items.len) |i| {
+        const inst = &a.builder.instructions.items[i];
+        const cell = a.inference.inst_types.items[i].?;
         const target = try Types.resolvedType(a, cell, inst.location);
         try Types.constrain(a, cell, bit(target), token);
         const value: ?Value = switch (inst.data) {
             .constant => |v| coerceConstant(v, target),
-            .convert => |c| conversion.constant(c.function, a.instructions.items[c.input].data.constant),
-            .add, .subtract, .multiply, .divide, .remainder => |pair| constant_fold.arithmetic(inst.data, a.instructions.items[pair.lhs].data.constant, a.instructions.items[pair.rhs].data.constant),
+            .convert => |c| conversion.constant(c.function, a.builder.instructions.items[c.input].data.constant),
+            .add, .subtract, .multiply, .divide, .remainder => |pair| constant_fold.arithmetic(inst.data, a.builder.instructions.items[pair.lhs].data.constant, a.builder.instructions.items[pair.rhs].data.constant),
             else => null,
         };
         inst.data = .{ .constant = value orelse return a.failAt(.invalid_literal, inst.location, "constant expression is undefined or not representable", .{}) };
     }
-    constant.value = a.instructions.items[ref].data.constant;
+    constant.value = a.builder.instructions.items[ref].data.constant;
     return constant.value.?;
 }
-
-const Constant = struct { entry: Declaration, evaluating: bool = false, value: ?Value = null };
 
 pub fn decisionOperand(a: *Analyzer, index: Ast.Node.Index) ?usize {
     if (a.lowering.decision_params.len == 0) return null;
@@ -1173,7 +1057,7 @@ pub fn decisionOperand(a: *Analyzer, index: Ast.Node.Index) ?usize {
     if (n.tag != .identifier) return null;
     const name = a.tree.tokenSlice(n.main_token);
     for (a.lowering.decision_params, 0..) |ref, i| {
-        if (!std.mem.eql(u8, a.instructions.items[ref].data.arg, name)) continue;
+        if (!std.mem.eql(u8, a.builder.instructions.items[ref].data.arg, name)) continue;
         for (a.lowering.bindings.items) |binding| if (std.mem.eql(u8, binding.name, name)) return null;
         return i;
     }

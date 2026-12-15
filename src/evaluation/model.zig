@@ -107,7 +107,7 @@ pub const Lazy = struct {
 
     fn isLazy(plan: *const Plan, rule: Plan.Rule) bool {
         const relation = plan.relations[rule.target];
-        return rule.sink == .requirement and relation.round and !relation.expect;
+        return rule.sink == .requirement and relation.round and relation.role != .expectation;
     }
 
     fn pool(lazy: *const Lazy, requirement: Plan.RelationId) ?*const Pool {
@@ -268,7 +268,7 @@ const Builder = struct {
             @memset(b.names, null);
         }
         if (b.names[id]) |text| return text;
-        const text = try b.a.dupe(u8, b.plan.relations[b.plan.relations[id].choice_view orelse id].name);
+        const text = try b.a.dupe(u8, b.plan.relations[b.plan.relations[id].role.choiceView() orelse id].name);
         b.names[id] = text;
         return text;
     }
@@ -368,7 +368,7 @@ const Builder = struct {
         assert(relation.schema.len == width + @intFromBool(guarded) and relation.sorted_unique);
         var domain = try b.instances(rule, width);
         defer domain.deinit(b.gpa);
-        if (b.plan.relations[rule.target].expect) {
+        if (b.plan.relations[rule.target].role == .expectation) {
             if (try expectationFailure(b.a, rule.target, b.plan.relations[rule.target].name, &domain, relation)) |failure| {
                 var diagnostic = failure;
                 diagnostic.reads = try expectationReads(b.a, b.plan, b.state, rule.target);
@@ -1047,7 +1047,7 @@ const Unchanged = struct {
         const rule = for (stage.initial_rules) |rule_id| {
             if (b.plan.rules[rule_id].target == id) break b.plan.rules[rule_id];
         } else return null;
-        const key_count = b.plan.relations[id].key_count;
+        const key_count = b.plan.relations[id].kind.variable.key_count;
         const root = switch (rule.domain) {
             .op => |op| op,
             .rows => switch (b.plan.graph.get(rule.root).data) {
@@ -1174,7 +1174,7 @@ pub fn expectationReads(a: Allocator, plan: *const Plan, state: *const Database,
 }
 
 /// The values of the sides of the comparison the expectation `target`
-/// checks (`Air.Relation.side`, `{name}$left` and `{name}$right`) at each of
+/// checks (`RelationMetadata.Role.side`, `{name}$left` and `{name}$right`) at each of
 /// `samples`, the keys of failing instances; at its one instance when it
 /// has no keys (`samples` empty). Empty when it checks no comparison.
 /// Allocated in `a`.

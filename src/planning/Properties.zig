@@ -179,7 +179,7 @@ pub fn uniqueOn(p: *Properties, id: Plan.OpId, selected: []const bool, budget: *
             const rel = p.plan.relations[scan.source.relation];
             if (rel.kind != .variable) return false;
             for (scan.arguments, 0..) |arg, col| {
-                if (col < rel.key_count or arg != .column or !selected[arg.column]) continue;
+                if (col < rel.kind.variable.key_count or arg != .column or !selected[arg.column]) continue;
                 // The first argument binding supplies the physical output.
                 var first = true;
                 for (scan.arguments[0..col]) |previous| if (previous == .column and previous.column == arg.column) {
@@ -378,13 +378,11 @@ pub fn commit(p: *Properties, rel: Plan.RelationId, rules: []const Plan.RuleId) 
 fn declaredKey(p: *Properties, rel: Plan.RelationId) Allocator.Error!void {
     const relation = p.plan.relations[rel];
     if (relation.guarded) return;
-    const declared: []const u32 = if (relation.read_prefix) |width|
-        try p.allColumns(width)
-    else if (relation.key_columns.len != 0)
-        relation.key_columns
-    else
-        return;
+    const declared = switch (relation.key) {
+        .none => return,
+        .prefix => |width| try p.allColumns(width),
+        .columns => |columns| columns,
+    };
     const facts = &p.relations[rel];
     if (facts.key == null or declared.len < facts.key.?.len) facts.key = declared;
 }
-

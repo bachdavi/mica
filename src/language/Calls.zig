@@ -4,7 +4,7 @@
 //! `Air.calls` is built once when analysis succeeds and once more after
 //! `optimize` rewrote the definitions, so every later phase reads the same
 //! graph instead of scanning the instructions again: which relations read
-//! decisions (`Air.Relation.reads_decisions`), the observable closure
+//! decisions (`Air.RelationMetadata.Properties.reads_decisions`), the observable closure
 //! (`Air.reachable`), and the order the planner lowers rules in
 //! (`components`). The analyzer's own dependency edges and the planner's
 //! rule dependencies use `Graph` and `components` too.
