@@ -28,6 +28,8 @@ const model = @import("model.zig");
 const undefined_rows = @import("undefined.zig");
 
 pub const Options = struct {
+    /// Complete data-only stages restored from a committed snapshot.
+    restored: ?[]const bool = null,
     batch_size: usize = 1024,
     disk_buffer: Relation.DiskIterator.BufferOptions = .{},
     /// Receives variables, forms, rows, and guard sets of decision-valued
@@ -61,9 +63,15 @@ pub fn execute(gpa: Allocator, plan: *const Plan, state: *Database, options: Opt
     const block = profile.beginBlock("eval.execute");
     defer profile.endBlock(block);
     try check(plan, state, options);
-    for (state.relations) |*relation| try clear(gpa, relation);
+    for (state.relations, 0..) |*relation, id| {
+        if (options.restored) |hits| if (hits[id]) continue;
+        try clear(gpa, relation);
+    }
     defer if (options.undefined_rows) |counts| undefined_rows.ignoreSides(plan, counts);
-    for (plan.stages) |stage| try executeStage(gpa, plan, state, stage, options);
+    for (plan.stages) |stage| {
+        if (options.restored) |hits| if (hits[stage.relations[0]]) continue;
+        try executeStage(gpa, plan, state, stage, options);
+    }
     if (options.duplicates) |duplicates| if (duplicates.items.len != 0) {
         if (options.failed) |failed| failed.* = duplicates.items[0].relation;
         return error.DuplicateKey;
@@ -109,7 +117,7 @@ fn executeStage(gpa: Allocator, plan: *const Plan, state: *Database, stage: Plan
         defer profile.endBlock(block_load);
         const target = &state.relations[plan.rules[stage.initial_rules[0]].target];
         {
-            var loaded = try Relation.readTrusted(gpa, entry.source.file, entry.source.io, entry.source.offset, entry.source.length);
+            var loaded = try entry.source.load(gpa);
             errdefer loaded.deinit(gpa);
             try permute(gpa, &loaded, entry.order);
             target.deinit(gpa);
@@ -178,7 +186,7 @@ fn clear(gpa: Allocator, relation: *Relation) Relation.Error!void {
 /// holds the entry without repeats (`Inputs.snapshot`), so it is read as it
 /// is instead of evaluated, appended and sorted again (`permute`). Null for
 /// any other rule, or a scan not attached to a file.
-fn snapshotEntry(plan: *const Plan, state: *const Database, rule_id: Plan.RuleId) ?struct { source: Relation.DiskSource, order: ?[]const u32 } {
+pub fn snapshotEntry(plan: *const Plan, state: *const Database, rule_id: Plan.RuleId) ?struct { source: Relation.DiskSource, order: ?[]const u32 } {
     const rule = plan.rules[rule_id];
     const relation = plan.relations[rule.target];
     if (rule.sink != null or rule.domain != .rows or rule.changes.len != 0 or relation.guarded) return null;

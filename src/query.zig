@@ -1,5 +1,5 @@
 //! Evaluate Mica over a run: its results (see `storage/run_results.zig`) and
-//! input snapshot, read from a saved run's `results.db` and `inputs.db`
+//! input snapshot, read from the project database
 //! (`run`) or held in memory (`evaluate`): the model's `output`
 //! declarations after `mica build run` and `mica run`, and `mica query`.
 //!
@@ -76,13 +76,12 @@ pub const ModelDiagnostics = struct {
 
 const view_prefix = "run://";
 
-/// A saved run's files.
+/// Select a snapshot by ID, or use the latest published run in the file.
 pub const Saved = struct {
     results: []const u8,
-    /// The run's input snapshot; null for `inputs.db` beside `results`.
-    inputs: ?[]const u8 = null,
-    /// `results.db` of an earlier run for `solution::domainChange`.
+    id: ?u64 = null,
     baseline: ?[]const u8 = null,
+    baseline_id: ?u64 = null,
 };
 
 /// A run to evaluate; everything is borrowed for the evaluation.
@@ -96,22 +95,25 @@ pub const Run = struct {
 
 /// `evaluate` over the saved run `saved`.
 pub fn run(gpa: Allocator, io: std.Io, saved: Saved, request: Request, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
-    const inputs_path = saved.inputs orelse try std.fs.path.join(gpa, &.{ std.fs.path.dirname(saved.results) orelse ".", "inputs.db" });
-    defer if (saved.inputs == null) gpa.free(inputs_path);
-    var inputs = try DatabaseFile.open(gpa, io, inputs_path);
-    defer inputs.deinit();
-    const loading = progress.start("Loading results", 0);
-    var loaded = run_results.load(gpa, io, saved.results) catch |e| {
-        loading.end();
-        return e;
-    };
-    loading.end();
+    var db = try DatabaseFile.openRun(gpa, io, saved.results, saved.id);
+    defer db.deinit();
+    var earlier = if (saved.baseline != null or saved.baseline_id != null)
+        try DatabaseFile.openRun(gpa, io, saved.baseline orelse saved.results, saved.baseline_id)
+    else
+        null;
+    defer if (earlier) |*file| file.deinit();
+    return runSnapshot(gpa, io, &db, if (earlier) |*file| file else null, request, out, err);
+}
+
+/// Both inputs and results belong to the selected immutable catalog.
+pub fn runSnapshot(gpa: Allocator, io: std.Io, db: *const DatabaseFile, earlier: ?*const DatabaseFile, request: Request, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
+    var loaded = try run_results.fromSnapshot(gpa, db);
     defer loaded.deinit();
-    var baseline: ?run_results.Loaded = if (saved.baseline) |path| try run_results.load(gpa, io, path) else null;
+    var baseline: ?run_results.Loaded = if (earlier) |file| try run_results.fromSnapshot(gpa, file) else null;
     defer if (baseline) |*b| b.deinit();
     return evaluate(gpa, io, .{
         .results = &loaded.results,
-        .inputs = &inputs,
+        .inputs = db,
         .baseline = if (baseline) |*b| &b.results else null,
     }, request, out, err);
 }

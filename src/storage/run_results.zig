@@ -1,4 +1,4 @@
-//! A run's results file (`results.db`): the solver model, the solve
+//! A snapshot's result relations: the solver model, the solve
 //! outcome, and what explains it, as typed relations in one DatabaseFile.
 //!
 //! Relations have set semantics and no NULLs, so a missing value is a missing
@@ -67,14 +67,20 @@ pub const Run = struct {
 };
 
 pub fn save(gpa: Allocator, io: std.Io, path: []const u8, run: Run) !void {
+    var db = try DatabaseFile.begin(gpa, io, path);
+    defer db.deinit();
+    try stage(gpa, &db, run);
+    try db.commit("", "");
+}
+
+pub fn stage(gpa: Allocator, db: *DatabaseFile, run: Run) !void {
     const model = run.model;
     const result = run.result;
     if (result.has_primal and run.values.len != model.variables.len) return error.InvalidSolutionBuffer;
     if (run.diagnosis) |d| if (result.has_primal or d.affected.len != model.roots.len or (d.certificate != null and d.certificate.?.len != model.matrix.lower.len)) return error.InvalidDiagnosis;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var w: Writer = .{ .gpa = gpa, .a = arena.allocator() };
-    defer w.deinit();
+    var w: Writer = .{ .gpa = gpa, .a = arena.allocator(), .db = db };
 
     try w.table("run", &.{ .u64, .string, .string, .i64, .bool }, &.{&.{ .{ .u64 = format_version }, .{ .string = result.backend.name }, .{ .string = result.backend.version }, .{ .i64 = result.status }, .{ .bool = result.has_primal } }});
     try w.optional("objective_value", .f64, if (result.objective) |v| .{ .f64 = v } else null);
@@ -118,7 +124,6 @@ pub fn save(gpa: Allocator, io: std.Io, path: []const u8, run: Run) !void {
         }
         try w.table("sensitivity", &.{ .string, .u64, .f64 }, rows.items);
     }
-    try DatabaseFile.write(gpa, io, path, w.entries.items);
 }
 
 fn saveModel(w: *Writer, model: *const SolverModel) !void {
@@ -198,16 +203,8 @@ fn saveModel(w: *Writer, model: *const SolverModel) !void {
 
 const Writer = struct {
     gpa: Allocator,
-    /// Row values and names; relations themselves are owned by `relations`.
     a: Allocator,
-    relations: std.ArrayList(*Relation) = .empty,
-    entries: std.ArrayList(DatabaseFile.WriteEntry) = .empty,
-
-    fn deinit(w: *Writer) void {
-        for (w.relations.items) |relation| relation.deinit(w.gpa);
-        w.relations.deinit(w.gpa);
-        w.entries.deinit(w.gpa);
-    }
+    db: *DatabaseFile,
 
     fn row(w: *Writer, values: []const types.Value) Allocator.Error![]const types.Value {
         return w.a.dupe(types.Value, values);
@@ -216,22 +213,15 @@ const Writer = struct {
     fn commit(w: *Writer, name: []const u8, relation: *Relation) !void {
         try relation.sortAndDeduplicate(w.gpa);
         try relation.freeze(w.gpa);
-        try w.entries.append(w.gpa, .{ .name = name, .source = .{ .relation = relation } });
-    }
-
-    fn create(w: *Writer, schema: []const types.Type) !*Relation {
-        const relation = try w.a.create(Relation);
-        relation.* = try Relation.init(w.gpa, schema);
-        errdefer relation.deinit(w.gpa);
-        try w.relations.append(w.gpa, relation);
-        return relation;
+        try w.db.stage(name, relation, null);
     }
 
     fn table(w: *Writer, name: []const u8, schema: []const types.Type, rows: []const []const types.Value) !void {
-        const relation = try w.create(schema);
+        var relation = try Relation.init(w.gpa, schema);
+        defer relation.deinit(w.gpa);
         try relation.ensureTotalCapacityPrecise(w.gpa, rows.len);
         for (rows) |values| try relation.appendRow(w.gpa, values);
-        try w.commit(name, relation);
+        try w.commit(name, &relation);
     }
 
     fn optional(w: *Writer, name: []const u8, ty: types.Type, value: ?types.Value) !void {
@@ -242,10 +232,11 @@ const Writer = struct {
     fn columns(w: *Writer, name: []const u8, data: []const Relation.ColumnSlice) !void {
         const schema = try w.a.alloc(types.Type, data.len);
         for (schema, data) |*ty, column| ty.* = column.columnType();
-        const relation = try w.create(schema);
+        var relation = try Relation.init(w.gpa, schema);
+        defer relation.deinit(w.gpa);
         const count = if (data.len == 0) 0 else data[0].len();
         try relation.appendBatch(w.gpa, .{ .columns = data, .row_count = count });
-        try w.commit(name, relation);
+        try w.commit(name, &relation);
     }
 
     /// `<prefix>/<declaration>(id, keys...)`; omitted when no owner has keys
@@ -402,6 +393,10 @@ fn sortedSet(comptime T: type, items: []T, comptime order: fn (T, T) std.math.Or
 pub fn load(gpa: Allocator, io: std.Io, path: []const u8) !Loaded {
     var db = try DatabaseFile.open(gpa, io, path);
     defer db.deinit();
+    return fromSnapshot(gpa, &db);
+}
+
+pub fn fromSnapshot(gpa: Allocator, db: *const DatabaseFile) !Loaded {
     var loaded: Loaded = undefined;
     loaded.arena = .init(gpa);
     errdefer loaded.arena.deinit();
@@ -409,7 +404,7 @@ pub fn load(gpa: Allocator, io: std.Io, path: []const u8) !Loaded {
     const result = &loaded.results;
     var model_arena = std.heap.ArenaAllocator.init(gpa);
     errdefer model_arena.deinit();
-    var r: Reader = .{ .gpa = gpa, .db = &db };
+    var r: Reader = .{ .gpa = gpa, .db = db };
 
     {
         var run = try r.relation("run");

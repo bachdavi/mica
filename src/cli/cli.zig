@@ -8,6 +8,7 @@ pub const Output = @import("Output.zig");
 pub const commands = @import("commands.zig");
 const build = @import("build.zig");
 const Flags = @import("../Flags.zig");
+const DatabaseFile = @import("../storage/DatabaseFile.zig");
 const Artifact = @import("../Artifact.zig");
 const ProjectConfig = @import("../ProjectConfig.zig");
 const file_modules = @import("../language/file_modules.zig");
@@ -70,8 +71,8 @@ pub fn run(env: *const Env, args: []const []const u8) !u8 {
         .clean => |options| {
             var project = try Project.open(env);
             defer project.close(env.io);
-            const deleted = try Artifact.clean(a, env.io, project.dir, .{ .failed = options.failed, .keep = options.keep });
-            try out.print("Deleted {d} run{s} in .mica/runs.\n", .{ deleted, if (deleted == 1) "" else "s" });
+            const deleted = try Artifact.clean(a, env.io, project.dir, .{ .artifacts = options.artifacts, .failed = options.failed, .keep = options.keep });
+            try out.print("Deleted {s}{d} run{s}.\n", .{ if (options.artifacts) "artifacts for " else "", deleted, if (deleted == 1) "" else "s" });
             return 0;
         },
         .config => |options| {
@@ -86,6 +87,29 @@ pub fn run(env: *const Env, args: []const []const u8) !u8 {
         .runs => |options| {
             var project = try Project.open(env);
             defer project.close(env.io);
+            if (options.storage or options.relations) {
+                if (options.status != null or options.profile != null or
+                    (options.storage and (options.relations or options.id != null)))
+                {
+                    try err.writeAll("Use runs --storage or runs --relations [id|latest] without list filters.\n");
+                    return 2;
+                }
+                if (options.storage) {
+                    try Artifact.storage(out, try DatabaseFile.usage(env.gpa, env.io, project.dir), options.jsonl);
+                    return 0;
+                }
+                const id = options.id orelse "latest";
+                var db = resolveRun(env, &project, id) catch |e| switch (e) {
+                    error.UnknownRun, error.NoSavedRuns, error.InvalidRunId => {
+                        try err.print("{s}: no published snapshot; mica runs lists runs.\n", .{id});
+                        return 1;
+                    },
+                    else => return e,
+                };
+                defer db.deinit();
+                try Artifact.relations(a, &db, out, options.jsonl);
+                return 0;
+            }
             if (options.id) |id| {
                 if (options.status != null or options.profile != null) {
                     try err.writeAll("--status and --profile filter the list; they do not apply to one run.\n");
@@ -93,7 +117,7 @@ pub fn run(env: *const Env, args: []const []const u8) !u8 {
                 }
                 Artifact.show(a, env.io, project.dir, out, id, options.jsonl) catch |e| switch (e) {
                     error.UnknownRun, error.NoSavedRuns => {
-                        try err.print("{s}: no such run in .mica/runs; mica runs lists them.\n", .{id});
+                        try err.print("{s}: no such run; mica runs lists them.\n", .{id});
                         return 1;
                     },
                     else => return e,
@@ -222,23 +246,20 @@ fn queryCommand(env: *const Env, project: *const Project, options: commands.Comm
         .overview;
     // Run IDs name runs of the project; results database paths are the
     // user's, relative to where the command runs.
-    const results = (if (options.run) |requested| resolveRun(env, project, requested) else Artifact.latest(a, io, project.dir)) catch |e| {
+    var results = resolveRun(env, project, options.run orelse "latest") catch |e| {
         if (e == error.NoSavedRuns) {
-            try err.writeAll("No saved results found in .mica/runs. Run a model first or pass a results database path.\n");
+            try err.writeAll("No saved results found in .mica/mica.db. Run a model first or pass a results database path.\n");
         } else try err.print("{s}: {s}\n", .{ options.run orelse "latest run", @errorName(e) });
         return 1;
     };
-    const baseline = if (options.baseline) |requested| resolveRun(env, project, requested) catch |e| {
+    defer results.deinit();
+    var baseline = if (options.baseline) |requested| resolveRun(env, project, requested) catch |e| {
         try err.print("{s}: {s}\n", .{ requested, @errorName(e) });
         return 1;
     } else null;
-    // A run directory holds the model source and the input database path.
-    const directory = std.fs.path.dirname(results) orelse ".";
-    const model_path = try std.fs.path.join(a, &.{ directory, "model.mica" });
-    const model = std.Io.Dir.cwd().readFileAllocOptions(io, model_path, a, .unlimited, .of(u8), 0) catch |e| {
-        try err.print("{s}: {s}; query needs the run directory's saved model.\n", .{ project.shown(model_path), @errorName(e) });
-        return 1;
-    };
+    defer if (baseline) |*db| db.deinit();
+    const directory = try std.fmt.allocPrint(a, "{s}/.mica/runs/{d}", .{ project.location.root, results.id });
+    const model_path = try std.fmt.allocPrint(a, "{s}:run {d}", .{ DatabaseFile.path, results.id });
     const query_path = options.file orelse "--expr";
     const text: []const u8 = blk: {
         if (options.expr) |expr| break :blk expr;
@@ -262,9 +283,9 @@ fn queryCommand(env: *const Env, project: *const Project, options: commands.Comm
     progress.spans = &spans;
     defer progress.spans = null;
     const spans_path = try std.fs.path.join(a, &.{ directory, "query_spans.jsonl" });
-    spans.attach(.cwd(), spans_path) catch |e| try err.print("{s}: {s}; continuing without progress spans.\n", .{ project.shown(spans_path), @errorName(e) });
-    const ok = try query.run(env.gpa, io, .{ .results = results, .baseline = baseline }, .{
-        .model = model,
+    if (!Artifact.isPath(options.run orelse "") and exists(io, directory)) spans.attach(.cwd(), spans_path) catch |e| try err.print("{s}: {s}; continuing without progress spans.\n", .{ project.shown(spans_path), @errorName(e) });
+    const ok = try query.runSnapshot(env.gpa, io, &results, if (baseline) |*db| db else null, .{
+        .model = results.model,
         .model_path = project.shown(model_path),
         .query = text,
         .query_path = query_path,
@@ -275,11 +296,19 @@ fn queryCommand(env: *const Env, project: *const Project, options: commands.Comm
     return if (ok) 0 else 1;
 }
 
-/// The absolute path of the results database a `--run` or `--baseline`
-/// value names.
-fn resolveRun(env: *const Env, project: *const Project, value: []const u8) ![]const u8 {
-    if (Artifact.isPath(value)) return env.userPath(value);
-    return Artifact.resolve(env.arena, env.io, project.dir, value);
+fn exists(io: std.Io, directory: []const u8) bool {
+    std.Io.Dir.cwd().access(io, directory, .{}) catch return false;
+    return true;
+}
+
+fn resolveRun(env: *const Env, project: *const Project, value: []const u8) !DatabaseFile {
+    if (Artifact.isPath(value)) return DatabaseFile.open(env.gpa, env.io, try env.userPath(value));
+    const id = if (std.mem.eql(u8, value, "latest")) null else std.fmt.parseInt(u64, value, 10) catch return error.InvalidRunId;
+    const filename = try std.fs.path.join(env.arena, &.{ project.location.root, DatabaseFile.path });
+    return DatabaseFile.openRun(env.gpa, env.io, filename, id) catch |e| switch (e) {
+        error.FileNotFound => return error.NoSavedRuns,
+        else => return e,
+    };
 }
 
 /// Runs `mica <args>` in `dir`, as a test; writes standard output, then
@@ -367,7 +396,7 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
     defer notes.close(io);
     try runForTest(notes, &.{ "build", "run" }, &log.writer);
     try runForTest(notes, &.{ "query", "plan::make" }, &log.writer);
-    try runForTest(notes, &.{ "query", "--run", "0-0" }, &log.writer);
+    try runForTest(notes, &.{ "query", "--run", "99" }, &log.writer);
     try runForTest(notes, &.{ "clean", "--keep", "1" }, &log.writer);
     try runForTest(notes, &.{"clean"}, &log.writer);
     try runForTest(notes, &.{ "query", "plan::make" }, &log.writer);
@@ -394,7 +423,7 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\--- stderr
         \\Project: work
         \\Run: <snap:ignore>
-        \\Results: .mica/runs/<snap:ignore>/results.db
+        \\Results: .mica/mica.db
         \\Status: optimal (HiGHS 7)
         \\Solution: optimal
         \\Objective: plan::profit (maximize)
@@ -415,7 +444,7 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\--- stderr
         \\Project: work
         \\Run: <snap:ignore>
-        \\Results: .mica/runs/<snap:ignore>/results.db
+        \\Results: .mica/mica.db
         \\Status: optimal (HiGHS 7)
         \\Solution: optimal
         \\Objective: plan::profit (maximize)
@@ -434,20 +463,136 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\widget | 20
         \\(2 rows)
         \\--- status 0
-        \\$ mica query --run 0-0
+        \\$ mica query --run 99
         \\--- stderr
-        \\0-0: FileNotFound
+        \\99: UnknownRun
         \\--- status 1
         \\$ mica clean --keep 1
-        \\Deleted 1 run in .mica/runs.
+        \\Deleted 1 run.
         \\--- status 0
         \\$ mica clean
-        \\Deleted 1 run in .mica/runs.
+        \\Deleted 1 run.
         \\--- status 0
         \\$ mica query plan::make
         \\--- stderr
-        \\No saved results found in .mica/runs. Run a model first or pass a results database path.
+        \\No saved results found in .mica/mica.db. Run a model first or pass a results database path.
         \\--- status 1
+        \\
+    ).diff(log.written());
+}
+
+test "recursive scenario changes agree with fresh solves and reuse older versions" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var project = std.testing.tmpDir(.{});
+    defer project.cleanup();
+    var log = std.Io.Writer.Allocating.init(gpa);
+    defer log.deinit();
+    const model =
+        \\define edge(a: i64, b: i64) { @"csv://edges"(a, b) }
+        \\define reach(a: i64, b: i64) { edge(a, b) or exists m { reach(a, m) and edge(m, b) } }
+        \\define eligible(i: i64) { reach(1, i) }
+        \\choose take(i in eligible) -> binary;
+        \\maximize total { std::sum { take[i] for i in take } }
+        \\
+    ;
+    const inputs = [_][]const u8{ "a,b\n1,2\n2,3\n", "a,b\n1,2\n3,4\n", "a,b\n1,2\n2,3\n3,4\n" };
+    var random = std.Random.DefaultPrng.init(42);
+    for (0..6) |i| {
+        const data = inputs[
+            switch (i) {
+                0, 2 => @as(usize, 0),
+                1 => 1,
+                else => random.random().uintLessThan(usize, inputs.len),
+            }
+        ];
+        const source = if (i >= 3 and random.random().boolean()) model ++ "define edge(a: i64, b: i64) { (2, 5) }\n" else model;
+        var fresh = std.testing.tmpDir(.{});
+        defer fresh.cleanup();
+        var expected = std.Io.Writer.Allocating.init(gpa);
+        defer expected.deinit();
+        for ([_]std.Io.Dir{ fresh.dir, project.dir }, [_]*std.Io.Writer.Allocating{ &expected, &log }) |dir, output| {
+            try dir.writeFile(io, .{ .sub_path = "mica.zon", .data =
+                \\.{ .model = "model.mica", .external = .{ .csv = .{ .{ .name = "edges", .path = "edges.csv" } } } }
+            });
+            try dir.writeFile(io, .{ .sub_path = "model.mica", .data = source });
+            try dir.writeFile(io, .{ .sub_path = "edges.csv", .data = data });
+            output.clearRetainingCapacity();
+            try runForTest(dir, &.{ "build", "run" }, &output.writer);
+            if (!std.mem.endsWith(u8, output.written(), "--- status 0\n")) return std.testing.expectEqualStrings("", output.written());
+            output.clearRetainingCapacity();
+            try runForTest(dir, &.{ "query", "--csv", "take" }, &output.writer);
+            try std.testing.expect(std.mem.endsWith(u8, output.written(), "--- status 0\n"));
+        }
+        try std.testing.expectEqualStrings(expected.written(), log.written());
+    }
+    log.clearRetainingCapacity();
+    try runForTest(project.dir, &.{ "runs", "--relations", "--jsonl", "3" }, &log.writer);
+    try std.testing.expect(std.mem.indexOf(u8, log.written(), "\"relation\":\"derived/reach\",\"version\":1,\"rows\":3") != null);
+    try runForTest(project.dir, &.{ "runs", "--storage", "--jsonl" }, &log.writer);
+    try std.testing.expect(std.mem.indexOf(u8, log.written(), "\"snapshots\":6") != null);
+}
+
+test "project snapshots reuse data, invalidate dependent definitions, and survive artifact cleanup" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "mica.zon", .data =
+        \\.{ .model = "model.mica", .external = .{ .csv = .{ .{ .name = "items", .path = "items.csv" } } } }
+    });
+    const source =
+        \\define item(i: i64) { @"csv://items"(i) }
+        \\define eligible(i: i64) { item(i) and i > 1 }
+        \\choose take(i in eligible) -> binary;
+        \\maximize total { std::sum { take[i] for i in take } }
+        \\
+    ;
+    var log = std.Io.Writer.Allocating.init(gpa);
+    defer log.deinit();
+    for ([_][]const u8{ "i\n1\n2\n", "i\n1\n2\n", "i\n1\n3\n4\n" }, 0..) |data, i| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "items.csv", .data = data });
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data = if (i == 0) source else "// comment\n" ++ source });
+        try runForTest(tmp.dir, &.{ "build", "run" }, &log.writer);
+        if (!std.mem.endsWith(u8, log.written(), "--- status 0\n")) return std.testing.expectEqualStrings("", log.written());
+    }
+    const filename = try tmp.dir.realPathFileAlloc(io, DatabaseFile.path, gpa);
+    defer gpa.free(filename);
+    var second = try DatabaseFile.openRun(gpa, io, filename, 2);
+    defer second.deinit();
+    var third = try DatabaseFile.open(gpa, io, filename);
+    defer third.deinit();
+    // The second solve has the same assignment, but owns fresh result blocks.
+    var first = try DatabaseFile.openRun(gpa, io, filename, 1);
+    defer first.deinit();
+    const solution = second.find("solution").?;
+    try std.testing.expectEqual(2, solution.version);
+    try std.testing.expect(solution.fingerprint == null);
+    try std.testing.expect(solution.blocks[0].offset != first.find("solution").?.blocks[0].offset);
+    for ([_][]const u8{ "@\"csv://items\"(i64)", "derived/eligible" }) |name| {
+        const shared = second.find(name) orelse return error.MissingRelation;
+        try std.testing.expectEqual(1, shared.version);
+        try std.testing.expectEqual(3, third.find(name).?.version);
+    }
+    try tmp.dir.deleteFile(io, "items.csv");
+    try tmp.dir.deleteFile(io, "model.mica");
+    log.clearRetainingCapacity();
+    try runForTest(tmp.dir, &.{ "clean", "--artifacts" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "query", "--run", "1", "--csv", "eligible" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "query", "--csv", "eligible" }, &log.writer);
+    try snaptest.snap(@src(),
+        \\$ mica clean --artifacts
+        \\Deleted artifacts for 3 runs.
+        \\--- status 0
+        \\$ mica query --run 1 --csv eligible
+        \\i
+        \\2
+        \\--- status 0
+        \\$ mica query --csv eligible
+        \\i
+        \\3
+        \\4
+        \\--- status 0
         \\
     ).diff(log.written());
 }
@@ -551,7 +696,7 @@ test "a file runs on its own, in memory" {
         \\Solve time: <snap:ignore>
         \\--- status 0
         \\$ mica runs
-        \\No saved runs in .mica/runs.
+        \\No saved runs.
         \\--- status 0
         \\
     ).diff(log.written());

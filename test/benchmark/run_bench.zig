@@ -1,11 +1,12 @@
 //! The stages of `mica build run` and `mica query` around grounding and
 //! solving, over one sparse transportation model read from DuckDB tables:
 //! the input snapshot, grounding from the snapshot on disk, saving and
-//! loading `results.db`, and a query over the saved run. The solve itself is
+//! loading `mica.db`, and a query over the saved run. The solve itself is
 //! replaced by a synthetic assignment (every shipment = 1), so the saved run
 //! and the query result are known exactly. Table generation and the stages
 //! before the timed one are untimed.
 const std = @import("std");
+const write_timing = @import("write_timing.zig");
 const mica = @import("mica");
 const c = mica.c;
 const DuckDbLibrary = mica.DuckDbLibrary;
@@ -59,8 +60,7 @@ const Workload = struct {
     plan: Plan,
     tmp: std.testing.TmpDir,
     /// Owned by `std.testing.allocator`.
-    inputs_path: []const u8,
-    results_path: []const u8,
+    database_path: []const u8,
     stores: usize,
     warehouses: usize,
 
@@ -92,16 +92,13 @@ const Workload = struct {
         errdefer self.tmp.cleanup();
         const directory = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
         defer gpa.free(directory);
-        self.inputs_path = try std.fs.path.join(gpa, &.{ directory, "inputs.db" });
-        errdefer gpa.free(self.inputs_path);
-        self.results_path = try std.fs.path.join(gpa, &.{ directory, "results.db" });
+        self.database_path = try std.fs.path.join(gpa, &.{ directory, "mica.db" });
     }
 
     fn deinit(self: *Workload) void {
         const duck = DuckDbLibrary.loaded();
         const gpa = std.testing.allocator;
-        gpa.free(self.inputs_path);
-        gpa.free(self.results_path);
+        gpa.free(self.database_path);
         self.tmp.cleanup();
         self.plan.deinit();
         self.air.deinit();
@@ -125,7 +122,7 @@ const Workload = struct {
         return self.stores * routes_per_store;
     }
 
-    /// Writes `inputs.db` from the tables the plan reads.
+    /// Writes `mica.db` from the tables the plan reads.
     fn snapshot(self: *const Workload) !void {
         const gpa = std.testing.allocator;
         const sources = try external_sources.sources(gpa, &self.plan);
@@ -133,13 +130,13 @@ const Workload = struct {
         try std.testing.expectEqual(@as(usize, 3), sources.len);
         const inputs: Inputs = .{ .io = std.testing.io, .connection = self.connection };
         var diagnostic: external_sources.Diagnostic = .{};
-        try inputs.snapshot(gpa, sources, self.inputs_path, &diagnostic);
+        try inputs.snapshot(gpa, sources, self.database_path, &diagnostic);
     }
 
-    /// Grounds from `inputs.db`, as `mica build run` does. Caller owns the model.
+    /// Grounds from `mica.db`, as `mica build run` does. Caller owns the model.
     fn ground(self: *const Workload) !SolverModel {
         const gpa = std.testing.allocator;
-        var inputs = try DatabaseFile.open(gpa, std.testing.io, self.inputs_path);
+        var inputs = try DatabaseFile.open(gpa, std.testing.io, self.database_path);
         defer inputs.deinit();
         var state = try Database.init(gpa, &self.plan);
         defer state.deinit(gpa);
@@ -151,20 +148,24 @@ const Workload = struct {
     }
 
     /// Saves `model` with every shipment at 1 as the run's results.
-    fn save(self: *const Workload, model: *const SolverModel) !void {
+    fn save(self: *const Workload, model: *const SolverModel, io: std.Io) !void {
         const gpa = std.testing.allocator;
         const values = try gpa.alloc(f64, model.variables.len);
         defer gpa.free(values);
         @memset(values, 1);
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        try run_results.save(gpa, std.testing.io, self.results_path, .{
+        var db = try DatabaseFile.begin(gpa, io, self.database_path);
+        defer db.deinit();
+        for (db.base) |*entry| if (entry.name[0] == '@') try db.reuse(entry);
+        try run_results.stage(gpa, &db, .{
             .model = model,
             .selected = objective(model),
             .result = .{ .status = c.kHighsModelStatusOptimal, .has_primal = true, .objective = 0 },
             .values = values,
             .sources = try source_map.entries(arena.allocator(), .{ .path = "model.mica", .tree = &self.tree, .air = &self.air }),
         });
+        try db.commit(model_source, "");
     }
 
     fn expectModel(self: *const Workload, model: *const SolverModel) !void {
@@ -176,7 +177,7 @@ const Workload = struct {
 };
 
 fn objective(model: *const SolverModel) ?SolverModel.RootIndex {
-    for (model.roots, 0..) |root, i| if (root.kind != .requirement) return @fromBackingInt(@as(u64, @intCast(i)));
+    for (model.roots, 0..) |root, i| if (root.kind != .requirement) return @fromBackingInt(@as(u32, @intCast(i)));
     return null;
 }
 
@@ -198,7 +199,7 @@ test "benchmark: duckdb input snapshot" {
     bench.start();
     try workload.snapshot();
     const elapsed = bench.stop();
-    var inputs = try DatabaseFile.open(std.testing.allocator, std.testing.io, workload.inputs_path);
+    var inputs = try DatabaseFile.open(std.testing.allocator, std.testing.io, workload.database_path);
     defer inputs.deinit();
     var rows: usize = 0;
     var bytes: usize = 0;
@@ -249,19 +250,22 @@ test "benchmark: run results save and load" {
     try workload.snapshot();
     var model = try workload.ground();
     defer model.deinit();
+    const before = (try std.Io.Dir.cwd().statFile(std.testing.io, workload.database_path, .{})).size;
+    const timed = write_timing.start();
     bench.start();
-    try workload.save(&model);
+    try workload.save(&model, timed);
     const saved = bench.stop();
     bench.start();
-    var loaded = try run_results.load(gpa, std.testing.io, workload.results_path);
+    var loaded = try run_results.load(gpa, std.testing.io, workload.database_path);
     const elapsed = bench.stop();
     defer loaded.deinit();
     try workload.expectModel(&loaded.results.model);
     try std.testing.expectEqual(model.variables.len, loaded.results.values.len);
     for (loaded.results.values) |value| try std.testing.expectEqual(@as(f64, 1), value);
-    const bytes = (try std.Io.Dir.cwd().statFile(std.testing.io, workload.results_path, .{})).size;
-    bench.report("variables={d}, rows={d}, results bytes={d}", .{ model.variables.len, model.matrix.lower.len, bytes });
+    const bytes = (try std.Io.Dir.cwd().statFile(std.testing.io, workload.database_path, .{})).size;
+    bench.report("variables={d}, rows={d}, results bytes={d}", .{ model.variables.len, model.matrix.lower.len, bytes - before });
     bench.timing("save", saved);
+    write_timing.report(&bench, saved);
     bench.timing("load", elapsed);
 }
 
@@ -281,17 +285,17 @@ test "benchmark: query over a saved run" {
     {
         var model = try workload.ground();
         defer model.deinit();
-        try workload.save(&model);
+        try workload.save(&model, std.testing.io);
     }
     // Joins the saved assignment with an input table and aggregates it, so
-    // the query reads both `results.db` and `inputs.db`.
+    // the query reads the saved snapshot.
     const text = "use std::{sum}; output result { total: sum { n for w, s, cost, n where model::route(w, s, cost) and model::shipment(w, s, n) } }";
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
     bench.start();
-    const ok = try query.run(gpa, std.testing.io, .{ .results = workload.results_path }, .{ .model = model_source, .query = text, .format = .csv }, &out.writer, &err.writer);
+    const ok = try query.run(gpa, std.testing.io, .{ .results = workload.database_path }, .{ .model = model_source, .query = text, .format = .csv }, &out.writer, &err.writer);
     const elapsed = bench.stop();
     try std.testing.expectEqualStrings("", err.written());
     try std.testing.expect(ok);
@@ -320,14 +324,14 @@ test "benchmark: status query over a saved run" {
     {
         var model = try workload.ground();
         defer model.deinit();
-        try workload.save(&model);
+        try workload.save(&model, std.testing.io);
     }
     // Reads no model relation: only the definitions the output reaches are
     // evaluated, so the model's aggregates over every shipment (`sent`,
-    // `received`, `cost`) must not run. Loading `results.db` is the floor.
+    // `received`, `cost`) must not run. Loading `mica.db` is the floor.
     bench.start();
     {
-        var loaded = try run_results.load(gpa, std.testing.io, workload.results_path);
+        var loaded = try run_results.load(gpa, std.testing.io, workload.database_path);
         loaded.deinit();
     }
     const load = bench.stop();
@@ -336,7 +340,7 @@ test "benchmark: status query over a saved run" {
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
     bench.start();
-    const ok = try query.run(gpa, std.testing.io, .{ .results = workload.results_path }, .{ .model = model_source, .query = "output result { for status where solution::status(status) { status } }", .format = .csv }, &out.writer, &err.writer);
+    const ok = try query.run(gpa, std.testing.io, .{ .results = workload.database_path }, .{ .model = model_source, .query = "output result { for status where solution::status(status) { status } }", .format = .csv }, &out.writer, &err.writer);
     const elapsed = bench.stop();
     try std.testing.expectEqualStrings("", err.written());
     try std.testing.expect(ok);

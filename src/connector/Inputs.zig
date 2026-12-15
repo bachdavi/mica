@@ -86,23 +86,25 @@ fn csvFile(self: *const Inputs, name: []const u8) ?ProjectConfig.CsvFile {
 /// Read every source and atomically write them to `path`, one entry per
 /// source named by `external.entryName`.
 pub fn snapshot(self: *const Inputs, gpa: Allocator, list: []const external.Source, path: []const u8, diagnostic: *external.Diagnostic) anyerror!void {
+    var db = try DatabaseFile.begin(gpa, self.io, path);
+    defer db.deinit();
+    try self.stage(gpa, list, &db, diagnostic);
+    try db.commit("", "");
+}
+
+pub fn stage(self: *const Inputs, gpa: Allocator, list: []const external.Source, db: *DatabaseFile, diagnostic: *external.Diagnostic) anyerror!void {
     const status = progress.start("Snapshotting inputs", list.len);
     defer status.end();
     const block = profile.beginBlock("connector.snapshot");
     defer profile.endBlock(block);
-    const relations = try gpa.alloc(Relation, list.len);
-    var loaded: usize = 0;
-    defer {
-        for (relations[0..loaded]) |*relation| relation.deinit(gpa);
-        gpa.free(relations);
-    }
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const entries = try arena.allocator().alloc(DatabaseFile.WriteEntry, list.len);
     // DuckDB tables already checked for repeated rows (CSV files are checked
     // as they are parsed).
     var checked: std.ArrayList([]const u8) = .empty;
-    for (list, relations, entries) |source, *relation, *entry| {
+    for (list, 0..) |source, i| {
+        defer status.update(i + 1);
+        const name = try external.entryName(arena.allocator(), source);
         diagnostic.* = .{ .table = source.table };
         if (external.locate(source.table)) |location| if (location.scheme == .duckdb and self.connection != null) {
             const seen = for (checked.items) |table| {
@@ -113,13 +115,38 @@ pub fn snapshot(self: *const Inputs, gpa: Allocator, list: []const external.Sour
                 try checked.append(arena.allocator(), source.table);
             }
         };
-        relation.* = try self.load(gpa, source, diagnostic);
-        loaded += 1;
-        entry.* = .{ .name = try external.entryName(arena.allocator(), source), .source = .{ .relation = relation } };
-        status.update(loaded);
+        // Hash and parse the very same bytes. The name includes the typed
+        // projection; bump the domain tag when CSV parsing semantics change.
+        var key: ?DatabaseFile.Fingerprint = null;
+        var relation = csv_input: {
+            const location = external.locate(source.table) orelse break :csv_input try self.load(gpa, source, diagnostic);
+            if (location.scheme != .csv) break :csv_input try self.load(gpa, source, diagnostic);
+            const file = self.csvFile(location.name) orelse break :csv_input try self.load(gpa, source, diagnostic);
+            const text = self.dir.readFileAlloc(self.io, file.path, gpa, .unlimited) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                var buffer: [512]u8 = undefined;
+                diagnostic.setMessage(std.fmt.bufPrint(&buffer, "cannot read {s}: {s}", .{ file.path, @errorName(e) }) catch @errorName(e));
+                return error.ReadFailed;
+            };
+            defer gpa.free(text);
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("mica.csv.1");
+            hash.update(text);
+            var fingerprint: DatabaseFile.Fingerprint = undefined;
+            hash.final(std.mem.asBytes(&fingerprint));
+            if (try db.cached(name, fingerprint)) |entry| {
+                try db.reuse(entry);
+                continue;
+            }
+            key = fingerprint;
+            break :csv_input try csv.parse(gpa, text, source, diagnostic);
+        };
+        defer relation.deinit(gpa);
+        // DuckDB exposes no durable table revision across opens. Hash the
+        // typed projection we actually read, even for a view or a WAL replay.
+        try db.stage(name, &relation, key orelse DatabaseFile.digest(relation.packedBytes().?));
     }
     diagnostic.* = .{};
-    try DatabaseFile.write(gpa, self.io, path, entries);
 }
 
 pub fn load(self: *const Inputs, gpa: Allocator, source: external.Source, diagnostic: *external.Diagnostic) anyerror!Relation {
@@ -304,6 +331,21 @@ test "snapshots read DuckDB and CSV sources positionally, one entry per distinct
         \\@"csv://demand"(_,_) rows=1
         \\
     ).diff(out.written());
+
+    // Same table, same row count. Only the projection reading id changes.
+    const duck = DuckDbLibrary.loaded();
+    var update: DuckDbLibrary.Result = undefined;
+    defer duck.destroy_result(&update);
+    try std.testing.expect(duck.query(db.connection, "UPDATE items SET id = 3 WHERE id = 2", &update) == .success);
+    try inputs.snapshot(gpa, list, path, &diagnostic);
+    var changed = try DatabaseFile.open(gpa, io, path);
+    defer changed.deinit();
+    try std.testing.expectEqual(changed.id, changed.entries[0].version);
+    try std.testing.expectEqual(file.id, changed.entries[1].version);
+    try std.testing.expectEqual(file.entries[1].blocks[0].offset, changed.entries[1].blocks[0].offset);
+    var projected = try changed.load(gpa, &changed.entries[0]);
+    defer projected.deinit(gpa);
+    try std.testing.expectEqual(3, projected.value(0, 1).i64);
 
     try fixture.tmp.dir.writeFile(io, .{ .sub_path = "demand.csv", .data = "store,qty\nnorth,many\n" });
     try std.testing.expectError(error.InvalidSourceValue, inputs.snapshot(gpa, list, path, &diagnostic));

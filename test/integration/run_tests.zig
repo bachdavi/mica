@@ -1,7 +1,6 @@
 //! End-to-end tests of runs as `mica build run` and `mica query` perform
 //! them: models analyzed against DuckDB input tables, the tables they read
-//! snapshotted into `inputs.db`, grounding, HiGHS, the saved
-//! `results.db`, and queries over the saved run.
+//! staged in `mica.db`, grounding, HiGHS, publication and historical queries.
 //!
 //! Grounding semantics are checked independently by `differential.zig`
 //! against the Lean oracle; these tests pin concrete solved outcomes,
@@ -116,7 +115,13 @@ const Harness = struct {
 
     fn solveAndSaveAs(self: *Harness, a: std.mem.Allocator, directory: []const u8, source: [:0]const u8, model_path: []const u8) ![]const u8 {
         const compiled = try self.compile(a, source);
-        var model = try compiled.ground(a, directory);
+        var grounding = try Grounding.init(a);
+        defer grounding.deinit();
+        var snapshot: DatabaseFile = undefined;
+        var state = try compiled.evaluate(a, directory, &snapshot, &grounding, null);
+        defer snapshot.deinit();
+        defer state.deinit(a);
+        var model = try native_model.build(a, &compiled.plan, &state, &grounding, .{});
         defer model.deinit();
         var solver = try Highs.init(a, model.variables.len);
         defer solver.deinit();
@@ -131,9 +136,9 @@ const Harness = struct {
         defer if (analysis) |*diagnosed| diagnosed.deinit(a);
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const path = try std.fs.path.join(a, &.{ directory, "results.db" });
+        const path = try std.fs.path.join(a, &.{ directory, "mica.db" });
         errdefer a.free(path);
-        try run_results.save(a, std.testing.io, path, .{
+        try run_results.stage(a, &snapshot, .{
             .model = &model,
             .selected = selected,
             .result = result,
@@ -141,6 +146,7 @@ const Harness = struct {
             .diagnosis = if (analysis) |*diagnosed| run_results.diagnosis(diagnosed) else null,
             .sources = try source_map.entries(arena.allocator(), .{ .path = model_path, .tree = &compiled.tree, .air = &compiled.air }),
         });
+        try snapshot.commit(source, "");
         return path;
     }
 
@@ -152,16 +158,20 @@ const Harness = struct {
         const values = try a.alloc(f64, loaded.results.values.len);
         defer a.free(values);
         @memset(values, value);
-        try run_results.save(a, std.testing.io, path, .{
+        var snapshot = try DatabaseFile.begin(a, std.testing.io, path);
+        defer snapshot.deinit();
+        for (snapshot.base) |*entry| if (entry.name[0] == '@') try snapshot.reuse(entry);
+        try run_results.stage(a, &snapshot, .{
             .model = &loaded.results.model,
             .selected = loaded.results.selected,
             .result = .{ .status = loaded.results.status, .has_primal = loaded.results.has_primal, .objective = loaded.results.objective, .backend = .{ .name = loaded.results.solver, .version = loaded.results.solver_version } },
             .values = values,
             .sources = loaded.results.sources,
         });
+        try snapshot.commit("", "");
     }
 
-    /// Evaluates a query over a saved run (inputs beside its results).
+    /// Evaluates a query over a saved run (inputs and results in one catalog).
     fn query(_: *Harness, a: std.mem.Allocator, saved: run_query.Saved, request: run_query.Request, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
         return run_query.run(a, std.testing.io, saved, request, out, err);
     }
@@ -227,7 +237,7 @@ const Compiled = struct {
         self.tree.deinit(a);
     }
 
-    /// Snapshots the tables the plan reads into `directory/inputs.db`, then
+    /// Snapshots the tables the plan reads into `directory/mica.db`, then
     /// grounds. The model is owned by the caller.
     fn ground(self: *const Compiled, a: std.mem.Allocator, directory: []const u8) !SolverModel {
         var grounding = try Grounding.init(a);
@@ -239,22 +249,22 @@ const Compiled = struct {
         return native_model.build(a, &self.plan, &state, &grounding, .{});
     }
 
-    /// Snapshots the tables the plan reads into `directory/inputs.db`, opens
+    /// Snapshots the tables the plan reads into `directory/mica.db`, opens
     /// it as `snapshot`, and evaluates the plan into the returned database.
     /// The caller owns both; the database reads `snapshot`, so deinit it
     /// first. A plan that reads the run's results needs `results`, attached
     /// before the evaluation and without rows; the caller owns it too.
     fn evaluate(self: *const Compiled, a: std.mem.Allocator, directory: []const u8, snapshot: *DatabaseFile, grounding: *Grounding, results: ?*RoundResults) !NativeDatabase {
         const io = std.testing.io;
-        const path = try std.fs.path.join(a, &.{ directory, "inputs.db" });
+        const path = try std.fs.path.join(a, &.{ directory, "mica.db" });
         defer a.free(path);
         const sources = try external_sources.sources(a, &self.plan);
         defer external_sources.freeSources(a, sources);
         const inputs: Inputs = .{ .io = io, .connection = self.connection };
         var diagnostic: external_sources.Diagnostic = .{};
-        try inputs.snapshot(a, sources, path, &diagnostic);
-        snapshot.* = try DatabaseFile.open(a, io, path);
+        snapshot.* = try DatabaseFile.begin(a, io, path);
         errdefer snapshot.deinit();
+        try inputs.stage(a, sources, snapshot, &diagnostic);
         var state = try NativeDatabase.init(a, &self.plan);
         errdefer state.deinit(a);
         try state.attach(a, &self.plan, snapshot, null);
@@ -344,20 +354,23 @@ test "grounding frees everything when an allocation fails" {
         "require cap { forall k where node(k) { exists v { x(k, v) and v <= 2.0 } } } " ++
         "require total { exists t { t = sum { v for k, v where x(k, v) } and t >= 1.0 } } " ++
         "minimize cost { sum { 2.0 * v for k, v where x(k, v) } }");
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const directory = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
-    defer a.free(directory);
     // Resizes fail, so arenas take a new buffer every time they grow: whether
     // the testing allocator could extend one in place depends on what earlier
     // iterations left, which would make allocation counts vary.
     var backing = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
     try std.testing.checkAllAllocationFailures(backing.allocator(), struct {
-        fn run(gpa: std.mem.Allocator, program: *const Compiled, dir: []const u8) !void {
-            var model = try program.ground(gpa, dir);
+        fn run(gpa: std.mem.Allocator, program: *const Compiled) !void {
+            // This inline model needs no external sources. Keep allocation
+            // failure injection independent of durable run ID reservations.
+            var grounding = try Grounding.init(gpa);
+            defer grounding.deinit();
+            var state = try NativeDatabase.init(gpa, &program.plan);
+            defer state.deinit(gpa);
+            try Evaluator.execute(gpa, &program.plan, &state, .{ .grounding = &grounding });
+            var model = try native_model.build(gpa, &program.plan, &state, &grounding, .{});
             model.deinit();
         }
-    }.run, .{ compiled, directory });
+    }.run, .{compiled});
 }
 
 test "literal bindings preserve tuple types, escaping, and set semantics" {
@@ -2873,7 +2886,7 @@ test "query reads the run's input snapshot and diagnoses maximizing models" {
         break :blk try db.solveAndSave(a, directory, model);
     };
     defer a.free(path);
-    // The input database is gone; the query reads `inputs.db`.
+    // The input database is gone; the query reads `mica.db`.
     var db = try Harness.init();
     defer db.deinit();
     var out: std.Io.Writer.Allocating = .init(a);

@@ -22,6 +22,7 @@ const solve = @import("../solver/solve.zig");
 const Conflict = @import("../solver/Conflict.zig");
 const diagnosis = @import("../solver/diagnosis.zig");
 const Database = @import("../evaluation/Database.zig");
+const Reuse = @import("../evaluation/Reuse.zig");
 const DatabaseFile = @import("../storage/DatabaseFile.zig");
 const Grounding = @import("../evaluation/Grounding.zig");
 const RoundResults = @import("../evaluation/RoundResults.zig");
@@ -44,7 +45,7 @@ const snaptest = @import("../testing/snaptest.zig");
 /// way.
 /// `output_format` is how the outputs are printed.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, config: *const ProjectConfig, artifact: *Artifact, output_format: query.Format, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
-    errdefer artifact.failure("Run failed; see command diagnostics.") catch {};
+    errdefer if (artifact.database == null or artifact.database.?.writable) artifact.failure("Run failed; see command diagnostics.") catch {};
     const plan = &compilation.plan.?;
     const report = compilation.reporter(err);
     var rounds: Rounds = .{};
@@ -190,22 +191,22 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
         .sources = try source_map.entries(run_arena.allocator(), source),
         .metrics = metrics.items,
     };
-    if (artifact.results) |results_path| {
+    if (artifact.database) |*db| {
         artifact.metadata.stage = "saving";
         const saving = progress.start("Saving results", 0);
         defer saving.end();
-        run_results.save(gpa, io, results_path, solved) catch |e| {
+        run_results.stage(gpa, db, solved) catch |e| {
             try artifact.failure(@errorName(e));
-            try err.print("Could not save results to {s}: {s}\n", .{ results_path, @errorName(e) });
+            try err.print("Could not save results to {s}: {s}\n", .{ DatabaseFile.path, @errorName(e) });
             return 1;
         };
-        try err.print("Results: {s}/{s}\n", .{ artifact.directory.?, Artifact.results_file });
     }
     const label = Solver.statusName(result.status);
     artifact.metadata.solver_status = result.status;
     artifact.metadata.objective_value = result.objective;
     artifact.metadata.stage = "complete";
     try artifact.finish(label);
+    if (artifact.database != null) try err.writeAll("Results: " ++ DatabaseFile.path ++ "\n");
     try err.print("Status: {s} ({s} {d})\n", .{ label, result.backend.name, result.status });
     if (rounds.active()) try err.print("Solves: {d}\n", .{solves});
     try err.writeAll(solutionLine(result.status, result.has_primal));
@@ -224,13 +225,13 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
             .none => try err.print("Conflict: none found; {s}.\n", .{found.note orelse "no step proved infeasibility"}),
         }
         // A run kept in memory cannot be evaluated later: it explains itself.
-        if (artifact.results != null) try err.writeAll("Explain it with: mica query solution::diagnosis\n");
+        if (artifact.database != null) try err.writeAll("Explain it with: mica query solution::diagnosis\n");
     }
     if (result.best_bound) |bound| try err.print("Best bound: {d}\n", .{bound});
     if (result.mip_gap) |gap| try err.print("MIP gap: {d}%\n", .{gap * 100});
     try err.print("Grounding time: {f}\n", .{Seconds{ .value = grounding_seconds }});
     if (solve_seconds) |seconds| try err.print("Solve time: {f}\n", .{Seconds{ .value = seconds }});
-    if (artifact.results == null) if (conflict) |found| {
+    if (artifact.database == null) if (conflict) |found| {
         try err.writeByte('\n');
         try diagnosis.write(run_arena.allocator(), solved.sources, err, &model, .{
             .certificate = if (found.method == .lp_certificate) found.certificate else null,
@@ -307,7 +308,7 @@ fn evaluateOutputs(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compi
         .color = compilation.color,
         .reported = reported,
     };
-    if (artifact.results) |results_path| return query.run(gpa, io, .{ .results = results_path }, request, out, err);
+    if (artifact.database) |*db| return query.runSnapshot(gpa, io, db, null, request, out, err);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const results = try run_results.fromRun(arena.allocator(), solved);
@@ -372,7 +373,7 @@ fn nextRound(gpa: std.mem.Allocator, compilation: *const Compilation, rounds: *R
 }
 
 /// Snapshot the external sources the plan reads (and those only outputs
-/// read) into `inputs.db` (connectors are used only for that), then ground.
+/// read) into the private catalog, then ground.
 /// Null after reporting a failure, which is recorded in the artifact.
 /// Sets `seconds` to the wall time of grounding, without the snapshot.
 fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, artifact: *Artifact, err: *std.Io.Writer, rounds: *Rounds, seconds: *f64) !?SolverModel {
@@ -391,10 +392,9 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
     // A run kept in memory has no external sources (`Artifact.memory`), so
     // there is nothing to snapshot.
     assert(rounds.state == null);
-    if (artifact.directory != null) {
-        const inputs_path = try artifact.filePath("inputs.db");
+    if (artifact.database) |*db| {
         var diagnostic: external.Diagnostic = .{};
-        compilation.inputs.snapshot(gpa, sources, inputs_path, &diagnostic) catch |e| {
+        compilation.inputs.stage(gpa, sources, db, &diagnostic) catch |e| {
             if (e == error.OutOfMemory) return e;
             try artifact.failure(@errorName(e));
             if (diagnostic.message.len != 0) {
@@ -402,7 +402,6 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
             } else try err.print("Input snapshot failed: {s}\n", .{@errorName(e)});
             return null;
         };
-        rounds.snapshot = try DatabaseFile.open(gpa, io, inputs_path);
     } else assert(sources.len == 0);
     artifact.metadata.stage = "grounding";
     const started: std.Io.Timestamp = .now(io, .awake);
@@ -414,7 +413,10 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
         return null;
     };
     const state = &rounds.state.?;
-    if (rounds.snapshot) |*file| try state.attach(gpa, plan, file, null);
+    if (artifact.database) |*file| try state.attach(gpa, plan, file, null);
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const reuse = if (artifact.database) |*db| try Reuse.prepare(scratch.allocator(), gpa, plan, state, db) else null;
     rounds.grounding = try Grounding.init(gpa);
     const grounding = &rounds.grounding.?;
     // No solve yet: the results a model reads have no rows.
@@ -433,7 +435,7 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
     const evaluated = blk: {
         const grounding_progress = progress.start("Grounding", 0);
         defer grounding_progress.end();
-        evaluator.execute(gpa, plan, state, .{ .grounding = grounding, .undefined_rows = counts, .failed = &failed, .duplicates = &duplicates }) catch |e| break :blk e;
+        evaluator.execute(gpa, plan, state, .{ .restored = if (reuse) |cache| cache.hits else null, .grounding = grounding, .undefined_rows = counts, .failed = &failed, .duplicates = &duplicates }) catch |e| break :blk e;
         try report.undefinedOperations(gpa, counts);
         try recordUndefined(artifact, counts);
         if (undefined_rows.total(counts) != 0) {
@@ -451,6 +453,10 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
         try report.entityLiterals(air, state);
         artifact.metadata.idle_changes = try Report.findIdleChanges(artifact.allocator, plan, air, state);
         try report.idleChanges(air, artifact.metadata.idle_changes);
+        if (reuse) |cache| {
+            try cache.stageMisses(state, &artifact.database.?);
+            for (plan.stages) |stage| artifact.skipped_stages += @intFromBool(cache.hits[stage.relations[0]]);
+        }
         // The instances lazy requirements select without a solution.
         _ = model_builder.absorb(gpa, plan, state, grounding, .{ .failed = &failed }, lazy) catch |e| break :blk e;
         break :blk model_builder.build(gpa, plan, state, grounding, .{ .failed = &failed, .lazy = lazy });

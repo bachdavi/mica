@@ -1,6 +1,6 @@
 name: CI
 
-# Unit tests only for now; full.yml holds the other suites, run by hand.
+# Unit and playground tests; full.yml holds the other suites, run by hand.
 on:
   push:
     branches: [main]
@@ -17,6 +17,19 @@ env:
   DUCKDB_HOME: ${{ github.workspace }}/.duckdb
 
 jobs:
+  playground:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          cache-key: playground
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: zig build test-playground
+
   unit:
     runs-on: ubuntu-latest
     timeout-minutes: 30

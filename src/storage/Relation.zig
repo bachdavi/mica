@@ -10,6 +10,7 @@
 //! Execution operators own selection vectors and join indexes; stable/delta
 //! relations can each use this storage independently.
 const std = @import("std");
+const BlockSource = @import("BlockSource.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Relation = @This();
@@ -56,7 +57,27 @@ comptime {
     assert(packed_alignment >= @alignOf(Header) and packed_alignment >= @alignOf(u128) and packed_alignment >= @alignOf(f64));
 }
 pub const PackedBuffer = std.array_list.Aligned(u8, .fromByteUnits(packed_alignment));
-pub const DiskSource = struct { file: std.Io.File, io: std.Io, offset: usize, length: usize, rows: usize };
+
+/// File, schema and block directory are borrowed from the snapshot.
+pub const DiskSource = struct {
+    bytes: BlockSource,
+    schema: []const Type,
+    rows: usize,
+
+    pub fn load(source: DiskSource, gpa: Allocator) DiskIterator.ReadError!Relation {
+        var result = try readPacked(gpa, source.bytes);
+        errdefer result.deinit(gpa);
+        if (result.row_count != source.rows or !std.mem.eql(Type, source.schema, result.schema)) return error.InvalidPackedRelation;
+        return result;
+    }
+
+    pub fn scan(source: DiskSource, gpa: Allocator, batch: usize, options: DiskIterator.BufferOptions) DiskIterator.ReadError!DiskIterator {
+        var it = try DiskIterator.initSource(gpa, source.bytes, batch, options);
+        errdefer it.deinit();
+        if (it.rows != source.rows or !std.mem.eql(Type, source.schema, it.buffers.schema)) return error.InvalidPackedRelation;
+        return it;
+    }
+};
 
 pub const Error = Allocator.Error || error{
     StringTableTooLarge,
@@ -322,10 +343,15 @@ pub fn fromPacked(gpa: Allocator, bytes: []const u8) Error!Relation {
 /// the layout is checked: the bytes must be a `freeze` snapshot, e.g. written by
 /// `writeFile` / `DatabaseFile.write`.
 pub fn readTrusted(gpa: Allocator, file: std.Io.File, io: std.Io, offset: usize, length: usize) DiskIterator.ReadError!Relation {
+    return readPacked(gpa, .{ .file = file, .io = io, .storage = .{ .flat = offset }, .length = length });
+}
+
+fn readPacked(gpa: Allocator, source: BlockSource) DiskIterator.ReadError!Relation {
     var buffer: PackedBuffer = .empty;
     errdefer buffer.deinit(gpa);
-    try buffer.resize(gpa, length);
-    try DiskIterator.read(file, io, buffer.items, offset);
+    try buffer.ensureTotalCapacityPrecise(gpa, source.length);
+    try buffer.resize(gpa, source.length);
+    try source.read(buffer.items, 0);
     var result = try wrapPacked(gpa, buffer.items, false);
     result.frozen_buffer = buffer;
     result.owns_packed = true;
@@ -344,9 +370,9 @@ pub fn writeFile(relation: *const Relation, file: std.Io.File, io: std.Io) (std.
     try file.writePositionalAll(io, bytes, 0);
 }
 
-/// File-backed batches: positional column reads, with only metadata, the string
-/// dictionary, and bounded read-ahead buffers resident. The file is borrowed and must
-/// remain open and unchanged until deinit.
+/// File-backed batches. A cursor holds column slices and the relation's
+/// dictionary independently of physical block boundaries. The file and catalog
+/// are borrowed until deinit. A returned batch lasts until the next call.
 ///
 /// Trusts cell contents: the file must have been written by `writeFile` /
 /// `DatabaseFile.write`. Only the header and column layout are checked; cells
@@ -354,8 +380,7 @@ pub fn writeFile(relation: *const Relation, file: std.Io.File, io: std.Io) (std.
 /// for untrusted bytes.
 pub const DiskIterator = struct {
     gpa: Allocator,
-    file: std.Io.File,
-    io: std.Io,
+    source: BlockSource,
     buffers: Relation,
     column_offsets: []usize,
     descriptors: []ColumnSlice,
@@ -369,6 +394,7 @@ pub const DiskIterator = struct {
     column_reads: usize = 0,
 
     pub const BufferOptions = struct {
+        /// Set to the widest cell size for sparse point reads.
         column_bytes: usize = 1024 * 1024,
         total_bytes: usize = 8 * 1024 * 1024,
     };
@@ -385,16 +411,6 @@ pub const DiskIterator = struct {
     }
 
     pub const ReadError = Error || std.Io.File.ReadPositionalError || std.Io.File.StatError || error{InvalidBatchSize};
-
-    fn read(file: std.Io.File, io: std.Io, bytes: []u8, off: usize) ReadError!void {
-        // String dictionaries can exceed macOS's per-syscall I/O limit.
-        var pos: usize = 0;
-        while (pos < bytes.len) {
-            const end = pos + @min(bytes.len - pos, 16 * 1024 * 1024);
-            if (try file.readPositionalAll(io, bytes[pos..end], off + pos) != end - pos) return error.InvalidPackedRelation;
-            pos = end;
-        }
-    }
 
     pub fn init(gpa: Allocator, file: std.Io.File, io: std.Io, batch_size: usize) ReadError!DiskIterator {
         return initAt(gpa, file, io, batch_size, 0, @intCast((try file.stat(io)).size));
@@ -413,18 +429,17 @@ pub const DiskIterator = struct {
         }
     };
 
-    pub fn readMetadata(gpa: Allocator, file: std.Io.File, io: std.Io, base: usize, length: usize) ReadError!Metadata {
-        if (length < @sizeOf(Header)) return error.InvalidPackedRelation;
+    fn readMetadata(gpa: Allocator, source: BlockSource) ReadError!Metadata {
         var stored: Header = undefined;
-        try read(file, io, std.mem.asBytes(&stored), base);
+        try source.read(std.mem.asBytes(&stored), 0);
         const h = try stored.native();
-        const file_size = length;
+        const file_size = source.length;
         const metadata_size = try dataStart(h.columns);
         if (metadata_size > file_size or h.strings_len > std.math.maxInt(u32)) return error.InvalidPackedRelation;
         var metadata: PackedBuffer = .empty;
         defer metadata.deinit(gpa);
         try metadata.resize(gpa, metadata_size);
-        try read(file, io, metadata.items, base);
+        try source.read(metadata.items, 0);
         const schema = try gpa.alloc(Type, h.columns);
         errdefer gpa.free(schema);
         const column_offsets = try gpa.alloc(usize, h.columns);
@@ -440,8 +455,7 @@ pub const DiskIterator = struct {
             position = try addSize(position, std.math.mul(usize, h.rows, cellSize(ty.*)) catch return error.InvalidPackedRelation);
         }
         if (position != h.strings_offset or try addSize(position, h.strings_len) != file_size) return error.InvalidPackedRelation;
-        for (column_offsets) |*off| off.* = try addSize(base, off.*);
-        return .{ .schema = schema, .column_offsets = column_offsets, .rows = h.rows, .strings_offset = try addSize(base, h.strings_offset), .strings_len = h.strings_len };
+        return .{ .schema = schema, .column_offsets = column_offsets, .rows = h.rows, .strings_offset = h.strings_offset, .strings_len = h.strings_len };
     }
 
     pub fn initAt(gpa: Allocator, file: std.Io.File, io: std.Io, batch_size: usize, base: usize, length: usize) ReadError!DiskIterator {
@@ -449,8 +463,12 @@ pub const DiskIterator = struct {
     }
 
     pub fn initAtWithOptions(gpa: Allocator, file: std.Io.File, io: std.Io, batch_size: usize, base: usize, length: usize, options: BufferOptions) ReadError!DiskIterator {
+        return initSource(gpa, .{ .file = file, .io = io, .storage = .{ .flat = base }, .length = length }, batch_size, options);
+    }
+
+    fn initSource(gpa: Allocator, source: BlockSource, batch_size: usize, options: BufferOptions) ReadError!DiskIterator {
         if (batch_size == 0) return error.InvalidBatchSize;
-        const meta = try readMetadata(gpa, file, io, base, length);
+        const meta = try readMetadata(gpa, source);
         defer gpa.free(meta.schema);
         errdefer gpa.free(meta.column_offsets);
         var buffers = try Relation.init(gpa, meta.schema);
@@ -458,9 +476,9 @@ pub const DiskIterator = struct {
         const buffer_rows = @min(readCapacity(meta.schema, options), meta.rows);
         try buffers.ensureTotalCapacityPrecise(gpa, buffer_rows);
         try buffers.strings.buffer.resize(gpa, meta.strings_len);
-        try read(file, io, buffers.strings.buffer.items, meta.strings_offset);
+        try source.read(buffers.strings.buffer.items, meta.strings_offset);
         const descriptors = try gpa.alloc(ColumnSlice, meta.schema.len);
-        return .{ .gpa = gpa, .file = file, .io = io, .buffers = buffers, .column_offsets = meta.column_offsets, .descriptors = descriptors, .rows = meta.rows, .batch_size = batch_size, .buffer_rows = buffer_rows };
+        return .{ .gpa = gpa, .source = source, .buffers = buffers, .column_offsets = meta.column_offsets, .descriptors = descriptors, .rows = meta.rows, .batch_size = batch_size, .buffer_rows = buffer_rows };
     }
 
     pub fn deinit(it: *DiskIterator) void {
@@ -469,34 +487,42 @@ pub const DiskIterator = struct {
         it.gpa.free(it.descriptors);
     }
 
+    /// One borrowed row, valid until the next rowAt/next. Does not advance next().
+    pub fn rowAt(it: *DiskIterator, row: usize) ReadError!?Batch {
+        if (row >= it.rows) return null;
+        if (row < it.buffer_start or row >= it.buffer_end) try it.refill(row - row % it.buffer_rows);
+        const start = row - it.buffer_start;
+        return it.buffers.view(start, start + 1, it.descriptors);
+    }
+
     pub fn next(it: *DiskIterator) ReadError!?Batch {
         if (it.batch_size == 0) return error.InvalidBatchSize;
         if (it.position > it.rows) return error.InvalidPackedRelation;
         if (it.position == it.rows) return null;
-        if (it.position < it.buffer_start or it.position >= it.buffer_end) try it.refill();
+        if (it.position < it.buffer_start or it.position >= it.buffer_end) try it.refill(it.position);
         const start = it.position - it.buffer_start;
         const count = @min(it.batch_size, it.buffer_end - it.position);
         it.position += count;
         return it.buffers.view(start, start + count, it.descriptors);
     }
 
-    fn refill(it: *DiskIterator) ReadError!void {
+    fn refill(it: *DiskIterator, row: usize) ReadError!void {
         const block = profile.beginBlock("relation.disk_refill");
         defer profile.endBlock(block);
-        const count = @min(it.buffer_rows, it.rows - it.position);
         // A failed refill must not leave a partially overwritten block usable.
         it.buffer_end = 0;
+        const count = @min(it.buffer_rows, it.rows - row);
         for (it.buffers.columns, it.column_offsets) |*col, off| switch (col.*) {
             inline else => |*values| {
                 values.items.len = count;
                 const T = @typeInfo(@TypeOf(values.items)).pointer.child;
-                try read(it.file, it.io, std.mem.sliceAsBytes(values.items), off + it.position * @sizeOf(T));
+                try it.source.read(std.mem.sliceAsBytes(values.items), off + row * @sizeOf(T));
                 it.column_reads += 1;
             },
         };
         it.buffers.row_count = count;
-        it.buffer_start = it.position;
-        it.buffer_end = it.position + count;
+        it.buffer_start = row;
+        it.buffer_end = row + count;
     }
 };
 

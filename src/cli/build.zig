@@ -100,7 +100,8 @@ pub fn run(env: *const Env, dir: std.Io.Dir, command: Command, options: Options)
         .project = config.name,
         .profile = options.profile,
     };
-    var artifact = if (options.in_memory) Artifact.memory(a, io, settings) else try Artifact.create(a, io, dir, compilation.paths, compilation.sources.?.text, settings);
+    var artifact = if (options.in_memory) Artifact.memory(a, io, settings) else try Artifact.create(gpa, a, io, dir, compilation.paths, compilation.sources.?.text, settings);
+    defer artifact.deinit();
     defer if (std.mem.eql(u8, artifact.metadata.status, "running")) artifact.failure("Run did not complete; see command diagnostics.") catch {};
     if (!options.in_memory) {
         const spans_path = try artifact.filePath("spans.jsonl");
@@ -115,6 +116,7 @@ pub fn run(env: *const Env, dir: std.Io.Dir, command: Command, options: Options)
     } else if (options.profile) |profile| try err.print("Profile: {s}\n", .{profile});
     if (!options.in_memory) try err.print("Run: {s}\n", .{artifact.id});
     const status = try execute.run(gpa, io, &compilation, &config, &artifact, options.format, out, err);
+    artifact.release();
     if (config.keep_runs) |keep| {
         const deleted = try Artifact.clean(a, io, dir, .{ .keep = keep });
         if (deleted != 0) try err.print("Deleted {d} old run{s} (keep_runs = {d}).\n", .{ deleted, if (deleted == 1) "" else "s", keep });

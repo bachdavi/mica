@@ -186,6 +186,11 @@ fn addSite(b: *std.Build, options: *std.Build.Step.Options, test_options_module:
     std.json.Stringify.value(docs_examples ++ project_examples, .{}, &index.writer) catch @panic("OOM");
     update.addBytesToSource(index.written(), "site/assets/examples/index.json");
     b.step("site", "Write mica.wasm, the documentation page and the examples into the Zine site in site/").dependOn(&update.step);
+    const playground = b.addSystemCommand(&.{ "node", "--test" });
+    playground.addFileArg(b.path("test/playground.mjs"));
+    playground.step.dependOn(&update.step);
+    playground.has_side_effects = true;
+    b.step("test-playground", "Run the playground worker and WASI examples in Node.js 22+").dependOn(&playground.step);
 }
 
 /// The documentation shipped in the binary, as `mica_skill`, `mica_docs`

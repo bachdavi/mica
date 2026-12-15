@@ -186,7 +186,7 @@ describes them:
     .solver = .highs,             // or .gurobi
     .solver_options = .{"time_limit=60"},
     .solver_files = .{ .model = .lp, .solution = true },  // runs always keep the log
-    .keep_runs = 50,              // delete older runs after each run
+    .keep_runs = 50,              // retain 50 finished runs in .mica/mica.db
     .max_rounds = 50,             // most solves of a run with lazy requirements
     .profiles = .{ .{ .name = "quick", .solver_options = .{"time_limit=5"} } },
 }
@@ -204,8 +204,11 @@ mica run --jsonl model.mica     # its outputs as JSON lines, one object per row
 mica config [--profile quick]   # effective settings
 mica runs [--status failed]     # saved runs: ID, time, profile, status, objective, model
 mica runs latest                # one run: settings, solver options, files
+mica runs --relations [id]      # relation versions, rows, bytes and reuse
+mica runs --storage             # database size, shared and unreferenced bytes
 mica runs --jsonl               # one JSON object (saved metadata) per run
 mica clean [--failed] [--keep 10]   # delete saved runs
+mica clean --artifacts              # delete logs and exports, keep snapshots
 mica query                      # overview of the latest run with next steps
 mica query --list [plan::]      # every relation: typed columns, row count, meaning
 mica query --describe plan::make          # meaning, rows, definition, first rows

@@ -14,6 +14,8 @@ for flags. The examples below extend the quick reference's `source` and
 ## Start from the question
 
 - For an existing solution, identify the run with `mica runs` and query it.
+  Use `mica runs --relations [id]` for versions and reuse, and
+  `mica runs --storage` for shared and unreferenced database bytes.
   For a changed assumption, make a new run and compare both IDs.
 - For a new model, identify the decisions, what distinguishes one decision
   from another, their units, the hard limits and the objective. Clarify
@@ -71,8 +73,9 @@ define demand(p: string) -> (units: f64) { @"csv://demand"(p, units) }
   columns they read: one named after another column of the source is an error.
 - Integer data never mixes with decision values (always `f64`): read numeric
   columns as `f64`, or convert with `as`: `i as f64 * x[k]` converts only `i`.
-- Each run snapshots the columns it read into the run's `inputs.db`, so queries
-  of old runs see the data as it was.
+- `.mica/mica.db` stores the model, input columns and results for each
+  published run. `mica query --run <id>` reads that snapshot even after
+  `mica clean --artifacts` removes logs and exported files.
 
 ## Translate the model into Mica
 

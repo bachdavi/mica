@@ -1652,7 +1652,7 @@ into an `exists` variable gets its type from how the variable is used, e.g.
 nothing determines is an error, while a DuckDB column reads as its own type.
 Analysis checks every reference against its source, so a model that reads
 external data needs it configured to check or run. Each run snapshots the
-columns it reads into `inputs.db`; `mica query` reads only those.
+columns it reads into `.mica/mica.db`; `mica query` reads only those.
 
 With exactly one database, `duckdb://table` and `duckdb://schema.table` read
 from it too; with several, every reference names its database. A DuckDB
@@ -1758,11 +1758,18 @@ effective settings, and `mica config --help` describes each one.
 
 ## Saved runs
 
-Each run prints an ID and saves artifacts under `.mica/runs/<run-id>` in
-the project directory (see "Project settings"): `results.db`, `inputs.db` (a
-snapshot of the input tables the model reads), `model.mica`, `metadata.json`,
-the solver options that differ from the defaults in `solver.options`, and the
-solver log (`highs.log`, or `gurobi.log` with Gurobi). Metadata records the
+Each `mica build run` reserves a numeric ID. The project database
+`.mica/mica.db` stores an immutable snapshot of the model, inputs, settings,
+results and diagnosis. Unchanged inputs and derived relations can share data
+blocks across snapshots. Reuse checks the highest published ID at run start
+and the seven preceding IDs, skipping missing snapshots. Each run writes its own solver results. The
+snapshot becomes queryable after solving, even for
+an infeasible model or if an output subsequently fails. Concurrent runs can
+finish out of order; the highest published ID is the default for queries.
+
+`.mica/runs/<run-id>` holds artifacts: `metadata.json`, outputs, progress
+spans, solver options in `solver.options`, and the solver log (`highs.log`,
+or `gurobi.log` with Gurobi). Metadata records the
 input databases and CSV files by name and absolute path. Models with parse, analysis, or
 objective errors are reported without saving a run; later failures are saved,
 possibly without results. `mica build` reports those errors without
@@ -1773,10 +1780,29 @@ last; `--status` and `--profile` filter it, and `mica runs <id|latest>`
 shows one run's settings, outcome, and files; `--jsonl` prints one JSON
 object (the saved metadata) per run. A run in progress is `running`; one
 whose process ended without finishing it (killed or crashed) is `stopped`.
-`mica clean` deletes all runs, `--failed` the failed and stopped ones, and
-`--keep <n>` all but the newest n.
-`mica query` explores the latest run without solving again (see "Querying
-a saved run"); `--run <id|path>` selects another run or results database. Its assignment checks validate a saved
+
+For a published run, `mica runs <id>` also reports reused relations, bytes
+and skipped evaluation stages. `mica runs --relations [id|latest]` lists
+each persisted relation's rows, bytes and version (the ID that originally
+wrote it, even if that run was later removed). It defaults to the latest
+published snapshot. Reusing storage need not skip computation: DuckDB
+inputs are read again to check for changes.
+
+`mica runs --storage` scans all published catalogs. Logical bytes count each
+reference, unique bytes count each physical block once, and shared bytes
+are the subset of unique bytes referenced more than once. File size equals
+unique data plus live metadata (including models and indexes) plus
+unreferenced space. The latter includes padding, obsolete indexes, removed
+data and pending writes, so it is not necessarily reclaimable. Both reports
+accept `--jsonl` (one object per relation or one storage report).
+
+`mica clean` removes finished runs, `--failed` the failed and stopped ones,
+and `--keep <n>` all but the newest n finished runs. Add `--artifacts` to
+remove only run directories and keep published snapshots queryable.
+Removing snapshots does not shrink the database file.
+`mica query` explores the latest published run without solving again (see
+"Querying a saved run"); `--run <id|path>` selects a particular ID or the
+latest snapshot of another project database. Its assignment checks validate a saved
 assignment and its diagnosis explains infeasibility; neither proves optimality.
 
 ## Diagnostics
@@ -1937,7 +1963,7 @@ Status and slack relations have no rows without a saved assignment; LP
 relations have no rows for MIPs or runs without saved duals. Conflict
 relations have rows only for infeasible runs. Requirements themselves are not
 relations after solving; use their `solution` relations. Outputs and `mica
-query` read the run's snapshot of its input tables (`inputs.db`), not the input
+query` read the run's snapshot of its input tables in `.mica/mica.db`, not the input
 database as it is now. `--jsonl` prints one object per row; `--csv` a single table.
 
 ### What-ifs

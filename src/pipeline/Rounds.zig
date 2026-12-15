@@ -7,13 +7,11 @@
 //! that made them.
 const std = @import("std");
 const Rounds = @This();
-const DatabaseFile = @import("../storage/DatabaseFile.zig");
 const Database = @import("../evaluation/Database.zig");
 const Grounding = @import("../evaluation/Grounding.zig");
 const RoundResults = @import("../evaluation/RoundResults.zig");
 const model_builder = @import("../evaluation/model.zig");
 
-snapshot: ?DatabaseFile = null,
 state: ?Database = null,
 grounding: ?Grounding = null,
 results: ?RoundResults = null,
@@ -29,6 +27,5 @@ pub fn deinit(self: *Rounds, gpa: std.mem.Allocator) void {
     if (self.results) |*results| results.deinit(gpa);
     if (self.grounding) |*grounding| grounding.deinit();
     if (self.state) |*state| state.deinit(gpa);
-    if (self.snapshot) |*file| file.deinit();
     self.* = .{};
 }

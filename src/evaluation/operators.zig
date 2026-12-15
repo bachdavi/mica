@@ -357,7 +357,7 @@ pub const Graph = struct {
                     .external => if (graph.state.externalRelation(id)) |relation| Scan.Source{ .relation = .{ .relation = relation, .arguments = definition.arguments } } else blk: {
                         const disk = graph.state.externalSource(id) orelse return error.UnattachedExternalSource;
                         const cursor = try a.create(Relation.DiskIterator);
-                        cursor.* = try Relation.DiskIterator.initAtWithOptions(graph.gpa, disk.file, disk.io, graph.options.batch_size, disk.offset, disk.length, graph.options.disk_buffer);
+                        cursor.* = try disk.scan(graph.gpa, graph.options.batch_size, graph.options.disk_buffer);
                         errdefer cursor.deinit();
                         try graph.disks.append(a, cursor);
                         break :blk .{ .disk = .{ .cursor = cursor, .arguments = definition.arguments } };

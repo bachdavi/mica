@@ -1,4 +1,4 @@
-//! CLI run storage under `.mica/runs` of a project directory, which every
+//! CLI run artifacts and snapshot metadata in a project directory, which every
 //! function that finds or makes a run takes as `dir`. Strings are owned by
 //! the caller's run-lifetime allocator. A run made by `memory` keeps its
 //! metadata without a directory and writes nothing.
@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Artifact = @This();
+const DatabaseFile = @import("storage/DatabaseFile.zig");
 const Solver = @import("solver/Solver.zig");
 const SolverModel = @import("solver/Model.zig");
 const ProjectConfig = @import("ProjectConfig.zig");
@@ -19,20 +20,21 @@ root: []const u8,
 /// `.mica/runs/<id>`, relative to `root`, as runs are shown; null for a run
 /// kept in memory (`memory`).
 directory: ?[]const u8,
-/// The absolute path of the run's `results.db`; null for a run kept in
-/// memory.
-results: ?[]const u8,
+database: ?DatabaseFile = null,
+skipped_stages: usize = 0,
+source: []const u8 = "",
 allocator: std.mem.Allocator,
 io: std.Io,
 metadata: Metadata,
 /// `lock_file` in the run directory, locked exclusively from before the
-/// metadata is first saved until `finish` saves the outcome. The operating
+/// metadata is first saved until output export finishes. The operating
 /// system releases the lock when the process ends in any way, so a run
 /// whose status is still `running` but whose lock is free was stopped
 /// (`collect`). Null for a run kept in memory, or where locks fail.
 lock: ?std.Io.File = null,
 
 const Metadata = struct {
+    snapshot: ?DatabaseFile.Summary = null,
     format_version: u32 = 1,
     run_id: []const u8,
     /// `name` and selected profile from `mica.zon`, when present.
@@ -105,50 +107,46 @@ fn absoluteSources(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sources: a
 }
 
 /// A new run in `dir`'s `.mica/runs`. `source_paths` are relative to `dir`;
-/// `source` is the combined model text (see `SourceSet`), saved as
-/// `model.mica`.
-pub fn create(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, source_paths: []const []const u8, source: []const u8, settings: Settings) !Artifact {
+/// `source` is the combined model text borrowed until snapshot publication.
+pub fn create(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, source_paths: []const []const u8, source: []const u8, settings: Settings) !Artifact {
     try dir.createDirPath(io, runs_directory);
     const root = try absolutePath(a, io, dir, ".");
     const timestamp = now(io);
-    var sequence: usize = 0;
-    while (true) : (sequence += 1) {
-        const id = try std.fmt.allocPrint(a, "{d}-{d}", .{ timestamp, sequence });
-        const directory = try std.fmt.allocPrint(a, runs_directory ++ "/{s}", .{id});
-        dir.createDir(io, directory, .default_dir) catch |e| switch (e) {
-            error.PathAlreadyExists => continue,
-            else => return e,
-        };
-        var artifact: Artifact = .{
-            .id = id,
-            .root = root,
-            .directory = directory,
-            .results = try std.fs.path.join(a, &.{ root, directory, results_file }),
-            .allocator = a,
-            .io = io,
-            .metadata = .{
-                .run_id = id,
-                .project = settings.project,
-                .profile = settings.profile,
-                .created_unix_ms = timestamp,
-                .source_paths = blk: {
-                    const paths = try a.alloc([]const u8, source_paths.len);
-                    for (paths, source_paths) |*absolute, path| absolute.* = try absolutePath(a, io, dir, path);
-                    break :blk paths;
-                },
-                .input_databases = try absoluteSources(a, io, dir, settings.databases),
-                .input_csv = try absoluteSources(a, io, dir, settings.csv),
-                .solver_version = "",
-                .objective = settings.objective,
+    var db = try DatabaseFile.begin(gpa, io, try std.fs.path.join(a, &.{ root, DatabaseFile.path }));
+    errdefer db.deinit();
+    const id = try std.fmt.allocPrint(a, "{d}", .{db.id});
+    const directory = try std.fmt.allocPrint(a, runs_directory ++ "/{s}", .{id});
+    try dir.createDir(io, directory, .default_dir);
+    var artifact: Artifact = .{
+        .id = id,
+        .root = root,
+        .directory = directory,
+        .database = db,
+        .source = source,
+        .allocator = a,
+        .io = io,
+        .metadata = .{
+            .run_id = id,
+            .project = settings.project,
+            .profile = settings.profile,
+            .created_unix_ms = timestamp,
+            .source_paths = blk: {
+                const paths = try a.alloc([]const u8, source_paths.len);
+                for (paths, source_paths) |*absolute, path| absolute.* = try absolutePath(a, io, dir, path);
+                break :blk paths;
             },
-        };
-        // Locked before the metadata says `running`, so a listing never sees
-        // a running run without its lock.
-        artifact.lock = dir.createFile(io, try std.fmt.allocPrint(a, "{s}/" ++ lock_file, .{directory}), .{ .lock = .exclusive, .lock_nonblocking = true }) catch null;
-        try artifact.write("model.mica", source);
-        try artifact.save();
-        return artifact;
-    }
+            .input_databases = try absoluteSources(a, io, dir, settings.databases),
+            .input_csv = try absoluteSources(a, io, dir, settings.csv),
+            .solver_version = "",
+            .objective = settings.objective,
+        },
+    };
+    // Locked before the metadata says `running`, so a listing never sees
+    // a running run without its lock.
+    artifact.lock = dir.createFile(io, try std.fmt.allocPrint(a, "{s}/" ++ lock_file, .{directory}), .{ .lock = .exclusive, .lock_nonblocking = true }) catch null;
+    errdefer if (artifact.lock) |file| file.close(io);
+    try artifact.save();
+    return artifact;
 }
 
 /// A run that is never saved: its metadata lives in memory, for what the
@@ -159,7 +157,6 @@ pub fn memory(a: std.mem.Allocator, io: std.Io, settings: Settings) Artifact {
         .id = "",
         .root = "",
         .directory = null,
-        .results = null,
         .allocator = a,
         .io = io,
         .metadata = .{
@@ -186,12 +183,9 @@ fn absoluteDirectory(self: *const Artifact) ![]const u8 {
     return std.fs.path.join(self.allocator, &.{ self.root, self.directory.? });
 }
 
-/// Whether the run saved `results.db`; runs that fail before solving, and
-/// runs kept in memory, do not.
-pub fn hasResults(self: *const Artifact) bool {
-    const path = self.results orelse return false;
-    std.Io.Dir.cwd().access(self.io, path, .{}) catch return false;
-    return true;
+pub fn deinit(self: *Artifact) void {
+    self.release();
+    if (self.database) |*db| db.deinit();
 }
 
 pub fn write(self: *const Artifact, name: []const u8, contents: []const u8) !void {
@@ -244,12 +238,23 @@ pub fn finish(self: *Artifact, status: []const u8) !void {
     self.metadata.status = status;
     self.metadata.completed_unix_ms = now(self.io);
     self.metadata.elapsed_ms = self.metadata.completed_unix_ms.? - self.metadata.created_unix_ms;
+    if (self.database) |*db| {
+        if (self.metadata.solver_status != null and self.metadata.failure == null) {
+            self.metadata.snapshot = db.summary();
+            self.metadata.snapshot.?.skipped_stages = self.skipped_stages;
+            var json = std.Io.Writer.Allocating.init(self.allocator);
+            try std.json.Stringify.value(self.metadata, .{}, &json.writer);
+            try db.commit(self.source, json.written());
+        }
+    }
     try self.save();
-    // After the outcome is saved: a listing in between sees it, or a held lock.
+}
+
+pub fn release(self: *Artifact) void {
     if (self.lock) |file| {
         file.close(self.io);
         self.lock = null;
-        std.Io.Dir.cwd().deleteFile(self.io, try self.filePath(lock_file)) catch {};
+        std.Io.Dir.cwd().deleteFile(self.io, self.filePath(lock_file) catch return) catch {};
     }
 }
 
@@ -261,18 +266,6 @@ pub fn failure(self: *Artifact, message: []const u8) !void {
 /// Whether a `--run` value names a results database rather than a run ID.
 pub fn isPath(value: []const u8) bool {
     return std.mem.indexOfAny(u8, value, "/\\") != null or std.mem.endsWith(u8, value, ".db");
-}
-
-/// The results database a `--run` value names: a path as it is, or the
-/// absolute path of a run's in `dir`. Allocated in `a`.
-pub fn resolve(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, value: []const u8) ![]const u8 {
-    if (isPath(value)) return value;
-    if (value.len == 0) return error.InvalidRunId;
-    for (value) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-') return error.InvalidRunId;
-    var buffer: [256]u8 = undefined;
-    const relative = std.fmt.bufPrint(&buffer, runs_directory ++ "/{s}/" ++ results_file, .{value}) catch return error.InvalidRunId;
-    try dir.access(io, relative, .{});
-    return absolutePath(a, io, dir, relative);
 }
 
 const runs_directory = ".mica/runs";
@@ -297,6 +290,7 @@ fn stopped(io: std.Io, runs: std.Io.Dir, directory: []const u8) bool {
 /// Fields of `metadata.json` that `runs` shows; others are ignored so older
 /// runs still list.
 const Summary = struct {
+    snapshot: ?DatabaseFile.Summary = null,
     run_id: []const u8 = "",
     project: ?[]const u8 = null,
     profile: ?[]const u8 = null,
@@ -316,34 +310,40 @@ const Summary = struct {
 };
 
 /// A saved run; `name` is its directory under `.mica/runs`.
-const Listed = struct { name: []const u8, timestamp: u64, sequence: u64, summary: Summary };
+const Listed = struct { name: []const u8, id: u64, summary: Summary, text: []const u8, published: bool = false };
 
 /// Every run under `dir`, oldest first. Directories without readable metadata
 /// are skipped. Strings live in `a` (an arena).
 fn collect(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]Listed {
+    var listed: std.ArrayList(Listed) = .empty;
+    var published: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    for (try DatabaseFile.history(a, io, dir)) |text| {
+        const summary = try std.json.parseFromSliceLeaky(Summary, a, text, .{ .ignore_unknown_fields = true });
+        const id = try std.fmt.parseInt(u64, summary.run_id, 10);
+        try published.put(a, id, {});
+        try listed.append(a, .{ .name = summary.run_id, .id = id, .summary = summary, .text = text, .published = true });
+    }
     var runs = dir.openDir(io, runs_directory, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return &.{},
+        error.FileNotFound => return listed.items,
         else => return err,
     };
     defer runs.close(io);
-    var listed: std.ArrayList(Listed) = .empty;
     var iterator = runs.iterate();
     while (try iterator.next(io)) |entry| {
         if (entry.kind != .directory) continue;
-        const dash = std.mem.indexOfScalar(u8, entry.name, '-') orelse continue;
-        const timestamp = std.fmt.parseInt(u64, entry.name[0..dash], 10) catch continue;
-        const sequence = std.fmt.parseInt(u64, entry.name[dash + 1 ..], 10) catch continue;
+        const id = std.fmt.parseInt(u64, entry.name, 10) catch continue;
+        if (published.contains(id)) continue;
         const path = try std.fmt.allocPrint(a, "{s}/metadata.json", .{entry.name});
         const text = runs.readFileAlloc(io, path, a, .unlimited) catch continue;
         var summary = std.json.parseFromSliceLeaky(Summary, a, text, .{ .ignore_unknown_fields = true }) catch continue;
         if (std.mem.eql(u8, summary.status, "running") and stopped(io, runs, entry.name)) summary.status = "stopped";
         const name = try a.dupe(u8, entry.name);
         if (summary.run_id.len == 0) summary.run_id = name;
-        try listed.append(a, .{ .name = name, .timestamp = timestamp, .sequence = sequence, .summary = summary });
+        try listed.append(a, .{ .name = name, .id = id, .text = text, .summary = summary });
     }
     std.mem.sort(Listed, listed.items, {}, struct {
         fn lessThan(_: void, x: Listed, y: Listed) bool {
-            return x.timestamp < y.timestamp or (x.timestamp == y.timestamp and x.sequence < y.sequence);
+            return x.id < y.id;
         }
     }.lessThan);
     return listed.items;
@@ -361,8 +361,8 @@ pub const Filter = struct {
     }
 };
 
-/// Prints the runs in `.mica/runs` that match `filter`, oldest first so
-/// the latest (the default for query) is last: ID, start time (UTC), profile,
+/// Prints project runs matching `filter`, oldest first:
+/// ID, start time (UTC), profile,
 /// status, objective, elapsed time, and model files. Strings live in `a` (an
 /// arena).
 pub fn list(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writer, jsonl: bool, filter: Filter) !void {
@@ -375,7 +375,7 @@ pub fn list(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writ
         }
         return;
     }
-    if (matching.items.len == 0) return out.writeAll(if (filter.status != null or filter.profile != null) "No matching runs in .mica/runs.\n" else "No saved runs in .mica/runs.\n");
+    if (matching.items.len == 0) return out.writeAll(if (filter.status != null or filter.profile != null) "No matching runs.\n" else "No saved runs.\n");
     const root = absolutePath(a, io, dir, ".") catch "";
     const header = [_][]const u8{ "run", "started (UTC)", "profile", "status", "objective", "time", "model" };
     const rows = try a.alloc([header.len][]const u8, matching.items.len);
@@ -411,6 +411,54 @@ fn projectRelative(root: []const u8, path: []const u8) []const u8 {
     return if (inside) path[root.len + 1 ..] else path;
 }
 
+pub fn relations(a: std.mem.Allocator, db: *const DatabaseFile, out: *std.Io.Writer, jsonl: bool) !void {
+    const header = [_][]const u8{ "relation", "version", "rows", "bytes", "storage" };
+    var widths: [header.len]usize = undefined;
+    for (&widths, header) |*width, title| width.* = title.len;
+    const rows = try a.alloc([header.len][]const u8, if (jsonl) 0 else db.entries.len);
+    for (db.entries, 0..) |entry, i| {
+        const reused = entry.version != db.id;
+        if (jsonl) {
+            try std.json.Stringify.value(.{ .run_id = db.id, .relation = entry.name, .version = entry.version, .rows = entry.rows, .bytes = entry.length, .reused = reused }, .{}, out);
+            try out.writeByte('\n');
+            continue;
+        }
+        rows[i] = .{
+            entry.name,
+            try std.fmt.allocPrint(a, "{d}", .{entry.version}),
+            try std.fmt.allocPrint(a, "{d}", .{entry.rows}),
+            try std.fmt.allocPrint(a, "{d}", .{entry.length}),
+            if (reused) "reused" else "new",
+        };
+        for (&widths, rows[i]) |*width, cell| width.* = @max(width.*, cell.len);
+    }
+    if (jsonl) return;
+    try writeRow(out, &header, &widths);
+    for (rows) |*row| try writeRow(out, row, &widths);
+    try writeSummary(out, db.summary());
+}
+
+fn writeSummary(out: *std.Io.Writer, s: DatabaseFile.Summary) !void {
+    try out.print("relations  {d}/{d} reused; {d} bytes total, {d} reused, {d} new\n", .{ s.reused, s.relations, s.logical_bytes, s.reused_bytes, s.written_bytes });
+}
+
+pub fn storage(out: *std.Io.Writer, s: DatabaseFile.Usage, jsonl: bool) !void {
+    if (jsonl) {
+        try std.json.Stringify.value(s, .{}, out);
+        return out.writeByte('\n');
+    }
+    try out.print(
+        \\{s} ({d} snapshots)
+        \\File size             {d} bytes
+        \\Logical relation data {d} bytes
+        \\Unique relation data  {d} bytes
+        \\  of which shared     {d} bytes
+        \\Live metadata         {d} bytes
+        \\Unreferenced          {d} bytes (includes in-progress writes)
+        \\
+    , .{ DatabaseFile.path, s.snapshots, s.file_bytes, s.logical_bytes, s.unique_bytes, s.shared_bytes, s.metadata_bytes, s.unreferenced_bytes });
+}
+
 /// Prints one run's settings, outcome, and files; `id` may be `latest`.
 /// With `jsonl`, prints its metadata as one JSON line.
 pub fn show(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writer, id: []const u8, jsonl: bool) !void {
@@ -422,7 +470,7 @@ pub fn show(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writ
     } else return error.UnknownRun;
     const directory = try std.fmt.allocPrint(a, runs_directory ++ "/{s}", .{run.name});
     if (jsonl) {
-        const text = try dir.readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/metadata.json", .{directory}), a, .unlimited);
+        const text = run.text;
         const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
         try std.json.Stringify.value(parsed, .{}, out);
         return out.writeByte('\n');
@@ -440,6 +488,10 @@ pub fn show(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writ
     if (endedEarly(summary)) try out.print(" at {s}", .{summary.stage});
     try out.writeByte('\n');
     if (summary.failure) |message| try out.print(label ++ "{s}\n", .{ "failure", message });
+    if (summary.snapshot) |s| {
+        try writeSummary(out, s);
+        try out.print(label ++ "{d} evaluation stages skipped\n", .{ "reuse", s.skipped_stages });
+    }
     try out.print(label ++ "{s} UTC", .{ "started", try startTime(a, summary.created_unix_ms) });
     if (summary.elapsed_ms) |ms| try out.print(" ({s})", .{try duration(a, ms)});
     try out.writeByte('\n');
@@ -462,7 +514,10 @@ pub fn show(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, out: *std.Io.Writ
     for (summary.input_databases, 0..) |database, i| try out.print(label ++ "{s}  {s}\n", .{ if (i == 0) "databases" else "", database.name, projectRelative(root, database.path) });
     for (summary.input_csv, 0..) |file, i| try out.print(label ++ "{s}  {s}\n", .{ if (i == 0) "csv" else "", file.name, projectRelative(root, file.path) });
     try out.print(label ++ "{s}\n", .{ "directory", directory });
-    var files = try dir.openDir(io, directory, .{ .iterate = true });
+    var files = dir.openDir(io, directory, .{ .iterate = true }) catch |e| switch (e) {
+        error.FileNotFound => return,
+        else => return e,
+    };
     defer files.close(io);
     var names: std.ArrayList([]const u8) = .empty;
     var iterator = files.iterate();
@@ -512,85 +567,57 @@ fn duration(a: std.mem.Allocator, ms: i64) ![]const u8 {
 
 /// Which runs `clean` deletes. With neither field set, every run.
 pub const Cleanup = struct {
+    artifacts: bool = false,
     /// Delete failed and stopped runs.
     failed: bool = false,
     /// Keep only the newest this many runs (after deleting failed runs).
     keep: ?u32 = null,
 };
 
-/// Deletes runs under `dir`; returns how many. Without `failed` or `keep`,
-/// deletes all of `.mica/runs`, including unreadable entries.
+/// Ignore active runs for both deletion and the retention count.
 pub fn clean(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, cleanup: Cleanup) !usize {
     const runs = try collect(a, io, dir);
-    if (!cleanup.failed and cleanup.keep == null) {
-        try dir.deleteTree(io, runs_directory);
-        return runs.len;
-    }
-    const delete = try a.alloc(bool, runs.len);
+    const actions = try a.alloc(enum { active, keep, delete }, runs.len);
     var remaining: usize = 0;
-    for (runs, delete) |run, *flag| {
-        flag.* = cleanup.failed and endedEarly(run.summary);
-        remaining += @intFromBool(!flag.*);
+    for (runs, actions) |run, *action| {
+        const directory = try std.fmt.allocPrint(a, runs_directory ++ "/{s}", .{run.name});
+        const active = std.mem.eql(u8, run.summary.status, "running") or !stopped(io, dir, directory);
+        if (active) {
+            action.* = .active;
+            continue;
+        }
+        const delete = if (cleanup.failed) endedEarly(run.summary) else cleanup.keep == null;
+        action.* = if (delete) .delete else .keep;
+        remaining += @intFromBool(!delete);
     }
     if (cleanup.keep) |keep| {
         // Oldest first: drop the oldest survivors until `keep` remain.
-        for (runs, delete) |_, *flag| {
+        for (actions) |*action| {
             if (remaining <= keep) break;
-            if (flag.*) continue;
-            flag.* = true;
+            if (action.* != .keep) continue;
+            action.* = .delete;
             remaining -= 1;
         }
         assert(remaining <= keep);
     }
     var deleted: usize = 0;
-    for (runs, delete) |run, flag| if (flag) {
-        try dir.deleteTree(io, try std.fmt.allocPrint(a, runs_directory ++ "/{s}", .{run.name}));
+    var ids: std.ArrayList(u64) = .empty;
+    try ids.ensureTotalCapacity(a, runs.len);
+    for (runs, actions) |run, action| if (action == .delete) {
+        const directory = try std.fmt.allocPrint(a, runs_directory ++ "/{s}", .{run.name});
+        if (cleanup.artifacts) dir.access(io, directory, .{}) catch |e| switch (e) {
+            error.FileNotFound => continue,
+            else => return e,
+        };
+        try dir.deleteTree(io, directory);
+        if (run.published and !cleanup.artifacts) ids.appendAssumeCapacity(run.id);
         deleted += 1;
     };
+    try DatabaseFile.remove(a, io, dir, ids.items);
     return deleted;
 }
 
-/// A run's results; see `storage/run_results.zig`.
-pub const results_file = "results.db";
-
-/// Returns an owned absolute path to the results of the newest
-/// (timestamp, sequence) run in `dir` that has them.
-pub fn latest(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]const u8 {
-    var runs = dir.openDir(io, runs_directory, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return error.NoSavedRuns,
-        else => return err,
-    };
-    defer runs.close(io);
-    var iterator = runs.iterate();
-    var best: ?[]const u8 = null;
-    errdefer if (best) |path| a.free(path);
-    var best_time: u64 = 0;
-    var best_sequence: u64 = 0;
-    while (try iterator.next(io)) |entry| {
-        if (entry.kind != .directory) continue;
-        const dash = std.mem.indexOfScalar(u8, entry.name, '-') orelse continue;
-        const timestamp = std.fmt.parseInt(u64, entry.name[0..dash], 10) catch continue;
-        const sequence = std.fmt.parseInt(u64, entry.name[dash + 1 ..], 10) catch continue;
-        if (best != null and (timestamp < best_time or (timestamp == best_time and sequence <= best_sequence))) continue;
-        const relative = try std.fmt.allocPrint(a, "{s}/" ++ results_file, .{entry.name});
-        defer a.free(relative);
-        runs.access(io, relative, .{}) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => return err,
-        };
-        if (best) |previous| a.free(previous);
-        best = try a.dupe(u8, relative);
-        best_time = timestamp;
-        best_sequence = sequence;
-    }
-    const found = best orelse return error.NoSavedRuns;
-    defer a.free(found);
-    const relative = try std.fs.path.join(a, &.{ runs_directory, found });
-    defer a.free(relative);
-    return absolutePath(a, io, dir, relative);
-}
-
-/// Writes a run directory with `metadata` (JSON) and an empty results file.
+/// Writes a run directory with `metadata` (JSON).
 fn writeRun(io: std.Io, dir: std.Io.Dir, name: []const u8, metadata: []const u8) !void {
     var buffer: [128]u8 = undefined;
     const directory = try std.fmt.bufPrint(&buffer, runs_directory ++ "/{s}", .{name});
@@ -608,25 +635,21 @@ test "runs list, filter, show, and clean" {
     const a = arena.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try writeRun(io, tmp.dir, "1000-0",
-        \\{"run_id":"1000-0","created_unix_ms":1000,"status":"optimal","objective":"plan::cost","objective_value":12.5,"elapsed_ms":40,
+    try writeRun(io, tmp.dir, "1000",
+        \\{"run_id":"1000","created_unix_ms":1000,"status":"optimal","objective":"plan::cost","objective_value":12.5,"elapsed_ms":40,
         \\ "solver":"HiGHS","solver_version":"1.15.1","solver_options":"log_file = x\ntime_limit = 60\n",
         \\ "source_paths":["/elsewhere/model.mica"],"input_databases":[{"name":"inputs","path":"/data/in.duckdb"}],
         \\ "input_csv":[{"name":"demand","path":"/data/demand.csv"}]}
     );
-    try writeRun(io, tmp.dir, "2000-0", "{\"created_unix_ms\":2000,\"profile\":\"quick\",\"status\":\"failed\",\"stage\":\"grounding\",\"failure\":\"bad data\"}");
-    try writeRun(io, tmp.dir, "2000-1", "{\"created_unix_ms\":2000,\"profile\":\"quick\",\"status\":\"infeasible\"}");
-    try writeRun(io, tmp.dir, "3000-0", "{\"created_unix_ms\":3000,\"status\":\"optimal\"}");
+    try writeRun(io, tmp.dir, "2000", "{\"created_unix_ms\":2000,\"profile\":\"quick\",\"status\":\"failed\",\"stage\":\"grounding\",\"failure\":\"bad data\"}");
+    try writeRun(io, tmp.dir, "2001", "{\"created_unix_ms\":2000,\"profile\":\"quick\",\"status\":\"infeasible\"}");
+    try writeRun(io, tmp.dir, "3000", "{\"created_unix_ms\":3000,\"status\":\"optimal\"}");
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    for ([_][]const u8{ "1000-0", "2000-0", "2000-1", "3000-0" }) |name| {
-        if (std.mem.eql(u8, name, "2000-1")) continue;
-        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, runs_directory ++ "/{s}/" ++ results_file, .{name}), .data = "" });
-    }
     try list(a, io, tmp.dir, &out.writer, false, .{});
     try list(a, io, tmp.dir, &out.writer, false, .{ .profile = "quick" });
     try list(a, io, tmp.dir, &out.writer, false, .{ .status = "unbounded" });
-    try show(a, io, tmp.dir, &out.writer, "1000-0", false);
+    try show(a, io, tmp.dir, &out.writer, "1000", false);
     try show(a, io, tmp.dir, &out.writer, "latest", false);
     try std.testing.expectError(error.UnknownRun, show(a, io, tmp.dir, &out.writer, "9-9", false));
     try out.writer.print("deleted failed: {d}\n", .{try clean(a, io, tmp.dir, .{ .failed = true })});
@@ -635,16 +658,16 @@ test "runs list, filter, show, and clean" {
     try out.writer.print("deleted all: {d}\n", .{try clean(a, io, tmp.dir, .{})});
     try list(a, io, tmp.dir, &out.writer, false, .{});
     try snaptest.snap(@src(),
-        \\run     started (UTC)        profile  status              objective          time   model
-        \\1000-0  1970-01-01 00:00:01  -        optimal             plan::cost = 12.5  40 ms  /elsewhere/model.mica
-        \\2000-0  1970-01-01 00:00:02  quick    failed (grounding)  -                  -
-        \\2000-1  1970-01-01 00:00:02  quick    infeasible          -                  -
-        \\3000-0  1970-01-01 00:00:03  -        optimal             -                  -
-        \\run     started (UTC)        profile  status              objective  time  model
-        \\2000-0  1970-01-01 00:00:02  quick    failed (grounding)  -          -
-        \\2000-1  1970-01-01 00:00:02  quick    infeasible          -          -
-        \\No matching runs in .mica/runs.
-        \\run        1000-0
+        \\run   started (UTC)        profile  status              objective          time   model
+        \\1000  1970-01-01 00:00:01  -        optimal             plan::cost = 12.5  40 ms  /elsewhere/model.mica
+        \\2000  1970-01-01 00:00:02  quick    failed (grounding)  -                  -
+        \\2001  1970-01-01 00:00:02  quick    infeasible          -                  -
+        \\3000  1970-01-01 00:00:03  -        optimal             -                  -
+        \\run   started (UTC)        profile  status              objective  time  model
+        \\2000  1970-01-01 00:00:02  quick    failed (grounding)  -          -
+        \\2001  1970-01-01 00:00:02  quick    infeasible          -          -
+        \\No matching runs.
+        \\run        1000
         \\status     optimal
         \\started    1970-01-01 00:00:01 UTC (40 ms)
         \\objective  plan::cost = 12.5
@@ -653,20 +676,20 @@ test "runs list, filter, show, and clean" {
         \\models     /elsewhere/model.mica
         \\databases  inputs  /data/in.duckdb
         \\csv        demand  /data/demand.csv
-        \\directory  .mica/runs/1000-0
-        \\files      highs.log metadata.json results.db
-        \\run        3000-0
+        \\directory  .mica/runs/1000
+        \\files      highs.log metadata.json
+        \\run        3000
         \\status     optimal
         \\started    1970-01-01 00:00:03 UTC
         \\objective  feasibility
-        \\directory  .mica/runs/3000-0
-        \\files      highs.log metadata.json results.db
+        \\directory  .mica/runs/3000
+        \\files      highs.log metadata.json
         \\deleted failed: 1
         \\deleted beyond 1: 2
-        \\run     started (UTC)        profile  status   objective  time  model
-        \\3000-0  1970-01-01 00:00:03  -        optimal  -          -
+        \\run   started (UTC)        profile  status   objective  time  model
+        \\3000  1970-01-01 00:00:03  -        optimal  -          -
         \\deleted all: 1
-        \\No saved runs in .mica/runs.
+        \\No saved runs.
         \\
     ).diff(out.written());
 }
@@ -679,21 +702,21 @@ test "a running run whose process ended lists as stopped" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const running = "{\"status\":\"running\",\"stage\":\"solve\"}";
-    // 1000-0 holds its lock, 2000-0 left its lock free, 3000-0 has none.
-    for ([_][]const u8{ "1000-0", "2000-0", "3000-0" }) |name| try writeRun(io, tmp.dir, name, running);
-    const held = try tmp.dir.createFile(io, runs_directory ++ "/1000-0/" ++ lock_file, .{ .lock = .exclusive });
+    // 1000 holds its lock, 2000 left its lock free, 3000 has none.
+    for ([_][]const u8{ "1000", "2000", "3000" }) |name| try writeRun(io, tmp.dir, name, running);
+    const held = try tmp.dir.createFile(io, runs_directory ++ "/1000/" ++ lock_file, .{ .lock = .exclusive });
     defer held.close(io);
-    const free = try tmp.dir.createFile(io, runs_directory ++ "/2000-0/" ++ lock_file, .{});
+    const free = try tmp.dir.createFile(io, runs_directory ++ "/2000/" ++ lock_file, .{});
     free.close(io);
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try list(a, io, tmp.dir, &out.writer, false, .{});
     try out.writer.print("deleted failed: {d}\n", .{try clean(a, io, tmp.dir, .{ .failed = true })});
     try snaptest.snap(@src(),
-        \\run     started (UTC)        profile  status           objective  time  model
-        \\1000-0  1970-01-01 00:00:00  -        running          -          -
-        \\2000-0  1970-01-01 00:00:00  -        stopped (solve)  -          -
-        \\3000-0  1970-01-01 00:00:00  -        stopped (solve)  -          -
+        \\run   started (UTC)        profile  status           objective  time  model
+        \\1000  1970-01-01 00:00:00  -        running          -          -
+        \\2000  1970-01-01 00:00:00  -        stopped (solve)  -          -
+        \\3000  1970-01-01 00:00:00  -        stopped (solve)  -          -
         \\deleted failed: 2
         \\
     ).diff(out.written());
@@ -709,38 +732,20 @@ test "a run is made in its project directory, and found by ID and as the latest"
     try tmp.dir.createDirPath(io, "src");
     try tmp.dir.writeFile(io, .{ .sub_path = "src/model.mica", .data = "define p(x: i64) { x = 1 }\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "demand.csv", .data = "k\n1\n" });
-    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    var run = try create(a, io, tmp.dir, &.{"src/model.mica"}, "define p(x: i64) { x = 1 }\n", .{
+    var run = try create(std.testing.allocator, a, io, tmp.dir, &.{"src/model.mica"}, "define p(x: i64) { x = 1 }\n", .{
         .csv = &.{.{ .name = "demand", .path = "demand.csv" }},
         .project = "demo",
     });
-    var out: std.Io.Writer.Allocating = .init(a);
-    // Without results the run is not the latest.
-    try out.writer.print("latest without results: {t}\n", .{if (latest(a, io, tmp.dir)) |_| error.Found else |e| e});
-    try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/" ++ results_file, .{run.directory.?}), .data = "" });
+    defer run.deinit();
+    const filename = try tmp.dir.realPathFileAlloc(io, DatabaseFile.path, a);
+    try std.testing.expectError(error.NoSavedRuns, DatabaseFile.open(a, io, filename));
+    run.metadata.solver_status = 7;
     try run.finish("optimal");
-    try out.writer.print("directory: {s}\nresults: {s}\nby ID: {s}\nlatest: {s}\nsources: {s}, csv {s}\n", .{
-        run.directory.?,
-        run.results.?,
-        try resolve(a, io, tmp.dir, run.id),
-        try latest(a, io, tmp.dir),
-        run.metadata.source_paths[0],
-        run.metadata.input_csv[0].path,
-    });
-    try out.writer.print("unknown ID: {t}\npath: {s}\n", .{
-        if (resolve(a, io, tmp.dir, "9-9")) |_| error.Found else |e| e,
-        try resolve(a, io, tmp.dir, "elsewhere/results.db"),
-    });
-    const shown = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, out.written(), root, "<root>"), run.id, "<id>");
-    try snaptest.snap(@src(),
-        \\latest without results: NoSavedRuns
-        \\directory: .mica/runs/<id>
-        \\results: <root>/.mica/runs/<id>/results.db
-        \\by ID: <root>/.mica/runs/<id>/results.db
-        \\latest: <root>/.mica/runs/<id>/results.db
-        \\sources: <root>/src/model.mica, csv <root>/demand.csv
-        \\unknown ID: FileNotFound
-        \\path: elsewhere/results.db
-        \\
-    ).diff(shown);
+    try tmp.dir.deleteTree(io, runs_directory);
+    var db = try DatabaseFile.open(a, io, filename);
+    defer db.deinit();
+    try std.testing.expectEqualStrings(run.source, db.model);
+    const runs = try collect(a, io, tmp.dir);
+    try std.testing.expectEqual(1, runs.len);
+    try std.testing.expectEqualStrings("optimal", runs[0].summary.status);
 }

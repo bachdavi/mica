@@ -50,12 +50,16 @@ pub const Command = union(enum) {
             \\    mica clean - delete saved runs
             \\
             \\SYNOPSIS
-            \\    mica clean [--failed] [--keep <n>]
+            \\    mica clean [--artifacts] [--failed] [--keep <n>]
             \\
             \\DESCRIPTION
-            \\    Without options, delete all runs in the project's .mica/runs.
+            \\    Remove completed runs and their artifacts. This does not shrink
+            \\    .mica/mica.db. Running executions are skipped.
             \\
             \\OPTIONS
+            \\    --artifacts
+            \\        Delete run directories only. Published snapshots stay queryable.
+            \\
             \\    --failed
             \\        Delete failed runs.
             \\
@@ -65,6 +69,7 @@ pub const Command = union(enum) {
             \\        every run.
             \\
         ;
+        artifacts: bool = false,
         failed: bool = false,
         keep: ?u32 = null,
     },
@@ -163,13 +168,15 @@ pub const Command = union(enum) {
             \\SYNOPSIS
             \\    mica runs [--status <status>] [--profile <name>] [--jsonl]
             \\    mica runs [--jsonl] <id|latest>
+            \\    mica runs --relations [--jsonl] [id|latest]
+            \\    mica runs --storage [--jsonl]
             \\
             \\DESCRIPTION
-            \\    List runs in .mica/runs, oldest first: run ID, UTC start
+            \\    List project runs, oldest first: run ID, UTC start
             \\    time, profile, status, objective, elapsed time, and model files.
-            \\    The latest run, used by query by default, is last. A run whose
-            \\    process ended without finishing it (killed, or a crash) is
-            \\    stopped; one still in progress is running.
+            \\    The latest attempt is last. Query uses the highest published ID.
+            \\    A run interrupted by a crash or killed process is stopped;
+            \\    one still in progress is running.
             \\
             \\    With a run ID, show that run: settings, solver options that
             \\    differ from the defaults, outcome, model files, databases, CSV
@@ -183,8 +190,15 @@ pub const Command = union(enum) {
             \\    --profile <name>
             \\        List only runs made with this profile.
             \\
+            \\    --relations
+            \\        Show persisted relations, their original run IDs, rows,
+            \\        bytes and reuse. Defaults to the latest published run.
+            \\
+            \\    --storage
+            \\        Count shared and unreferenced bytes across all snapshots.
+            \\
             \\    --jsonl
-            \\        Print one JSON object per run (the saved metadata for one).
+            \\        Print one JSON object per run, relation or storage report.
             \\
             \\SEE ALSO
             \\    mica query --run <id>
@@ -192,6 +206,8 @@ pub const Command = union(enum) {
             \\
         ;
         status: ?[]const u8 = null,
+        relations: bool = false,
+        storage: bool = false,
         profile: ?[]const u8 = null,
         jsonl: bool = false,
         @"--": void = {},
@@ -293,8 +309,10 @@ const usage =
     \\        the nearest directory with mica.zon, from the current
     \\        directory upward, so they work from any project subdirectory.
     \\
+    \\    .mica/mica.db
+    \\        Saved model, inputs, and results for each published run.
     \\    .mica/runs/<run-id>/
-    \\        Saved model, inputs, and results for each run.
+    \\        Logs, progress spans and exported outputs.
     \\
     \\SEE ALSO
     \\    mica build run --help
@@ -433,9 +451,10 @@ const run_usage =
     \\    mica build run --profile what_if
     \\
     \\FILES
+    \\    .mica/mica.db
+    \\        Project snapshots: model, metadata, inputs, results and diagnosis.
     \\    .mica/runs/<run-id>/
-    \\        The combined model.mica, metadata.json, inputs.db (the input
-    \\        tables the model and its outputs read), results.db, outputs/
+    \\        metadata.json, outputs/
     \\        (one CSV per output), solver.options (options
     \\        that differ from the solver's defaults), the solver log, and
     \\        spans.jsonl (progress events, written as the run goes).
@@ -498,7 +517,8 @@ const query_usage =
     \\
     \\OPTIONS
     \\    --run <id|path>
-    \\        Select a run ID or results database path (default: latest run).
+    \\        Select a run ID or project database path (default: highest
+    \\        published ID).
     \\
     \\    --baseline <id|path>
     \\        Populate solution::domainChange with decision, requirement,
