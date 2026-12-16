@@ -24,6 +24,87 @@ fn elapsed(start: i128, end: i128) u64 {
     return @intCast(end - start);
 }
 
+// Run the same project as `mica build run` in a fresh directory. Report
+// grounding separately from HiGHS and replay the outputs on the saved
+// assignment: a fast solve can otherwise hide a slow reporting join.
+test "benchmark: supply chain" {
+    var bench = Bench.init(@src());
+    defer bench.deinit();
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "inputs");
+    inline for (.{ "mica.zon", "inputs/weeks.mica", "weeks.csv" }) |file| {
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = @embedFile("supply_chain/" ++ file) });
+    }
+    const source = @embedFile("supply_chain/model.mica");
+    const model = if (options.benchmark) source else try std.mem.replaceOwned(u8, a, source, "0..128", "0..8");
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data = model });
+
+    var out = std.Io.Writer.Allocating.init(a);
+    var err = std.Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}\n{s}\n", .{ err.written(), out.written() });
+    const config = try mica.ProjectConfig.load(gpa, a, io, tmp.dir, &err.writer);
+    var compilation: mica.Compilation = undefined;
+    defer compilation.deinit();
+    bench.start();
+    try std.testing.expect(try compilation.init(gpa, a, io, .{
+        .dir = tmp.dir,
+        .roots = &.{config.model},
+        .modules = config.modules,
+        .csv = config.external.csv,
+    }, &err.writer));
+    bench.timing("compilation", bench.stop());
+    const text = compilation.sources.?.text;
+    {
+        var artifact = try mica.Artifact.create(gpa, a, io, tmp.dir, compilation.paths, text, .{ .csv = config.external.csv });
+        defer artifact.deinit();
+        bench.start();
+        const status = try mica.execute.run(gpa, io, &compilation, &config, &artifact, .table, &out.writer, &err.writer);
+        bench.timing("run including solve, publication and outputs", bench.stop());
+        try std.testing.expectEqual(0, status);
+    }
+    bench.start();
+    try std.testing.expect(try mica.DatabaseFile.compact(gpa, io, tmp.dir));
+    bench.timing("compaction", bench.stop());
+    const path = try tmp.dir.realPathFileAlloc(io, mica.DatabaseFile.path, a);
+    var snapshot = try mica.DatabaseFile.open(gpa, io, path);
+    defer snapshot.deinit();
+    var loaded = try mica.run_results.fromSnapshot(gpa, &snapshot);
+    defer loaded.deinit();
+    const results = &loaded.results;
+    var violations: ?f64 = null;
+    for (results.metrics) |metric| {
+        if (std.mem.eql(u8, metric.name, "verification_violations")) violations = metric.value;
+        inline for (.{ "grounding", "solve" }) |phase| {
+            if (std.mem.eql(u8, metric.name, phase ++ "_seconds"))
+                bench.timing(phase, @intFromFloat(metric.value * std.time.ns_per_s));
+        }
+    }
+    try std.testing.expectEqual(@as(?f64, 0), violations);
+    const depots: usize = if (options.benchmark) 128 else 8;
+    try std.testing.expectEqual(depots * 16 * 8 * 3, results.model.variables.len);
+    if (options.benchmark) {
+        try std.testing.expectEqual(67_072, results.model.matrix.lower.len);
+        try std.testing.expectEqual(186_368, results.model.matrix.values.len);
+        try std.testing.expectApproxEqAbs(61_067.0, results.objective.?, 1e-6);
+    }
+
+    var replay = std.Io.Writer.Allocating.init(a);
+    bench.start();
+    const ok = try mica.query.evaluate(gpa, io, .{ .results = results, .inputs = &snapshot }, .{
+        .model = snapshot.model,
+        .mode = .outputs,
+    }, &replay.writer, &err.writer);
+    bench.timing("saved outputs", bench.stop());
+    try std.testing.expect(ok);
+    try std.testing.expectEqualStrings(out.written(), replay.written());
+}
+
 // A box LP: HiGHS needs only the sign of each objective coefficient.
 // Time model ingestion separately so it isn't charged to either phase.
 test "benchmark: independent decisions grounding vs solve" {

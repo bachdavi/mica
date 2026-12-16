@@ -18,6 +18,63 @@ const test_options = @import("test_options");
 
 const Phase = enum { tokenize, parse, analyze, format, plan };
 
+test "benchmark: compiler decision dependency chain" {
+    var bench = Bench.init(@src());
+    defer bench.deinit();
+    const gpa = std.testing.allocator;
+    var source: std.Io.Writer.Allocating = .init(gpa);
+    defer source.deinit();
+    // Alternate calls and scalar reads. The last declaration in source
+    // order supplies the only decision dependency.
+    try source.writer.writeAll("minimize cost { r0[] }\n");
+    for (0..256) |i| {
+        if (i % 2 == 0)
+            try source.writer.print("define r{d} -> f64 {{ r{d}[] + 1.0 }}\n", .{ i, i + 1 })
+        else
+            try source.writer.print("define r{d} -> (v: f64) {{ r{d}(v) }}\n", .{ i, i + 1 });
+    }
+    try source.writer.writeAll("choose r256 -> (v: continuous);");
+    const text = try gpa.dupeSentinel(u8, source.written(), 0);
+    defer gpa.free(text);
+    var tree = try Ast.parse(gpa, text);
+    defer tree.deinit(gpa);
+    try std.testing.expectEqual(0, tree.errors.items.len);
+    const rounds: usize = if (test_options.benchmark) 200 else 1;
+    bench.start();
+    for (0..rounds) |_| {
+        var air = try Air.analyzeWithOptions(gpa, &tree, .{ .optimize = false });
+        defer air.deinit();
+        try std.testing.expectEqual(0, air.diagnostics.len);
+        for (air.relations) |relation| try std.testing.expect(relation.metadata.properties.symbolic[0]);
+    }
+    const elapsed = bench.stop();
+    bench.report("rounds={d}, links=256", .{rounds});
+    bench.timing("analyze", elapsed);
+}
+
+test "benchmark: compiler shared function calls" {
+    var bench = Bench.init(@src());
+    defer bench.deinit();
+    const gpa = std.testing.allocator;
+    var source: std.Io.Writer.Allocating = .init(gpa);
+    defer source.deinit();
+    try source.writer.writeAll("function f0(x: i64) -> i64 { x }\n");
+    for (1..31) |i| try source.writer.print("function f{d}(x: i64) -> i64 {{ f{d}(x) + f{d}(x) }}\n", .{ i, i - 1, i - 1 });
+    try source.writer.writeAll("define total -> i64 { f30(1) }");
+    const text = try gpa.dupeSentinel(u8, source.written(), 0);
+    defer gpa.free(text);
+    var tree = try Ast.parse(gpa, text);
+    defer tree.deinit(gpa);
+    try std.testing.expectEqual(0, tree.errors.items.len);
+    const rounds: usize = if (test_options.benchmark) 1600 else 1;
+    var checksum: u64 = 0;
+    bench.start();
+    for (0..rounds) |_| checksum +%= try measure(.analyze, text, &tree, null, false);
+    const elapsed = bench.stop();
+    bench.report("rounds={d}, checksum={d}", .{ rounds, checksum });
+    bench.timing("analyze", elapsed);
+}
+
 fn fixture(gpa: std.mem.Allocator, target_bytes: usize) ![:0]u8 {
     var source: std.Io.Writer.Allocating = .init(gpa);
     defer source.deinit();
@@ -29,9 +86,9 @@ fn fixture(gpa: std.mem.Allocator, target_bytes: usize) ![:0]u8 {
             \\define items(id: i64, cost: i64) { (id = 1 and cost =  10) or (id = 2 and cost =  20) or (id = 3 and cost =  20) }
             \\define blocked(id: i64) { id = 2 }
             \\define eligible(id: i64, cost: i64) { items(id, cost) and not blocked(id) }
-            \\define adjust(cost: i64, result: i64) { result = cost * 2 + 1 }
+            \\function adjust(cost: i64) -> i64 { cost * 2 + 1 }
             \\define adjusted(id: i64, cost: i64) {
-            \\    exists raw { eligible(id, raw) and adjust(raw, cost) }
+            \\    exists raw { eligible(id, raw) and cost = adjust(raw) }
             \\}
             \\define total(value: i64) {
             \\    value = sum { cost for id, cost where adjusted(id, cost) }

@@ -950,7 +950,7 @@ fn plainKey(a: *Analyzer, token: Ast.TokenIndex, entity: u32, key: Ref) Error!Re
 pub fn compositeOf(a: *const Analyzer, index: Ast.Node.Index) ?u32 {
     const node = a.ungrouped(index);
     const n = a.tree.node(node);
-    switch (if (Names.isBareRead(a, node)) Ast.Node.Tag.read else n.tag) {
+    switch (a.names.tags[node]) {
         .identifier => {
             const binding = Lowering.identifierBinding(a, n) orelse return null;
             return if (binding.entity == no_entity) null else binding.entity;
@@ -991,7 +991,7 @@ fn compositeResult(a: *const Analyzer, n: Ast.Node) ?Param {
 pub fn lowerComposite(a: *Analyzer, index: Ast.Node.Index) Error!Composite {
     const node = a.ungrouped(index);
     const n = a.tree.node(node);
-    switch (if (Names.isBareRead(a, node)) Ast.Node.Tag.read else n.tag) {
+    switch (a.names.tags[node]) {
         .identifier => {
             const binding = Lowering.identifierBinding(a, n).?;
             if (binding.local) |local| return .{ .entity = binding.entity, .parts = try optimize.mapRefs(a.gpa, binding.parts, try local.use(a)) };

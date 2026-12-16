@@ -19,6 +19,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Plan = @import("../planning/Plan.zig");
+const EqualityClasses = @import("../language/EqualityClasses.zig");
 const Relation = @import("../storage/Relation.zig");
 const kernels = @import("kernels.zig");
 const snaptest = @import("../testing/snaptest.zig");
@@ -66,7 +67,7 @@ const Model = struct {
     /// Distinct variables of all leaves.
     variables: []const Plan.VariableId,
     /// Equivalence class (a variable index) of each variable.
-    class: []u32,
+    classes: EqualityClasses,
     /// Per leaf: a bit per variable index it binds, for predicates.
     leaf_bits: []std.DynamicBitSetUnmanaged,
 
@@ -75,15 +76,13 @@ const Model = struct {
         for (leaves) |leaf| for (leaf.variables) |variable| {
             if (std.mem.indexOfScalar(Plan.VariableId, variables.items, variable) == null) try variables.append(scratch, variable);
         };
-        const class = try scratch.alloc(u32, variables.items.len);
-        for (class, 0..) |*c, i| c.* = @intCast(i);
-        var model: Model = .{ .leaves = leaves, .predicates = predicates, .variables = variables.items, .class = class, .leaf_bits = try scratch.alloc(std.DynamicBitSetUnmanaged, leaves.len) };
+        const model: Model = .{ .leaves = leaves, .predicates = predicates, .variables = variables.items, .classes = try .init(scratch, variables.items.len), .leaf_bits = try scratch.alloc(std.DynamicBitSetUnmanaged, leaves.len) };
         for (predicates) |predicate| {
             if (!predicate.equates) continue;
             assert(predicate.variables.len == 2);
             const a = model.index(predicate.variables[0]) orelse continue;
             const b = model.index(predicate.variables[1]) orelse continue;
-            model.merge(a, b);
+            model.classes.merge(a, b);
         }
         for (model.leaf_bits, leaves) |*bits, leaf| {
             bits.* = try .initEmpty(scratch, variables.items.len);
@@ -97,18 +96,6 @@ const Model = struct {
         return @intCast(i);
     }
 
-    fn find(model: *const Model, i: u32) u32 {
-        var current = i;
-        while (model.class[current] != current) current = model.class[current];
-        return current;
-    }
-
-    fn merge(model: *Model, a: u32, b: u32) void {
-        const ra = model.find(a);
-        const rb = model.find(b);
-        if (ra != rb) model.class[@max(ra, rb)] = @min(ra, rb);
-    }
-
     /// Natural log of the estimated rows of joining the leaves in `set`
     /// (a bit per leaf).
     fn estimate(model: *const Model, set: u64) f64 {
@@ -119,7 +106,7 @@ const Model = struct {
         // Per class: every member leaf's distinct count (the largest of the
         // leaf's variables in the class); divide by all but the smallest.
         for (model.variables, 0..) |_, v| {
-            if (model.find(@intCast(v)) != v) continue;
+            if (model.classes.find(@intCast(v)) != v) continue;
             var count: usize = 0;
             var sum: f64 = 0;
             var smallest: f64 = std.math.inf(f64);
@@ -128,7 +115,7 @@ const Model = struct {
                 var largest: ?f64 = null;
                 var members: usize = 0;
                 for (leaf.variables, leaf.distinct) |variable, distinct| {
-                    if (model.find(model.index(variable).?) != v) continue;
+                    if (model.classes.find(model.index(variable).?) != v) continue;
                     members += 1;
                     largest = @max(largest orelse 0, distinct);
                 }

@@ -790,7 +790,7 @@ fn loadDomain(reduce: *Reduce, graph: *operators.Graph, domain: *Domain) operato
         const grounding = if (reduce.streams.len != 0) reduce.streams[i].grounding else null;
         zero.* = switch (agg.kind) {
             .count => .{ .u64 = 0 },
-            .sum => if (grounding) |g| .{ .u64 = try g.constant(0) } else switch (agg.type) {
+            .sum => if (grounding) |g| .{ .u64 = try g.liftData(0) } else switch (agg.type) {
                 inline .u8, .u32, .u64, .u128, .i32, .i64, .f32, .f64 => |tag| @unionInit(Relation.Value, @tagName(tag), 0),
                 else => unreachable,
             },
@@ -809,7 +809,7 @@ fn emptyValue(agg: Plan.Operator.Reduce.Aggregate, decisions: ?*Grounding, defau
         else => unreachable,
     };
     assert(agg.kind == .avg);
-    return .{ .u64 = try grounding.constant(number) };
+    return .{ .u64 = try grounding.liftData(number) };
 }
 
 fn copyCell(dest: Relation.ColumnSlice, row: usize, source: Relation.ColumnSlice, from: usize) void {

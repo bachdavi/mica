@@ -67,8 +67,12 @@ fn evaluateBatch(grounding: *Grounding, scratch: Allocator, form: Affine.Form, c
         grounding.begin();
         errdefer grounding.abort();
         try grounding.addOffset(offsets[row]);
-        for (coefficients, handles) |coefficient, handle| try grounding.addForm(handle[row], coefficient[row]);
-        result.* = if (comparison) |cmp| try grounding.finishConstraint(cmp) else try grounding.finish();
+        var data = count != 0;
+        for (coefficients, handles) |coefficient, handle| {
+            data = data and Grounding.isData(handle[row]);
+            try grounding.addForm(handle[row], coefficient[row]);
+        }
+        result.* = if (comparison) |cmp| try grounding.finishConstraint(cmp) else if (data) try grounding.finishData() else try grounding.finish();
     }
     return undefined_rows;
 }
@@ -83,7 +87,7 @@ pub fn identityColumn(form: Affine.Form) ?u32 {
 /// Constant forms for concrete numbers (lifting data into a decision-valued
 /// column). Integers must be exactly representable.
 pub fn lift(grounding: *Grounding, input: Relation.ColumnSlice, output: []u64) Error!void {
-    for (output, 0..) |*result, row| result.* = try grounding.constant(switch (input) {
+    for (output, 0..) |*result, row| result.* = try grounding.liftData(switch (input) {
         inline .u8, .u32, .u64, .u128, .i32, .i64, .f32, .f64 => |items| try exact(items[row]),
         else => unreachable,
     });

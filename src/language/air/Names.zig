@@ -29,10 +29,13 @@ resolved_names: []?[]const u8 = &.{},
 /// Per AST node (`resolveTermNames`): the aggregate a `reducer` node
 /// names, null for other nodes.
 aggregate_kinds: []?Aggregate.Kind = &.{},
-/// Per AST node (`resolveTermNames`): whether an identifier in a term
-/// names a relation, not a variable: `peak` reads `peak[]`. A variable
-/// in scope shadows a relation of its name, as in Rel.
-bare_reads: []bool = &.{},
+/// Semantic view of the syntax tags. A scalar application is a read,
+/// whether written as `f(x)`, `price[x]` or `peak`. Keep the original
+/// syntax intact for diagnostics, formatting and repeated analyses.
+tags: []Ast.Node.Tag = &.{},
+/// Identifier occurrences point to the declaring identifier. Zero means
+/// no variable (e.g. the field in `key.field`).
+variables: []Ast.Node.Index = &.{},
 uses: std.ArrayList(Declaration) = .empty,
 /// Every module path, with the token that first declared it.
 modules: std.StringHashMapUnmanaged(Ast.TokenIndex) = .empty,
@@ -46,6 +49,9 @@ pub fn collectDeclarations(a: *Analyzer) Error!void {
     // Collect signatures first: forward references and positive recursion
     // see the same column type variables as already-defined relations.
     a.names.resolved_names = try a.scratch.alloc(?[]const u8, a.tree.nodes.len);
+    a.names.tags = try a.scratch.dupe(Ast.Node.Tag, a.tree.nodes.items(.tag));
+    a.names.variables = try a.scratch.alloc(Ast.Node.Index, a.tree.nodes.len);
+    @memset(a.names.variables, 0);
     @memset(a.names.resolved_names, null);
     // One root scope per file, as names are scoped per file: a file
     // brings into scope what it names.
@@ -439,10 +445,8 @@ pub fn visibleName(a: *Analyzer, name: []const u8, token: Ast.TokenIndex) Error!
     return resolved;
 }
 
-/// Resolves, ahead of lowering, the names terms use without brackets or
-/// parentheses: the aggregate of every `reducer` node
-/// (`aggregate_kinds`), and every identifier in a term that names a
-/// relation no variable in scope shadows (`bare_reads`). `declarations` holds every declaration,
+/// Resolve applications, aggregates and bare reads ahead of lowering.
+/// `declarations` holds every declaration,
 /// those query mode skips included, in source order; the nodes of one
 /// lie between the node of the one before and its own.
 pub fn resolveTermNames(a: *Analyzer, declarations: []const Declaration) Error!void {
@@ -450,8 +454,6 @@ pub fn resolveTermNames(a: *Analyzer, declarations: []const Declaration) Error!v
     const data = a.tree.nodes.items(.data);
     a.names.aggregate_kinds = try a.scratch.alloc(?Aggregate.Kind, tags.len);
     @memset(a.names.aggregate_kinds, null);
-    a.names.bare_reads = try a.scratch.alloc(bool, tags.len);
-    @memset(a.names.bare_reads, false);
     // Nodes that stand where a term does. Names elsewhere (heads,
     // binders, fields, types) declare or select rather than read.
     const term = try a.scratch.alloc(bool, tags.len);
@@ -493,32 +495,45 @@ pub fn resolveTermNames(a: *Analyzer, declarations: []const Declaration) Error!v
         a.names.scope = entry.scope;
         binders.clearRetainingCapacity();
         try collectBinders(a, &binders, entry.node, start);
-        if (a.tree.tokenTag(a.tree.nodeMainToken(entry.node)) == .keyword_function)
-            try checkFunctionResult(a, entry.node, term);
         for (start..entry.node) |i| {
             const index: Ast.Node.Index = @intCast(i);
             switch (tags[index]) {
+                .call, .read => {
+                    const app = data[index].call;
+                    const name = try resolveName(a, app.name);
+                    if (tags[index] == .call and isFunction(a, name)) {
+                        a.names.tags[index] = .read;
+                        for (a.tree.span(app.arguments)) |arg| {
+                            if (tags[arg] == .defaulted) a.names.tags[arg] = .field_default;
+                        }
+                    }
+                },
                 .reducer => a.names.aggregate_kinds[index] = try aggregateKind(a, index),
                 .identifier => if (term[index] and data[index] == .none) {
                     const token = a.tree.nodeMainToken(index);
                     const text = a.tree.tokenSlice(token);
                     if (std.mem.eql(u8, text, "_")) continue;
-                    if (shadowed(binders.items, text, token)) continue;
+                    if (bindingAt(binders.items, text, token)) |binding| {
+                        a.names.variables[index] = binding;
+                        continue;
+                    }
                     const resolved = try visibleName(a, text, token) orelse continue;
                     if (aggregateNamed(resolved) != null) return a.fail(.invalid_aggregate, token, "'{s}' names the aggregate '{s}' here, so it is no variable; an aggregate takes braces, {s} {{ value for x where ... }}", .{ text, resolved, text });
-                    a.names.bare_reads[index] = true;
+                    a.names.tags[index] = .read;
                     a.names.resolved_names[index] = resolved;
                 },
                 else => {},
             }
         }
+        if (a.tree.tokenTag(a.tree.nodeMainToken(entry.node)) == .keyword_function)
+            try checkFunctionResult(a, entry.node);
         start = entry.node + 1;
     }
 }
 
 /// Unlike a keyed table there is no materialized result to check for
 /// duplicates. A guard may filter the inputs, but never bind the result.
-fn checkFunctionResult(a: *Analyzer, decl: Ast.Node.Index, term: []const bool) Error!void {
+fn checkFunctionResult(a: *Analyzer, decl: Ast.Node.Index) Error!void {
     const def = a.tree.fullDefinition(decl).?;
     const result = a.tree.nodeData(def.parameters[def.parameters.len - 1]).binding.name;
     const token = a.tree.nodeMainToken(result);
@@ -528,25 +543,23 @@ fn checkFunctionResult(a: *Analyzer, decl: Ast.Node.Index, term: []const bool) E
     if (a.tree.nodeTag(last) == .block) last = a.ungrouped(a.tree.nodeData(last).block.body);
     while (a.tree.nodeTag(last) == .logical_and) last = a.ungrouped(a.tree.nodeData(last).node_and_node[1]);
     const lhs = if (a.tree.nodeTag(last) == .equal) a.ungrouped(a.tree.nodeData(last).node_and_node[0]) else last;
-    if (a.tree.nodeTag(last) != .equal or a.tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, output, a.tree.tokenSlice(a.tree.nodeMainToken(lhs))))
+    if (a.tree.nodeTag(last) != .equal or a.names.variables[lhs] != result)
         return a.fail(.invalid_declaration, token, "end the function body with `{s} = expression` to return a single value", .{output});
     for (result + 1..decl) |i| {
         const node: Ast.Node.Index = @intCast(i);
-        if (node == lhs or !term[node] or a.tree.nodeTag(node) != .identifier) continue;
-        const at = a.tree.nodeMainToken(node);
-        if (std.mem.eql(u8, output, a.tree.tokenSlice(at)))
-            return a.fail(.invalid_declaration, at, "the function result '{s}' can only appear on the left of its final assignment", .{output});
+        if (node != lhs and a.names.variables[node] == result)
+            return a.fail(.invalid_declaration, a.tree.nodeMainToken(node), "the function result '{s}' can only appear on the left of its final assignment", .{output});
     }
 }
 
-const Binder = struct { name: []const u8, first: Ast.TokenIndex, last: Ast.TokenIndex };
+const Binder = struct { node: Ast.Node.Index, name: []const u8, first: Ast.TokenIndex, last: Ast.TokenIndex };
 
 /// Whether a variable of `binders` named `name` is in scope at `token`.
-fn shadowed(binders: []const Binder, name: []const u8, token: Ast.TokenIndex) bool {
+fn bindingAt(binders: []const Binder, name: []const u8, token: Ast.TokenIndex) ?Ast.Node.Index {
     for (binders) |binder| {
-        if (token >= binder.first and token <= binder.last and std.mem.eql(u8, binder.name, name)) return true;
+        if (token >= binder.first and token <= binder.last and std.mem.eql(u8, binder.name, name)) return binder.node;
     }
-    return false;
+    return null;
 }
 
 /// Appends the variables the declaration `decl` declares, whose other
@@ -612,7 +625,9 @@ fn addBinder(a: *Analyzer, binders: *std.ArrayList(Binder), node: Ast.Node.Index
         .key_binding => return addBinder(a, binders, a.tree.nodeData(node).node, first, last),
         else => return,
     };
-    try binders.append(a.scratch, .{ .name = a.tree.tokenSlice(a.tree.nodeMainToken(name_node)), .first = first, .last = last });
+    a.names.variables[name_node] = name_node;
+    if (a.tree.nodeData(name_node) == .node) return;
+    try binders.append(a.scratch, .{ .node = name_node, .name = a.tree.tokenSlice(a.tree.nodeMainToken(name_node)), .first = first, .last = last });
 }
 
 /// The aggregate the `reducer` node `index` names, which must be one of
@@ -653,15 +668,15 @@ pub fn standardAggregate(a: *const Analyzer, index: Ast.Node.Index) ?Aggregate.K
     return std.meta.stringToEnum(Aggregate.Kind, a.tree.tokenSlice(main + 2));
 }
 
-/// The relation and key terms of a read: a `read` node, or a bare
-/// name (`bare_reads`), a read without keys.
+/// Scalar reads have a common interface after resolution.
 pub fn readOf(a: *const Analyzer, index: Ast.Node.Index) ?Ast.full.Call {
-    if (isBareRead(a, index)) return .{ .name = index, .arguments = &.{} };
-    if (a.tree.fullCall(index)) |call| {
-        const name = a.names.resolved_names[call.name] orelse return null;
-        if (isFunction(a, name)) return call;
-    }
-    return a.tree.fullRead(index);
+    if (!isRead(a, index)) return null;
+    return switch (a.tree.nodeTag(index)) {
+        .identifier => .{ .name = index, .arguments = &.{} },
+        .call => a.tree.fullCall(index),
+        .read => a.tree.fullRead(index),
+        else => unreachable,
+    };
 }
 
 pub fn isFunction(a: *const Analyzer, name: []const u8) bool {
@@ -671,11 +686,11 @@ pub fn isFunction(a: *const Analyzer, name: []const u8) bool {
 }
 
 pub fn isBareRead(a: *const Analyzer, index: Ast.Node.Index) bool {
-    return index < a.names.bare_reads.len and a.names.bare_reads[index];
+    return a.tree.nodeTag(index) == .identifier and isRead(a, index);
 }
 
 pub fn isRead(a: *const Analyzer, index: Ast.Node.Index) bool {
-    return readOf(a, index) != null;
+    return a.names.tags[index] == .read;
 }
 
 /// Resolves the `use` declarations from `std` (`.standard`), which need no

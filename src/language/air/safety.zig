@@ -1,4 +1,4 @@
-//! Finite binding analysis, expansion of predicates requiring bound inputs and safety checks.
+//! Finite binding analysis and safety checks.
 const std = @import("std");
 const Air = @import("../Air.zig");
 const profile = @import("../../diagnostics/profile.zig");
@@ -8,11 +8,8 @@ const Analyzer = @import("Analyzer.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Error = Analyzer.Error;
-const Aggregate = Air.Aggregate;
 const Definition = Air.Definition;
-const Inst = Air.Inst;
 const Ref = Air.Ref;
-const RelationId = Air.RelationId;
 const valueKnown = Air.valueKnown;
 
 pub fn isVariable(a: *const Analyzer, ref: Ref) bool {
@@ -263,168 +260,29 @@ pub const Bindings = struct {
         }
     }
 
-    /// Check inputs before expansion, so a function's internal joins cannot
-    /// supply an otherwise unbound argument. Expand even without optimization.
-    pub fn inlineBoundRelations(self: *Bindings) Error!void {
-        const a = self.a;
-        const block = profile.beginBlock("air.inline_bound_relations");
-        defer profile.endBlock(block);
-        for (a.builder.relations.items) |relation| {
-            if (relation.metadata.properties.requires_binding) break;
-        } else return;
-        try self.checkSafety();
-        const templates = try a.scratch.alloc(?Definition, a.builder.relations.items.len);
-        @memset(templates, null);
-        for (a.builder.definitions.items) |def| {
-            if (a.builder.relations.items[def.relation].metadata.properties.requires_binding) templates[def.relation] = def;
-        }
-        var expansion: BoundExpansion = .{
-            .a = a,
-            .templates = templates,
-            .active = try a.scratch.alloc(bool, templates.len),
-        };
-        @memset(expansion.active, false);
-        var kept: usize = 0;
-        for (a.builder.definitions.items) |definition| {
-            if (templates[definition.relation] != null) continue;
-            const dest = &a.builder.definitions.items[kept];
-            kept += 1;
-            dest.* = definition;
-            if (!expansion.needsExpansion(definition.body)) continue;
-            var mapping: std.AutoHashMapUnmanaged(Ref, Ref) = .empty;
-            defer mapping.deinit(a.scratch);
-            const start: Ref = @intCast(a.builder.instructions.items.len);
-            const parameters = try expansion.refs(definition.parameters, &mapping);
-            const body = try expansion.clone(definition.body, &mapping);
-            const bounds = try a.gpa.dupe(Definition.Bound, definition.bounds);
-            for (bounds) |*bound| bound.value = mapping.get(bound.value).?;
-            dest.parameters = parameters;
-            dest.bounds = bounds;
-            dest.start = start;
-            dest.end = @intCast(a.builder.instructions.items.len);
-            dest.body = body;
-        }
-        a.builder.definitions.shrinkRetainingCapacity(kept);
-    }
-
-    const BoundExpansion = struct {
-        a: *Analyzer,
-        templates: []const ?Definition,
-        active: []bool,
-
-        fn needsExpansion(e: *const BoundExpansion, ref: Ref) bool {
-            return switch (e.a.builder.instructions.items[ref].data) {
-                .call => |call| e.templates[call.relation] != null,
-                .logical_and, .logical_or => |pair| e.needsExpansion(pair.lhs) or e.needsExpansion(pair.rhs),
-                .logical_not => |operand| e.needsExpansion(operand),
-                .exists => |q| e.needsExpansion(q.body),
-                .forall => |q| e.needsExpansion(q.body),
-                .reduce => |r| (if (r.input) |input| e.needsExpansion(input) else false) or (if (r.post) |post| e.needsExpansion(post) else false),
-                else => false,
-            };
-        }
-
-        fn emit(e: *BoundExpansion, original: Inst, data: Inst.Data) Allocator.Error!Ref {
-            var inst = original;
-            inst.data = data;
-            return e.a.appendInstruction(inst, null);
-        }
-
-        fn refs(e: *BoundExpansion, source: []const Ref, mapping: *std.AutoHashMapUnmanaged(Ref, Ref)) Error![]const Ref {
-            const result = try e.a.gpa.alloc(Ref, source.len);
-            for (source, result) |ref, *dest| dest.* = try e.clone(ref, mapping);
-            return result;
-        }
-
-        fn clone(e: *BoundExpansion, ref: Ref, mapping: *std.AutoHashMapUnmanaged(Ref, Ref)) Error!Ref {
-            assert(ref < e.a.builder.instructions.items.len);
-            if (mapping.get(ref)) |result| return result;
-            const original = e.a.builder.instructions.items[ref];
-            const data: Inst.Data = switch (original.data) {
-                .arg, .variable, .constant, .empty, .unit => original.data,
-                .external => |external| .{ .external = .{ .table = external.table, .width = external.width, .columns = external.columns, .arguments = try e.refs(external.arguments, mapping) } },
-                .call => |call| blk: {
-                    const args = try e.refs(call.arguments, mapping);
-                    if (e.templates[call.relation] != null) {
-                        const result = try e.expand(call.relation, args, original);
-                        try mapping.put(e.a.scratch, ref, result);
-                        return result;
-                    }
-                    break :blk .{ .call = .{ .relation = call.relation, .arguments = args } };
-                },
-                inline .add, .subtract, .multiply, .divide, .remainder, .equal, .not_equal, .less, .less_equal, .greater, .greater_equal, .logical_and, .logical_or, .range => |pair, tag| @unionInit(Inst.Data, @tagName(tag), Inst.Binary{ .lhs = try e.clone(pair.lhs, mapping), .rhs = try e.clone(pair.rhs, mapping) }),
-                .math => |math| .{ .math = .{ .function = math.function, .input = try e.clone(math.input, mapping) } },
-                .convert => |conv| .{ .convert = .{ .function = conv.function, .input = try e.clone(conv.input, mapping) } },
-                .builtin => |b| .{ .builtin = .{ .function = b.function, .inputs = try e.refs(b.inputs, mapping) } },
-                .string_match => |s| .{ .string_match = .{ .function = s.function, .lhs = try e.clone(s.lhs, mapping), .rhs = try e.clone(s.rhs, mapping) } },
-                .logical_not => |operand| .{ .logical_not = try e.clone(operand, mapping) },
-                .exists => |q| .{ .exists = .{ .variables = try e.refs(q.variables, mapping), .body = try e.clone(q.body, mapping) } },
-                .forall => |q| blk: {
-                    break :blk .{ .forall = .{ .variable = try e.clone(q.variable, mapping), .relation = q.relation, .body = try e.clone(q.body, mapping) } };
-                },
-                .reduce => |r| blk: {
-                    const aggregates = try e.a.gpa.alloc(Aggregate, r.aggregates.len);
-                    for (r.aggregates, aggregates) |agg, *dest| dest.* = .{
-                        .kind = agg.kind,
-                        .arguments = try e.refs(agg.arguments, mapping),
-                        .result = try e.clone(agg.result, mapping),
-                        .location = agg.location,
-                        .parameter = agg.parameter,
-                        .default = agg.default,
-                    };
-                    break :blk .{ .reduce = .{
-                        .input = if (r.input) |input| try e.clone(input, mapping) else null,
-                        .post = if (r.post) |post| try e.clone(post, mapping) else null,
-                        .groups = try e.refs(r.groups, mapping),
-                        .locals = try e.refs(r.locals, mapping),
-                        .coverage = r.coverage,
-                        .aggregates = aggregates,
-                    } };
-                },
-                .row => |values| .{ .row = try e.refs(values, mapping) },
-                .facts => |rows| .{ .facts = try e.refs(rows, mapping) },
-            };
-            const result = try e.emit(original, data);
-            try mapping.put(e.a.scratch, ref, result);
-            return result;
-        }
-
-        fn expand(e: *BoundExpansion, relation_id: RelationId, args: []const Ref, call: Inst) Error!Ref {
-            assert(args.len == e.a.builder.relations.items[relation_id].columns.len);
-            if (e.active[relation_id]) return e.a.failAt(.unsafe_variable, call.location, "cannot expand recursive function '{s}'", .{e.a.builder.relations.items[relation_id].name});
-            e.active[relation_id] = true;
-            defer e.active[relation_id] = false;
-            const definition = e.templates[relation_id].?;
-            var mapping: std.AutoHashMapUnmanaged(Ref, Ref) = .empty;
-            defer mapping.deinit(e.a.scratch);
-            // The read supplies a fresh result variable. Substitute it
-            // directly, so its defining equality keeps its direction.
-            try mapping.ensureTotalCapacity(e.a.scratch, @intCast(args.len));
-            for (definition.parameters, args) |parameter, arg| mapping.putAssumeCapacity(parameter, arg);
-            return e.clone(definition.body, &mapping);
-        }
-    };
-
-    pub fn checkSafety(self: *const Bindings) Error!void {
-        const a = self.a;
+    pub fn checkSafety(self: *const Bindings, definitions: []const Definition) Error!void {
+        if (definitions.len == 0) return;
         const status = progress.start("Checking bindings", 0);
         defer status.end();
         const block = profile.beginBlock("air.check_safety");
         defer profile.endBlock(block);
-        for (a.builder.definitions.items) |def| {
-            switch (a.builder.instructions.items[def.body].data) {
-                .facts, .empty => continue,
-                else => {},
-            }
-            const bound = try RefMask.init(a.scratch, def.start, def.end);
-            defer bound.deinit(a.scratch);
-            const signature = a.builder.relations.items[def.relation];
-            if (signature.metadata.properties.requires_binding) {
-                for (signature.key.declared()) |key| bound.set(def.parameters[key], true);
-            }
-            try self.validatePredicate(def.body, bound);
-            const parameters = if (signature.kind == .variable) def.parameters[0..signature.kind.variable.key_count] else def.parameters;
-            for (parameters) |param| try self.requireBound(param, bound);
+        for (definitions) |def| try self.checkDefinition(def);
+    }
+
+    fn checkDefinition(self: *const Bindings, def: Definition) Error!void {
+        const a = self.a;
+        switch (a.builder.instructions.items[def.body].data) {
+            .facts, .empty => return,
+            else => {},
         }
+        const bound = try RefMask.init(a.scratch, def.start, def.end);
+        defer bound.deinit(a.scratch);
+        const signature = a.builder.relations.items[def.relation];
+        if (signature.metadata.properties.requires_binding) {
+            for (signature.key.declared()) |key| bound.set(def.parameters[key], true);
+        }
+        try self.validatePredicate(def.body, bound);
+        const parameters = if (signature.kind == .variable) def.parameters[0..signature.kind.variable.key_count] else def.parameters;
+        for (parameters) |param| try self.requireBound(param, bound);
     }
 };

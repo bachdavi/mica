@@ -347,7 +347,7 @@ pub fn load(self: *Gurobi, model: *const Model, requested: ?Model.RootIndex) Err
     var guarded = try std.DynamicBitSetUnmanaged.initEmpty(self.arena.child_allocator, m.lower.len);
     defer guarded.deinit(self.arena.child_allocator);
     for (model.alternatives) |alt| for (alt.start..alt.end) |row| {
-        if (alt.native(&m, row)) guarded.set(row);
+        if (alt.native(row)) guarded.set(row);
     };
     var native_rows: usize = 0;
     var native_nonzeros: usize = 0;
@@ -427,13 +427,12 @@ fn addIndicators(self: *Gurobi, s: std.mem.Allocator, model: *const Model) Error
     const api = &self.library.api;
     for (model.alternatives) |alternative| {
         if (alternative.literal) continue;
-        for (alternative.start..alternative.end) |row| {
+        for (alternative.start..alternative.end, alternative.comparisons) |row, comparison| {
             const columns = m.columns[m.starts[row]..m.starts[row + 1]];
             const values = m.values[m.starts[row]..m.starts[row + 1]];
-            if (!alternative.native(m, row)) continue;
+            if (comparison.encoding != .native) continue;
             const indices = try s.alloc(c_int, columns.len);
             for (columns, indices) |col, *index| index.* = @intCast(col);
-            const upper = std.math.isFinite(m.upper[row]);
             try check(api.GRBaddgenconstrIndicator(
                 self.native.?,
                 null,
@@ -442,8 +441,8 @@ fn addIndicators(self: *Gurobi, s: std.mem.Allocator, model: *const Model) Error
                 @intCast(columns.len),
                 indices.ptr,
                 values.ptr,
-                if (upper) '<' else '>',
-                if (upper) m.upper[row] else m.lower[row],
+                if (comparison.upper) '<' else '>',
+                comparison.bound,
             ));
         }
     }
@@ -613,7 +612,7 @@ fn iis(gpa: std.mem.Allocator, model: *const Model, seconds: f64, rows: []Solver
     @memset(sides, 0);
     var general: std.ArrayList(usize) = .empty;
     for (model.alternatives) |alt| for (alt.start..alt.end) |row| {
-        if (alt.native(&model.matrix, row)) try general.append(a, row);
+        if (alt.native(row)) try general.append(a, row);
     };
     if (general.items.len != 0) {
         const members = try a.alloc(c_int, general.items.len);

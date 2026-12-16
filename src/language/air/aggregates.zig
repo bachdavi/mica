@@ -35,7 +35,9 @@ const Contribution = struct {
     keys: []const Ref,
     locals: []const Ref,
     input: Ref,
-    exact: bool,
+    /// The independent domain, when projection must preserve every key.
+    /// Otherwise the projection itself can supply iteration keys.
+    exact_binder: ?Ref,
     value: ?Ref,
     criterion: ?Ref,
 };
@@ -84,8 +86,8 @@ pub fn projectionBinders(a: *Analyzer, r: @FieldType(Ast.Node.Data, "reducer")) 
     const layout = try a.scratch.alloc(entity_analysis.Param, names.len);
     for (layout) |*param| param.* = .{ .column = 0, .width = 1, .entity = Analyzer.no_entity };
     for (symbolic_analysis.nodesBetween(a, a.tree.firstToken(r.value), a.tree.lastToken(r.value))) |node| {
-        if (a.tree.nodeTag(node) != .read) continue;
-        const read = Names.readOf(a, node).?;
+        const read = Names.readOf(a, node) orelse continue;
+        if (read.arguments.len == 0) continue;
         const params = (try entity_analysis.binderParams(a, read.name, read.arguments.len)) orelse continue;
         for (read.arguments, params) |arg, param| {
             if (param.entity == Analyzer.no_entity or a.tree.nodeTag(arg) != .identifier) continue;
@@ -148,7 +150,7 @@ pub fn projectionRows(a: *Analyzer, r: @FieldType(Ast.Node.Data, "reducer"), key
     return .{ .input = input, .locals = locals };
 }
 
-fn lowerContribution(a: *Analyzer, r: @FieldType(Ast.Node.Data, "reducer"), value_node: Ast.Node.Index, criterion_node: Ast.Node.Index, negative: bool, sum: bool) Error!Contribution {
+fn lowerContribution(a: *Analyzer, r: @FieldType(Ast.Node.Data, "reducer"), value_node: Ast.Node.Index, criterion_node: Ast.Node.Index, sum: bool) Error!Contribution {
     const top = a.lowering.bindings.items.len;
     defer a.lowering.bindings.shrinkRetainingCapacity(top);
     const keys = try projectionBinders(a, r);
@@ -156,7 +158,7 @@ fn lowerContribution(a: *Analyzer, r: @FieldType(Ast.Node.Data, "reducer"), valu
     defer a.lowering.pending_base = base;
     const mark = a.lowering.pending_base;
     defer a.lowering.pending.shrinkRetainingCapacity(mark);
-    const binder = try projectionFilter(a, r.body, r, negative);
+    const binder = try projectionFilter(a, r.body, r, false);
     var value: ?Ref = if (value_node != 0) try Lowering.lowerTerm(a, value_node) else null;
     const criterion = if (criterion_node != 0) try Lowering.lowerTerm(a, criterion_node) else null;
     const rows = try projectionRows(a, r, keys, binder, mark);
@@ -173,7 +175,7 @@ fn lowerContribution(a: *Analyzer, r: @FieldType(Ast.Node.Data, "reducer"), valu
     };
     // With no relational projection the binder itself is the input.
     // Scalar operations report undefined results at evaluation time.
-    const exact = binder != null and Lowering.mayDrop(a, mark) and try rangesAll(a, binder.?, keys);
+    const exact_binder = if (binder != null and Lowering.mayDrop(a, mark) and try rangesAll(a, binder.?, keys)) binder else null;
     const used = try RefMask.init(a.scratch, a.lowering.start, @intCast(a.builder.instructions.items.len));
     defer used.deinit(a.scratch);
     try Lowering.freeVariables(a, input, used);
@@ -183,7 +185,7 @@ fn lowerContribution(a: *Analyzer, r: @FieldType(Ast.Node.Data, "reducer"), valu
     var groups: std.ArrayList(Ref) = .empty;
     var refs = used.bits.iterator(.{});
     while (refs.next()) |offset| try groups.append(a.gpa, used.start + @as(Ref, @intCast(offset)));
-    return .{ .groups = groups.items, .keys = keys, .locals = locals.items, .input = input, .exact = exact, .value = value, .criterion = criterion };
+    return .{ .groups = groups.items, .keys = keys, .locals = locals.items, .input = input, .exact_binder = exact_binder, .value = value, .criterion = criterion };
 }
 
 /// A decision value bound in the binder is determined by its data
@@ -193,8 +195,7 @@ fn decisionBinding(a: *Analyzer, binder: Ref, key: Ref) bool {
         .logical_and => |pair| return decisionBinding(a, pair.lhs, key) or decisionBinding(a, pair.rhs, key),
         .exists => |q| return decisionBinding(a, q.body, key),
         .call => |call| {
-            if (call.relation >= a.inference.symbolic_heads.len) return false;
-            const marks = a.inference.symbolic_heads[call.relation];
+            const marks = a.provisional.columns(call.relation);
             if (marks.len != call.arguments.len) return false;
             for (call.arguments, marks) |arg, symbolic| if (arg == key and symbolic) return true;
         },
@@ -203,11 +204,11 @@ fn decisionBinding(a: *Analyzer, binder: Ref, key: Ref) bool {
     return false;
 }
 
-fn declareCoverage(a: *Analyzer, rows: Contribution, token: Ast.TokenIndex) Error!*const Coverage {
+fn declareCoverage(a: *Analyzer, rows: Contribution, token: Ast.TokenIndex) Error!?*const Coverage {
+    const binder = rows.exact_binder orelse return null;
     const id: RelationId = @intCast(a.builder.relations.items.len);
     var columns: std.ArrayList(TypeVar) = try .initCapacity(a.scratch, rows.groups.len + rows.keys.len);
     for (rows.groups) |group| columns.appendAssumeCapacity(a.inference.inst_types.items[group].?);
-    const binder = a.builder.instructions.items[rows.input].data.logical_and.lhs;
     var positions: std.ArrayList(usize) = try .initCapacity(a.scratch, rows.keys.len);
     for (rows.keys, 0..) |key, i| {
         if (decisionBinding(a, binder, key)) continue;
@@ -235,7 +236,7 @@ fn declareCoverage(a: *Analyzer, rows: Contribution, token: Ast.TokenIndex) Erro
 /// aggregate's `default`. Any other is
 /// `(exists xs { body } and reduce) or (not exists xs { body } and result = default)`,
 /// so the core and the planner see only constructs they already have.
-pub fn lowerReducer(a: *Analyzer, index: Ast.Node.Index, into: ?Ref, negative: bool) Error!Ref {
+pub fn lowerReducer(a: *Analyzer, index: Ast.Node.Index, into: ?Ref) Error!Ref {
     const n = a.tree.node(index);
     const r = n.data.reducer;
     const token = n.main_token;
@@ -289,7 +290,7 @@ pub fn lowerReducer(a: *Analyzer, index: Ast.Node.Index, into: ?Ref, negative: b
     }
     const result = into orelse try a.emit(token, .{ .variable = try std.fmt.allocPrint(a.gpa, "@{s}", .{name}) }, try Types.newType(a));
     const result_type = a.inference.inst_types.items[result].?;
-    const rows = try lowerContribution(a, r, value_node, if (kind == .argmin or kind == .argmax) second_node else 0, negative, kind == .sum);
+    const rows = try lowerContribution(a, r, value_node, if (kind == .argmin or kind == .argmax) second_node else 0, kind == .sum);
     const value = rows.value;
     const criterion = rows.criterion;
     switch (kind) {
@@ -349,7 +350,7 @@ pub fn lowerReducer(a: *Analyzer, index: Ast.Node.Index, into: ?Ref, negative: b
         .groups = rows.groups,
         .locals = rows.locals,
         .aggregates = aggregates,
-        .coverage = if (rows.exact) try declareCoverage(a, rows, token) else null,
+        .coverage = try declareCoverage(a, rows, token),
     } }, null);
     const formula = if (default == null or constant) reduce else blk: {
         // An exact group is empty only if its binder is empty. Testing
@@ -357,8 +358,8 @@ pub fn lowerReducer(a: *Analyzer, index: Ast.Node.Index, into: ?Ref, negative: b
         // every required contribution is missing. Inferred groups need
         // the reads too, since those can supply the iteration keys.
         const witness = try a.emit(token, .{ .exists = .{
-            .variables = if (rows.exact) rows.keys else rows.locals,
-            .body = if (rows.exact) a.builder.instructions.items[rows.input].data.logical_and.lhs else rows.input,
+            .variables = if (rows.exact_binder != null) rows.keys else rows.locals,
+            .body = rows.exact_binder orelse rows.input,
         } }, null);
         const some = try a.emit(token, .{ .logical_and = .{ .lhs = witness, .rhs = reduce } }, null);
         const none = try a.emit(token, .{ .logical_not = witness }, null);
@@ -422,10 +423,9 @@ pub fn valueRows(a: *Analyzer, r: @FieldType(Ast.Node.Data, "reducer")) Error!Re
 fn typeReadKeys(a: *Analyzer, index: Ast.Node.Index) Error!void {
     const first = a.tree.firstToken(index);
     const last = a.tree.lastToken(index);
-    const tags = a.tree.nodes.items(.tag);
     for (symbolic_analysis.nodesBetween(a, first, last)) |node| {
-        if (tags[node] != .read) continue;
-        const read = Names.readOf(a, node).?;
+        const read = Names.readOf(a, node) orelse continue;
+        if (read.arguments.len == 0) continue;
         const resolved = try Names.resolveName(a, read.name);
         if (isStandard(resolved)) continue;
         // What is wrong with a read, lowering it reports.

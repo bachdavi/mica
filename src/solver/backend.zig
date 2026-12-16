@@ -5,9 +5,17 @@ const Highs = @import("backend/Highs.zig");
 const Gurobi = @import("backend/Gurobi.zig");
 const backend_kind = @import("backend_kind.zig");
 const Model = @import("Model.zig");
+const Constraints = @import("Constraints.zig");
 const Air = @import("../language/Air.zig");
 
 pub const Kind = backend_kind.Kind;
+
+pub fn indicatorPolicy(kind: Kind) Constraints.Policy {
+    return switch (kind) {
+        .highs => .linear,
+        .gurobi => .{ .native_from = Gurobi.indicator_big_m },
+    };
+}
 
 pub fn diagnostics(kind: Kind) Solver.Diagnostics {
     return switch (kind) {

@@ -49,7 +49,7 @@ pub fn run(a: Allocator, plan: *const Plan) Allocator.Error!Result {
         for (stage.relations) |rel| {
             if (stage.recursive) {
                 facts.relations[rel] = .{ .key = try facts.allColumns(plan.relations[rel].columns.len), .unconditional = true };
-                try facts.declaredKey(rel);
+                facts.declaredKey(rel);
             } else _ = try facts.commit(rel, stage.initial_rules);
         }
     }
@@ -364,7 +364,7 @@ pub fn commit(p: *Properties, rel: Plan.RelationId, rules: []const Plan.RuleId) 
         result.bounds = only.bounds;
     }
     p.relations[rel] = result;
-    try p.declaredKey(rel);
+    p.declaredKey(rel);
     return p.relations[rel];
 }
 
@@ -375,14 +375,8 @@ pub fn commit(p: *Properties, rel: Plan.RelationId, rules: []const Plan.RuleId) 
 /// relation may rely on it; collecting every duplicate before failing
 /// evaluates later stages too, but their rows are never used. Rows of a
 /// guarded relation hold under conditions on decisions and are not checked.
-fn declaredKey(p: *Properties, rel: Plan.RelationId) Allocator.Error!void {
-    const relation = p.plan.relations[rel];
-    if (relation.guarded) return;
-    const declared = switch (relation.key) {
-        .none => return,
-        .prefix => |width| try p.allColumns(width),
-        .columns => |columns| columns,
-    };
+fn declaredKey(p: *Properties, rel: Plan.RelationId) void {
+    const declared = p.plan.relations[rel].checked_key orelse return;
     const facts = &p.relations[rel];
     if (facts.key == null or declared.len < facts.key.?.len) facts.key = declared;
 }

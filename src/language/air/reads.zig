@@ -389,15 +389,14 @@ pub fn readProjection(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.In
     const read = Names.readOf(a, index).?;
     const token = a.tree.nodeMainToken(index);
     const resolved = try Names.resolveName(a, read.name);
-    const parens = a.tree.tokenTag(a.tree.lastToken(index)) == .paren_close;
+    const parens = a.tree.nodeTag(index) == .call;
     if (Names.isFunction(a, resolved)) {
         if (!parens) return a.fail(.invalid_declaration, token, "'{s}' is a function; call it with parentheses: `{s}(...)`", .{ resolved, resolved });
         if (a.names.relations.get(resolved)) |id| {
             const count = a.decls.heads.items[id].parameters.len - 1;
             if (read.arguments.len != count) return a.fail(.arity_mismatch, token, "function '{s}' takes {d} input{s}, found {d}; its result is returned, not passed as an argument", .{ resolved, count, if (count == 1) "" else "s", read.arguments.len });
         }
-    } else if (parens and !isStandard(resolved) and a.names.relations.contains(resolved))
-        return a.fail(.invalid_declaration, token, "'{s}' is a relation, not a function; use `{s}[...]` to read a value", .{ resolved, resolved });
+    }
     if (isStandard(resolved)) {
         if (default) |node| return a.fail(.invalid_declaration, a.tree.nodeMainToken(node), "'{s}' is a function and has a value for every input; `orelse` gives a default to a relation's missing row", .{resolved});
         return a.gpa.dupe(Ref, &.{try a.lowerStandardRead(token, resolved, read.arguments)});

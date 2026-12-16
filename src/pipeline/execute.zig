@@ -16,7 +16,7 @@ const ProjectConfig = @import("../ProjectConfig.zig");
 const Air = @import("../language/Air.zig");
 const Plan = @import("../planning/Plan.zig");
 const SolverModel = @import("../solver/Model.zig");
-const Gurobi = @import("../solver/backend/Gurobi.zig");
+const Constraints = @import("../solver/Constraints.zig");
 const Solver = @import("../solver/Solver.zig");
 const backend = @import("../solver/backend.zig");
 const solve = @import("../solver/solve.zig");
@@ -53,8 +53,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
     defer rounds.deinit(gpa);
     // Wall time of grounding, summed over the rounds of lazy requirements.
     var grounding_seconds: f64 = 0;
-    const threshold: ?f64 = if (config.solver == .gurobi) Gurobi.indicator_big_m else null;
-    var model = (try ground(gpa, io, compilation, artifact, err, &rounds, &grounding_seconds, threshold)) orelse return 1;
+    const policy = backend.indicatorPolicy(config.solver);
+    var model = (try ground(gpa, io, compilation, artifact, err, &rounds, &grounding_seconds, policy)) orelse return 1;
     defer model.deinit();
     // Only lazy requirements need the evaluation again.
     if (!rounds.active()) rounds.deinit(gpa);
@@ -151,7 +151,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
         }
         var failed: ?Plan.RelationId = null;
         const rebuilding: std.Io.Timestamp = .now(io, .awake);
-        const next = model_builder.build(gpa, plan, &rounds.state.?, &rounds.grounding.?, .{ .failed = &failed, .lazy = &rounds.lazy.?, .native_threshold = threshold }) catch |e| {
+        const next = model_builder.buildFor(gpa, plan, &rounds.state.?, &rounds.grounding.?, .{ .failed = &failed, .lazy = &rounds.lazy.? }, policy) catch |e| {
             if (e == error.OutOfMemory) return e;
             try artifact.failure(@errorName(e));
             try report.groundingFailure(e, failed, &.{});
@@ -406,7 +406,7 @@ fn nextRound(gpa: std.mem.Allocator, compilation: *const Compilation, rounds: *R
 /// read) into the private catalog, then ground.
 /// Null after reporting a failure, which is recorded in the artifact.
 /// Sets `seconds` to the wall time of grounding, without the snapshot.
-fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, artifact: *Artifact, err: *std.Io.Writer, rounds: *Rounds, seconds: *f64, threshold: ?f64) !?SolverModel {
+fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, artifact: *Artifact, err: *std.Io.Writer, rounds: *Rounds, seconds: *f64, policy: Constraints.Policy) !?SolverModel {
     const plan = &compilation.plan.?;
     const air = &compilation.air.?;
     const report = compilation.reporter(err);
@@ -471,7 +471,7 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
         if (undefined_rows.total(counts) != 0) {
             // An operation without a result fails the comparison that reads
             // it, so an expectation can fail at the same row: report those too.
-            if (model_builder.build(gpa, plan, state, grounding, .{ .failed = &failed })) |built| {
+            if (model_builder.buildFor(gpa, plan, state, grounding, .{ .failed = &failed }, policy)) |built| {
                 var partial = built;
                 defer partial.deinit();
                 _ = try report.expectFailures(&partial);
@@ -489,7 +489,7 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
         }
         // The instances lazy requirements select without a solution.
         _ = model_builder.absorb(gpa, plan, state, grounding, .{ .failed = &failed }, lazy) catch |e| break :blk e;
-        break :blk model_builder.build(gpa, plan, state, grounding, .{ .failed = &failed, .lazy = lazy, .native_threshold = threshold });
+        break :blk model_builder.buildFor(gpa, plan, state, grounding, .{ .failed = &failed, .lazy = lazy }, policy);
     };
     const model = evaluated catch |e| {
         if (e == error.OutOfMemory) return e;
@@ -715,6 +715,24 @@ test "implicit entity heads check scalar bindings in calls and equalities" {
     ).diff(testOutput(got));
 }
 
+test "repeated partial applications share a value only inside their own guard" {
+    const got = try runForTest(
+        \\function positive(x: i64) -> (v: i64) { x > 0 and v = x }
+        \\function twice(x: i64) -> i64 { positive(x) + positive(x) }
+        \\function guarded(x: i64) -> i64 { if x > 0 { twice(x) } else { twice(-x) orelse 7 } }
+        \\output o { a: guarded(3), b: guarded(-2), c: guarded(0) }
+    , .{});
+    defer std.testing.allocator.free(got);
+    try snaptest.snap(@src(),
+        \\o:
+        \\a | b | c
+        \\--+---+--
+        \\6 | 4 | 7
+        \\(1 row)
+        \\
+    ).diff(testOutput(got));
+}
+
 test "literal function inputs bind aggregate groups, including empty groups" {
     const got = try runForTest(
         \\define sale { (1, 3); (1, 5); (2, 7) }
@@ -732,6 +750,26 @@ test "literal function inputs bind aggregate groups, including empty groups" {
     ).diff(testOutput(got));
 }
 
+test "aggregate values read decision variables through nested functions" {
+    const got = try runForTest(
+        \\use solution;
+        \\define item { 1; 2 }
+        \\choose take(i in item) -> binary;
+        \\function twice(x: f64) -> f64 { 2.0 * x }
+        \\maximize total { std::sum { twice(twice(v)) for i, v where take(i, v) } }
+        \\output result { value: solution::objective }
+    , .{});
+    defer std.testing.allocator.free(got);
+    try snaptest.snap(@src(),
+        \\result:
+        \\value
+        \\-----
+        \\8
+        \\(1 row)
+        \\
+    ).diff(testOutput(got));
+}
+
 test "functions over finite data, nested calls, Boolean guards and affine arguments" {
     const got = try runForTest(
         \\module prices {
@@ -744,7 +782,7 @@ test "functions over finite data, nested calls, Boolean guards and affine argume
         \\function twice(v: f64) -> f64 { v * 2.0 }
         \\choose x -> binary;
         \\maximize total { twice(x) }
-        \\output o { for i in prices::raw where large(i) {
+        \\output o { for i in prices::raw where large(i) and (price(i)) as f64 > 5.0 {
         \\    i, n: std::math::sqrt(price(i)), fallback: price(3) orelse 7, value: twice(x)
         \\} }
     , .{});

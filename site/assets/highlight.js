@@ -4,13 +4,13 @@
 // a token stream with a little context (heads, binders, `use` paths) instead
 // of a parse tree.
 
+// Declarations whose next name is what they declare.
+const declaring = new Set(["define", "function", "choose", "require", "expect", "minimize", "maximize", "output", "insert", "remove", "update"]);
 const keywords = new Set([
-  "define", "choose", "require", "expect", "minimize", "maximize", "output", "insert", "remove", "update",
+  ...declaring,
   "entity", "as", "module", "use", "exists", "forall", "in", "for", "where", "else", "and", "or",
   "implies", "not", "let", "if", "orelse",
 ]);
-// Declarations whose next name is what they declare.
-const declaring = new Set(["define", "choose", "require", "expect", "minimize", "maximize", "output", "insert", "remove", "update"]);
 
 const token = new RegExp([
   String.raw`(?<comment>\/\/[^\n]*)`,

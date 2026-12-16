@@ -62,12 +62,10 @@ module plan {
     use source::{Job, Machine};
     use fit::eligible;
 
-    choose assign(j: Job, m: Machine) -> (x: binary) {
+    choose assign(j: Job, m: Machine) -> binary {
         eligible(j, m)
     }
-    choose rent(m: Machine) -> (on: binary) {
-        m in Machine
-    }
+    choose rent(m in Machine) -> binary;
 
     // One instance per job: `forall` states a requirement's instances.
     // `assign[j, m]` reads a decision, and the sum ranges over the

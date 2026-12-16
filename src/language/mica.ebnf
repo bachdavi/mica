@@ -8,7 +8,8 @@ program       = { declaration }, EOF ;
 declaration   = module | use | definition | function | decision | entity | constant ;
 function      = "function", relation-name, "(", [typed-parameters], ")", "->",
                 ( qualified-name, "{", {local}, term, "}"
-                | "(", typed-parameter, ")", "{", {local}, implication, "}" ) ;
+                | "(", typed-parameters, ")", "{", {local}, implication, "}" ) ;
+                (* Analysis requires exactly one result parameter. *)
 constant      = "let", relation-name, [":", qualified-name], "=", term, ";" ;
 local         = "let", (identifier, [":", qualified-name] | "(", variables, [","], ")"), "=", (term | implication | domain), ";" ;
 comprehension = "{", {local}, term, {",", term}, "for", binder, "}" ;
@@ -84,7 +85,7 @@ predicate-atom = term, [ comparison-op, term ] | call | external | membership
 comparison-op = "=" | "!=" | "<" | "<=" | ">" | ">=" ;
 call          = relation-name, "(", [ argument, { ",", argument }, [ "," ] ], ")" ;
 argument      = wildcard | identifier, "orelse", default-value | term ;
-                (* Directly in a call, v orelse d binds v. To pass a scalar
+                (* Directly in a relation call, v orelse d binds v. To pass a scalar
                    with a default use fee[] orelse d or (fee orelse d). *)
 wildcard      = "_" ;
 external      = "@", string, "(", [ column, { ",", column }, [ "," ] ], ")" ;
@@ -93,7 +94,8 @@ membership    = ( term | tuple ), "in", domain ;
 tuple         = "(", term, ",", term, { ",", term }, [","], ")" ;
                 (* binds like a comparison: `k + 1 in r` tests the term, as
                    `r(k + 1)` does; `(a, 1) in r` a tuple of terms. *)
-existential   = "exists", ( ranged | variables, [ "where", implication ] ),
+existential   = "exists", ( domain-binding, {",", domain-binding}, [",", variables] | variables ),
+                [ "where", implication ],
                 quantifier-body ;
 universal     = "forall", ( ranged | variables, "where", implication ),
                 quantifier-body ;
@@ -124,7 +126,7 @@ defaulted     = "-", defaulted
 scalar-primary = "-", scalar-primary
               | base, { field | "as", qualified-name } ;
 base          = operand | tuple, "as", qualified-name ;
-conditional   = "if", implication, "{", {local}, term, "}", "else", "{", {local}, term, "}" ;
+conditional   = "if", implication, "{", {local}, term, "}", "else", (conditional | "{", {local}, term, "}") ;
 operand       = identifier | unsigned-literal | aggregate | read | conditional
               | "(", term, ")" ;
                 (* `c as f64 * x` converts c. A tuple only before `as`: the key
@@ -209,10 +211,10 @@ keyword       = "define" | "function" | "choose" | "require" | "expect" | "minim
      right).
      Arithmetic and and/or associate left. Comparisons do not chain.
      Group arithmetic after a default: `(r[k] orelse a) * b` or `r[k] orelse (a * b)`.
-   - Scalars and predicates are separate syntactic categories. Bare booleans,
-     arithmetic, and literals are not predicates. Use x = true, x = 1, etc.
-     Calls cannot be operands of arithmetic/comparisons or nested arguments;
-     a read (`r[k]`) can.
+   - A relation call matches a row. A function call takes bound inputs and
+     returns at most one scalar. Like a read (`r[k]`), it can occur in
+     arithmetic, comparisons and nested arguments. A bool term can stand
+     alone as a condition.
    - A body is a predicate or literal rows (`define`, insert, remove and
      update only). Example: define edge(a: i64, b: i64) { (1, 2); (2, 3) }
      A single row needs no ';': define one(a: i64, b: i64) { (1, 2) }. A
@@ -255,8 +257,10 @@ keyword       = "define" | "function" | "choose" | "require" | "expect" | "minim
      Only a declared scalar can be read without keys. Its empty key
      allows at most one row. Ordinary unary relations are sets.
      `use`, of std too, serves its own file.
-   - The parameters before `->` are key columns: at most one row per key, checked
-     at run time. `entity E(id: T) { ... }` declares the relation E keyed
+   - In define and choose, the parameters before `->` are key columns:
+     at most one row per key. `x: T` states a type without supplying values,
+     even for an entity. `x in domain` supplies keys and requires exactly
+     one row per key with no extras. `entity E(id: T) { ... }` declares the relation E keyed
      by id and the nominal type E of its key; `rows` are `define` literal rows.
    - Ranges denote half-open integer domains. Relations have set semantics;
      an aggregate adds one contribution per assignment of its `for` variables.

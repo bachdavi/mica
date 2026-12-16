@@ -393,12 +393,11 @@ pub fn stage(db: *Self, name: []const u8, relation: *const Relation, key: ?Finge
 pub fn commit(db: *Self, model: []const u8, metadata: []const u8) !void {
     assert(db.writable);
     const a = db.arena.allocator();
-    var text: std.Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(db.entries, .{}, &text.writer);
-    const c: Catalog = .{ .id = db.id, .metadata = metadata.len, .model = model.len, .entries = text.written().len };
-    const offset = try index.allocate(db.file, db.io, @sizeOf(Catalog) + metadata.len + model.len + text.written().len);
+    const text = try std.json.Stringify.valueAlloc(a, db.entries, .{});
+    const c: Catalog = .{ .id = db.id, .metadata = metadata.len, .model = model.len, .entries = text.len };
+    const offset = try index.allocate(db.file, db.io, @sizeOf(Catalog) + metadata.len + model.len + text.len);
     var pos = offset;
-    for ([_][]const u8{ std.mem.asBytes(&c), metadata, model, text.written() }) |bytes| {
+    for ([_][]const u8{ std.mem.asBytes(&c), metadata, model, text }) |bytes| {
         try db.file.writePositionalAll(db.io, bytes, pos);
         pos += bytes.len;
     }

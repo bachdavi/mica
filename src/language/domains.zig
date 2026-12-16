@@ -3,6 +3,7 @@
 //! column order. All tables here are scratch, indexed by AIR relation ID.
 const std = @import("std");
 const Air = @import("Air.zig");
+const Calls = @import("Calls.zig");
 const Id = Air.RelationId;
 const Ref = Air.Ref;
 const Allocator = std.mem.Allocator;
@@ -143,15 +144,7 @@ fn prove(a: Allocator, air: *const Air, counts: []usize, bound: *std.DynamicBitS
         if (target.choiceBits() != null or target.choiceView() != null or target.metadata.properties.reads_results or
             (!deferred and target.kind != .variable and target.metadata.properties.reads_decisions)) continue;
         const width = promised.parameters.len;
-        if (target.kind == .variable) {
-            if (target.kind.variable.key_count != width) continue;
-        } else {
-            if (target.key.declared().len != width) continue;
-            const prefix = for (target.key.declared(), 0..) |col, i| {
-                if (col != i) break false;
-            } else true;
-            if (!prefix) continue;
-        }
+        if (!target.identity().isPrefix(width)) continue;
         const body = air.firstDefinition(check.target).?.body;
         const input = switch (air.instructions[body].data) {
             .facts, .external => true,
@@ -159,24 +152,23 @@ fn prove(a: Allocator, air: *const Air, counts: []usize, bound: *std.DynamicBitS
         };
         facts[check.target] = .{ .domain = domain, .width = width, .checked_input = input };
     }
-    // Facts only grow. A short chain of exact lookups is common; leave
-    // longer chains checked rather than iterating without a bound.
-    for (0..8) |_| {
-        var changed = false;
-        for (facts, 0..) |*slot, id| {
-            const fact = if (slot.*) |*f| f else continue;
-            if (fact.complete) continue;
-            const d = air.firstDefinition(@intCast(id)).?;
-            if (d.parameters.len < fact.width) continue;
-            bound.setRangeValue(.{ .start = d.start, .end = d.end }, false);
-            var p: Proof = .{ .air = air, .facts = facts, .domain = fact.domain, .keys = d.parameters[0..fact.width], .bound = bound };
-            p.visit(d.body, true);
-            if (!p.within) continue;
-            if (!fact.within or p.total) changed = true;
-            fact.within = true;
-            fact.complete = p.total;
+    // Each fact grows at most twice: unknown -> within -> complete.
+    // Revisit only its consumers, irrespective of declaration order.
+    var pending = try Calls.Worklist.init(a, n);
+    for (facts, 0..) |fact, id| if (fact != null) pending.add(@intCast(id));
+    while (pending.pop()) |id| {
+        const fact = &facts[id].?;
+        const d = air.firstDefinition(id).?;
+        if (d.parameters.len < fact.width) continue;
+        bound.setRangeValue(.{ .start = d.start, .end = d.end }, false);
+        var p: Proof = .{ .air = air, .facts = facts, .domain = fact.domain, .keys = d.parameters[0..fact.width], .bound = bound };
+        p.visit(d.body, true);
+        if (!p.within or (fact.within and !p.total)) continue;
+        fact.within = true;
+        fact.complete = p.total;
+        for (air.calls.callers.get(id)) |caller| {
+            if (facts[caller] != null and !facts[caller].?.complete) pending.add(caller);
         }
-        if (!changed) break;
     }
     return facts;
 }

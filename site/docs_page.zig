@@ -19,8 +19,8 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
-    if (args.len != 7) {
-        std.debug.print("usage: docs_page <reference.md> <quick.md> <docs.smd> <first> <production> <assignment>\n", .{});
+    if (args.len != 8) {
+        std.debug.print("usage: docs_page <reference.md> <quick.md> <docs.smd> <first> <functions> <production> <assignment>\n", .{});
         std.process.exit(2);
     }
     const markdown = try std.Io.Dir.cwd().readFileAlloc(io, args[1], a, .unlimited);
@@ -29,8 +29,9 @@ pub fn main(init: std.process.Init) !void {
     const quick = try std.Io.Dir.cwd().readFileAlloc(io, args[2], a, .unlimited);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[3], .data = out.written() });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[4], .data = try example(markdown, "### A complete first model") });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[5], .data = try example(quick, "## A complete model") });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[6], .data = try example(markdown, "### Choosing an entity") });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[5], .data = try example(markdown, "### Functions and relations") });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[6], .data = try example(quick, "## A complete model") });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[7], .data = try example(markdown, "### Choosing an entity") });
 }
 
 /// Borrow the first runnable block in the named section, as tested by test-docs.

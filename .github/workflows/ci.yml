@@ -29,6 +29,12 @@ jobs:
         with:
           node-version: 22
       - run: zig build test-playground
+      - name: Check generated grammar and parse shipped examples
+        working-directory: editors/tree-sitter-mica
+        run: |
+          npx --yes tree-sitter-cli@0.25.10 generate
+          git diff --exit-code -- src
+          git ls-files -z -- '../../examples/*.mica' | xargs -0 npx --yes tree-sitter-cli@0.25.10 parse --quiet
 
   unit:
     runs-on: ubuntu-latest

@@ -15,7 +15,6 @@ const choice_analysis = @import("choices.zig");
 const entity_analysis = @import("entities.zig");
 const lookups = @import("reads.zig");
 const safety = @import("safety.zig");
-const symbolic_analysis = @import("symbolic.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Error = Analyzer.Error;
@@ -330,7 +329,7 @@ pub fn lowerLocals(a: *Analyzer, items: Ast.Node.SubRange) Error!void {
         const mark = a.lowering.pending_base;
         try lowerLocal(a, item);
         // Pure scalar expressions already have use-site semantics.
-        const tag = a.tree.nodeTag(a.ungrouped(a.tree.nodeData(item).binding.value));
+        const tag = a.names.tags[a.ungrouped(a.tree.nodeData(item).binding.value)];
         if (a.lowering.pending.items.len == mark and tag != .comprehension and !Ast.isPredicateTag(tag)) continue;
         const local = try a.scratch.create(Local);
         local.* = .{
@@ -430,7 +429,7 @@ fn lowerLocal(a: *Analyzer, item: Ast.Node.Index) Error!void {
     }
     const rhs = a.ungrouped(b.value);
     const source = a.tree.node(rhs);
-    if (Ast.isPredicateTag(source.tag) and !(source.tag == .call and Names.isFunction(a, try Names.resolveName(a, source.data.call.name)))) {
+    if (Ast.isPredicateTag(a.names.tags[rhs])) {
         if (typed or a.tree.nodeTag(node) != .identifier) return a.fail(.type_mismatch, token, "a formula needs a single untyped name", .{});
         const name = try localName(a, node);
         const formula = try lowerFormula(a, rhs, false);
@@ -568,7 +567,7 @@ pub fn lowerTerm(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
         else => return a.fail(.invalid_declaration, n.main_token, "a module let requires a constant expression", .{}),
     };
     if (n.tag == .grouped) return lowerTerm(a, n.data.node);
-    switch (n.tag) {
+    switch (a.names.tags[index]) {
         .block => {
             const top = a.lowering.bindings.items.len;
             defer a.lowering.bindings.shrinkRetainingCapacity(top);
@@ -576,11 +575,14 @@ pub fn lowerTerm(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
             return lowerTerm(a, n.data.block.body);
         },
         .conditional => return lowerConditional(a, n),
-        .read, .call => return lookups.lowerRead(a, index, null),
+        .read => return lookups.lowerRead(a, index, null),
+        .call => {
+            const name = try Names.resolveName(a, n.data.call.name);
+            _ = try Names.relation(a, n.data.call.name);
+            return a.fail(.invalid_declaration, n.main_token, "'{s}' is a relation, not a function; use `{s}[...]` to read a value", .{ name, name });
+        },
         .field => return choice_analysis.lowerField(a, n, null),
-        // In a parenthesized application the parser cannot yet tell a
-        // relation's defaulted binding from a function's defaulted input.
-        .field_default, .defaulted => {
+        .field_default => {
             var target = n.data.node_and_node[0];
             const default = n.data.node_and_node[1];
             // `orelse` attaches to the lookup itself, before its joins.
@@ -596,6 +598,7 @@ pub fn lowerTerm(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
                 target = local.source;
             }
             if (Names.isRead(a, target)) return lookups.lowerRead(a, target, default);
+            if (a.names.tags[target] == .call) return lowerTerm(a, target);
             if (a.tree.nodeTag(target) != .field)
                 return a.fail(.invalid_declaration, n.main_token, "`orelse` needs a read; use `{s}[]` to name a scalar relation explicitly", .{a.tree.tokenSlice(a.tree.nodeMainToken(n.data.node_and_node[0]))});
             return choice_analysis.lowerField(a, a.tree.node(target), default);
@@ -650,18 +653,13 @@ pub fn lowerTerm(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
             const zero = try a.emit(n.main_token, .{ .constant = .{ .u64 = 0 } }, ty);
             return a.emit(n.main_token, .{ .subtract = .{ .lhs = zero, .rhs = rhs } }, ty);
         },
-        .reducer => return reducers.lowerReducer(a, index, null, false),
+        .reducer => return reducers.lowerReducer(a, index, null),
         else => {},
     }
     const text = a.tree.tokenSlice(n.main_token);
     if (n.tag == .identifier and n.data == .node) {
         for (a.lowering.bindings.items) |b| if (b.synthetic and std.mem.eql(u8, b.name, text)) return b.ref;
         return a.fail(.unbound_variable, n.main_token, "missing result binding", .{});
-    }
-    if (n.tag == .identifier and Names.isBareRead(a, index)) {
-        // `resolveTermNames` saw no variable of this name in scope.
-        assert(a.lookup(text) == null);
-        return lookups.lowerRead(a, index, null);
     }
     if (n.tag == .identifier) {
         if (std.mem.eql(u8, text, "_")) return a.fail(.unbound_variable, n.main_token, "'_' (any value) is only allowed as a relation or table argument", .{});
@@ -810,14 +808,7 @@ fn lowerGuard(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
     const base = enterPending(a);
     defer a.lowering.pending_base = base;
     const mark = a.lowering.pending_base;
-    // An equality in a guard compares values; it must not bind the
-    // other side as the output of a reducer equation.
-    const formula = if (n.tag == .equal) blk: {
-        const lhs, const rhs = n.data.node_and_node;
-        if (a.tree.nodeTag(a.ungrouped(lhs)) == .reducer or a.tree.nodeTag(a.ungrouped(rhs)) == .reducer)
-            break :blk try lowerComparison(a, n.tag, n.main_token, lhs, rhs);
-        break :blk try lowerFormula(a, index, true);
-    } else try lowerFormula(a, index, true);
+    const formula = try lowerFormula(a, index, true);
     return wrapOperand(a, mark, formula, true);
 }
 
@@ -873,6 +864,19 @@ pub fn withPending(a: *Analyzer, mark: usize, formula: Ref) Error!Ref {
     }
     const token = pending[0].token;
     return a.emit(token, .{ .exists = .{ .variables = results.items, .body = body } }, null);
+}
+
+/// A fresh output of an objective or expectation can receive a reducer
+/// directly. In source equalities both sides are ordinary terms: only Core
+/// has the scope needed to distinguish a definition from a comparison.
+pub fn lowerResult(a: *Analyzer, operand: Ast.Node.Index, output: Ref) Error!Ref {
+    const mark = a.lowering.pending.items.len;
+    const term = a.ungrouped(operand);
+    const formula = if (a.tree.nodeTag(term) == .reducer)
+        try reducers.lowerReducer(a, term, output)
+    else
+        try compare(a, .equal, a.tree.firstToken(operand), output, try lowerTerm(a, operand));
+    return wrapPending(a, mark, formula);
 }
 
 /// The comparison `lhs tag rhs` of two terms.
@@ -1020,16 +1024,17 @@ fn membershipTerms(a: *Analyzer, token: Ast.TokenIndex, target: Ast.Node.Index, 
 
 fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
     const n = a.tree.node(index);
-    switch (n.tag) {
-        .is_true => {
-            const operand = a.tree.node(a.ungrouped(n.data.node));
+    switch (a.names.tags[index]) {
+        .is_true, .read => {
+            const value = if (n.tag == .is_true) n.data.node else index;
+            const operand = a.tree.node(a.ungrouped(value));
             if (operand.tag == .identifier) if (identifierBinding(a, operand)) |binding| {
                 if (binding.formula) {
                     const shift = try binding.local.?.predicate(a, negative, n.main_token);
                     return shift.map(binding.ref);
                 }
             };
-            const lhs = try lowerTerm(a, n.data.node);
+            const lhs = try lowerTerm(a, value);
             const ty = try Types.newType(a);
             try Types.constrain(a, ty, bit(.bool), n.main_token);
             const rhs = try a.emit(n.main_token, .{ .constant = .{ .bool = true } }, ty);
@@ -1106,13 +1111,6 @@ fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
                 if (binding.formula) return a.fail(.type_mismatch, n.main_token, "'{s}' is a formula; use its name without parentheses", .{binding.name});
             }
             const name = try Names.resolveName(a, call.name);
-            if (Names.isFunction(a, name)) {
-                const lhs = try lookups.lowerRead(a, index, null);
-                const ty = a.inference.inst_types.items[lhs].?;
-                try Types.constrain(a, ty, bit(.bool), n.main_token);
-                const rhs = try a.emit(n.main_token, .{ .constant = .{ .bool = true } }, ty);
-                return compare(a, .equal, n.main_token, lhs, rhs);
-            }
             if (isStandard(name)) {
                 if (stringFunction(name)) |function| {
                     try a.checkArity(2, call.arguments.len, n.main_token);
@@ -1228,10 +1226,6 @@ fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
             return a.emit(n.main_token, .{ .logical_or = .{ .lhs = fails, .rhs = consequent } }, null);
         },
         .equal, .not_equal, .less, .less_equal, .greater, .greater_equal => {
-            // Directly targeting a variable is only an optimization in
-            // a conjunctive scope. In particular, `not` cannot bind it
-            // and a `forall` variable already has a value to compare.
-            if (n.tag == .equal and !a.lowering.bounds_forbidden) if (try symbolic_analysis.reducerEquation(a, n, negative)) |formula| return formula;
             const operands = n.data.node_and_node;
             const left = a.decisionOperand(operands[0]);
             const right = a.decisionOperand(operands[1]);

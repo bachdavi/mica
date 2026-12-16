@@ -288,12 +288,12 @@ const Compiled = struct {
         for (self.plan.relations, 0..) |relation, id| {
             for (relation.entities.key_of, 0..) |maybe_entity, column| {
                 const entity = maybe_entity orelse continue;
-                const missing = try Evaluator.missingKeys(a, &state.relations[id], &.{@intCast(column)}, &state.relations[entity], self.plan.relations[entity].key.columns) orelse continue;
+                const missing = try Evaluator.missingKeys(a, &state.relations[id], &.{@intCast(column)}, &state.relations[entity], self.plan.relations[entity].checked_key.?) orelse continue;
                 defer a.free(missing.sample);
                 try out.writer.print("{s} column {d}: {d} no key of {s}, e.g. {s}\n", .{ relation.name, column + 1, missing.count, self.plan.relations[entity].name, missing.sample });
             }
             for (relation.entities.key_groups) |group| {
-                const keys = self.plan.relations[group.entity].key.columns;
+                const keys = self.plan.relations[group.entity].checked_key.?;
                 const columns = try a.alloc(u32, keys.len);
                 defer a.free(columns);
                 for (columns, 0..) |*column, i| column.* = group.column + @as(u32, @intCast(i));
@@ -304,7 +304,7 @@ const Compiled = struct {
         }
         for (self.air.integrity_checks) |cast| {
             if (cast.kind != .cast) continue;
-            const keys = self.plan.relations[cast.kind.cast].key.columns;
+            const keys = self.plan.relations[cast.kind.cast].checked_key.?;
             const columns = try a.alloc(u32, keys.len);
             defer a.free(columns);
             for (columns, 0..) |*column, i| column.* = @intCast(i);
@@ -1024,6 +1024,14 @@ test "an alternative over an unbounded decision has no big-M" {
     var db = try Harness.init();
     defer db.deinit();
     try std.testing.expectError(error.UnboundedDisjunct, db.ground(a, "choose z -> (v: continuous); require gap { z[] <= 1.0 or z[] >= 2.0 }"));
+    // The fixed value makes the disjunction true in either order.
+    for ([_][:0]const u8{ "z <= 1.0 or y <= 3.0", "y <= 3.0 or z <= 1.0" }) |arms| {
+        const source = try std.fmt.allocPrintSentinel(a, "choose z -> continuous; choose y -> continuous; require fixed {{ y = 2.0 }} require gap {{ {s} }}", .{arms}, 0);
+        defer a.free(source);
+        var implied = try db.ground(a, source);
+        defer implied.deinit();
+        try std.testing.expectEqual(0, implied.alternatives.len);
+    }
     // Bounds other requirements imply give it one.
     var model = try db.ground(a, "choose z -> (v: continuous); require range { z[] >= -3.0 and z[] <= 3.0 } require gap { z[] <= 1.0 or z[] >= 2.0 }");
     defer model.deinit();
@@ -1154,6 +1162,12 @@ test "solved models reach their optimal objectives" {
             "expect conversions { exists a,b,c { a = 3 as u64 and b = a as f64 and c = b as i64 and c=3 } } " ++
             "minimize total { cost[]*chosen[] }", .objective = 3 },
         // Aggregates beside decision values solve like their define workarounds.
+        // A later call already binds the target. The sum must constrain
+        // that decision even when its equality comes first.
+        .{ .model = "use std::sum; define price(i: i64, p: f64) { (1, 2.0); (2, 5.0) } " ++
+            "choose cost -> (v: continuous) { v >= 0.0 and v <= 10.0 } " ++
+            "require exact { exists t { sum { p for i, p where price(i, p) } = t and cost(t) } } " ++
+            "minimize total { cost[] }", .objective = 7 },
         // Pattern A: a decision value in the same scope as a sum (max coverage).
         .{ .model = "use std::{sum}; define area(a: i64) { a in 0..3 } define tower(t: i64) { t in 0..3 } define covers(a: i64, t: i64) { area(a) and tower(t) and t >= a } " ++
             "choose build(t: i64) -> (x: binary) { tower(t) } choose cover(a: i64) -> (y: binary) { area(a) } " ++
@@ -3890,7 +3904,7 @@ test "expectations of decisions and the solution are checked after solving, with
         \\expect light { weight[] <= 4.0 }
         \\expect taken { forall k in item { take[k] * take[k] > 0.5 } }
         \\expect chosenHeavy { forall k where take[k] > 0.5 { exists w { item(k, _, w) and w >= 3.0 } } }
-        \\expect typical { median { x for k, x where take(k, x) } orelse 0.0 > 0.5 }
+        \\expect typical { median { take[k] for k in item } orelse 0.0 > 0.5 }
         \\output chosen { for k where take(k, 1.0) { k } }
         \\
     ;

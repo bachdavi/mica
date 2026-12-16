@@ -263,14 +263,7 @@ fn permute(gpa: Allocator, relation: *Relation, order: ?[]const u32) Relation.Er
 fn checkKeys(gpa: Allocator, plan: *const Plan, state: *const Database, stage: Plan.Stage, duplicates: ?*std.ArrayList(Duplicate), failed: ?*?Plan.RelationId) Error!void {
     for (stage.relations) |id| {
         const plan_relation = plan.relations[id];
-        if (plan_relation.guarded) continue;
-        if (plan_relation.key == .none) continue;
-        const prefix = if (plan_relation.key.readPrefix()) |width| try gpa.alloc(u32, width) else null;
-        defer if (prefix) |columns| gpa.free(columns);
-        if (prefix) |columns| for (columns, 0..) |*column, c| {
-            column.* = @intCast(c);
-        };
-        const keys = prefix orelse plan_relation.key.columns;
+        const keys = plan_relation.checked_key orelse continue;
         const relation = &state.relations[id];
         const found = try duplicateKeys(gpa, relation, keys) orelse continue;
         const list = duplicates orelse {

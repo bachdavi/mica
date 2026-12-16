@@ -19,8 +19,6 @@ const Type = Air.Type;
 const Value = Air.Value;
 const Types = @This();
 
-/// Provisional symbolic columns from syntax, before lowering and checking.
-symbolic_heads: []const []const bool = &.{},
 cells: std.ArrayList(Cell) = .empty,
 /// Scratch schemas by relation and scalar type variables by instruction.
 /// The latter grows in lockstep with the builder's instruction buffer.
@@ -166,7 +164,7 @@ pub fn constrain(a: *Analyzer, id: TypeVar, mask: Mask, token: Ast.TokenIndex) E
         // Integer data meeting real values is the common case; name the
         // fix. In a definition computed from decisions the integer may
         // be its head's type instead.
-        const marks: []const bool = if (a.lowering.relation < a.inference.symbolic_heads.len) a.inference.symbolic_heads[a.lowering.relation] else &.{};
+        const marks = a.provisional.columns(a.lowering.relation);
         const computed = a.builder.relations.items[a.lowering.relation].kind == .relation and std.mem.indexOfScalar(bool, marks, true) != null;
         const hint = if (!integer_and_float)
             ""

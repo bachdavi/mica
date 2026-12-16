@@ -164,6 +164,12 @@ pub const Relation = struct {
     pub fn headDomain(r: *const Relation) ?RelationMetadata.HeadDomain {
         return if (r.metadata.role == .expectation) r.metadata.role.expectation.head_domain else null;
     }
+
+    /// Columns identifying a logical row. Decisions are indexed by their
+    /// domain; that does not impose a duplicate check on the input rows.
+    pub fn identity(r: *const Relation) Key {
+        return if (r.kind == .variable) .{ .prefix = @intCast(r.kind.variable.key_count) } else r.key;
+    }
 };
 
 /// At most one row per key. Keep declared columns distinct from a prefix
@@ -180,6 +186,41 @@ pub const Key = union(enum) {
 
     pub fn readPrefix(key: Key) ?u32 {
         return if (key == .prefix) key.prefix else null;
+    }
+
+    /// Without a narrower key, only the full tuple identifies a row.
+    pub fn includes(key: Key, column: usize) bool {
+        return switch (key) {
+            .none => true,
+            .prefix => |width| column < width,
+            .columns => |cols| std.mem.indexOfScalar(u32, cols, @intCast(column)) != null,
+        };
+    }
+
+    pub fn isPrefix(key: Key, width: usize) bool {
+        return switch (key) {
+            .none => false,
+            .prefix => |n| n == width,
+            .columns => |cols| blk: {
+                if (cols.len != width) return false;
+                for (cols, 0..) |col, i| if (col != i) return false;
+                break :blk true;
+            },
+        };
+    }
+
+    /// Owned by `a`. Null means no uniqueness obligation; an empty
+    /// slice requires at most one row in the entire relation.
+    pub fn copyColumns(key: Key, a: Allocator) Allocator.Error!?[]const u32 {
+        switch (key) {
+            .none => return null,
+            .columns => |cols| return try a.dupe(u32, cols),
+            .prefix => |n| {
+                const cols = try a.alloc(u32, n);
+                for (cols, 0..) |*col, i| col.* = @intCast(i);
+                return cols;
+            },
+        }
     }
 };
 
@@ -234,6 +275,8 @@ pub const RelationMetadata = struct {
     };
 
     pub const Properties = struct {
+        /// A `function`: callers supply the keys and expansion substitutes
+        /// the body. The signature remains for name resolution only.
         requires_binding: bool = false,
         /// Per column: whether its values depend on a decision, inferred by
         /// `decisions` (empty when analysis failed first). Decision value
@@ -644,10 +687,11 @@ pub fn analyzeWithOptions(gpa: Allocator, tree: *const Ast, options: Options) Al
             relation.metadata.properties.symbolic = symbolic;
             relation.metadata.properties.guarded = guarded;
         }
-        // Lowering relied on `symbolic_heads` covering the inferred columns.
+        // Lowering relied on provisional heads covering the inferred columns.
         // A requirement's keys and instances are not marked: planning
         // rejects a decision value bound there.
-        for (a.inference.symbolic_heads, checked.symbolic[0..a.inference.symbolic_heads.len], a.builder.relations.items[0..a.inference.symbolic_heads.len]) |marks, symbolic, relation| {
+        const heads = a.provisional.heads;
+        for (heads, checked.symbolic[0..heads.len], a.builder.relations.items[0..heads.len]) |marks, symbolic, relation| {
             if (marks.len != symbolic.len) continue;
             if (relation.kind == .requirement or relation.metadata.role == .instances or checked.diagnostic != null) continue;
             for (marks, symbolic) |mark, inferred| assert(mark or !inferred);
@@ -1180,6 +1224,7 @@ test "HiGHS eligibility rejects nonlinear AIR before planning" {
         "choose x -> (v: continuous); require bound { exists v { x(v) and v>2.0 } }",
         "choose x -> (v: continuous); require bound { exists v { x(v) and not (v<=1.0) } }",
         "choose x -> (v: continuous); choose b -> (u: binary); require bound { b[] >= 1 implies x[] != 2.0 }",
+        "choose n -> (v: integer); choose x -> (v: continuous); require bound { total[] > 1 } define total -> f64 { n[] + part[] } define part -> f64 { x[] }",
     };
     for (sources) |source| {
         var tree = try Ast.parse(std.testing.allocator, source);
@@ -1198,6 +1243,7 @@ test "disjunctions, negations and strict comparisons of integer decisions are el
         "choose n -> (v: integer); require bound { not (n[] <= 1 and n[] >= -1) }",
         "choose n -> (v: integer); require bound { n[] != 3 and not (n[] > 7) }",
         "choose x -> (v: continuous); choose b -> (u: binary); require link { b[] >= 1 implies x[] <= 5.0 }",
+        "choose n -> (v: integer); choose x -> (v: integer); require bound { total[] > 1 } define total -> f64 { n[] + part[] } define part -> f64 { x[] }",
     };
     for (sources) |source| {
         var tree = try Ast.parse(std.testing.allocator, source);
@@ -1866,61 +1912,65 @@ test "a variable shadows a relation of its name, as in Rel; variables never shad
         \\# End Relation AIR: week
         \\# Begin Relation AIR: weeks:
         \\  %14: u64 = arg("n") // 4:14
-        \\  %15: i64 = variable("week") // 4:40
-        \\  %16: formula = call(@1, %15) // 4:48
-        \\  %17: formula = reduce(groups=; input=%16; @count -> %14) // 4:28
-        \\  yield %17
+        \\  %15: u64 = variable("@count") // 4:28
+        \\  %16: i64 = variable("week") // 4:40
+        \\  %17: formula = call(@1, %16) // 4:48
+        \\  %18: formula = reduce(groups=; input=%17; @count -> %15) // 4:28
+        \\  %19: formula = equal(%14, %15) // 4:26
+        \\  %20: formula = logical_and(%18, %19) // 4:28
+        \\  %21: formula = exists(%15; %20) // 4:28
+        \\  yield %21
         \\# End Relation AIR: weeks
         \\# Begin Relation AIR: fee:
-        \\  %18: f64 = arg("f") // 5:16
-        \\  %19: f64 = constant(1.5) // 5:30
-        \\  %20: formula = equal(%18, %19) // 5:28
-        \\  yield %20
+        \\  %22: f64 = arg("f") // 5:16
+        \\  %23: f64 = constant(1.5) // 5:30
+        \\  %24: formula = equal(%22, %23) // 5:28
+        \\  yield %24
         \\# End Relation AIR: fee
         \\# Begin Relation AIR: costs:
-        \\  %21: f64 = arg("fee") // 6:14
-        \\  %22: f64 = arg("total") // 6:24
-        \\  %23: f64 = constant(2) // 6:44
-        \\  %24: formula = equal(%21, %23) // 6:42
-        \\  %25: f64 = variable("@sum") // 6:66
-        \\  %26: i64 = variable("d") // 6:80
-        \\  %27: formula = call(@0, %26) // 6:85
-        \\  %28: f64 = constant(1) // 6:72
-        \\  %29: formula = reduce(groups=; input=%27; @sum -> %25) // 6:66
-        \\  %30: f64 = add(%21, %25) // 6:64
-        \\  %31: formula = equal(%22, %30) // 6:58
-        \\  %32: formula = logical_and(%29, %31) // 6:66
-        \\  %33: formula = exists(%25; %32) // 6:66
-        \\  %34: formula = logical_and(%24, %33) // 6:48
-        \\  yield %34
+        \\  %25: f64 = arg("fee") // 6:14
+        \\  %26: f64 = arg("total") // 6:24
+        \\  %27: f64 = constant(2) // 6:44
+        \\  %28: formula = equal(%25, %27) // 6:42
+        \\  %29: f64 = variable("@sum") // 6:66
+        \\  %30: i64 = variable("d") // 6:80
+        \\  %31: formula = call(@0, %30) // 6:85
+        \\  %32: f64 = constant(1) // 6:72
+        \\  %33: formula = reduce(groups=; input=%31; @sum -> %29) // 6:66
+        \\  %34: f64 = add(%25, %29) // 6:64
+        \\  %35: formula = equal(%26, %34) // 6:58
+        \\  %36: formula = logical_and(%33, %35) // 6:66
+        \\  %37: formula = exists(%29; %36) // 6:66
+        \\  %38: formula = logical_and(%28, %37) // 6:48
+        \\  yield %38
         \\# End Relation AIR: costs
         \\# Begin Relation AIR: charged:
-        \\  %35: f64 = arg("t") // 7:16
-        \\  %36: f64 = variable("$read") // 7:30
-        \\  %37: f64 = variable("_") // 7:30
-        \\  %38: formula = call(@3, %36) // 7:30
-        \\  %39: f64 = constant(1) // 7:36
-        \\  %40: f64 = add(%36, %39) // 7:34
-        \\  %41: formula = equal(%35, %40) // 7:28
-        \\  %42: formula = logical_and(%38, %41) // 7:30
-        \\  %43: formula = exists(%36; %42) // 7:30
-        \\  yield %43
+        \\  %39: f64 = arg("t") // 7:16
+        \\  %40: f64 = variable("$read") // 7:30
+        \\  %41: f64 = variable("_") // 7:30
+        \\  %42: formula = call(@3, %40) // 7:30
+        \\  %43: f64 = constant(1) // 7:36
+        \\  %44: f64 = add(%40, %43) // 7:34
+        \\  %45: formula = equal(%39, %44) // 7:28
+        \\  %46: formula = logical_and(%42, %45) // 7:30
+        \\  %47: formula = exists(%40; %46) // 7:30
+        \\  yield %47
         \\# End Relation AIR: charged
         \\# Begin Relation AIR: tally:
-        \\  %44: i64 = arg("k") // 8:14
-        \\  %45: u64 = arg("count") // 8:22
-        \\  %46: formula = call(@0, %44) // 8:36
-        \\  %47: u64 = variable("@count") // 8:55
-        \\  %48: i64 = variable("d") // 8:67
-        \\  %49: formula = call(@0, %48) // 8:75
-        \\  %50: formula = less_equal(%48, %44) // 8:88
-        \\  %51: formula = logical_and(%49, %50) // 8:82
-        \\  %52: formula = reduce(groups=%44; input=%51; @count -> %47) // 8:55
-        \\  %53: formula = equal(%45, %47) // 8:53
-        \\  %54: formula = logical_and(%52, %53) // 8:55
-        \\  %55: formula = exists(%47; %54) // 8:55
-        \\  %56: formula = logical_and(%46, %55) // 8:43
-        \\  yield %56
+        \\  %48: i64 = arg("k") // 8:14
+        \\  %49: u64 = arg("count") // 8:22
+        \\  %50: formula = call(@0, %48) // 8:36
+        \\  %51: u64 = variable("@count") // 8:55
+        \\  %52: i64 = variable("d") // 8:67
+        \\  %53: formula = call(@0, %52) // 8:75
+        \\  %54: formula = less_equal(%52, %48) // 8:88
+        \\  %55: formula = logical_and(%53, %54) // 8:82
+        \\  %56: formula = reduce(groups=%48; input=%55; @count -> %51) // 8:55
+        \\  %57: formula = equal(%49, %51) // 8:53
+        \\  %58: formula = logical_and(%56, %57) // 8:55
+        \\  %59: formula = exists(%51; %58) // 8:55
+        \\  %60: formula = logical_and(%50, %59) // 8:43
+        \\  yield %60
         \\# End Relation AIR: tally
         \\
     , renderSource(
@@ -2852,7 +2902,7 @@ test "rejects invalid builtin aggregates" {
         \\3: invalid_aggregate: 1:52: count takes no value; it counts the assignments: count { for x where ... }
         \\4: type_mismatch: 1:42: incompatible scalar types: string and numeric
         \\5: duplicate_variable: 1:57: duplicate variable 'x'
-        \\6: type_mismatch: 1:81: incompatible scalar types: string and i64
+        \\6: type_mismatch: 1:81: incompatible scalar types: string and integer
         \\7: unbound_variable: 1:105: variable 'x' is not declared; use a head parameter or quantifier
         \\8: uninferred_type: 1:56: cannot infer scalar type; add a type to the head, literal rows, or a constraining literal
         \\9: unsafe_variable: 1:28: variable 's' has no finite range in this branch
@@ -2994,6 +3044,7 @@ test "functions take values, relations must enumerate their own inputs" {
         "function bad(x: i64) -> (a: i64, b: i64) { a=x and b=x }",
         "function bad(x: i64) -> (v: i64) { v=1 or v=2 }",
         "function bad(x: i64) -> (v: i64) { v in 1..4 and v=v }",
+        "function a(x: i64) -> i64 { b(x) } function b(x: i64) -> i64 { a(x) }",
     }) |source| {
         errdefer std.debug.print("expected rejection: {s}\n", .{source});
         var air = try analyzeSource(std.testing.allocator, source);

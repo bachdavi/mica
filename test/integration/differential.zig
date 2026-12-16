@@ -2552,8 +2552,8 @@ test "differential: decisions, requirements, and an objective" {
         \\choose plan::shipment(2,101)#0 integer [1, 30]
         \\choose plan::shipment(2,102)#0 integer [1, 20]
         \\minimize plan::shippingCost(): 0 + 1*plan::shipment(2,102)#0 + 2*plan::shipment(1,101)#0 + 3*plan::shipment(2,101)#0 + 4*plan::shipment(1,102)#0
-        \\requirement plan::demandMet(101): 45 <= 1*plan::shipment(1,101)#0 + 1*plan::shipment(2,101)#0 <= 45; true
-        \\requirement plan::demandMet(102): 20 <= 1*plan::shipment(1,102)#0 + 1*plan::shipment(2,102)#0 <= 20; true
+        \\requirement plan::demandMet(101): 45 <= 1*plan::shipment(1,101)#0 + 1*plan::shipment(2,101)#0 <= 45
+        \\requirement plan::demandMet(102): 20 <= 1*plan::shipment(1,102)#0 + 1*plan::shipment(2,102)#0 <= 20
         \\requirement plan::supplyLimit(1): -inf <= 1*plan::shipment(1,101)#0 + 1*plan::shipment(1,102)#0 <= 35
         \\requirement plan::supplyLimit(2): -inf <= 1*plan::shipment(2,101)#0 + 1*plan::shipment(2,102)#0 <= 50
         \\
@@ -3619,6 +3619,42 @@ test "differential: a total out of range written first is guarded by later empty
         \\define guarded(t: u8) { t = sum { v for k, v where t(v, k) } and t(255, 255) and t(9, 9) }
         \\define reached(t: u8) { t = sum { v for k, v where t(v, k) } and t(255, 0) and t(1, 5) }
     , .{}));
+}
+
+test "differential: a constant true nullary relation supplies one tuple" {
+    const text = try run(
+        \\define ok() { 1 = 1 }
+        \\expect seen { ok() and ok() }
+    , .{});
+    defer std.testing.allocator.free(text);
+}
+
+test "differential: concrete rows of a symbolic column round before contribution deduplication" {
+    // The empty sum is data zero. Both values of t give the same f64
+    // contribution for each key, so the objective is 2e30.
+    const text = try run(
+        \\define keys { 1; 2 }
+        \\choose x(k: i64) -> (v: continuous) { keys(k) and v >= 0.0 }
+        \\define terms(k: i64, t: f64) { keys(k) and t = std::sum { v for i, v where x(i, v) and i = 3 } }
+        \\define terms(k: i64, t: f64) { keys(k) and t = -0.5 }
+        \\maximize total { std::sum { t * 0.5 + 1e30 for k, t where terms(k, t) } }
+    , .{});
+    defer std.testing.allocator.free(text);
+}
+
+test "differential: disjunction candidates keep a helper's guard on a partial value" {
+    const text = try run(
+        \\define node { 0..6 }
+        \\define above(x: i64) { node(x) and forall y in node { y > x } }
+        \\define result(x: i64) {
+        \\    exists z {
+        \\        ((above(x) and exists w { w = (x + 7) % x and z >= w }) or node(x)) and
+        \\        z = x + 2
+        \\    }
+        \\}
+        \\expect seen { forall x where result(x) { x >= 0 } }
+    , .{});
+    defer std.testing.allocator.free(text);
 }
 
 test "differential: disjunction candidates guard a partial definition before negation" {

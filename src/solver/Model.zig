@@ -31,7 +31,7 @@ pub const Variable = struct {
 /// alternatives does (`or`, `not`, `implies` and `exists` over decision
 /// values; lowered by `evaluation/model.zig`). Its indicator column at value
 /// `active` switches it on. Matrix rows `start..end` (of the instance's
-/// root) are its rows relaxed by a big-M term in the indicator, e.g. `a·x +
+/// root) are native indicators or rows relaxed by a big-M term, e.g. `a·x +
 /// M·z <= u + M` for `a·x <= u` and `active`: they hold for any value of `x`
 /// within the decisions' bounds when the indicator is off, and are the rows
 /// as stated when it is on. A `literal` alternative is one binary decision
@@ -46,21 +46,29 @@ pub const Alternative = struct {
     literal: bool,
     start: u32,
     end: u32,
+    /// In matrix order within this alternative. A row permutation moves
+    /// the whole range together, so the slice remains valid.
+    comparisons: []const Comparison = &.{},
 
-    /// A native indicator stores the stated comparison without a big-M
-    /// coefficient. The indicator never occurs in the original terms.
-    pub fn native(alt: Alternative, m: *const Matrix, row: usize) bool {
-        return std.mem.indexOfScalar(u32, m.columns[m.starts[row]..m.starts[row + 1]], alt.indicator) == null;
+    pub const Comparison = struct {
+        bound: f64,
+        upper: bool,
+        encoding: enum { native, big_m },
+    };
+
+    pub fn native(alt: Alternative, row: usize) bool {
+        return alt.comparisons[row - alt.start].encoding == .native;
     }
 
     /// The activity of matrix row `row` (one of this alternative's) as
-    /// stated: with the indicator at its active value.
+    /// stated, omitting the relaxation term rather than subtracting two
+    /// potentially large shifted values during verification.
     pub fn statedActivity(alternative: Alternative, m: *const Matrix, row: usize, values: []const f64) f64 {
         assert(row >= alternative.start and row < alternative.end);
-        const on: f64 = if (alternative.active) 1 else 0;
         var activity: f64 = 0;
         for (m.columns[m.starts[row]..m.starts[row + 1]], m.values[m.starts[row]..m.starts[row + 1]]) |col, value| {
-            activity += value * (if (col == alternative.indicator) on else values[col]);
+            if (col == alternative.indicator and !alternative.native(row)) continue;
+            activity += value * values[col];
         }
         return activity;
     }

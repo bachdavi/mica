@@ -3,9 +3,21 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { highlight } from "../site/assets/highlight.js";
 
 const assets = new URL("../site/assets/", import.meta.url);
 const read = (path) => readFile(new URL(path, assets), "utf8");
+
+test("Tree-sitter and the playground recognize the compiler's keywords", async () => {
+  const tokenizer = await read("../../src/language/Tokenizer.zig");
+  const words = [...tokenizer.matchAll(/^\s*keyword_(\w+),/gm)].map((match) => match[1]);
+  const grammar = JSON.parse(await read("../../editors/tree-sitter-mica/src/grammar.json"));
+  assert.deepEqual(grammar.reserved.global.map(({ value }) => value).sort(), words.sort());
+  for (const word of words) {
+    const cls = ["true", "false"].includes(word) ? "constant" : "keyword";
+    assert.equal(highlight(word), `<span class="${cls}">${word}</span>`);
+  }
+});
 globalThis.fetch = async (url) => {
   assert.equal(url.href, new URL("mica.wasm", assets).href);
   return new Response(await readFile(url), { headers: { "Content-Type": "application/wasm" } });

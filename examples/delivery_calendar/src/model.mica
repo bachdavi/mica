@@ -88,13 +88,17 @@ module plan {
     use calendar::workday;
     use std::math::max;
 
-    // An order goes out after the day it was placed, at most a week late.
     // Each day of waiting costs a point, each day late ten.
+    function delayCost(o: Order, day: i64) -> f64 {
+        ((day - o.placed) + 10 * max(0, day - o.due)) as f64
+    }
+
+    // An order goes out after the day it was placed, at most a week late.
     define option(o: Order, day: i64) -> (cost: f64) {
         workday(day) and
         day > o.placed and
         day <= o.due + 7 and
-        cost = ((day - o.placed) + 10 * max(0, day - o.due)) as f64
+        cost = delayCost(o, day)
     }
 
     choose deliver(o: Order, day: i64) -> (go: binary) {

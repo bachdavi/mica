@@ -399,9 +399,9 @@ fn locals(p: *Parse) Error!Node.SubRange {
         _ = try p.expectToken(.equal);
         // Keep a bare term a term; only a use in condition position
         // lifts a boolean or substitutes a named formula.
-        const literal = p.tok_i + @as(TokenIndex, @intFromBool(p.tokenTag(p.tok_i) == .minus));
+        const after_literal = p.afterLiteral(p.tok_i);
         const value = if (p.tokenTag(p.tok_i) == .brace_open or
-            (isLiteral(p.tokenTag(literal)) and p.tokenTag(literal + 1) == .range))
+            (after_literal != null and p.tokenTag(after_literal.?) == .range))
             try p.expectDomain()
         else
             try p.expectExpr(0);
@@ -551,7 +551,7 @@ fn expectDefinition(p: *Parse) Error!Node.Index {
         break :blk params;
     } else if (bare or scalar or p.tokenTag(p.tok_i) == .paren_close)
         try p.addNode(.{ .tag = .variables, .main_token = p.tok_i, .data = .{ .extra_range = try p.listToSpan(&.{}) } })
-    else if (kind == .definition and p.startsHeadDomain())
+    else if (kind == .definition and !function and p.startsHeadDomain())
         try p.expectHeadDomain(name, &domain_checks)
     else
         try p.expectParameters(.paren_close);
@@ -582,18 +582,13 @@ fn expectDefinition(p: *Parse) Error!Node.Index {
     // Literal rows are the body of a definition or a change only; others
     // read a predicate, which rows are not.
     // A single scalar literal after an unnamed arrow is an expression.
-    const rows = !bare and p.looksLikeRows() and
-        (result == 0 or (p.tokenTag(p.tok_i) == .paren_open and p.tokenTag(p.tok_i + 1 + @as(u32, @intFromBool(p.tokenTag(p.tok_i + 1) == .minus)) + 1) == .comma));
+    const prefix: RowPrefix = if (bare or function) .expression else p.rowPrefix();
+    const rows = prefix == .tuple or (result == 0 and prefix != .expression);
     // A single literal in a decision body is a condition (checked for bool).
-    if (rows and kind == .choose_decl) {
-        var i = p.tok_i;
-        if (p.tokenTag(i) == .paren_open) i += 1;
-        if (p.tokenTag(i) == .minus) i += 1;
-        if (p.tokenTag(i + 1) == .comma or p.tokenTag(i + 1) == .semicolon or p.tokenTag(i + 1) == .range) return p.fail(.rows_need_headless);
-    }
+    if (kind == .choose_decl and (prefix == .tuple or prefix == .sequence)) return p.fail(.rows_need_headless);
     const body: Node.Index = if (rows and kind != .choose_decl) try p.expectRows() else if (result != 0)
         try p.binary(.equal, p.nodes.items(.main_token)[result], result, try p.blockBody(false))
-    else if (p.tokenTag(p.tok_i) == .brace_close) 0 else try p.blockBody(true);
+    else if (!function and p.tokenTag(p.tok_i) == .brace_close) 0 else try p.blockBody(true);
     const end = try p.expectToken(.brace_close);
     return p.addNode(.{ .tag = kind, .main_token = main, .data = .{
         .definition = .{ .name = name, .variables = variables, .body = body, .domain_checks = domain_checks, .decisions = decisions, .end = end, .scalar_arrow = scalar },
@@ -676,23 +671,26 @@ fn expectRow(p: *Parse) Error!Node.Index {
     return p.addNode(.{ .tag = .row, .main_token = main, .data = .{ .extra_range = try p.listToSpan(&.{value}) } });
 }
 
+const RowPrefix = enum { expression, single, sequence, tuple };
+
 /// Literal rows start with `(literal,` (unless the parentheses close
 /// before a token that goes on with a predicate: `in`, a tuple's
 /// membership, or `as`, a key's cast), `(literal)` ending a row, or a
 /// literal followed by `;`, `..` or the closing `}`. None of these starts
 /// a predicate: a single literal in a data definition denotes a row.
-fn looksLikeRows(p: *const Parse) bool {
-    var i = p.tok_i;
-    const grouped = p.tokenTag(i) == .paren_open;
-    if (grouped) i += 1;
-    if (p.tokenTag(i) == .minus) i += 1;
-    if (!isLiteral(p.tokenTag(i))) return false;
-    const next = p.tokenTag(i + 1);
-    if (!grouped) return next == .semicolon or next == .range or next == .brace_close;
-    if (next == .comma) return !p.continuesAfterGroup(i + 1);
-    if (next != .paren_close) return false;
-    const after = p.tokenTag(i + 2);
-    return after == .semicolon or after == .brace_close;
+fn rowPrefix(p: *const Parse) RowPrefix {
+    const grouped = p.tokenTag(p.tok_i) == .paren_open;
+    const end = p.afterLiteral(if (grouped) p.tok_i + 1 else p.tok_i) orelse return .expression;
+    const next = p.tokenTag(end);
+    if (grouped) {
+        if (next == .comma and !p.continuesAfterGroup(end)) return .tuple;
+        if (next != .paren_close) return .expression;
+    } else if (next == .range) return .sequence;
+    return switch (p.tokenTag(if (grouped) end + 1 else end)) {
+        .semicolon => .sequence,
+        .brace_close => .single,
+        else => .expression,
+    };
 }
 
 /// Whether the parentheses open at token `i` close before a token that
@@ -784,9 +782,20 @@ fn isLiteral(tag: Token.Tag) bool {
     };
 }
 
+/// A sign belongs to a literal only before a number. Other negations
+/// are expressions, whose operand type is checked during analysis.
+fn afterLiteral(p: *const Parse, start: TokenIndex) ?TokenIndex {
+    const tag = p.tokenTag(start);
+    if (tag == .minus) return switch (p.tokenTag(start + 1)) {
+        .integer, .float => start + 2,
+        else => null,
+    };
+    return if (isLiteral(tag)) start + 1 else null;
+}
+
 fn expectLiteral(p: *Parse) Error!Node.Index {
     if (p.eatToken(.minus)) |main| {
-        if (p.tokenTag(p.tok_i) != .integer and p.tokenTag(p.tok_i) != .float) return p.fail(.expected_literal);
+        if (p.afterLiteral(main) == null) return p.fail(.expected_literal);
         const value = try p.expectLiteral();
         return p.addNode(.{ .tag = .negate, .main_token = main, .data = .{ .node = value } });
     }
@@ -834,7 +843,7 @@ fn postfix(p: *Parse, operand: Node.Index) Error!Node.Index {
     var node = operand;
     while (true) {
         if (p.isDefault()) switch (p.nodes.items(.tag)[node]) {
-            .identifier, .read, .field => {
+            .identifier, .read, .call, .field => {
                 const main = p.nextToken();
                 return p.binary(.field_default, main, node, try p.expectDefault());
             },
@@ -923,13 +932,13 @@ fn expectPrimary(p: *Parse) Error!Node.Index {
     return p.fail(.expected_term);
 }
 
-/// A term after a relation name that is no call: a read `name[k]`, an
+/// A term after a name: a call `f(x)`, a read `name[k]`, an
 /// aggregate `std::sum { ... }`, or a bare qualified name,
 /// `plan::total`, a read without keys (`plan::total[]`). A bare name has no
 /// brackets, so its `end` is the name's last token.
 fn expectNamedTerm(p: *Parse, main: TokenIndex, name: Node.Index) Error!Node.Index {
     switch (p.tokenTag(p.tok_i)) {
-        .bracket_open, .paren_open => return p.expectRead(main, name),
+        .bracket_open, .paren_open => return p.expectApplication(main, name),
         // The name is the tokens from `main` to the `{` (`Ast.aggregateName`).
         .brace_open => if (p.aggregates or p.bracesHoldFor(p.tok_i)) return p.expectAggregate(main),
         else => {},
@@ -937,22 +946,29 @@ fn expectNamedTerm(p: *Parse, main: TokenIndex, name: Node.Index) Error!Node.Ind
     return p.addNode(.{ .tag = .read, .main_token = main, .data = .{ .call = .{ .name = name, .arguments = try p.listToSpan(&.{}), .end = p.tok_i - 1 } } });
 }
 
-/// Read <- RelationName '[' (Term (',' Term)* ','?)? ']'
-/// A term: the value of the relation's row with these keys. The name is
-/// parsed; the next token must be `[`.
-fn expectRead(p: *Parse, main: TokenIndex, name: Node.Index) Error!Node.Index {
-    const close: Token.Tag = if (p.tokenTag(p.nextToken()) == .paren_open) .paren_close else .bracket_close;
+/// Keep the delimiter in the AST. Only name resolution knows whether
+/// `f(x)` is a scalar function or a relational predicate.
+fn expectApplication(p: *Parse, main: TokenIndex, name: Node.Index) Error!Node.Index {
+    const call = p.tokenTag(p.nextToken()) == .paren_open;
+    const close: Token.Tag = if (call) .paren_close else .bracket_close;
     const aggregates = p.aggregates;
     defer p.aggregates = aggregates;
     p.aggregates = true;
     const top = p.scratch.items.len;
     defer p.scratch.shrinkRetainingCapacity(top);
     if (p.tokenTag(p.tok_i) != close) while (true) {
-        try p.scratch.append(p.gpa, try p.expectTerm());
+        // In a relation call `v orelse d` binds v. A function instead
+        // takes the value of the defaulted input.
+        const arg = if (call and p.tokenTag(p.tok_i) == .identifier and p.tokenTag(p.tok_i + 1) == .keyword_orelse) blk: {
+            const value = try p.expectIdentifier();
+            const op = p.nextToken();
+            break :blk try p.binary(.defaulted, op, value, try p.expectDefault());
+        } else try p.expectTerm();
+        try p.scratch.append(p.gpa, arg);
         if (!p.eatListComma(close)) break;
     };
     const end = try p.expectToken(close);
-    return p.addNode(.{ .tag = .read, .main_token = main, .data = .{ .call = .{ .name = name, .arguments = try p.listToSpan(p.scratch.items[top..]), .end = end } } });
+    return p.addNode(.{ .tag = if (call) .call else .read, .main_token = main, .data = .{ .call = .{ .name = name, .arguments = try p.listToSpan(p.scratch.items[top..]), .end = end } } });
 }
 
 /// Aggregate <- QualifiedName '{' (Term (',' Term)?)? 'for' Binder
@@ -966,7 +982,7 @@ fn expectRead(p: *Parse, main: TokenIndex, name: Node.Index) Error!Node.Index {
 /// token, the name already consumed; the node's main token, as
 /// `Ast.aggregateName` reads it.
 fn expectAggregate(p: *Parse, main: TokenIndex) Error!Node.Index {
-    _ = try p.expectToken(.brace_open);
+    const open = try p.expectToken(.brace_open);
     const aggregates = p.aggregates;
     defer p.aggregates = aggregates;
     p.aggregates = true;
@@ -979,7 +995,6 @@ fn expectAggregate(p: *Parse, main: TokenIndex) Error!Node.Index {
     if (value == 0 and items.start != items.end) return p.fail(.expected_term);
     value = try p.wrapBlock(items, value);
     if (p.tokenTag(p.tok_i) != .keyword_for) return p.failMsg(.{ .tag = .reducer_for, .token = p.tok_i, .reducer = main });
-    _ = p.nextToken();
     const range = try p.projectionRange();
     if (p.isDefault()) return p.fail(.reducer_default_inside);
     const end = try p.expectToken(.brace_close);
@@ -988,7 +1003,7 @@ fn expectAggregate(p: *Parse, main: TokenIndex) Error!Node.Index {
         _ = p.nextToken();
         break :blk try p.expectDefault();
     } else 0;
-    return p.addNode(.{ .tag = .reducer, .main_token = main, .data = .{ .reducer = .{ .value = value, .variables = range.variables, .body = range.body, .default = default, .end = end } } });
+    return p.addNode(.{ .tag = .reducer, .main_token = main, .data = .{ .reducer = .{ .value = value, .variables = range.variables, .body = range.body, .default = default, .open = open, .iteration = range.iteration, .filter = range.filter, .end = end } } });
 }
 
 fn expectComprehension(p: *Parse) Error!Node.Index {
@@ -1006,13 +1021,13 @@ fn expectComprehension(p: *Parse) Error!Node.Index {
     }
     const tuple = try p.addNode(.{ .tag = .tuple, .main_token = first, .data = .{ .extra_range = try p.listToSpan(p.scratch.items[top..]) } });
     const value = try p.wrapBlock(items, tuple);
-    _ = try p.expectToken(.keyword_for);
     const range = try p.projectionRange();
     const end = try p.expectToken(.brace_close);
-    return p.addNode(.{ .tag = .comprehension, .main_token = main, .data = .{ .reducer = .{ .value = value, .variables = range.variables, .body = range.body, .default = 0, .end = end } } });
+    return p.addNode(.{ .tag = .comprehension, .main_token = main, .data = .{ .reducer = .{ .value = value, .variables = range.variables, .body = range.body, .default = 0, .open = main, .iteration = range.iteration, .filter = range.filter, .end = end } } });
 }
 
-fn projectionRange(p: *Parse) Error!struct { variables: Node.Index, body: Node.Index } {
+fn projectionRange(p: *Parse) Error!struct { variables: Node.Index, body: Node.Index, iteration: TokenIndex, filter: ?TokenIndex } {
+    const iteration = try p.expectToken(.keyword_for);
     const binder = try p.expectBinder(false);
     const variables = binder.variables;
     // `for x in r where f` ranges like `for x where x in r and f`. Without
@@ -1022,13 +1037,13 @@ fn projectionRange(p: *Parse) Error!struct { variables: Node.Index, body: Node.I
         const membership = try p.addNode(.{ .tag = .range_binding, .main_token = binder.in, .data = .{ .node_and_node = .{ p.boundBy(variables), binder.relation } } });
         body = if (body == 0) membership else try p.addNode(.{ .tag = .logical_and, .main_token = binder.in, .data = .{ .node_and_node = .{ membership, body } } });
     }
-    return .{ .variables = variables, .body = body };
+    return .{ .variables = variables, .body = body, .iteration = iteration, .filter = binder.where };
 }
 
 /// The variables a quantifier or a reducer's `for` declares, with the
 /// domain and the filter that range them (0 where absent). `in` is the
 /// token of `in` when there is a domain.
-const Binder = struct { variables: Node.Index, relation: Node.Index, filter: Node.Index, in: Ast.TokenIndex };
+const Binder = struct { variables: Node.Index, relation: Node.Index, filter: Node.Index, in: Ast.TokenIndex, where: ?TokenIndex = null };
 
 /// Binder <- (Variables / Variable 'in' Domain / '(' Variables ')' 'in' Domain)
 ///           ('where' Predicate)?
@@ -1081,9 +1096,10 @@ fn binderList(p: *Parse, quantifier: bool, existential: bool) Error!Binder {
         try p.concatVariables(combined, variables);
         try p.concatVariables(combined, more.variables);
         const first = try p.binary(.range_binding, binder.in, p.boundBy(variables), binder.relation);
-        return .{ .variables = combined, .relation = 0, .in = 0, .filter = if (rest == 0) first else try p.binary(.logical_and, binder.in, first, rest) };
+        return .{ .variables = combined, .relation = 0, .in = 0, .where = more.where, .filter = if (rest == 0) first else try p.binary(.logical_and, binder.in, first, rest) };
     }
-    if (p.eatToken(.keyword_where) != null) {
+    if (p.eatToken(.keyword_where)) |where| {
+        binder.where = where;
         const aggregates = p.aggregates;
         defer p.aggregates = aggregates;
         p.aggregates = !quantifier;
@@ -1129,7 +1145,7 @@ fn expectExpr(p: *Parse, min_prec: u8) Error!Node.Index {
         // left side is a term, as a call's argument is.
         if (p.tokenTag(p.tok_i) == .keyword_in) {
             if (min_prec > 3) break;
-            if (!p.asTerm(lhs)) return p.fail(.expected_term);
+            if (!p.canBeTerm(lhs)) return p.fail(.expected_term);
             const main = p.nextToken();
             const domain = try p.expectDomain();
             lhs = try p.addNode(.{ .tag = .range_binding, .main_token = main, .data = .{ .node_and_node = .{ lhs, domain } } });
@@ -1158,7 +1174,7 @@ fn expectExpr(p: *Parse, min_prec: u8) Error!Node.Index {
         var rhs = try p.expectExpr(prec + 1);
         if (prec <= 2) {
             rhs = try p.condition(rhs, rhs_start);
-        } else if (!p.asTerm(lhs) or !p.asTerm(rhs)) return p.fail(.expected_term);
+        } else if (!p.canBeTerm(lhs) or !p.canBeTerm(rhs)) return p.fail(.expected_term);
         lhs = try p.addNode(.{ .tag = tag, .main_token = main, .data = .{ .node_and_node = .{ lhs, rhs } } });
     }
     return lhs;
@@ -1175,11 +1191,10 @@ fn expectUnary(p: *Parse) Error!Node.Index {
 
 /// Parentheses in a formula are ambiguous until the surrounding operator
 /// requires a value. Analysis checks the callee's declaration.
-fn asTerm(p: *Parse, index: Node.Index) bool {
+fn canBeTerm(p: *const Parse, index: Node.Index) bool {
     var node = index;
     while (p.nodes.items(.tag)[node] == .grouped) node = p.nodes.items(.data)[node].node;
-    if (p.nodes.items(.tag)[node] == .call) p.nodes.items(.tag)[node] = .read;
-    return !Ast.isPredicateTag(p.nodes.items(.tag)[node]);
+    return p.nodes.items(.tag)[node] == .call or !Ast.isPredicateTag(p.nodes.items(.tag)[node]);
 }
 
 fn isPredicate(p: *Parse, index: Node.Index) bool {
@@ -1215,10 +1230,15 @@ fn expectAtom(p: *Parse) Error!Node.Index {
                 // What follows the parentheses is outside them.
                 p.aggregates = aggregates;
                 const grouped = try p.addNode(.{ .tag = .grouped, .main_token = main, .data = .{ .node = first } });
-                if (p.isPredicate(first)) return grouped;
+                // A cast or field selection forces a grouped call into
+                // term position, just as it does for an ungrouped call.
+                switch (p.tokenTag(p.tok_i)) {
+                    .keyword_as, .period => if (!p.canBeTerm(first)) return p.fail(.expected_term),
+                    else => if (p.isPredicate(first)) return grouped,
+                }
                 return p.postfix(grouped);
             }
-            if (!p.asTerm(first)) return p.fail(.expected_comparison);
+            if (!p.canBeTerm(first)) return p.fail(.expected_comparison);
             const top = p.scratch.items.len;
             defer p.scratch.shrinkRetainingCapacity(top);
             try p.scratch.append(p.gpa, first);
@@ -1243,44 +1263,6 @@ fn expectAtom(p: *Parse) Error!Node.Index {
             return p.addNode(.{ .tag = if (tag == .keyword_forall) .forall else .exists, .main_token = main, .data = .{ .forall = .{ .variables = binder.variables, .relation = binder.relation, .filter = binder.filter, .body = body } } });
         },
         else => {},
-    }
-    // Only calls and reads may contain '[' or '::'. Decide with two tokens,
-    // regardless of the length of the name; never scan ahead for the
-    // opening paren.
-    if (p.tokenTag(p.tok_i) == .identifier and
-        (p.tokenTag(p.tok_i + 1) == .double_colon or p.tokenTag(p.tok_i + 1) == .bracket_open or p.tokenTag(p.tok_i + 1) == .paren_open))
-    {
-        const main = p.tok_i;
-        const name = try p.expectRelationName();
-        if (p.tokenTag(p.tok_i) != .paren_open) return p.postfix(try p.expectNamedTerm(main, name));
-        _ = try p.expectToken(.paren_open);
-        const aggregates = p.aggregates;
-        defer p.aggregates = aggregates;
-        p.aggregates = true;
-        const top = p.scratch.items.len;
-        defer p.scratch.shrinkRetainingCapacity(top);
-        if (p.tokenTag(p.tok_i) != .paren_close) while (true) {
-            // In a call `r(k, v orelse d)` binds v. Use `fee[] orelse d`
-            // to pass a defaulted scalar read in this position.
-            const value = if (p.tokenTag(p.tok_i) == .identifier and p.tokenTag(p.tok_i + 1) == .keyword_orelse)
-                try p.expectIdentifier()
-            else
-                try p.expectTerm();
-            const arg = if (p.isDefault()) arg: {
-                const main_else = p.nextToken();
-                const default = try p.expectDefault();
-                break :arg try p.addNode(.{ .tag = .defaulted, .main_token = main_else, .data = .{ .node_and_node = .{ value, default } } });
-            } else value;
-            try p.scratch.append(p.gpa, arg);
-            if (!p.eatListComma(.paren_close)) break;
-        };
-        const end = try p.expectToken(.paren_close);
-        const node = try p.addNode(.{ .tag = .call, .main_token = main, .data = .{ .call = .{ .name = name, .arguments = try p.listToSpan(p.scratch.items[top..]), .end = end } } });
-        if (p.isDefault() or p.tokenTag(p.tok_i) == .keyword_as or p.tokenTag(p.tok_i) == .period) {
-            _ = p.asTerm(node);
-            return p.postfix(node);
-        }
-        return node;
     }
     return p.expectScalarPrimary();
 }
@@ -1409,6 +1391,13 @@ test "default arithmetic needs explicit grouping" {
     }
 }
 
+test "only a name can introduce a defaulted call binding" {
+    const gpa = std.testing.allocator;
+    var tree = try Ast.parse(gpa, "expect check { r(1.5 orelse true) }");
+    defer tree.deinit(gpa);
+    try std.testing.expectEqual(1, tree.errors.items.len);
+}
+
 test "a top-level for distinguishes an aggregate from a condition's body" {
     const gpa = std.testing.allocator;
     var tree = try Ast.parse(gpa,
@@ -1416,6 +1405,7 @@ test "a top-level for distinguishes an aggregate from a condition's body" {
         \\define mode(k: i64, t: f64) { sensor(k) and t = std::max { v for v where reading(k, v) } orelse 0.0 }
         \\expect bounded { forall x, cap where bound(x, cap) and x > cap { (max { v for v where reading(x, v) }) <= cap } }
         \\expect filtered { forall x where (sum { v for v where reading(x, v) }) > 0.0 { bound(x, _) } }
+        \\function enabled(x: i64) -> i64 { if flag(x) orelse config::fallback { 1 } else { 0 } }
     );
     defer tree.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), tree.errors.items.len);

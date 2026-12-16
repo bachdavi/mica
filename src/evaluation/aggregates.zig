@@ -254,10 +254,13 @@ pub fn FormSum(comptime mean: bool) type {
             const g = state.grounding;
             g.begin();
             errdefer g.abort();
-            for (members) |form| try g.addForm(form, 1);
-            if (!mean) return .{ .value = .{ .u64 = try g.finish() } };
-            try g.divide(members.len);
-            return .{ .value = .{ .u64 = try g.finish() } };
+            var data = true;
+            for (members) |form| {
+                data = data and Grounding.isData(form);
+                try g.addForm(form, 1);
+            }
+            if (mean) try g.divide(members.len);
+            return .{ .value = .{ .u64 = if (data) try g.finishData() else try g.finish() } };
         }
     };
 }

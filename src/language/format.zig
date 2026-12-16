@@ -15,6 +15,51 @@ const Printer = struct {
     gpa: Allocator,
     output: std.ArrayList(u8) = .empty,
     indent: usize = 0,
+    lines: std.ArrayList(Line) = .empty,
+
+    // The flat document plus optional breaks. A group is identified by
+    // its first break. Hard lines force every enclosing group to break,
+    // so they can use the nested indentation immediately.
+    const Line = struct { offset: usize, indent: usize, group: usize, end: usize = 0, broken: bool = false };
+
+    fn softLine(p: *Printer, group: usize) !void {
+        const offset = p.output.items.len;
+        try p.space();
+        // `count { for ... }` has two adjacent breaks at the same space.
+        if (p.output.items.len == offset) return;
+        try p.lines.append(p.gpa, .{ .offset = offset, .indent = p.indent, .group = group });
+    }
+
+    /// Groups choose their layout in source order, after the parent's
+    /// breaks establish the actual starting column. No tokens are replayed.
+    fn render(p: *Printer) ![]u8 {
+        if (p.lines.items.len == 0) return p.output.toOwnedSlice(p.gpa);
+        const flat = p.output.items;
+        var result: std.ArrayList(u8) = try .initCapacity(p.gpa, flat.len);
+        errdefer result.deinit(p.gpa);
+        var cursor: usize = 0;
+        for (p.lines.items, 0..) |line, i| {
+            const group = &p.lines.items[line.group];
+            if (i == line.group) {
+                try result.appendSlice(p.gpa, flat[cursor..line.offset]);
+                cursor = line.offset;
+                const text = flat[cursor..line.end];
+                group.broken = text.len > max_reducer_width or lineWidth(result.items) + text.len > max_reducer_width or
+                    std.mem.indexOfScalar(u8, text, '\n') != null;
+            }
+            // Trivia may replace a space by a hard line or attach a
+            // trailing comment. Keep that layout in either mode.
+            if (!group.broken or flat[line.offset] != ' ' or std.mem.startsWith(u8, flat[line.offset + 1 ..], "//")) continue;
+            try result.appendSlice(p.gpa, flat[cursor..line.offset]);
+            try result.append(p.gpa, '\n');
+            try result.appendNTimes(p.gpa, ' ', line.indent * 4);
+            cursor = line.offset + 1;
+        }
+        try result.appendSlice(p.gpa, flat[cursor..]);
+        const owned = try result.toOwnedSlice(p.gpa);
+        p.output.deinit(p.gpa);
+        return owned;
+    }
 
     fn trim(p: *Printer) void {
         while (p.output.items.len > 0 and p.output.items[p.output.items.len - 1] == ' ') p.output.items.len -= 1;
@@ -121,6 +166,7 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
     }
     var p: Printer = .{ .gpa = gpa };
     errdefer p.output.deinit(gpa);
+    defer p.lines.deinit(gpa);
     // `spaced`: on one line, with a space inside each brace.
     const Block = struct { list: bool, empty: bool, spaced: bool = false };
     var entity_header = false;
@@ -132,35 +178,23 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
     var external_name = false;
     var paren_depth: usize = 0;
     var end: usize = 0;
-    // Everything the loop below carries from token to token, apart from the
-    // stacks: restoring it (and truncating the stacks) rewinds the formatter.
-    const State = struct { token: usize, output: usize, indent: usize, blocks: usize, bracket_depth: usize, paren_depth: usize, end: usize, using: bool, external_name: bool, previous: Tokenizer.Token.Tag };
     // One entry per open reducer (`sum {`). Its braces count as parentheses
     // (`paren_depth`), not as a block: `parens` and `blocks` are the depths
     // just inside its `{`, `indent` the indentation around it.
-    // A reducer is first written on one line (`broken` false). If that line
-    // gets a line break or grows past `max_reducer_width`, the formatter
-    // rewinds to `start` and lays the outermost such reducer out broken:
-    //     sum {
-    //         value
-    //         for variables
-    //         where
-    //             predicate and
-    //             predicate
-    //     } else default
-    const Reducer = struct { parens: usize, blocks: usize, indent: usize, broken: bool, start: State };
+    const Reducer = struct { parens: usize, blocks: usize, indent: usize, group: usize };
     var reducers: std.ArrayList(Reducer) = .empty;
     defer reducers.deinit(gpa);
-    // The token of the `{` that must open a broken reducer, set by a rewind.
-    var break_at: ?usize = null;
-    // Marks the `{` and `}` of every reducer.
-    const reducer_brace = try gpa.alloc(bool, tree.tokens.items.len);
-    defer gpa.free(reducer_brace);
-    @memset(reducer_brace, false);
-    for (tree.nodes.items(.tag), tree.nodes.items(.data), tree.nodes.items(.main_token)) |node_tag, data, main_token| {
+    // Only delimiters and clauses owned by a reducer affect its layout.
+    const reducer_token = try gpa.alloc(bool, tree.tokens.items.len);
+    defer gpa.free(reducer_token);
+    @memset(reducer_token, false);
+    for (tree.nodes.items(.tag), tree.nodes.items(.data)) |node_tag, data| {
         if (node_tag != .reducer and node_tag != .comprehension) continue;
-        reducer_brace[if (node_tag == .comprehension) main_token else aggregateBrace(&tree, main_token)] = true;
-        reducer_brace[data.reducer.end] = true;
+        const r = data.reducer;
+        reducer_token[r.open] = true;
+        reducer_token[r.iteration] = true;
+        if (r.filter) |where| reducer_token[where] = true;
+        reducer_token[r.end] = true;
     }
     // Marks the brackets of every read without keys, `total[]`, written
     // `total`: one form for a read of a relation without keys. Not where a
@@ -197,12 +231,10 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
         empty_read[close - 1] = true;
         empty_read[close] = true;
     }
-    // Marks the `else` of every defaulted call argument (`c else 0.0`), of
-    // a read, a field or a reducer after its braces, and the `where` of a
-    // quantifier; other `where` tokens are inside reducers. Also marks every `and` and `or` that stays on its line.
-    const argument_else = try gpa.alloc(bool, tree.tokens.items.len);
-    defer gpa.free(argument_else);
-    @memset(argument_else, false);
+    // Marks every `and` and `or` that stays on its line.
+    const inline_connective = try gpa.alloc(bool, tree.tokens.items.len);
+    defer gpa.free(inline_connective);
+    @memset(inline_connective, false);
     // Marks the `(` and `)` of every parenthesized group laid out over
     // several lines: one that holds a block or a comment. Its lines after
     // the first are indented, so the group reads as one operand:
@@ -228,7 +260,7 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
                     .paren_open, .bracket_open => depth += 1,
                     .brace_open => {
                         depth += 1;
-                        broken = broken or !reducer_brace[close];
+                        broken = broken or !reducer_token[close];
                     },
                     .paren_close, .bracket_close, .brace_close => depth -= 1,
                     .keyword_and, .keyword_or => connective = connective or depth == 1,
@@ -246,24 +278,18 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
                     .paren_open, .bracket_open, .brace_open => depth += 1,
                     .paren_close, .bracket_close, .brace_close => depth -= 1,
                     .keyword_and, .keyword_or => if (depth == 1) {
-                        argument_else[token] = true;
+                        inline_connective[token] = true;
                     },
                     else => {},
                 };
             }
         }
-        if (node_tag == .reducer) {
-            // `min { ... } else 0.0`: the default after the braces.
-            if (data.reducer.default != 0 and tree.firstToken(data.reducer.default) > data.reducer.end) argument_else[data.reducer.end + 1] = true;
-        }
-        if (node_tag == .defaulted or node_tag == .field_default) argument_else[main_token] = true;
         // Its filter stays on the line of the quantifier, connectives included.
         if ((node_tag == .forall or node_tag == .exists) and data.forall.filter != 0) {
             if (node_tag == .forall and tree.tokenTag(main_token) != .keyword_forall) continue;
             const first = tree.firstToken(data.forall.filter);
-            argument_else[first - 1] = true;
             for (first..tree.lastToken(data.forall.filter) + 1) |token| switch (tree.tokens.items[token].tag) {
-                .keyword_and, .keyword_or => argument_else[token] = true,
+                .keyword_and, .keyword_or => inline_connective[token] = true,
                 else => {},
             };
         }
@@ -305,7 +331,6 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
     var i: usize = 0;
     while (i < tree.tokens.items.len) {
         const token = tree.tokens.items[i];
-        const start: State = .{ .token = i, .output = p.output.items.len, .indent = p.indent, .blocks = blocks.items.len, .bracket_depth = bracket_depth, .paren_depth = paren_depth, .end = end, .using = using, .external_name = external_name, .previous = previous };
         // These keywords start declarations, as `define` does.
         const check_keyword = switch (token.tag) {
             .keyword_expect, .keyword_entity, .keyword_insert, .keyword_remove, .keyword_update => true,
@@ -349,17 +374,14 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
                     using = tag == .keyword_use;
                 }
             },
-            .brace_open => if (reducer_brace[i]) {
+            .brace_open => if (reducer_token[i]) {
                 try p.space();
                 try p.write(text);
                 paren_depth += 1;
-                const broken = break_at == i;
-                if (broken) break_at = null;
-                try reducers.append(gpa, .{ .parens = paren_depth, .blocks = blocks.items.len, .indent = p.indent, .broken = broken, .start = start });
-                if (broken) {
-                    p.indent += 1;
-                    try p.newline();
-                } else try p.space();
+                const group = p.lines.items.len;
+                try reducers.append(gpa, .{ .parens = paren_depth, .blocks = blocks.items.len, .indent = p.indent, .group = group });
+                p.indent += 1;
+                try p.softLine(group);
             } else {
                 const list = using and previous == .double_colon;
                 const empty = i + 1 < tree.tokens.items.len and tree.tokens.items[i + 1].tag == .brace_close and std.mem.indexOf(u8, source[token.loc.end..tree.tokens.items[i + 1].loc.start], "//") == null;
@@ -381,14 +403,13 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
                     try p.newline();
                 }
             },
-            .brace_close => if (reducer_brace[i]) {
-                const reducer = reducers.items[reducers.items.len - 1];
+            .brace_close => if (reducer_token[i]) {
+                const reducer = reducers.pop().?;
                 assert(reducer.parens == paren_depth);
-                if (reducer.broken) {
-                    p.indent = reducer.indent;
-                    try p.newline();
-                } else try p.space();
+                p.indent = reducer.indent;
+                try p.softLine(reducer.group);
                 try p.write(text);
+                p.lines.items[reducer.group].end = p.output.items.len;
                 paren_depth -= 1;
             } else {
                 const block = blocks.pop().?;
@@ -451,22 +472,18 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
                 try p.write(text);
                 paren_depth -|= 1;
             },
-            .keyword_for, .keyword_where, .keyword_else, .keyword_orelse => if (argument_else[i] or reducers.items.len == 0 or previous == .brace_close and tag == .keyword_else) {
+            .keyword_else, .keyword_orelse => {
                 try p.space();
                 try p.write(text);
                 try p.space();
-            } else {
-                // Other than a default's `else` and a quantifier's `where`,
-                // these keywords occur in reducers only.
-                const reducer = reducers.items[reducers.items.len - 1];
-                if (reducer.broken) {
-                    p.indent = reducer.indent + 1;
-                    try p.newline();
-                } else try p.space();
+            },
+            .keyword_for, .keyword_where => {
+                const group = if (reducer_token[i]) reducers.items[reducers.items.len - 1].group else null;
+                if (group) |id| try p.softLine(id) else try p.space();
                 try p.write(text);
-                if (reducer.broken and tag == .keyword_where) {
+                if (group != null and tag == .keyword_where) {
                     p.indent += 1;
-                    try p.newline();
+                    try p.softLine(group.?);
                 } else try p.space();
             },
             .minus => if (unaryContext(previous)) {
@@ -493,18 +510,15 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
                 // connective stays on the line, unless the reducer is broken
                 // and the connective is not in parentheses.
                 const in_reducer = reducers.items.len > 0 and reducers.items[reducers.items.len - 1].blocks == blocks.items.len;
-                const stays = argument_else[i] or (in_reducer and (!reducers.items[reducers.items.len - 1].broken or reducers.items[reducers.items.len - 1].parens != paren_depth));
+                const stays = inline_connective[i] or (in_reducer and reducers.items[reducers.items.len - 1].parens != paren_depth);
                 // In brackets (a reducer's filter in a read's keys) it stays
                 // on the line too.
-                if (stays or bracket_depth > 0) {
-                    try p.space();
-                    try p.write(text);
-                    try p.space();
-                } else {
-                    try p.space();
-                    try p.write(text);
+                try p.space();
+                try p.write(text);
+                if (stays or bracket_depth > 0) try p.space() else if (in_reducer)
+                    try p.softLine(reducers.items[reducers.items.len - 1].group)
+                else
                     try p.newline();
-                }
             },
             else => if (check_keyword) {
                 try p.newline();
@@ -531,34 +545,10 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
             try p.newline();
             previous = .comma;
         }
-        // Reducers still on one line are the innermost ones and share the
-        // current line, so they overflow together: break the outermost.
-        var flat = reducers.items.len;
-        while (flat > 0 and !reducers.items[flat - 1].broken) flat -= 1;
-        if (flat < reducers.items.len) {
-            const rewind = reducers.items[flat].start;
-            const line = if (std.mem.lastIndexOfScalar(u8, p.output.items, '\n')) |newline| newline + 1 else 0;
-            if (line > rewind.output or p.output.items.len - line > max_reducer_width) {
-                p.output.items.len = rewind.output;
-                p.indent = rewind.indent;
-                blocks.items.len = rewind.blocks;
-                reducers.items.len = flat;
-                bracket_depth = rewind.bracket_depth;
-                paren_depth = rewind.paren_depth;
-                end = rewind.end;
-                using = rewind.using;
-                external_name = rewind.external_name;
-                previous = rewind.previous;
-                break_at = rewind.token;
-                i = rewind.token;
-                continue;
-            }
-        }
-        if (tag == .brace_close and reducer_brace[i]) _ = reducers.pop();
         i += 1;
     }
     try p.newline();
-    return p.output.toOwnedSlice(gpa);
+    return p.render();
 }
 
 /// The `use` tree `index` as `mica fmt` writes it: the trees in a group
@@ -605,14 +595,6 @@ fn useTree(gpa: Allocator, tree: *const Ast, index: Ast.Node.Index, out: *std.Ar
         try out.appendSlice(gpa, text);
     }
     try out.append(gpa, '}');
-}
-
-/// The `{` of the aggregate whose name starts at token `main`.
-fn aggregateBrace(tree: *const Ast, main: Ast.TokenIndex) usize {
-    var i: usize = main + 1;
-    while (tree.tokens.items[i].tag == .double_colon) i += 2;
-    assert(tree.tokens.items[i].tag == .brace_open);
-    return i;
 }
 
 /// A minus after these tokens negates its operand rather than subtracting.
@@ -991,6 +973,43 @@ test "uses are written canonically: groups sorted, one path without braces" {
         \\use std::max;
         \\module plan {
         \\    use source::{A, a, b, c::{x, y}};
+        \\}
+        \\
+    ).diff(formatted);
+    const source = try gpa.dupeSentinel(u8, formatted, 0);
+    defer gpa.free(source);
+    const again = try format(gpa, source, "test", &err.writer);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(formatted, again);
+}
+
+test "a quantifier filter keeps the indentation of nested reducer arguments" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const formatted = try format(gpa, "define x -> i64 { sum { f(g(h(j(if exists k in r, z where p(z) { q(k) } { 1 } else { 0 },),),),) for i in items } }", "test", &err.writer);
+    defer gpa.free(formatted);
+    try snaptest.snap(@src(),
+        \\define x -> i64 {
+        \\    sum {
+        \\        f(
+        \\            g(
+        \\                h(
+        \\                    j(
+        \\                        if exists k in r,
+        \\                        z where p(z) {
+        \\                            q(k)
+        \\                        } {
+        \\                            1
+        \\                        } else {
+        \\                            0
+        \\                        },
+        \\                    ),
+        \\                ),
+        \\            ),
+        \\        )
+        \\        for i in items
+        \\    }
         \\}
         \\
     ).diff(formatted);

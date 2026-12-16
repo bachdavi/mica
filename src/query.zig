@@ -158,7 +158,7 @@ pub fn evaluate(gpa: Allocator, io: std.Io, evaluated: Run, request: Request, ou
         var analyzed = (try session.analyze(if (in_query) request.query else "", request.query_path, err)) orelse return false;
         defer analyzed.deinit(gpa);
         const outputs = try outputRelations(a, &analyzed.air, in_query);
-        const expectations = try expectationRelations(a, &analyzed.air, &model_air);
+        const expectations = try expectationRelations(a, &analyzed.air, &model_air, loaded.has_primal);
         if (outputs.len == 0 and expectations.len == 0) {
             if (!in_query) return true;
             try err.writeAll("The expression must declare an output, e.g. `output shipped { for (w, s) in model::ship { w, s, units: model::ship[w, s] } }`.\n");
@@ -244,7 +244,8 @@ pub fn checkOutputs(gpa: Allocator, owned: Allocator, request: Request, live: Ca
     var analyzed = (try session.analyze("", request.query_path, err)) orelse return null;
     defer analyzed.deinit(gpa);
     const outputs = try outputRelations(a, &analyzed.air, false);
-    const expectations = try expectationRelations(a, &analyzed.air, &model_air);
+    // Snapshot inputs for either solve outcome.
+    const expectations = try expectationRelations(a, &analyzed.air, &model_air, true);
     if (outputs.len == 0 and expectations.len == 0) return &.{};
     try analyzed.air.retainReachable(gpa, try groundedRoots(a, &analyzed.air, outputs, expectations));
     var sources: std.ArrayList(Air.ExternalSource) = .empty;
@@ -1286,7 +1287,7 @@ const Session = struct {
         for (expectations) |expectation| {
             const relation = air.relations[expectation.relation];
             const name = std.mem.cutPrefix(u8, relation.name, "model::").?;
-            if (expectation.reads_decisions and !self.loaded.has_primal) {
+            if (expectation.skipped) {
                 const own = Air.displayName(name);
                 if (unchecked.items.len == 0 or !std.mem.eql(u8, unchecked.items[unchecked.items.len - 1], own)) try unchecked.append(self.a, own);
                 continue;
@@ -2179,29 +2180,34 @@ const Expectation = struct {
     sides: [2]?Air.RelationId = .{ null, null },
     /// Whether it reads a decision's saved values, which a run without an
     /// assignment does not have.
-    reads_decisions: bool,
+    skipped: bool = false,
 };
 
 /// The expectations in `air` (the saved model `model` with its outputs), in
 /// declaration order. Allocated in `a`.
-fn expectationRelations(a: Allocator, air: *const Air, model: *const Air) ![]const Expectation {
+fn expectationRelations(a: Allocator, air: *const Air, model: *const Air, include_decisions: bool) ![]const Expectation {
     if (model.after_solve.len == 0) return &.{};
     // The model's decisions: the query reads their saved values under the
     // same names, in `model::`.
     var decision_names: std.StringHashMapUnmanaged(void) = .empty;
-    for (model.relations) |relation| if (relation.kind == .variable) try decision_names.put(a, relation.name, {});
+    if (!include_decisions) {
+        for (model.relations) |relation| if (relation.kind == .variable) try decision_names.put(a, relation.name, {});
+    }
     var decisions: std.ArrayList(Air.RelationId) = .empty;
     var expectations: std.ArrayList(Expectation) = .empty;
     for (air.relations, 0..) |relation, index| {
         const id: Air.RelationId = @intCast(index);
         const own = std.mem.cutPrefix(u8, relation.name, "model::") orelse continue;
-        if (relation.metadata.role == .expectation) try expectations.append(a, .{ .relation = id, .domain = null, .reads_decisions = false });
+        if (relation.metadata.role == .expectation) try expectations.append(a, .{ .relation = id, .domain = null });
         if (decision_names.contains(own)) try decisions.append(a, id);
     }
-    const reads = try air.calls.callers.reach(a, decisions.items);
+    const reads = if (include_decisions) null else try air.calls.callers.reach(a, decisions.items);
     for (expectations.items) |*expectation| {
         const name = air.relations[expectation.relation].name;
-        expectation.reads_decisions = reads[expectation.relation];
+        if (reads) |dependent| if (dependent[expectation.relation]) {
+            expectation.skipped = true;
+            continue;
+        };
         for (air.relations, 0..) |relation, id| {
             if (relation.metadata.role == .instances) {
                 const of = std.mem.cutSuffix(u8, relation.name, "$domain") orelse continue;
@@ -2221,6 +2227,9 @@ fn groundedRoots(a: Allocator, air: *const Air, outputs: []const Output, expecta
     var list: std.ArrayList(Air.RelationId) = try .initCapacity(a, outputs.len + 4 * expectations.len);
     for (outputs) |output| list.appendAssumeCapacity(output.relation);
     for (expectations) |expectation| {
+        // A skipped check must not demand aggregate contributions from an
+        // assignment that does not exist.
+        if (expectation.skipped) continue;
         list.appendAssumeCapacity(expectation.relation);
         if (expectation.domain) |domain| list.appendAssumeCapacity(domain);
         for (expectation.sides) |side| if (side) |id| list.appendAssumeCapacity(id);

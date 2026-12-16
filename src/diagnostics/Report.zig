@@ -273,7 +273,7 @@ fn missingKeys(sink: anytype, gpa: std.mem.Allocator, plan: *const Plan, state: 
             const entity = group.entity;
             const column = group.column;
             if (!is_evaluated[entity]) continue;
-            const keys = plan.relations[entity].key.columns;
+            const keys = plan.relations[entity].checked_key.?;
             const columns = try gpa.alloc(u32, keys.len);
             defer gpa.free(columns);
             for (columns, 0..) |*target, i| target.* = column + @as(u32, @intCast(i));
@@ -363,7 +363,7 @@ fn integrityMessage(gpa: std.mem.Allocator, plan: *const Plan, state: *const Dat
 pub fn entityLiterals(self: Report, air: *const Air, state: *const Database) !void {
     const plan = self.plan;
     for (air.entity_literals) |literal| {
-        const keys = plan.relations[literal.entity].key.columns;
+        const keys = plan.relations[literal.entity].checked_key.?;
         if (keys.len != 1) continue;
         if (!evaluated(plan, literal.entity)) continue;
         const relation = &state.relations[literal.entity];
@@ -490,7 +490,7 @@ pub fn duplicateMessage(buffer: []u8, plan: *const Plan, duplicate: evaluator.Du
         "keep one"
     else
         "keep one per key";
-    const prefix = plan.relations[duplicate.relation].key.readPrefix();
+    const prefix = plan.relations[duplicate.relation].read_prefix;
     if (prefix == 0)
         // Read by value (`Air.Key.prefix`): a key of no columns.
         return std.fmt.bufPrint(buffer, "grounding failed: '{s}' has several rows, but it is read as a value (`{s}`), which needs at most one; keep one, or join its rows with a call, e.g. `exists v {{ {s}(v) and ... }}`", .{ name, name, name });

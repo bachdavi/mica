@@ -190,7 +190,18 @@ pub const Node = struct {
         forall: struct { variables: Index, relation: Index, filter: Index, body: Index },
         /// `value` and `default` are 0 when
         /// absent (`count` has no value).
-        reducer: struct { value: Index, variables: Index, body: Index, default: Index, end: TokenIndex },
+        /// Clause tokens survive binder normalization, including mixed
+        /// domains whose membership tests become part of `body`.
+        reducer: struct {
+            value: Index,
+            variables: Index,
+            body: Index,
+            default: Index,
+            open: TokenIndex = 0,
+            iteration: TokenIndex = 0,
+            filter: ?TokenIndex = null,
+            end: TokenIndex,
+        },
     };
 };
 

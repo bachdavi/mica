@@ -49,7 +49,10 @@ pub const Relation = struct {
     name: []const u8,
     columns: []const types.Type,
     kind: Air.Relation.Kind,
-    key: Air.Key = .none,
+    /// The exact columns evaluation must check. Planning can rely on
+    /// these only because a failed check invalidates the run.
+    checked_key: ?[]const u32 = null,
+    read_prefix: ?u32 = null,
     role: Air.RelationMetadata.Role = .ordinary,
     entities: Air.RelationMetadata.Entities = .{},
     names: []const []const u8 = &.{},
@@ -349,10 +352,8 @@ pub fn initWithDiagnostic(gpa: Allocator, air: *const Air, diagnostic: ?*Diagnos
                 break :blk try builder.gpa.dupe(bool, builder.symbolic_columns[id]);
             },
             .guarded = builder.guarded_relations[id],
-            .key = switch (source.key) {
-                .columns => |cols| .{ .columns = try builder.gpa.dupe(u32, cols) },
-                else => source.key,
-            },
+            .checked_key = if (builder.guarded_relations[id]) null else try source.key.copyColumns(builder.gpa),
+            .read_prefix = source.key.readPrefix(),
             .entities = .{
                 .key_of = try builder.gpa.dupe(?RelationId, source.metadata.entities.key_of),
                 .key_groups = try builder.gpa.dupe(Air.KeyGroup, source.metadata.entities.key_groups),
@@ -846,6 +847,10 @@ const Builder = struct {
                 break :blk try b.add(definition.body, columns, .{ .scan = .{ .source = .{ .literals = .{ .values = values.items, .row_count = rows.len } } } });
             },
             .empty => try b.add(definition.body, columns, .{ .scan = .{ .source = .empty } }),
+            .unit => blk: {
+                assert(columns.len == 0);
+                break :blk try b.add(definition.body, columns, .{ .scan = .{ .source = .unit } });
+            },
             else => blk: {
                 const unit = try b.add(definition.body, &.{}, .{ .scan = .{ .source = .unit } });
                 if (relation.kind == .relation) {
@@ -1572,11 +1577,7 @@ const Builder = struct {
                 // clauses but before partial ones: an aggregate lowered on a
                 // guarded stream would read as filtered by decisions, and a
                 // false assertion must still guard a partial operation.
-                var anchoring = true;
-                // 3: postpone assertions, partial and decision clauses;
-                // 2: partial and decision clauses; 1: decision clauses only
-                // (they come last); 0: nothing.
-                var deferring: u2 = 3;
+                var pass: ClausePass = .data;
                 while (remaining != 0) {
                     const previous = remaining;
                     for (clauses, done, 0..) |clause, *finished, index| {
@@ -1586,14 +1587,15 @@ const Builder = struct {
                         const keyed = try b.keyedEquality(index, clauses, done, b.ops.items[current].columns);
                         if (keyed == null and !try b.ready(clause, b.ops.items[current].columns)) continue;
                         const columns = b.ops.items[current].columns;
-                        if (deferring > 0 and (b.decisionClause(clause, columns) or b.bindsDecision(clause, columns, clauses, done))) continue;
-                        if (deferring > 1 and b.partialFormula(clause)) continue;
-                        if (deferring > 2 and b.assertion(clause, columns)) continue;
+                        if (pass != .relaxed and pass != .decisions and b.decisionClause(clause, columns)) continue;
+                        if (pass != .relaxed and b.awaitsDecision(clause, clause, columns, clauses, done)) continue;
+                        if ((pass == .data or pass == .assertions) and b.partialFormula(clause)) continue;
+                        if (pass == .data and b.assertion(clause, columns)) continue;
                         // A reduce waits for its groups, however long: its
                         // siblings or the context bind them (`Core`).
                         if (clause.* == .reduce and !boundAll(columns, clause.reduce.groups)) continue;
-                        if (anchoring and try b.postpone(clause, b.ops.items[current].columns, clauses, done)) continue;
-                        if (anchoring and keyed == null and try b.awaitsEquality(index, clauses, done, columns)) continue;
+                        if (pass != .relaxed and try b.unanchors(clause, columns)) continue;
+                        if (pass != .relaxed and keyed == null and try b.awaitsEquality(index, clauses, done, columns)) continue;
                         if (clause.* == .reduce) if (b.body) |body| if (f == body or (body.* == .exists and body.exists.body == f)) {
                             current = try b.prune(ref, current, clauses, done);
                         };
@@ -1627,35 +1629,19 @@ const Builder = struct {
                         } else current = try b.lower(clause, current);
                         finished.* = true;
                         remaining -= 1;
-                        anchoring = true;
-                        deferring = 3;
+                        pass = .data;
                     }
-                    if (remaining == previous and deferring > 0) {
-                        deferring -= 1;
-                        continue;
-                    }
-                    if (remaining == previous and anchoring) {
-                        anchoring = false;
-                        continue;
-                    }
-                    if (remaining == previous) {
-                        // Correlated subexpressions can mutually supply finite
-                        // domains without either being fully evaluable yet.
-                        // Generate an overapproximation, then enforce every
-                        // pending predicate on those candidates on the next pass.
-                        // Calls before computed values: a definition is
-                        // computed for the candidates of every pending clause
-                        // (`guardOf`, `semantics/Mica/Syntax.lean`), whatever
-                        // the written order.
-                        const old_width = b.ops.items[current].columns.len;
-                        for ([_]bool{ false, true }) |comparisons| {
-                            if (b.ops.items[current].columns.len != old_width) break;
-                            for (clauses, done) |clause, finished| {
-                                if (!finished and isComparison(clause) == comparisons) current = try b.generate(clause, current);
-                            }
-                        }
-                        if (b.ops.items[current].columns.len == old_width) return b.fail(error.UnplannablePredicate, ref, "no evaluation order binds every variable of this conjunction; a variable constrained only by comparisons needs a data call, range, or equality", .{});
-                    }
+                    if (remaining != previous) continue;
+                    pass = switch (pass) {
+                        .data => .assertions,
+                        .assertions => .partial,
+                        .partial => .decisions,
+                        .decisions => .relaxed,
+                        .relaxed => blk: {
+                            current = try b.generateCandidates(ref, current, clauses, done);
+                            break :blk .relaxed;
+                        },
+                    };
                 }
                 return current;
             },
@@ -2184,10 +2170,6 @@ const Builder = struct {
         return result;
     }
 
-    fn postpone(b: *Builder, clause: *const Core.Formula, columns: []const Column, clauses: []const *const Core.Formula, done: []const bool) Allocator.Error!bool {
-        return b.bindsDecision(clause, columns, clauses, done) or try b.unanchors(clause, columns);
-    }
-
     /// Whether the value `ref` mentions variable `target`.
     fn mentionsTerm(b: *const Builder, ref: Air.Ref, target: Air.Ref) bool {
         if (ref == target) return true;
@@ -2329,12 +2311,20 @@ const Builder = struct {
     /// `columns`, that an unfinished sibling call binds as a decision value
     /// (of a `choose` or of a relation derived from one), or that an unfinished
     /// decision clause mentions (e.g. as an aggregate of decisions).
-    fn bindsDecision(b: *Builder, clause: *const Core.Formula, columns: []const Column, clauses: []const *const Core.Formula, done: []const bool) bool {
-        switch (clause.*) {
+    /// Candidate generation can bind an equality inside an existential
+    /// conjunction, too. Its free variables must wait for the same sibling
+    /// decisions as a top-level comparison. Keep the outer clause identity
+    /// so its own calls never count as siblings.
+    fn awaitsDecision(b: *Builder, clause: *const Core.Formula, f: *const Core.Formula, columns: []const Column, clauses: []const *const Core.Formula, done: []const bool) bool {
+        switch (f.*) {
+            .exists => |q| return b.awaitsDecision(clause, q.body, columns, clauses, done),
+            .conj => |c| return for (c.items) |item| {
+                if (b.awaitsDecision(clause, item, columns, clauses, done)) break true;
+            } else false,
             .cmp, .bind, .bound => {},
             else => return false,
         }
-        const pair = switch (b.air.instructions[clause.ref()].data) {
+        const pair = switch (b.air.instructions[f.ref()].data) {
             .equal => |pair| pair,
             else => return false,
         };
@@ -2364,9 +2354,24 @@ const Builder = struct {
         return false;
     }
 
-    /// Whether lowering `clause` now would group a reduce (reachable through
-    /// `and`/`exists`) by a variable that is unbound in `columns` but bound by
-    /// another unfinished clause of the same conjunction.
+    const ClausePass = enum { data, assertions, partial, decisions, relaxed };
+
+    /// Mutually correlated clauses can supply candidates before any one
+    /// clause is evaluable. Try calls before computed values (`guardOf` in
+    /// `semantics/Mica/Syntax.lean`). No predicate is discharged here:
+    /// progress means binding at least one new column.
+    fn generateCandidates(b: *Builder, ref: Air.Ref, input: OpId, clauses: []const *const Core.Formula, done: []const bool) Error!OpId {
+        var current = input;
+        const width = b.ops.items[input].columns.len;
+        for ([_]bool{ false, true }) |comparisons| {
+            for (clauses, done) |clause, finished| {
+                if (!finished and isComparison(clause) == comparisons) current = try b.generate(clause, current);
+            }
+            if (b.ops.items[current].columns.len != width) return current;
+        }
+        return b.fail(error.UnplannablePredicate, ref, "no evaluation order binds every variable of this conjunction; a variable constrained only by comparisons needs a data call, range, or equality", .{});
+    }
+
     /// Whether `clause` holds a reduce with a group neither bound yet nor
     /// bound by the clause itself. A group is bound outside the reduce
     /// (analysis rejects it otherwise), maybe only after several other
@@ -2427,6 +2432,10 @@ const Builder = struct {
                 return true;
             },
             .reduce => |reduce| {
+                // As in lowering, the outer scope must supply the groups.
+                // Trying the input first can make an enclosing `exists`
+                // appear ready by binding a group from its contributions.
+                for (reduce.groups) |group| if (!bound.get(group)) return false;
                 if (reduce.input) |input| if (!try b.bindings(input, bound)) return false;
                 for (reduce.aggregates) |agg| for (agg.arguments) |arg| {
                     if (!b.boundValue(arg, bound)) return false;
@@ -2856,6 +2865,21 @@ fn fromSource(gpa: Allocator, source: [:0]const u8) !Plan {
     errdefer plan.deinit();
     try checkInvariants(&plan);
     return plan;
+}
+
+test "an aggregate comparison waits for the outer calls that bind its group" {
+    var plan = try fromSource(std.testing.allocator,
+        \\define item { 1; 2 }
+        \\define pair { (1, 1); (2, 2) }
+        \\define result(g: i64) {
+        \\    exists x, h, k {
+        \\        item(x) and
+        \\        std::max { i for i where pair(i, i) and item(g) } orelse 0 = x and
+        \\        h = g and pair(g, k) and pair(h, h)
+        \\    }
+        \\}
+    );
+    defer plan.deinit();
 }
 
 test "aggregates beside outer decision values group by data and explain misuse" {
@@ -3342,8 +3366,8 @@ test "an anchored reduce waits for a group that only candidates bind" {
         \\    %10 = union_set(%8, %9) -> [$21:i64]
         \\    %11 = extend(%10; c0) -> [$21:i64, $22:i64]
         \\    %12 = project(%11; [c1]; distinct) -> [$22:i64]
-        \\    %13 = scan(@2:e; [c0, c1]) -> [$22:i64, $24:i64]
-        \\    %14 = join(%12, %13; keys=[c0=c0]; right=[c1]) -> [$22:i64, $24:i64]
+        \\    %13 = scan(@2:e; [c0, c1]) -> [$22:i64, $25:i64]
+        \\    %14 = join(%12, %13; keys=[c0=c0]; right=[c1]) -> [$22:i64, $25:i64]
         \\    %15 = reduce(%14; groups=[c0]; @sum(c1, c1)) -> [$22:i64, $23:i64]
         \\    %16 = join(%11, %15; keys=[c1=c0]; right=[c1]) -> [$21:i64, $22:i64, $23:i64]
         \\    %17 = scan(@0:a; [c0]) -> [$21:i64]
@@ -3385,8 +3409,8 @@ test "sibling aggregates over the same rows share one Reduce" {
         \\  rule 2:
         \\    %9 = unit() -> []
         \\    %10 = scan(@1:group; [c0]) -> [$26:string]
-        \\    %11 = scan(@0:p; [c0, c1, c2]) -> [$26:string, $35:i64, $36:i64]
-        \\    %12 = join(%10, %11; keys=[c0=c0]; right=[c1, c2]) -> [$26:string, $35:i64, $36:i64]
+        \\    %11 = scan(@0:p; [c0, c1, c2]) -> [$26:string, $40:i64, $41:i64]
+        \\    %12 = join(%10, %11; keys=[c0=c0]; right=[c1, c2]) -> [$26:string, $40:i64, $41:i64]
         \\    %13 = reduce(%12; groups=[c0]; @count(c1, c2); @sum(c1, c2, c2)) -> [$26:string, $28:u64, $27:i64]
         \\    %14 = join(%10, %13; keys=[c0=c0]; right=[c1, c2]) -> [$26:string, $28:u64, $27:i64]
         \\    %15 = filter(%14; greater c2, 0) -> [$26:string, $28:u64, $27:i64]
@@ -3518,8 +3542,8 @@ test "a correlated aggregate is computed once per group, not once per row of its
         \\    %1 = unit() -> []
         \\    %2 = scan(@0:item; [c0, c1, c2]) -> [$16:i64, $17:string, $18:i64]
         \\    %3 = project(%2; [c1]; distinct) -> [$17:string]
-        \\    %4 = scan(@0:item; [c0, c1, c2]) -> [$21:i64, $17:string, $22:i64]
-        \\    %5 = join(%3, %4; keys=[c0=c1]; right=[c0, c2]) -> [$17:string, $21:i64, $22:i64]
+        \\    %4 = scan(@0:item; [c0, c1, c2]) -> [$22:i64, $17:string, $23:i64]
+        \\    %5 = join(%3, %4; keys=[c0=c1]; right=[c0, c2]) -> [$17:string, $22:i64, $23:i64]
         \\    %6 = reduce(%5; groups=[c0]; @sum(c1, c2, c2)) -> [$17:string, $19:i64]
         \\    %7 = join(%2, %6; keys=[c1=c0]; right=[c1]) -> [$16:i64, $17:string, $18:i64, $19:i64]
         \\    write @1 <- %7
@@ -3553,8 +3577,8 @@ test "variables nothing reads any more are dropped before an aggregate" {
         \\    %7 = scan(@1:flag; [c0]) -> [$22:string]
         \\    %8 = join(%6, %7; keys=[c1=c0]; right=[]) -> [$24:i64, $22:string, $25:i64]
         \\    %9 = project(%8; [c1]; distinct) -> [$22:string]
-        \\    %10 = scan(@0:item; [c0, c1, c2]) -> [$29:i64, $22:string, $30:i64]
-        \\    %11 = join(%9, %10; keys=[c0=c1]; right=[c0, c2]) -> [$22:string, $29:i64, $30:i64]
+        \\    %10 = scan(@0:item; [c0, c1, c2]) -> [$30:i64, $22:string, $31:i64]
+        \\    %11 = join(%9, %10; keys=[c0=c1]; right=[c0, c2]) -> [$22:string, $30:i64, $31:i64]
         \\    %12 = reduce(%11; groups=[c0]; @sum(c1, c2, c2)) -> [$22:string, $23:i64]
         \\    %13 = join(%9, %12; keys=[c0=c0]; right=[c1]) -> [$22:string, $23:i64]
         \\    write @2 <- %13

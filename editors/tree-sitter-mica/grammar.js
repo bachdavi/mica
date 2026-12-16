@@ -140,7 +140,7 @@ module.exports = grammar({
 
     body: ($) => seq('{', repeat($.local), optional($._expression), '}'),
 
-    conditional: ($) => seq('if', field('condition', $._expression), $.body, 'else', $.body),
+    conditional: ($) => seq('if', field('condition', $._expression), $.body, 'else', choice($.body, $.conditional)),
 
     relation_name: ($) => seq($.identifier, repeat(seq('::', $.identifier))),
 
@@ -170,7 +170,7 @@ module.exports = grammar({
 
     // `d.storage orelse 0.0`, `cost[k] orelse 0.0`, `min { ... } orelse 0.0`.
     field_default: ($) =>
-      prec.right(PREC.postfix, seq(field('value', choice($.identifier, $.field_access, $.read, $.aggregate)), 'orelse', field('default', $._expression))),
+      prec.right(PREC.postfix, seq(field('value', choice($.identifier, $.field_access, $.read, $.call, $.aggregate)), 'orelse', field('default', $._expression))),
 
     // `s as Location`; `(order, 2) as Op`, a key of an entity with a
     // composite key from its key values.
@@ -247,7 +247,7 @@ module.exports = grammar({
     // wants a domain or a filter after `forall`.
     _binder: ($) =>
       seq(
-        choice(commaSep1($.domain_binding), commaSep1($.identifier)),
+        commaSep1(choice($.domain_binding, $.identifier)),
         optional(seq('where', field('condition', $._expression))),
       ),
 

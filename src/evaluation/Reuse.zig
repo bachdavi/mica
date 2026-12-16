@@ -82,7 +82,7 @@ fn fingerprint(self: Reuse, a: Allocator, plan: *const Plan, stage: Plan.Stage, 
     for (stage.relations) |id| {
         const r = plan.relations[id];
         if (r.kind != .relation or r.guarded or r.role == .results or std.mem.indexOfScalar(bool, r.symbolic, true) != null) return null;
-        try std.json.Stringify.value(.{ r.name, r.columns, r.key }, .{}, w);
+        try std.json.Stringify.value(.{ r.name, r.columns, r.checked_key, r.read_prefix }, .{}, w);
     }
     for (stage.initial_rules) |rule_id| {
         const rule = plan.rules[rule_id];

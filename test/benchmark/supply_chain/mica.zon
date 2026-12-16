@@ -1,0 +1,13 @@
+.{
+    .name = "Supply chain",
+    .model = "model.mica",
+    .modules = .{.{ .name = "calendar", .path = "inputs/weeks.mica" }},
+    .external = .{ .csv = .{
+        .{ .name = "weeks", .path = "weeks.csv", .columns = .{ "starts", "limit" }, .skip_nulls = true },
+        .{ .name = "dates", .path = "weeks.csv", .columns = .{ "starts", "note", "holiday" }, .missing_as_empty = true },
+        .{ .name = "notes", .path = "weeks.csv", .columns = .{ "starts", "note" }, .skip_nulls = true },
+        .{ .name = "closures", .path = "closures.csv", .columns = .{"depot"}, .optional = true },
+    } },
+    .allow_empty_requirements = .{"closed"},
+    .keep_runs = 2,
+}

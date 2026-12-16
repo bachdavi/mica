@@ -28,6 +28,31 @@ callers: Graph = .{},
 
 pub const Edge = struct { from: RelationId, to: RelationId };
 
+/// Scratch queue for monotone analyses over dense relation or definition
+/// IDs. Removing an item makes it eligible again, including on a self-edge.
+pub const Worklist = struct {
+    pending: std.ArrayList(u32),
+    queued: []bool,
+
+    pub fn init(a: Allocator, n: usize) Allocator.Error!Worklist {
+        const queued = try a.alloc(bool, n);
+        @memset(queued, false);
+        return .{ .pending = try .initCapacity(a, n), .queued = queued };
+    }
+
+    pub fn add(w: *Worklist, id: u32) void {
+        if (w.queued[id]) return;
+        w.queued[id] = true;
+        w.pending.appendAssumeCapacity(id);
+    }
+
+    pub fn pop(w: *Worklist) ?u32 {
+        const id = w.pending.pop() orelse return null;
+        w.queued[id] = false;
+        return id;
+    }
+};
+
 /// Adjacency in compressed rows: the neighbours of `id` are
 /// `targets[starts[id]..starts[id + 1]]`.
 pub const Graph = struct {

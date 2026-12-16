@@ -291,15 +291,18 @@ pub const Graph = struct {
         return rows;
     }
 
-    /// An operator several others read, evaluated once into a relation and
-    /// scanned by each; null for one read once, or one a rescan would not
-    /// save (a scan), or whose rows carry guards or decision values.
+    /// Join reordering must stop at a shared input. Flattening through it
+    /// would rebuild its subtree for each reader of a correlated aggregate.
+    fn shares(graph: *const Graph, id: Plan.OpId) bool {
+        if (graph.options.morsel != null or graph.uses.len == 0 or graph.uses[id] < 2) return false;
+        const op = graph.plan.get(id);
+        return op.data != .scan and !op.guarded;
+    }
+
+    /// Each reader scans the same physical rows with its own cursor. Symbolic
+    /// columns store interned form IDs, whose Grounding outlives this graph.
     fn openShared(graph: *Graph, id: Plan.OpId, physical: []const Plan.Column) Error!?*Operator {
-        if (graph.uses.len == 0 or graph.uses[id] < 2) return null;
-        const logical = graph.plan.get(id);
-        if (logical.data == .scan or logical.guarded or physical.len != logical.columns.len) return null;
-        for (logical.columns) |col| if (col.symbolic) return null;
-        if (graph.options.morsel != null) return null;
+        if (!graph.shares(id)) return null;
         const a = graph.arena.allocator();
         const relation = graph.shared[id] orelse built: {
             const rows = try graph.bufferedRelation(physical);
@@ -794,12 +797,12 @@ pub const Graph = struct {
     }
 
     /// Leaves of a chain of unguarded inner joins rooted at `id`.
-    fn joinLeaves(graph: *Graph, id: Plan.OpId, leaves: *std.ArrayList(Plan.OpId)) Allocator.Error!void {
+    fn joinLeaves(graph: *Graph, root: Plan.OpId, id: Plan.OpId, leaves: *std.ArrayList(Plan.OpId)) Allocator.Error!void {
         const op = graph.plan.get(id);
         // A provisional join decides on its own left side, so it stays whole.
-        if (op.data == .join and !op.guarded and op.data.join.provisional == null and !op.data.join.partial_keys) {
-            try graph.joinLeaves(op.data.join.left, leaves);
-            try graph.joinLeaves(op.data.join.right, leaves);
+        if (op.data == .join and !op.guarded and op.data.join.provisional == null and !op.data.join.partial_keys and (id == root or !graph.shares(id))) {
+            try graph.joinLeaves(root, op.data.join.left, leaves);
+            try graph.joinLeaves(root, op.data.join.right, leaves);
         } else try leaves.append(graph.arena.allocator(), id);
     }
 
@@ -812,7 +815,7 @@ pub const Graph = struct {
     fn openJoinChain(graph: *Graph, id: Plan.OpId, columns: []const Plan.Column) Error!?*Operator {
         const a = graph.arena.allocator();
         var leaf_ids: std.ArrayList(Plan.OpId) = .empty;
-        try graph.joinLeaves(id, &leaf_ids);
+        try graph.joinLeaves(id, id, &leaf_ids);
         if (leaf_ids.items.len < 3) return null;
         const leaves = try a.alloc(*Operator, leaf_ids.items.len);
         for (leaves, leaf_ids.items) |*leaf, leaf_id| {
@@ -892,7 +895,7 @@ pub const Graph = struct {
         var bottom = id;
         while (true) {
             const op = graph.plan.get(bottom);
-            if (op.data != .filter or graph.recipeGuard(bottom)) break;
+            if (op.data != .filter or graph.recipeGuard(bottom) or (bottom != id and graph.shares(bottom))) break;
             // Filters keep their input's columns, so positions agree.
             assert(op.columns.len == physical.len - @intFromBool(op.guarded));
             try predicates.append(a, op.data.filter);
@@ -990,6 +993,7 @@ pub const Graph = struct {
     };
     /// The members of a region found below its root, all scratch-owned.
     const Region = struct {
+        root: Plan.OpId,
         leaves: std.ArrayList(Plan.OpId) = .empty,
         filters: std.ArrayList(RegionFilter) = .empty,
         /// Variables a projection drops, with the leaves below it.
@@ -998,7 +1002,7 @@ pub const Graph = struct {
     };
 
     fn collect(graph: *Graph, a: Allocator, id: Plan.OpId, region: *Region) Allocator.Error!void {
-        if (!graph.regionMember(id)) return region.leaves.append(a, id);
+        if (!graph.regionMember(id) or (id != region.root and graph.shares(id))) return region.leaves.append(a, id);
         const op = graph.plan.get(id);
         switch (op.data) {
             .join => |join| {
@@ -1054,7 +1058,7 @@ pub const Graph = struct {
         var scratch_state = std.heap.ArenaAllocator.init(graph.gpa);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
-        var region: Region = .{};
+        var region: Region = .{ .root = id };
         try graph.collect(scratch, id, &region);
         if (!region.valid or region.leaves.items.len < 2) return null;
         for (region.drops.items) |drop| for (region.leaves.items, 0..) |leaf, i| {

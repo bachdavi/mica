@@ -2,15 +2,22 @@
 const std = @import("std");
 const Ast = @import("../Ast.zig");
 const Air = @import("../Air.zig");
+const Calls = @import("../Calls.zig");
 const Analyzer = @import("Analyzer.zig");
 const Names = @import("Names.zig");
-const reducers = @import("aggregates.zig");
-const requirements = @import("checks.zig");
-const Allocator = std.mem.Allocator;
 const Error = Analyzer.Error;
 const Declaration = Names.Declaration;
-const Ref = Air.Ref;
 const RelationId = Air.RelationId;
+
+/// Scratch facts for lowering only. Generated relations are added later
+/// and have no syntax-level columns. Core computes the final dependencies.
+pub const Facts = struct {
+    heads: []const []const bool = &.{},
+
+    pub fn columns(facts: Facts, id: RelationId) []const bool {
+        return if (id < facts.heads.len) facts.heads[id] else &.{};
+    }
+};
 
 /// The variable an argument or operand names, if it is one: `x`, `(x)`,
 /// or the `x` of `x else 0.0`.
@@ -23,35 +30,34 @@ pub fn variableName(a: *const Analyzer, index: Ast.Node.Index) ?[]const u8 {
     };
 }
 
-/// A definition as `markSymbolicHeads` reads it. `parameters` are the
-/// head's variables when its columns can hold decision values (a `define`,
-/// not the keys of a `choose` or a requirement), else empty. `held` are the
-/// body's variables that hold decision values so far.
+/// A definition whose parameters can carry decisions. `held` is indexed
+/// by variable declaration, shared across disjoint definition scopes.
 const SymbolicBody = struct {
     relation: RelationId,
-    parameters: []const ?[]const u8,
+    parameters: []const Ast.Node.Index,
     calls: []const Call,
-    /// The body's reads (`name[...]`): the relation and the name's token.
-    reads: []const Read,
     equations: []const [2]Ast.Node.Index,
-    held: std.ArrayList([]const u8) = .empty,
+    held: []bool,
 
     const Call = struct { callee: RelationId, arguments: []const Ast.Node.Index };
-    const Read = struct { callee: RelationId, token: Ast.TokenIndex };
-
-    fn holds(body: *const SymbolicBody, name: []const u8) bool {
-        for (body.held.items) |held| if (std.mem.eql(u8, held, name)) return true;
-        return false;
+    fn mark(body: *const SymbolicBody, variable: Ast.Node.Index) bool {
+        if (variable == 0 or body.held[variable]) return false;
+        body.held[variable] = true;
+        return true;
     }
 };
 
-fn markHeld(a: *Analyzer, body: *SymbolicBody, name: []const u8) Allocator.Error!bool {
-    if (std.mem.eql(u8, name, "_") or body.holds(name)) return false;
-    try body.held.append(a.scratch, name);
-    return true;
+pub fn variableOf(a: *const Analyzer, index: Ast.Node.Index) Ast.Node.Index {
+    const node = a.ungrouped(index);
+    return switch (a.names.tags[node]) {
+        .defaulted => variableOf(a, a.tree.nodeData(node).node_and_node[0]),
+        .typed_binding => a.tree.nodeData(node).binding.name,
+        .key_binding => variableOf(a, a.tree.nodeData(node).node),
+        else => a.names.variables[node],
+    };
 }
 
-/// Fills `symbolic_heads` from syntax, before any body is lowered, so it
+/// Fills provisional heads from syntax, before any body is lowered, so it
 /// does not depend on declaration order: the decision columns of a `choose`,
 /// an objective's value, and the `define` columns computed from those. In a
 /// body, a variable holds a decision value where
@@ -62,74 +68,69 @@ fn markHeld(a: *Analyzer, body: *SymbolicBody, name: []const u8) Allocator.Error
 ///   helper expanded at the call accepts, and passes it too.
 /// A head column is marked where a definition's parameter is such a
 /// variable. Marks only grow, to a fixed point; they cover what
-/// `decisions` infers from the lowered program (asserted there), and a
-/// mark too many only makes `reducerEquation` compare.
+/// `decisions` infers from the lowered program (asserted there).
 pub fn markSymbolicHeads(a: *Analyzer) Error!void {
     const heads = try a.scratch.alloc([]bool, a.builder.relations.items.len);
     for (heads, a.inference.columns.items, a.builder.relations.items) |*marks, columns, signature| {
         marks.* = try a.scratch.alloc(bool, columns.len);
         @memset(marks.*, false);
-        if (signature.kind == .variable) @memset(marks.*[signature.kind.variable.key_count..], true);
+        switch (signature.kind) {
+            .variable => |v| @memset(marks.*[v.key_count..], true),
+            .minimize, .maximize => @memset(marks.*, true),
+            .relation, .requirement => {},
+        }
     }
     // A chosen entity is represented by guarded data columns, but a
     // numeric field read from it can become a symbolic weighted sum.
     for (a.builder.relations.items, heads) |signature, marks| if (signature.choiceBits() != null) {
         @memset(marks[signature.key.declared().len..], true);
     };
-    const Site = struct { token: Ast.TokenIndex, node: Ast.Node.Index };
-    var call_sites: std.ArrayList(Site) = .empty;
-    var equation_sites: std.ArrayList(Site) = .empty;
-    var read_sites: std.ArrayList(Site) = .empty;
-    for (a.tree.nodes.items(.tag), a.tree.nodes.items(.main_token), 0..) |tag, main_token, index| switch (tag) {
-        .call => try call_sites.append(a.scratch, .{ .token = main_token, .node = @intCast(index) }),
-        .read => try read_sites.append(a.scratch, .{ .token = main_token, .node = @intCast(index) }),
-        .identifier => if (a.names.bare_reads[index]) try read_sites.append(a.scratch, .{ .token = main_token, .node = @intCast(index) }),
-        .equal, .local_binding => try equation_sites.append(a.scratch, .{ .token = main_token, .node = @intCast(index) }),
-        else => {},
-    };
-    // By token, so a body finds its sites by its tokens (`siteRange`):
-    // a scan of every site per body would be quadratic in the program.
-    for ([_]*std.ArrayList(Site){ &call_sites, &equation_sites, &read_sites }) |sites| {
-        std.mem.sort(Site, sites.items, {}, struct {
-            fn less(_: void, l: Site, r: Site) bool {
-                return l.token < r.token;
-            }
-        }.less);
-    }
+    a.provisional.heads = heads;
+    for (heads) |marks| {
+        if (std.mem.indexOfScalar(bool, marks, true) != null) break;
+    } else return;
+    const held = try a.scratch.alloc(bool, a.tree.nodes.len);
+    @memset(held, false);
     var bodies: std.ArrayList(SymbolicBody) = try .initCapacity(a.scratch, a.decls.entries.items.len);
+    // AIR calls do not exist yet. Index the resolved readers of each head
+    // by definition, including scalar reads inside equations.
+    const readers = try a.scratch.alloc(std.ArrayList(u32), heads.len);
+    @memset(readers, .empty);
     for (a.decls.entries.items) |entry| {
         a.names.scope = entry.scope;
         const def = a.tree.fullDefinition(entry.node).?;
         if (def.headless) continue;
         const id = try Names.relation(a, def.name);
-        if (def.kind == .minimize_decl or def.kind == .maximize_decl) @memset(heads[id], true);
+        if (a.builder.relations.items[id].kind != .relation or heads[id].len == 0) continue;
         const node = def.body orelse continue;
+        const layout = a.entities.layouts.get(id);
+        const expanded = layout != null and layout.?.len == def.parameters.len;
+        if (!expanded and def.parameters.len != heads[id].len) continue;
         const first = a.tree.firstToken(node);
         const last = a.tree.lastToken(node);
         var calls: std.ArrayList(SymbolicBody.Call) = .empty;
-        for (siteRange(Site, call_sites.items, first, last)) |site| {
-            const call = a.tree.fullCall(site.node).?;
-            const callee = a.names.relations.get(try Names.resolveName(a, call.name)) orelse continue;
-            if (callee >= heads.len) continue;
+        const nodes = nodesBetween(a, first, last);
+        for (nodes) |site| {
+            const access = resolvedAccess(a, site) orelse continue;
+            const callee = access.callee;
+            const reader: u32 = @intCast(bodies.items.len);
+            if (readers[callee].getLastOrNull() != reader) try readers[callee].append(a.scratch, reader);
+            if (a.names.tags[site] != .call) continue;
             const width = heads[callee].len;
-            const arguments = call.arguments;
+            const arguments = access.arguments;
             if (arguments.len == width) {
                 try calls.append(a.scratch, .{ .callee = callee, .arguments = arguments });
-            } else if (a.entities.layouts.get(callee)) |layout| {
-                if (layout.len != arguments.len) continue;
-                const expanded = try a.scratch.alloc(Ast.Node.Index, width);
-                for (arguments, layout) |arg, param| @memset(expanded[param.column..][0..param.width], arg);
-                try calls.append(a.scratch, .{ .callee = callee, .arguments = expanded });
+            } else if (a.entities.layouts.get(callee)) |callee_layout| {
+                if (callee_layout.len != arguments.len) continue;
+                const flattened = try a.scratch.alloc(Ast.Node.Index, width);
+                for (arguments, callee_layout) |arg, param| @memset(flattened[param.column..][0..param.width], arg);
+                try calls.append(a.scratch, .{ .callee = callee, .arguments = flattened });
             }
         }
-        var reads: std.ArrayList(SymbolicBody.Read) = .empty;
-        for (siteRange(Site, read_sites.items, first, last)) |site| {
-            const callee = a.names.relations.get(try Names.resolveName(a, Names.readOf(a, site.node).?.name)) orelse continue;
-            if (callee < heads.len) try reads.append(a.scratch, .{ .callee = callee, .token = site.token });
-        }
         var equations: std.ArrayList([2]Ast.Node.Index) = .empty;
-        for (siteRange(Site, equation_sites.items, first, last)) |site| {
-            const data = a.tree.nodeData(site.node);
+        for (nodes) |site| {
+            if (a.names.tags[site] != .equal and a.names.tags[site] != .local_binding) continue;
+            const data = a.tree.nodeData(site);
             if (data == .binding) {
                 const binding = data.binding;
                 if (a.tree.listItems(binding.name)) |names| {
@@ -137,28 +138,26 @@ pub fn markSymbolicHeads(a: *Analyzer) Error!void {
                 } else try equations.append(a.scratch, .{ binding.name, binding.value });
             } else try equations.append(a.scratch, data.node_and_node);
         }
-        const keyed = def.kind == .choose_decl or def.kind == .require_decl or def.kind == .expect_decl;
-        const layout = a.entities.layouts.get(id);
-        const expanded = layout != null and layout.?.len == def.parameters.len;
-        const parameters = try a.scratch.alloc(?[]const u8, if (keyed or (!expanded and def.parameters.len != heads[id].len)) 0 else heads[id].len);
-        if (parameters.len != 0) for (def.parameters, 0..) |marked, i| {
-            const param = if (a.tree.nodeTag(marked) == .key_binding) a.tree.nodeData(marked).node else marked;
-            const name: ?[]const u8 = switch (a.tree.nodeTag(param)) {
-                .typed_binding => a.tree.tokenSlice(a.tree.nodeMainToken(a.tree.nodeData(param).binding.name)),
-                .identifier => a.tree.tokenSlice(a.tree.nodeMainToken(param)),
-                else => null,
-            };
+        const parameters = try a.scratch.alloc(Ast.Node.Index, heads[id].len);
+        for (def.parameters, 0..) |marked, i| {
+            const name = variableOf(a, marked);
             if (expanded) {
                 const p = layout.?[i];
                 @memset(parameters[p.column..][0..p.width], name);
             } else parameters[i] = name;
-        };
-        bodies.appendAssumeCapacity(.{ .relation = id, .parameters = parameters, .calls = calls.items, .reads = reads.items, .equations = equations.items });
+        }
+        bodies.appendAssumeCapacity(.{ .relation = id, .parameters = parameters, .calls = calls.items, .held = held, .equations = equations.items });
     }
-    var helpers = false;
-    while (true) {
-        var changed = false;
-        for (bodies.items) |*body| {
+    var pending = try Calls.Worklist.init(a.scratch, bodies.items.len);
+    // Helpers last: by then a column still unmarked is one no definition
+    // computes from decisions. Both rounds start only at symbolic heads.
+    for ([_]bool{ false, true }) |helpers| {
+        for (heads, readers) |marks, consumers| {
+            if (std.mem.indexOfScalar(bool, marks, true) == null) continue;
+            for (consumers.items) |reader| pending.add(reader);
+        }
+        while (pending.pop()) |index| {
+            const body = &bodies.items[index];
             var grew = true;
             while (grew) {
                 grew = false;
@@ -166,35 +165,30 @@ pub fn markSymbolicHeads(a: *Analyzer) Error!void {
                     const marks = heads[call.callee];
                     var passes = false;
                     for (call.arguments, marks) |argument, mark| {
-                        const name = variableName(a, argument) orelse continue;
+                        const variable = variableOf(a, argument);
                         if (mark) {
-                            if (try markHeld(a, body, name)) grew = true;
-                        } else if (body.holds(name)) passes = true;
+                            if (body.mark(variable)) grew = true;
+                        } else if (held[variable]) passes = true;
                     }
                     if (!helpers or !passes) continue;
                     for (call.arguments) |argument| {
-                        if (try markHeld(a, body, variableName(a, argument) orelse continue)) grew = true;
+                        if (body.mark(variableOf(a, argument))) grew = true;
                     }
                 }
                 for (body.equations) |sides| for ([_]usize{ 0, 1 }) |side| {
-                    if (!readsHeld(a, body, heads, sides[side])) continue;
-                    if (try markOperands(a, body, sides[1 - side])) grew = true;
+                    if (!readsHeld(a, body, sides[side])) continue;
+                    if (markOperands(a, body, sides[1 - side])) grew = true;
                 };
             }
-            if (body.parameters.len == 0) continue;
+            var changed = false;
             for (body.parameters, heads[body.relation]) |parameter, *mark| {
-                if (mark.* or !body.holds(parameter orelse continue)) continue;
+                if (mark.* or !held[parameter]) continue;
                 mark.* = true;
                 changed = true;
             }
+            if (changed) for (readers[body.relation].items) |reader| pending.add(reader);
         }
-        // Helpers last: by then a column still unmarked is one no
-        // definition computes from decisions.
-        if (changed) continue;
-        if (helpers) break;
-        helpers = true;
     }
-    a.inference.symbolic_heads = heads;
 }
 
 /// The declaration holding `node`: the first at or after it.
@@ -228,32 +222,43 @@ pub fn nodesBetween(a: *const Analyzer, first: Ast.TokenIndex, last: Ast.TokenIn
     return nodes[low..end];
 }
 
-/// The sites of `sites` (ordered by `token`) from token `first` to
-/// `last`.
-fn siteRange(comptime Site: type, sites: []const Site, first: Ast.TokenIndex, last: Ast.TokenIndex) []const Site {
-    var low: usize = 0;
-    var high: usize = sites.len;
-    while (low < high) {
-        const mid = low + (high - low) / 2;
-        if (sites[mid].token < first) low = mid + 1 else high = mid;
+/// A read uses the relation's value; a call can discard symbolic columns
+/// with `_`. Consult the current head marks during fixed-point iteration.
+pub fn readsDecisionValues(a: *const Analyzer, index: Ast.Node.Index) bool {
+    for (nodesBetween(a, a.tree.firstToken(index), a.tree.lastToken(index))) |node| {
+        if (readsDecisionAt(a, node)) return true;
     }
-    var end = low;
-    while (end < sites.len and sites[end].token <= last) end += 1;
-    return sites[low..end];
+    return false;
 }
 
-/// Whether the term `index` reads a variable of `body.held` or a
-/// column marked in `heads` (`make[p]`), in a reducer too.
-fn readsHeld(a: *const Analyzer, body: *const SymbolicBody, heads: []const []const bool, index: Ast.Node.Index) bool {
-    const first = a.tree.firstToken(index);
-    const last = a.tree.lastToken(index);
-    for (body.reads) |read| {
-        if (read.token < first or read.token > last) continue;
-        if (std.mem.indexOfScalar(bool, heads[read.callee], true) != null) return true;
+pub fn resolvedAccess(a: *const Analyzer, node: Ast.Node.Index) ?SymbolicBody.Call {
+    const call = switch (a.names.tags[node]) {
+        .read => Names.readOf(a, node).?,
+        .call => a.tree.fullCall(node).?,
+        else => return null,
+    };
+    const name = a.names.resolved_names[call.name] orelse return null;
+    const id = a.names.relations.get(name) orelse return null;
+    if (id >= a.provisional.heads.len) return null;
+    return .{ .callee = id, .arguments = call.arguments };
+}
+
+fn readsDecisionAt(a: *const Analyzer, node: Ast.Node.Index) bool {
+    const call = resolvedAccess(a, node) orelse return false;
+    const marks = a.provisional.heads[call.callee];
+    if (a.names.tags[node] != .call) return std.mem.indexOfScalar(bool, marks, true) != null;
+    if (call.arguments.len != marks.len) return false;
+    for (call.arguments, marks) |arg, mark| {
+        if (!mark) continue;
+        if (a.tree.nodeTag(arg) != .identifier or !std.mem.eql(u8, a.tree.tokenSlice(a.tree.nodeMainToken(arg)), "_")) return true;
     }
-    if (body.held.items.len == 0) return false;
-    for (first..last + 1) |token| {
-        if (a.tree.tokenTag(@intCast(token)) == .identifier and body.holds(a.tree.tokenSlice(@intCast(token)))) return true;
+    return false;
+}
+
+fn readsHeld(a: *const Analyzer, body: *const SymbolicBody, index: Ast.Node.Index) bool {
+    if (body.held[variableOf(a, index)]) return true;
+    for (nodesBetween(a, a.tree.firstToken(index), a.tree.lastToken(index))) |node| {
+        if (body.held[a.names.variables[node]] or readsDecisionAt(a, node)) return true;
     }
     return false;
 }
@@ -262,79 +267,17 @@ fn readsHeld(a: *const Analyzer, body: *const SymbolicBody, heads: []const []con
 /// its identifiers outside reducers and outside the brackets of a read
 /// (keys are data), other than names of relations, the entity of a field
 /// read (`j.cpu` is data) and the field.
-fn markOperands(a: *Analyzer, body: *SymbolicBody, index: Ast.Node.Index) Allocator.Error!bool {
-    if (a.tree.nodeTag(index) == .identifier and a.tree.nodeData(index) == .node) return markHeld(a, body, a.tree.tokenSlice(a.tree.nodeMainToken(index)));
-    var grew = false;
-    var depth: usize = 0;
-    const last = a.tree.lastToken(index);
-    for (a.tree.firstToken(index)..last + 1) |i| {
-        const token: Ast.TokenIndex = @intCast(i);
-        switch (a.tree.tokenTag(token)) {
-            .brace_open, .bracket_open => depth += 1,
-            .brace_close, .bracket_close => depth -= 1,
-            .identifier => {
-                if (depth != 0) continue;
-                if (token > 0 and (a.tree.tokenTag(token - 1) == .period or a.tree.tokenTag(token - 1) == .double_colon)) continue;
-                if (token < last) switch (a.tree.tokenTag(token + 1)) {
-                    .period, .brace_open, .bracket_open, .double_colon => continue,
-                    else => {},
-                };
-                if (try markHeld(a, body, a.tree.tokenSlice(token))) grew = true;
-            },
-            else => {},
-        }
+fn markOperands(a: *const Analyzer, body: *const SymbolicBody, index: Ast.Node.Index) bool {
+    const node = a.ungrouped(index);
+    const data = a.tree.nodeData(node);
+    switch (a.names.tags[node]) {
+        .identifier, .typed_binding => return body.mark(variableOf(a, node)),
+        .negate => return markOperands(a, body, data.node),
+        .cast => return markOperands(a, body, data.node_and_node[0]),
+        .add, .subtract, .multiply, .divide, .remainder, .field_default => {
+            const left = markOperands(a, body, data.node_and_node[0]);
+            return markOperands(a, body, data.node_and_node[1]) or left;
+        },
+        else => return false,
     }
-    return grew;
-}
-
-/// Whether the body being lowered passes the variable `name` to a call
-/// at a column that holds decision values (`symbolic_heads`): the call
-/// binds it, so `name = sum { ... }` compares the two and does not define
-/// `name`. Names are unique along a scope chain (no shadowing); a
-/// same-named variable of a sibling scope only costs the comparison.
-fn boundSymbolically(a: *Analyzer, name: []const u8) Error!bool {
-    const tags = a.tree.nodes.items(.tag);
-    for (nodesBetween(a, a.lowering.body_tokens[0], a.lowering.body_tokens[1])) |index| {
-        if (tags[index] != .call) continue;
-        const call = a.tree.fullCall(index).?;
-        const id = a.names.relations.get(try Names.resolveName(a, call.name)) orelse continue;
-        if (id >= a.inference.symbolic_heads.len) continue;
-        const marks = a.inference.symbolic_heads[id];
-        const arguments = call.arguments;
-        if (marks.len != arguments.len) continue;
-        for (arguments, marks) |argument, symbolic| {
-            if (!symbolic or a.tree.nodeTag(argument) != .identifier) continue;
-            if (std.mem.eql(u8, a.tree.tokenSlice(a.tree.nodeMainToken(argument)), name)) return true;
-        }
-    }
-    return false;
-}
-
-/// `x = sum { ... }` with `x` a variable the reducer does not read and a
-/// data value: the reducer defines `x` itself, as an aggregate result.
-/// Wherever something else binds `x`, the planner then joins on it, which
-/// for data is the same as comparing. Null otherwise: a reducer that reads
-/// decisions, or an `x` a call binds to a decision value
-/// (`boundSymbolically`), would join on a decision value, which selects no
-/// row. The equation is then an ordinary one, and `Core` decides whether
-/// it defines `x` or compares (`forall m, d where demand(m, d) { sum {
-/// ... } = d }` compares).
-pub fn reducerEquation(a: *Analyzer, n: Ast.Node, negative: bool) Error!?Ref {
-    const operands = n.data.node_and_node;
-    for ([_]usize{ 0, 1 }) |side| {
-        const target = a.ungrouped(operands[side]);
-        const other = a.ungrouped(operands[1 - side]);
-        if (a.tree.nodeTag(target) != .reducer or a.tree.nodeTag(other) != .identifier or a.tree.nodeData(other) == .node) continue;
-        const name = a.tree.tokenSlice(a.tree.nodeMainToken(other));
-        if (std.mem.eql(u8, name, "_") or a.decisionOperand(other) != null) continue;
-        const variable = a.lookup(name) orelse continue;
-        const first = a.tree.nodeMainToken(target);
-        const reads = for (first..a.tree.lastToken(target) + 1) |token| {
-            if (a.tree.tokenTag(@intCast(token)) == .identifier and std.mem.eql(u8, a.tree.tokenSlice(@intCast(token)), name)) break true;
-        } else false;
-        if (reads) continue;
-        if (requirements.readsDecisionValues(a, target) or try boundSymbolically(a, name)) continue;
-        return try reducers.lowerReducer(a, target, variable, negative);
-    }
-    return null;
 }

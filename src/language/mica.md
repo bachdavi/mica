@@ -18,10 +18,11 @@ bindings to consider and what to compute for each one.
 | **Term**: yields a value when defined | `price[i] * 2` | In arithmetic, call arguments, comparisons, value definitions, objectives and output columns |
 | **Formula**: a condition on bindings | `price[i] > 5 and i in item` | In rules, `where`, `if`, quantifiers, requirements and expectations |
 
-`price(i, v)` is a **call**: a formula matching a whole row. `price[i]`
+`price(i, v)` is a **relation call**: a formula matching a whole row. `price[i]`
 is a **read**: a term giving the value for a key. `i in price` uses only
 the keys. The same `in` introduces a name in `forall i in price { ... }`
-and tests an existing expression in `i + 1 in price`.
+and tests an existing expression in `i + 1 in price`. A **function call**
+such as `std::math::round(price[i])` computes a value from its arguments.
 
 Declarations put those pieces together:
 
@@ -29,6 +30,7 @@ Declarations put those pieces together:
 |---|---|---|
 | Name something locally | `let` | A term, formula or domain; at module scope, a constant term only |
 | Describe known rows | `define` | Literal rows, a formula, or a term for an unnamed result |
+| Compute a scalar from caller-supplied inputs | `function` | A term, or a guarded assignment to a named result |
 | Introduce unknown values | `choose` | Optional formula restricting keys, bounds or candidates |
 | Constrain a solution | `require` | Formula involving decisions |
 | Check data or a result | `expect` | Formula that should hold without constraining the solver |
@@ -141,9 +143,11 @@ local to that call. It is not a term or a name you can bind.
 
 ### Exact key domains
 
-`i: i64` says what type `i` has. It doesn't enumerate integers or require
-a result for every item. `i in item` in a keyed head supplies the keys and
-requires **exactly one** result for each, with no extras.
+In a `define` or `choose` head, `i: i64` constrains the type of `i`.
+The rows or body must supply its values. This holds even for an entity
+type: `p: Product` doesn't enumerate products. By contrast, `p in Product`
+in a keyed head supplies the keys and requires **exactly one** result
+for each, with no extras.
 
 ```mica
 define product { "tea"; "coffee" }
@@ -201,7 +205,7 @@ whole body. A `for` in an aggregate or comprehension also scopes over
 the terms and local bindings *before* it. Nested scopes can use outer
 names but cannot redeclare them. Sibling scopes can reuse names.
 
-Every variable you enumerate needs a finite source. A positive call,
+Every variable you enumerate needs a finite source. A positive relation call,
 membership, a read or equality to a known value can provide one.
 `i > 0`, `not closed(i)` and `price[i] orelse 0` cannot: each could hold
 or produce a value for arbitrarily many keys.
@@ -217,28 +221,42 @@ is a term, while `root = std::math::sqrt(x)` binds the result in a formula.
 
 ### Functions and relations
 
-Every `define` must supply a finite range for its columns, even if every
-caller passes a literal. Use `function` when the caller supplies the inputs.
+A `function` computes at most one scalar from typed inputs supplied by
+the caller. Use `define` instead when you need a set of rows you can
+iterate over. A definition must supply its own finite range of keys.
 
 ```mica
-use std::math::max;
-define price(i: i64) -> f64 { (1, 12.0); (2, 8.0) }
-function net(i: i64, discount: f64) -> f64 {
-    max(0.0, price[i] - discount)
+entity Product(id: string) { price: f64 }
+define Product { ("tea", 12.0); ("coffee", 8.0) }
+
+// The field read supplies products; the comparison keeps only tea.
+define premium(p: Product) { p.price >= 10.0 }
+
+// The caller supplies p. Only premium products get a discount.
+function discount(p: Product) -> (v: f64) {
+    premium(p) and v = 2.0
 }
-function percent(s: string) -> (v: f64) {
-    s != "" and v = (s as f64) / 100.0
+function net(price: f64, saving: f64) -> f64 {
+    std::math::max(0.0, price - saving)
 }
-output offers { for i in price { i, cost: net(i, 3.0), rate: percent("") orelse 0.0 } }
+
+// The domain supplies every product, including those without a discount.
+define offer(p in Product) -> f64 { net(p.price, discount(p) orelse 0.0) }
+output offers { for p in offer { p, original: p.price, final: offer[p] } }
 ```
 
-Functions take typed inputs and return one scalar. A named result allows
-a guard followed by `v = expression`. A missing lookup or false guard
-gives no value; `orelse` supplies a default. It does not catch arithmetic
-or conversion errors. Calls expand in place and may nest, but cannot recurse.
-Even a function backed by a finite table cannot enumerate its inputs:
-write `for i in price`, not `for i in net`. `price(i, p)` matches a row,
-`price[i]` reads a value, and `net(i, 3.0)` computes a value.
+`net` returns the value of its body. `discount` names its result so it
+can guard the assignment `v = 2.0`. Tea costs 10.0 after the discount.
+For coffee the guard fails, so `orelse 0.0` supplies zero and coffee
+still costs 8.0. A missing lookup can also leave a function without a
+value. `orelse` doesn't catch arithmetic or conversion errors.
+
+Call a function with parentheses, even with no inputs:
+`function fee() -> f64 { 2.0 }` is called as `fee()`.
+Bind a result with `v = net(12.0, 2.0)`.
+Calls expand in place and may nest, but cannot recurse. Even a function
+that reads a finite table cannot enumerate its inputs. Use `for p in offer`
+to visit the keys and `offer[p]` to read the result.
 
 ### Conditional expressions
 
@@ -310,9 +328,10 @@ fails and its negation holds. `price[i] <= 5` still needs a row.
 Use `fee orelse 0.0` for a scalar or `cost[k] orelse 0.0` for a keyed read.
 Group arithmetic after `orelse`: `(cost[k] orelse 2) * 3` triples either
 value; `cost[k] orelse (2 * 3)` uses 6 only for missing rows. The ungrouped
-`cost[k] orelse 2 * 3` is an error. Directly in a call, `v orelse d` binds
+`cost[k] orelse 2 * 3` is an error. Directly in a relation call, `v orelse d` binds
 `v` as described below. To pass a defaulted scalar value there, write
-`(fee orelse 0.0)` or `fee[] orelse 0.0`.
+`(fee orelse 0.0)` or `fee[] orelse 0.0`. In a function call,
+`f(fee orelse 0.0)` already passes the defaulted value.
 
 The default applies only where the row is absent. A missing argument
 also makes a read absent: `num[raw[k]] orelse 1.0` covers either missing
@@ -767,6 +786,20 @@ a key with missing data, supply a meaningful default. In a `choose`
 inequality, `v <= cap[i] orelse unbounded` omits just this upper bound
 when `cap[i]` is absent. The same works for lower bounds. Bind `i`
 independently, for example with `i in item` in the head.
+
+```mica
+define item { 1; 2 }
+define cap(i: i64) -> f64 { (1, 5.0) }
+choose qty(i in item) -> (v: integer) {
+    v >= 1 and v <= cap[i] orelse unbounded
+}
+minimize total { std::sum { qty[i] for i in item } }
+output quantities { for i in item { i, units: qty[i] } }
+```
+
+Item 1 has bounds 1 through 5. Item 2 has just the lower bound of 1.
+Both appear in the output. Replacing `unbounded` with `0` would give
+item 2 conflicting bounds.
 
 ### Choosing an entity
 

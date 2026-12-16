@@ -14,7 +14,6 @@ const Declarations = @import("Declarations.zig");
 const Lowering = @import("Lowering.zig");
 const Names = @import("Names.zig");
 const Types = @import("Types.zig");
-const reducers = @import("aggregates.zig");
 const cast_analysis = @import("casts.zig");
 const change_analysis = @import("changes.zig");
 const requirements = @import("checks.zig");
@@ -67,6 +66,7 @@ builder: Builder = .{},
 decls: Declarations = .{},
 names: Names = .{},
 inference: Types = .{},
+provisional: symbolic_analysis.Facts = .{},
 lowering: Lowering = .{},
 
 entities: entity_analysis.State = .{},
@@ -420,15 +420,25 @@ fn validateDefinitions(a: *Analyzer) Error!void {
         defer profile.endBlock(block);
         try cast_analysis.checkCasts(a);
     }
-    var bindings = safety.init(a);
-    try bindings.inlineBoundRelations();
+    // Check the source definitions independently. Expanding first could
+    // let a function's internal joins supply an unbound caller argument.
+    const bindings = safety.init(a);
+    try bindings.checkSafety(a.builder.definitions.items);
+    try recursion.checkRecursion(a);
+    {
+        const block = profile.beginBlock("air.expand_functions");
+        defer profile.endBlock(block);
+        try optimize.expandFunctions(a.scratch, a.gpa, a.builder.relations.items, &a.builder.definitions, &a.builder.instructions);
+        // Types are finalized; copied instructions carry their own types.
+        try a.inference.inst_types.appendNTimes(a.scratch, null, a.builder.instructions.items.len - a.inference.inst_types.items.len);
+    }
+    const reports = a.builder.definitions.items.len;
     {
         const block = profile.beginBlock("air.build_cast_reports");
         defer profile.endBlock(block);
         try cast_analysis.buildCastReports(a);
     }
-    try bindings.checkSafety();
-    try recursion.checkRecursion(a);
+    try bindings.checkSafety(a.builder.definitions.items[reports..]);
 }
 
 fn buildLocations(a: *Analyzer) Allocator.Error!void {
@@ -733,15 +743,7 @@ fn lowerObjective(a: *Analyzer, index: Ast.Node.Index, def: Ast.full.Definition,
     params[0] = try a.emit(token, .{ .arg = "value" }, ty);
     const parts = a.tree.nodeData(body).reducer;
     assert(parts.variables == 0 and parts.body == 0);
-    const mark = a.lowering.pending.items.len;
-    const term = a.ungrouped(parts.value);
-    const term_token = a.tree.firstToken(parts.value);
-    var formula = if (a.tree.nodeTag(term) == .reducer) try reducers.lowerReducer(a, term, params[0], false) else equation: {
-        const value = try Lowering.lowerTerm(a, parts.value);
-        try Types.unify(a, ty, a.inference.inst_types.items[value].?, term_token);
-        break :equation try a.emit(term_token, .{ .equal = .{ .lhs = params[0], .rhs = value } }, null);
-    };
-    formula = try Lowering.wrapPending(a, mark, formula);
+    const formula = try Lowering.lowerResult(a, parts.value, params[0]);
     a.lowering.bindings.clearRetainingCapacity();
     try a.finishDefinition(params, &.{}, formula);
 }

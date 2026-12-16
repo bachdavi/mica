@@ -1,0 +1,265 @@
+// A synthetic ring. Each product travels an odd number of hops, so
+// every supplier has a customer and every customer has a supplier.
+module calendar;
+use calendar::{Week, ceiling, shutdown};
+use std::{count, sum};
+
+define depot {
+    0..128
+}
+define width -> i64 {
+    count { for d in depot } as i64
+}
+define product {
+    0..16
+}
+entity Slot(d: i64, p: i64);
+define Slot(d, p) {
+    depot(d) and
+    product(p)
+}
+define schedule(k: Slot, w: Week) {
+    k in Slot and
+    w in Week
+}
+define route(k in Slot) -> (destination: i64, distance: i64) {
+    distance = 2 * k.p + 1 and
+    destination = (k.d + distance) % width
+}
+define journey(k in Slot) -> (destination: i64, distance: i64) {
+    route[k]
+}
+define arrival(k: Slot, s: Slot) {
+    k in Slot and
+    s in Slot and
+    journey[s].destination = k.d and
+    k.p = s.p
+}
+function surplus(k: Slot, w: Week) -> f64 {
+    ((1 - 2 * (k.d % 2)) * (4 + (k.p + w.n) % 5)) as f64
+}
+
+// Some lanes have a handling surcharge. The last raw reference is
+// deliberately unmatched; it must not create a new rate.
+define prices {
+    (1, 1.25);
+    (2, 1.5)
+}
+entity Rate(id: i64) { multiplier: f64 }
+define Rate(id, multiplier) {
+    prices(id as i64, multiplier)
+}
+define code(p: i64) -> i64 {
+    (0, 1);
+    (1, 2);
+    (2, 99)
+}
+define rate(p: i64) -> (r: Rate) {
+    r.id = code[p]
+}
+define factor(r in Rate) -> f64 {
+    r.multiplier
+}
+define tariff(p in product) -> f64 {
+    factor[rate[p]] orelse 1.0
+}
+function discounted(p: i64) -> f64 {
+    let x = factor[rate[p]] * 0.5;
+    x orelse 1.0
+}
+function priority(p: i64) -> f64 {
+    if p = 0 {
+        3.0
+    } else if p = 1 {
+        2.0
+    } else {
+        1.0
+    }
+}
+// Optional reporting helper: must type-check even without any call sites.
+function kilograms(grams: f64) -> f64 {
+    grams / 1000.0
+}
+
+choose load(k: Slot, w: Week) -> (sent: continuous, stored: continuous) {
+    schedule(k, w) and
+    sent >= 0.0 and
+    sent <= 20.0 and
+    stored >= 0.0 and
+    stored <= ceiling[w].units orelse unbounded
+}
+choose dispatch(k: Slot, w: Week) -> binary {
+    schedule(k, w)
+}
+
+define initial(k: Slot, w: Week) -> (v: f64) {
+    schedule(k, w) and
+    w.n = 0 and
+    k.d = 0 and
+    v = 1.0
+}
+function inbound(k: Slot, w: Week) -> f64 {
+    sum { load[s, w].sent for s in Slot where arrival(k, s) and schedule(s, w) } + (initial[k, w] orelse 0.0)
+}
+define opening(k: Slot, w: Week) -> (v: f64) {
+    schedule(k, w) and
+    w.n = 0 and
+    v = 0.0
+}
+define opening(k: Slot, w: Week) -> (v: f64) {
+    schedule(k, w) and
+    exists t in Week {
+        t.n + 1 = w.n and
+        v = load[k, t].stored
+    }
+}
+require conservation {
+    forall (k, w) in schedule {
+        opening[k, w] + inbound(k, w) + surplus(k, w) = load[k, w].stored + load[k, w].sent
+    }
+}
+require truck {
+    forall (k, w) in schedule {
+        load[k, w].sent >= 3.0 * dispatch[k, w] and
+        (dispatch[k, w] >= 1 or load[k, w].sent <= 0.0)
+    }
+}
+require shelf {
+    forall (k, w) in schedule {
+        load[k, w].stored <= 2.0
+    }
+}
+require closed {
+    forall (k, w) in schedule where shutdown(k.d) {
+        dispatch[k, w] = 0
+    }
+}
+
+// Eight handling classes share the same depot/week domain.
+function handling(d: i64, w: Week, c: i64) -> f64 {
+    sum { load[k, w].sent + 3.0 * dispatch[k, w] for k in Slot where k.d = d and k.p % 8 = c }
+}
+function workload(d: i64, w: Week) -> f64 {
+    handling(d, w, 0) + 2.0 * handling(d, w, 1) + 3.0 * handling(d, w, 2) + 4.0 * handling(d, w, 3) + 5.0 * handling(d, w, 4) + 6.0 * handling(d, w, 5) + 7.0 * handling(d, w, 6) + 8.0 * handling(d, w, 7)
+}
+require dock {
+    forall d, w where depot(d) and w in Week {
+        workload(d, w) <= 800.0
+    }
+}
+
+// Join each scheduled shipment to its inspection window. Only one of
+// the 64 candidate windows for a shipment is responsible for it.
+entity Window(id: i64);
+define Window {
+    0..64
+}
+define candidate(d: i64, p: i64, label: string, id: i64) {
+    depot(d) and
+    product(p) and
+    exists w in Week {
+        label = w.label
+    } and
+    id in 0..64
+}
+define inspection(k: Slot, w: Week, a: Window) {
+    k in Slot and
+    w in Week and
+    exists b in Window, i {
+        candidate(k.d, k.p, w.label, i) and
+        b.id = i and
+        i = (k.d + k.p + w.n) % 64 and
+        a = b
+    }
+}
+require inspectionLimit {
+    forall a in Window, w in Week {
+        sum { load[k, w].sent for k in Slot where inspection(k, w, a) } <= 500.0
+    }
+}
+
+// Reconstruct charges from two independent tables keyed by the same
+// shipment reference, both when grounding and when reporting the bill.
+function reference(k: Slot, w: Week) -> string {
+    ((k.d * 16 + k.p) * 8 + w.n) as string
+}
+define manifest(ref: string) -> (slot: Slot, period: Week, packs: string) {
+    schedule(slot, period) and
+    ref = reference(slot, period) and
+    packs = (1 + slot.p % 2) as string
+}
+define quote(ref: string) -> (price: string) {
+    exists k in Slot, w in Week {
+        ref = reference(k, w) and
+        price = (tariff[k.p] / ((1 + k.p % 2) as f64)) as string
+    }
+}
+function number(text: string) -> (v: f64) {
+    text != "" and
+    v = text as f64
+}
+define charge(ref in manifest) -> f64 {
+    number(manifest[ref].packs) * number(quote[ref].price)
+}
+define freight -> f64 {
+    sum { charge[r] * load[k, w].sent for k in Slot, r, w where manifest(r, k, w, _) }
+}
+minimize expense {
+    freight + sum {
+        priority(k.p) * dispatch[k, w] + discounted(k.p) * load[k, w].stored
+        for (k, w) in schedule
+    }
+}
+
+define volume(w in Week) -> f64 {
+    sum { load[k, w].sent for k }
+}
+// Link quoted shipments to their inspection groups in one join. Count
+// each member once rather than enumerating pairs within a group.
+define linked(a: Window, ref: string) {
+    exists k in Slot, w in Week {
+        inspection(k, w, a) and
+        ref in quote and
+        manifest(ref, k, w, _)
+    }
+}
+define members(a in Window) -> u64 {
+    count { for r where linked(a, r) }
+}
+expect rates {
+    count { for p, r where rate(p, r) } = 2 and
+    tariff[2] = 1.0
+}
+expect windows {
+    sum { members[a] for a in Window } = count { for (k, w) in schedule } and
+    count { for d, p, label, i where candidate(d, p, label, i) } = 64 * count {
+        for (k, w) in schedule
+    } and
+    count { for k in Slot, w in Week, a in Window where inspection(k, w, a) } = count {
+        for (k, w) in schedule
+    }
+}
+expect fields {
+    forall k in Slot, w, a, b where load(k, w, a, b) {
+        load[k, w].sent = a and
+        load[k, w].stored = b
+    }
+}
+expect reported {
+    forall w in Week {
+        volume[w] = sum { sent for k in Slot, sent where load(k, w, sent, _) }
+    }
+}
+output totals {
+    for w in Week {
+        starts: w.label,
+        shipped: volume[w],
+        remaining: sum { load[k, w].stored for k }
+    }
+}
+output audit {
+    billed: freight,
+    linkedRows: sum { members[a] for a in Window },
+    candidates: count { for d, p, label, i where candidate(d, p, label, i) },
+    inspected: count { for (k, w) in schedule where (k, w, _) in inspection }
+}

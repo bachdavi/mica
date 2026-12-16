@@ -19,7 +19,7 @@ fn now() i128 {
     return std.Io.Timestamp.now(std.testing.io, .awake).toNanoseconds();
 }
 
-const Counts = struct { variables: usize, requirements: usize, objectives: usize, rows: usize };
+const Counts = struct { variables: usize, requirements: usize, objectives: usize, rows: usize, coefficients: usize };
 
 /// Ground `source` `repetitions` times (to time small models); report the
 /// summed timings and return the counts of the last run for validation.
@@ -64,7 +64,7 @@ fn ground(bench: *Bench, source: [:0]const u8, repetitions: usize) !Counts {
     if (options.benchmark and std.process.Environ.containsConstant(std.testing.environ, "NATIVE_PROFILE")) profile.report();
     var requirements: usize = 0;
     for (model.roots) |root| requirements += @intFromBool(root.kind == .requirement);
-    const counts: Counts = .{ .variables = model.variables.len, .requirements = requirements, .objectives = model.matrix.objectives.len, .rows = model.matrix.lower.len };
+    const counts: Counts = .{ .variables = model.variables.len, .requirements = requirements, .objectives = model.matrix.objectives.len, .rows = model.matrix.lower.len, .coefficients = model.matrix.values.len };
     const seconds = @as(f64, @floatFromInt(@max(total, 1))) / std.time.ns_per_s;
     bench.report("throughput: {d:.0} constraints/s; {d} rows, {d} coefficients; affine forms={d}", .{ @as(f64, @floatFromInt(counts.requirements)) / seconds, counts.rows, model.matrix.values.len, grounding.form_offset.items.len });
     return counts;
@@ -151,6 +151,32 @@ test "benchmark: grounding aggregate 100k constraints 1M variables" {
 //     throughput: 103532 constraints/s; 25000 rows, 250000 coefficients; affine forms=275002
 test "benchmark: grounding aggregate over a join 25k constraints 250k variables" {
     try run(.joined, @src());
+}
+
+// Each correlated sum reads the group keys of the preceding stream, then
+// joins its result back to that stream. Opening both paths independently
+// doubles the work at each successive sum.
+test "benchmark: grounding sibling function aggregates" {
+    var bench: Bench = .init(@src());
+    defer bench.deinit();
+    const source =
+        \\define group(g: i64) { g in 0..100 }
+        \\define member(g: i64, i: i64) { group(g) and i in 0..12 }
+        \\choose x(g: i64, i: i64) -> (v: continuous) { member(g, i) }
+        \\function part(g: i64, n: i64) -> f64 {
+        \\    std::sum { v for i, v where x(g, i, v) and i = n }
+        \\}
+        \\function total(g: i64) -> f64 {
+        \\    part(g, 0) + part(g, 1) + part(g, 2) + part(g, 3) +
+        \\    part(g, 4) + part(g, 5) + part(g, 6) + part(g, 7) +
+        \\    part(g, 8) + part(g, 9) + part(g, 10) + part(g, 11)
+        \\}
+        \\require capacity { forall g in group { total(g) <= 10.0 } }
+    ;
+    const counts = try ground(&bench, source, if (options.benchmark) 100 else 1);
+    try std.testing.expectEqual(1200, counts.variables);
+    try std.testing.expectEqual(100, counts.rows);
+    try std.testing.expectEqual(1200, counts.coefficients);
 }
 
 // Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):

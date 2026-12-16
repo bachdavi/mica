@@ -178,47 +178,7 @@ pub fn quantified(a: *const Analyzer, body: Ast.Node.Index) bool {
 /// (instances are known before the solve); it is part of the constraint
 /// then, `not a or b`.
 pub fn selects(a: *const Analyzer, index: Ast.Node.Index) bool {
-    return !readsDecisionValues(a, a.tree.nodeData(index).node_and_node[0]);
-}
-
-/// Whether the formula `index` reads a column `symbolic_heads` marks: a
-/// read of one (`open[w]`) or a call that passes it something other
-/// than `_` (`make(p, m, u)`). Names come from the cache
-/// `markSymbolicHeads` filled.
-pub fn readsDecisionValues(a: *const Analyzer, index: Ast.Node.Index) bool {
-    const first = a.tree.firstToken(index);
-    const last = a.tree.lastToken(index);
-    const tags = a.tree.nodes.items(.tag);
-    for (symbolic_analysis.nodesBetween(a, first, last)) |node| {
-        switch (tags[node]) {
-            .read, .identifier, .field => {
-                const read = Names.readOf(a, @intCast(node)) orelse continue;
-                const id = cachedRelation(a, read.name) orelse continue;
-                if (std.mem.indexOfScalar(bool, a.inference.symbolic_heads[id], true) != null) return true;
-            },
-            .call => {
-                const call = a.tree.fullCall(@intCast(node)).?;
-                const id = cachedRelation(a, call.name) orelse continue;
-                const marks = a.inference.symbolic_heads[id];
-                if (call.arguments.len != marks.len) continue;
-                for (call.arguments, marks) |argument, mark| {
-                    if (mark and !isWildcard(a, argument)) return true;
-                }
-            },
-            else => {},
-        }
-    }
-    return false;
-}
-
-fn cachedRelation(a: *const Analyzer, name: Ast.Node.Index) ?RelationId {
-    const resolved = a.names.resolved_names[name] orelse return null;
-    const id = a.names.relations.get(resolved) orelse return null;
-    return if (id < a.inference.symbolic_heads.len) id else null;
-}
-
-fn isWildcard(a: *const Analyzer, index: Ast.Node.Index) bool {
-    return a.tree.nodeTag(index) == .identifier and std.mem.eql(u8, a.tree.tokenSlice(a.tree.nodeMainToken(index)), "_");
+    return !symbolic_analysis.readsDecisionValues(a, a.tree.nodeData(index).node_and_node[0]);
 }
 
 /// An expectation that quantifies. Its body is a chain of `forall`s and
@@ -408,14 +368,7 @@ fn lowerSideValue(a: *Analyzer, operand: Ast.Node.Index) Error!struct { param: R
     const token = a.tree.firstToken(operand);
     const columns = a.inference.columns.items[a.lowering.relation];
     const param = try a.emit(token, .{ .arg = "value" }, columns[columns.len - 1]);
-    const mark = a.lowering.pending.items.len;
-    const term = a.ungrouped(operand);
-    const formula = if (a.tree.nodeTag(term) == .reducer) try reducers.lowerReducer(a, term, param, false) else equation: {
-        const value = try Lowering.lowerTerm(a, operand);
-        try Types.unify(a, columns[columns.len - 1], a.inference.inst_types.items[value].?, token);
-        break :equation try a.emit(token, .{ .equal = .{ .lhs = param, .rhs = value } }, null);
-    };
-    return .{ .param = param, .formula = try Lowering.wrapPending(a, mark, formula) };
+    return .{ .param = param, .formula = try Lowering.lowerResult(a, operand, param) };
 }
 
 /// The `for` variables of an `epigraph` are keys of the requirement's
@@ -427,20 +380,18 @@ fn checkElementKeys(a: *Analyzer, e: Epigraph) Error!void {
     const first = a.tree.firstToken(r.body);
     const last = a.tree.lastToken(r.body);
     const kind = @tagName(a.names.aggregate_kinds[e.reducer].?);
-    const tags = a.tree.nodes.items(.tag);
     for (symbolic_analysis.nodesBetween(a, first, last)) |index| {
-        if (tags[index] != .call) continue;
-        const call = a.tree.fullCall(index).?;
-        const id = a.names.relations.get(try Names.resolveName(a, call.name)) orelse continue;
-        if (id >= a.inference.symbolic_heads.len) continue;
-        const marks = a.inference.symbolic_heads[id];
+        if (a.names.tags[index] != .call) continue;
+        const call = symbolic_analysis.resolvedAccess(a, index) orelse continue;
+        const id = call.callee;
+        const marks = a.provisional.columns(id);
         const arguments = call.arguments;
         if (marks.len != arguments.len) continue;
         for (arguments, marks) |argument, symbolic| {
             if (!symbolic or Lowering.isAnything(a, argument)) continue;
             const name = symbolic_analysis.variableName(a, argument) orelse continue;
             for (a.tree.listItems(r.variables).?) |variable| {
-                if (!std.mem.eql(u8, a.tree.tokenSlice(a.tree.nodeMainToken(variable)), name)) continue;
+                if (symbolic_analysis.variableOf(a, variable) != symbolic_analysis.variableOf(a, argument)) continue;
                 const relation_name = a.builder.relations.items[id].name;
                 const failure = a.fail(.stage, a.tree.nodeMainToken(argument), "'{s}' holds a value of decision '{s}', but the `for` variables of a {s} that bounds a requirement name its constraints, one per element, so they must be data", .{ name, relation_name, kind });
                 if (failure == error.AnalysisFailed) a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "List only keys after `for` and read the value in the term, e.g. `{s} {{ {s}[k] for k where ... }}`.", .{ kind, relation_name });

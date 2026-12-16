@@ -189,7 +189,7 @@ pub fn inactiveRows(gpa: std.mem.Allocator, model: *const Model, values: []const
     var inactive = try std.DynamicBitSetUnmanaged.initEmpty(gpa, model.matrix.lower.len);
     for (model.alternatives) |alt| {
         if ((values[alt.indicator] >= 0.5) == alt.active) continue;
-        for (alt.start..alt.end) |row| if (alt.native(&model.matrix, row)) {
+        for (alt.start..alt.end) |row| if (alt.native(row)) {
             inactive.set(row);
         };
     }
@@ -204,8 +204,10 @@ pub fn alternativeExcess(m: *const Model.Matrix, alternative: Model.Alternative,
         return @max(0, @abs(values[alternative.indicator] - on) - integrality_tolerance);
     }
     var excess: f64 = 0;
-    for (alternative.start..alternative.end) |row| {
-        excess = @max(excess, position(alternative.statedActivity(m, row, values), m.lower[row], m.upper[row]).excess);
+    const inf = std.math.inf(f64);
+    for (alternative.start..alternative.end, alternative.comparisons) |row, comparison| {
+        const activity = alternative.statedActivity(m, row, values);
+        excess = @max(excess, position(activity, if (comparison.upper) -inf else comparison.bound, if (comparison.upper) comparison.bound else inf).excess);
     }
     return excess;
 }

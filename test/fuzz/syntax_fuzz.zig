@@ -270,7 +270,7 @@ const Generator = struct {
                 else => if (g.slotHere()) |slot| {
                     const previous = if (g.tokens.items.len == 0) "" else g.tokens.items[g.tokens.items.len - 1];
                     const declares = switch (slot) {
-                        .relation => for ([_][]const u8{ "define", "choose", "output", "require", "expect", "minimize", "maximize" }) |keyword| {
+                        .relation => for ([_][]const u8{ "define", "function", "choose", "output", "require", "expect", "minimize", "maximize" }) |keyword| {
                             if (std.mem.eql(u8, previous, keyword)) break true;
                         } else false,
                         .entity => std.mem.eql(u8, previous, "entity"),

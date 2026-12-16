@@ -8,14 +8,10 @@
 //! `!=` rows become closed rows over integral terms (`Grounding.closed`; a
 //! `!=` splits its alternative in two), constant rows decide, duplicate
 //! and implied (superset) alternatives go, and rows common to all
-//! alternatives are stated once. Two or more alternatives left are lowered
-//! with big-M: a binary indicator per alternative (or the binary decision an
-//! alternative fixes, `open[w] >= 1`), each row relaxed by `M` times its
-//! indicator being off, and one row that some indicator is on
-//! (`SolverModel.Alternative`). `M` is the row's largest violation within
-//! the decisions' bounds, tightened first by bound propagation over the
-//! unconditional rows; a row its bounds already imply needs no indicator,
-//! and an unbounded one is an error (`UnboundedDisjunct`).
+//! alternatives are stated once. Surviving alternatives have binary guards
+//! and stated comparisons. Bound propagation on unconditional rows tightens
+//! each comparison's maximum violation. Solver preparation chooses how to
+//! encode each guard after grounding has finished.
 //!
 //! Lifetimes: the returned model owns everything in its arena; the Plan,
 //! Database, and Grounding may be released afterwards. Disjunctions waiting
@@ -24,6 +20,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Plan = @import("../planning/Plan.zig");
 const SolverModel = @import("../solver/Model.zig");
+const Constraints = @import("../solver/Constraints.zig");
 const Relation = @import("../storage/Relation.zig");
 const types = @import("../types.zig");
 const Database = @import("Database.zig");
@@ -35,8 +32,6 @@ const Propagation = @import("../solver/Propagation.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Options = struct {
-    /// At and above this M, store the stated row with a native guard.
-    native_threshold: ?f64 = null,
     batch_size: usize = 1024,
     disk_buffer: Relation.DiskIterator.BufferOptions = .{},
     /// Set to the relation a data-dependent error is about
@@ -140,6 +135,10 @@ pub fn absorb(gpa: Allocator, plan: *const Plan, state: *const Database, groundi
 /// Build the solver input after `Evaluator.execute` filled `state` and
 /// `grounding`. Roots are ordered stage by stage, rule by rule.
 pub fn build(gpa: Allocator, plan: *const Plan, state: *const Database, grounding: *Grounding, options: Options) Error!SolverModel {
+    return buildFor(gpa, plan, state, grounding, options, .linear);
+}
+
+pub fn buildFor(gpa: Allocator, plan: *const Plan, state: *const Database, grounding: *Grounding, options: Options, policy: Constraints.Policy) Error!SolverModel {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -178,25 +177,34 @@ pub fn build(gpa: Allocator, plan: *const Plan, state: *const Database, groundin
     try builder.lowerDisjunctions();
     const variables = try a.dupe(SolverModel.Variable, builder.indicators.items);
     try builder.starts.append(gpa, try Builder.solverIndex(builder.columns.items.len));
+    const input: Constraints = .{
+        .alternatives = builder.alternatives.items,
+        .matrix = .{
+            .lower = builder.lower.items,
+            .upper = builder.upper.items,
+            .starts = builder.starts.items,
+            .columns = builder.columns.items,
+            .values = builder.values.items,
+            .roots = builder.row_roots.items,
+            .objectives = builder.objectives.items,
+            .objective_columns = builder.objective_columns.items,
+            .objective_values = builder.objective_values.items,
+        },
+    };
+    var failed_root: ?u32 = null;
+    const prepared = input.prepare(a, policy, &failed_root) catch |err| {
+        if (failed_root) |root| return builder.fail(builder.roots.items[root].declaration, err);
+        return err;
+    };
     var model: SolverModel = .{
         .arena = undefined,
         .variables = variables,
         .roots = try a.dupe(SolverModel.Root, builder.roots.items),
-        .matrix = .{
-            .lower = try a.dupe(f64, builder.lower.items),
-            .upper = try a.dupe(f64, builder.upper.items),
-            .starts = try a.dupe(u32, builder.starts.items),
-            .columns = try a.dupe(u32, builder.columns.items),
-            .values = try a.dupe(f64, builder.values.items),
-            .roots = try a.dupe(u32, builder.row_roots.items),
-            .objectives = try a.dupe(SolverModel.Matrix.Objective, builder.objectives.items),
-            .objective_columns = try a.dupe(u32, builder.objective_columns.items),
-            .objective_values = try a.dupe(f64, builder.objective_values.items),
-        },
+        .matrix = prepared.matrix,
         .drops = try a.dupe(SolverModel.Drop, builder.drops.items),
         .expect_failures = try a.dupe(SolverModel.ExpectFailure, builder.expect_failures.items),
-        .alternatives = try a.dupe(SolverModel.Alternative, builder.alternatives.items),
-        .largest_big_m = .{ .value = builder.largest_big_m.value, .root = builder.largest_big_m.root },
+        .alternatives = prepared.alternatives,
+        .largest_big_m = prepared.largest_big_m,
     };
     try model.matrix.validate(variables.len, model.roots.len);
     model.arena = arena;
@@ -250,8 +258,7 @@ const Builder = struct {
     /// The solver's variables: the grounding's decisions, then indicators.
     /// Keys and names in the model arena `a`.
     indicators: std.ArrayList(SolverModel.Variable) = .empty,
-    alternatives: std.ArrayList(SolverModel.Alternative) = .empty,
-    largest_big_m: struct { value: f64 = 0, root: u32 = 0 } = .{},
+    alternatives: std.ArrayList(Constraints.Alternative) = .empty,
 
     /// A requirement instance with two or more alternatives, each a sorted
     /// set of closed rows, no row common to all of them.
@@ -534,7 +541,7 @@ const Builder = struct {
         return true;
     }
 
-    /// Lowers the pending disjunctions with big-M (module comment), then
+    /// Simplifies pending disjunctions using unconditional bounds, then
     /// orders the rows by root again. `indicators` holds the decisions.
     fn lowerDisjunctions(b: *Builder) Error!void {
         if (b.pending.items.len == 0) return;
@@ -548,8 +555,8 @@ const Builder = struct {
         for (b.pending.items) |pending| try b.lowerDisjunction(pending, lower, upper);
         try b.sortRowsByRoot(unordered);
         // Canonical order (as `run_results` loads them): by root, indicator, active.
-        std.mem.sort(SolverModel.Alternative, b.alternatives.items, {}, struct {
-            fn less(_: void, x: SolverModel.Alternative, y: SolverModel.Alternative) bool {
+        std.mem.sort(Constraints.Alternative, b.alternatives.items, {}, struct {
+            fn less(_: void, x: Constraints.Alternative, y: Constraints.Alternative) bool {
                 if (x.root != y.root) return x.root < y.root;
                 if (x.indicator != y.indicator) return x.indicator < y.indicator;
                 return !x.active and y.active;
@@ -594,7 +601,7 @@ const Builder = struct {
     }
 
     /// One closed row's side: `terms <= bound` (`upper`) or `>=`.
-    const Side = struct { row: Grounding.RowId, upper: bool, bound: f64, big_m: f64 };
+    const Side = struct { row: Grounding.RowId, upper: bool, bound: f64, violation: f64 };
 
     fn lowerDisjunction(b: *Builder, pending: Pending, lower: []const f64, upper: []const f64) Error!void {
         defer _ = b.scratch.reset(.retain_capacity);
@@ -618,12 +625,10 @@ const Builder = struct {
                 const hi = b.grounding.rounded(b.grounding.row_upper.items[row]);
                 if (range.min > hi or range.max < lo) break false;
                 if (range.max > hi) {
-                    if (b.options.native_threshold == null and !std.math.isFinite(range.max - hi)) return b.fail(pending.declaration, error.UnboundedDisjunct);
-                    try sides.append(a, .{ .row = row, .upper = true, .bound = hi, .big_m = range.max - hi });
+                    try sides.append(a, .{ .row = row, .upper = true, .bound = hi, .violation = range.max - hi });
                 }
                 if (range.min < lo) {
-                    if (b.options.native_threshold == null and !std.math.isFinite(lo - range.min)) return b.fail(pending.declaration, error.UnboundedDisjunct);
-                    try sides.append(a, .{ .row = row, .upper = false, .bound = lo, .big_m = lo - range.min });
+                    try sides.append(a, .{ .row = row, .upper = false, .bound = lo, .violation = lo - range.min });
                 }
             } else true;
             if (!possible) continue;
@@ -653,12 +658,8 @@ const Builder = struct {
             for (sides) |side| {
                 if (std.mem.indexOfScalar(u32, b.grounding.rowTerms(side.row).variables, literal.column) != null) break;
             } else {
-                const start = try solverIndex(b.lower.items.len);
-                for (sides) |side| try b.addBigM(pending.root, side, literal.column, !literal.active);
-                try b.alternatives.appendSlice(b.gpa, &.{
-                    .{ .root = pending.root, .indicator = literal.column, .active = literal.active, .literal = true, .start = 0, .end = 0 },
-                    .{ .root = pending.root, .indicator = literal.column, .active = !literal.active, .literal = false, .start = start, .end = try solverIndex(b.lower.items.len) },
-                });
+                try b.alternatives.append(b.gpa, .{ .root = pending.root, .indicator = literal.column, .active = literal.active, .literal = true, .start = 0, .end = 0 });
+                try b.addSwitchedRows(pending.root, sides, literal.column, !literal.active);
                 return;
             }
         };
@@ -687,9 +688,7 @@ const Builder = struct {
                     .origin = .indicator,
                 });
                 try coupling.put(a, indicator, 1);
-                const start = try solverIndex(b.lower.items.len);
-                for (alternative.sides) |side| try b.addBigM(pending.root, side, indicator, true);
-                try b.alternatives.append(b.gpa, .{ .root = pending.root, .indicator = indicator, .active = true, .literal = false, .start = start, .end = try solverIndex(b.lower.items.len) });
+                try b.addSwitchedRows(pending.root, alternative.sides, indicator, true);
             },
         };
         const Entry = struct { column: u32, value: f64 };
@@ -752,11 +751,14 @@ const Builder = struct {
         return .{ .min = min, .max = max };
     }
 
-    /// `terms + M·z <= bound + M`, or `terms - M·z >= bound - M`.
-    /// For an active-low indicator substitute `1 - z` for `z`.
-    fn addBigM(b: *Builder, root: u32, side: Side, indicator: u32, active: bool) Error!void {
-        const terms = b.grounding.rowTerms(side.row);
-        if (b.options.native_threshold) |threshold| if (side.big_m >= threshold) {
+    /// Store the comparisons as stated. Their maximum violations survive
+    /// per-instance scratch resets until the builder releases pending_arena.
+    fn addSwitchedRows(b: *Builder, root: u32, sides: []const Side, indicator: u32, active: bool) Error!void {
+        const start = try solverIndex(b.lower.items.len);
+        const violations = try b.pending_arena.allocator().alloc(f64, sides.len);
+        for (violations, sides) |*violation, side| {
+            violation.* = side.violation;
+            const terms = b.grounding.rowTerms(side.row);
             const infinity = std.math.inf(f64);
             try b.starts.append(b.gpa, try solverIndex(b.columns.items.len));
             try b.lower.append(b.gpa, if (side.upper) -infinity else side.bound);
@@ -764,24 +766,8 @@ const Builder = struct {
             try b.row_roots.append(b.gpa, root);
             try b.columns.appendSlice(b.gpa, terms.variables);
             try b.grounding.appendRounded(b.gpa, &b.values, terms.coefficients);
-            return;
-        };
-        const shift = if (active) side.big_m else 0;
-        try b.starts.append(b.gpa, try solverIndex(b.columns.items.len));
-        const inf = std.math.inf(f64);
-        try b.lower.append(b.gpa, if (side.upper) -inf else side.bound - shift);
-        try b.upper.append(b.gpa, if (side.upper) side.bound + shift else inf);
-        try b.row_roots.append(b.gpa, root);
-        try b.columns.ensureUnusedCapacity(b.gpa, terms.variables.len + 1);
-        const at = for (terms.variables, 0..) |variable, i| {
-            assert(variable != indicator);
-            if (variable > indicator) break i;
-        } else terms.variables.len;
-        b.columns.appendSliceAssumeCapacity(terms.variables);
-        b.columns.insertAssumeCapacity(b.columns.items.len - terms.variables.len + at, indicator);
-        try b.grounding.appendRounded(b.gpa, &b.values, terms.coefficients);
-        try b.values.insert(b.gpa, b.values.items.len - terms.variables.len + at, if (side.upper == active) side.big_m else -side.big_m);
-        if (side.big_m > b.largest_big_m.value) b.largest_big_m = .{ .value = side.big_m, .root = root };
+        }
+        try b.alternatives.append(b.gpa, .{ .root = root, .indicator = indicator, .active = active, .literal = false, .start = start, .end = try solverIndex(b.lower.items.len), .violations = violations });
     }
 
     /// A row of rounded terms (columns ascending).

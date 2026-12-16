@@ -9,6 +9,7 @@ const Lowering = @import("Lowering.zig");
 const Names = @import("Names.zig");
 const Types = @import("Types.zig");
 const entity_analysis = @import("entities.zig");
+const recursion = @import("recursion.zig");
 const safety = @import("safety.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -167,17 +168,17 @@ pub fn checkCasts(a: *Analyzer) Error!void {
 /// Per relation: whether it reads a decision, through any number of
 /// calls (`edges`).
 fn decisionReaders(a: *Analyzer) Allocator.Error![]bool {
-    const reads = try a.scratch.alloc(bool, a.builder.relations.items.len);
-    for (reads, a.builder.relations.items) |*read, signature| read.* = signature.kind == .variable;
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (a.builder.edges.items) |edge| if (edge.from < reads.len and reads[edge.to] and !reads[edge.from]) {
-            reads[edge.from] = true;
-            changed = true;
-        };
+    var decisions: std.ArrayList(RelationId) = .empty;
+    for (a.builder.relations.items, 0..) |signature, id| {
+        if (signature.kind == .variable) try decisions.append(a.scratch, @intCast(id));
     }
-    return reads;
+    if (decisions.items.len == 0) {
+        const reads = try a.scratch.alloc(bool, a.builder.relations.items.len);
+        @memset(reads, false);
+        return reads;
+    }
+    const callers = try recursion.dependencies(a, true);
+    return callers.reach(a.scratch, decisions.items);
 }
 
 /// Cast and contribution checks share the enclosing data bindings.
@@ -191,7 +192,7 @@ fn decisionReaders(a: *Analyzer) Allocator.Error![]bool {
 /// `or`, quantifiers (a `forall`'s domain included) and reducers. A
 /// conjunct that reads the cast's result, or a decision, does not
 /// guard it, nor does one left reading a variable that no remaining
-/// conjunct binds. Built after bound relations are inlined, so a cast
+/// conjunct binds. Built after functions are expanded, so a cast
 /// in a helper is reported in the context of each caller.
 pub fn buildCastReports(a: *Analyzer) Error!void {
     if (a.casts.sites.items.len == 0 and !a.casts.has_coverage) return;

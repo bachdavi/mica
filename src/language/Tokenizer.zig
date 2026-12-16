@@ -81,38 +81,19 @@ pub const Token = struct {
     };
 };
 
-const keywords = std.StaticStringMap(Token.Tag).initComptime(.{
-    .{ "define", .keyword_define },
-    .{ "function", .keyword_function },
-    .{ "let", .keyword_let },
-    .{ "if", .keyword_if },
-    .{ "orelse", .keyword_orelse },
-    .{ "choose", .keyword_choose },
-    .{ "require", .keyword_require },
-    .{ "minimize", .keyword_minimize },
-    .{ "maximize", .keyword_maximize },
-    .{ "output", .keyword_output },
-    .{ "module", .keyword_module },
-    .{ "use", .keyword_use },
-    .{ "and", .keyword_and },
-    .{ "or", .keyword_or },
-    .{ "not", .keyword_not },
-    .{ "exists", .keyword_exists },
-    .{ "forall", .keyword_forall },
-    .{ "in", .keyword_in },
-    .{ "for", .keyword_for },
-    .{ "where", .keyword_where },
-    .{ "else", .keyword_else },
-    .{ "true", .keyword_true },
-    .{ "false", .keyword_false },
-    .{ "implies", .keyword_implies },
-    .{ "entity", .keyword_entity },
-    .{ "expect", .keyword_expect },
-    .{ "insert", .keyword_insert },
-    .{ "remove", .keyword_remove },
-    .{ "update", .keyword_update },
-    .{ "as", .keyword_as },
-});
+const keywords = blk: {
+    const tags = std.enums.values(Token.Tag);
+    const prefix = "keyword_";
+    var entries: [tags.len]struct { []const u8, Token.Tag } = undefined;
+    var count = 0;
+    for (tags) |tag| {
+        const name = @tagName(tag);
+        if (!std.mem.startsWith(u8, name, prefix)) continue;
+        entries[count] = .{ name[prefix.len..], tag };
+        count += 1;
+    }
+    break :blk std.StaticStringMap(Token.Tag).initComptime(entries[0..count].*);
+};
 
 pub fn init(buffer: [:0]const u8) Tokenizer {
     return .{

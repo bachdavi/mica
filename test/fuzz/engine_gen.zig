@@ -471,7 +471,7 @@ const Body = struct {
         return try g.same("{s} = {s} as {t}", .{ y.name, x.name, y.ty });
     }
 
-    /// `std::math::<function>(x, y)` (or `pi(y)`): binds the `f64` `y`.
+    /// `y = std::math::<function>(x)` (or `y = pi()`).
     fn math(b: *Body, top: bool) !?Item {
         const g = b.g;
         const functions = [_][]const u8{ "sin", "cos", "asin", "sqrt", "floor", "degreesToRadians", "radiansToDegrees", "tan", "acos", "atan", "exp", "ln", "log10", "ceil", "round", "trunc" };
@@ -1175,12 +1175,13 @@ fn model(g: *Gen) !void {
     for (0..decisions) |i| {
         const kind = ([_][]const u8{ "continuous", "integer", "binary" })[g.below(3)];
         try g.decls.append(g.a, try g.same("choose x{d}(k: {t}) -> (v: {s}) {{ {s}(k{s}) and v >= 0.0 and v <= {d}.0 }}", .{ i, key, kind, rel.name, rest.written(), g.range(1, 9) }));
-        // Its sum, scaled, as a decision-dependent value.
+        // Compare direct arithmetic with the same expression expanded
+        // from a function in the aggregate's scope.
         const name = try g.relName("s");
         const scale = g.below(4);
         try g.decls.append(g.a, .{
             .o = try g.print("define {s} -> (t: f64) {{ t = sum {{ {d}.5 * v for k, v where x{d}(k, v) }} }}", .{ name, scale, i }),
-            .v = try g.print("define {s} -> (t: f64) {{ sum {{ v * {d}.5 for v, k where x{d}(k, v) }} = t }}", .{ name, scale, i }),
+            .v = try g.print("function scale{d}(v: f64) -> f64 {{ v * {d}.5 }}\ndefine {s} -> (t: f64) {{ sum {{ scale{d}(v) for v, k where x{d}(k, v) }} = t }}", .{ i, scale, name, i, i }),
         });
         try g.symbolic.append(g.a, name);
         // A lower bound for every key of the decision.

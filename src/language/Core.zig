@@ -294,7 +294,7 @@ const Elaborator = struct {
             .call => |call| {
                 if (e.projecting[call.relation]) return false;
                 for (call.arguments, 0..) |arg, column| {
-                    if (!e.isVariable(arg) or !e.keyColumn(call.relation, column)) continue;
+                    if (!e.isVariable(arg) or !e.air.relations[call.relation].identity().includes(column)) continue;
                     if (isKnown(hidden, arg) and !isKnown(known.items, arg)) return false;
                 }
                 for (call.arguments) |arg| if (e.isVariable(arg) and !isKnown(known.items, arg)) try known.append(e.a, arg);
@@ -342,16 +342,6 @@ const Elaborator = struct {
 
     /// Whether column `column` of `relation` is a key: at most one row per
     /// value of the keys. A relation without keys is keyed by every column.
-    fn keyColumn(e: *const Elaborator, relation: Air.RelationId, column: usize) bool {
-        const r = e.air.relations[relation];
-        if (r.kind == .variable) return column < r.kind.variable.key_count;
-        return switch (r.key) {
-            .none => true,
-            .columns => |keys| std.mem.indexOfScalar(u32, keys, @intCast(column)) != null,
-            .prefix => |width| column < width,
-        };
-    }
-
     /// Whether the value `ref` reads only constants and `known` variables.
     fn determined(e: *const Elaborator, ref: Ref, known: []const Ref) bool {
         return switch (e.air.instructions[ref].data) {
@@ -414,6 +404,26 @@ const Elaborator = struct {
         };
     }
 
+    /// Eliminate a private result slot `exists t { reduce -> t and t = x }`
+    /// when the equality defines x. Keep the comparison when x is already
+    /// bound, including by a sibling call, or is read by the aggregate.
+    fn directResult(e: *Elaborator, ref: Ref, scope: []const Ref) ?struct { reduce: Ref, output: Ref } {
+        const inst = e.air.instructions;
+        if (inst[ref].data != .exists or inst[ref].domain_projection) return null;
+        const q = inst[ref].data.exists;
+        if (q.variables.len != 1 or inst[q.body].data != .logical_and) return null;
+        const pair = inst[q.body].data.logical_and;
+        if (inst[pair.lhs].data != .reduce or inst[pair.rhs].data != .equal or e.boundOf(pair.rhs) != null) return null;
+        const r = inst[pair.lhs].data.reduce;
+        const temp = q.variables[0];
+        if (r.post != null or r.aggregates.len != 1 or r.aggregates[0].result != temp) return null;
+        const eq = inst[pair.rhs].data.equal;
+        const output = if (eq.lhs == temp) eq.rhs else if (eq.rhs == temp) eq.lhs else return null;
+        if (output == temp or !e.isVariable(output)) return null;
+        if (std.mem.indexOfScalar(Ref, scope, output) != null or std.mem.indexOfScalar(Ref, r.groups, output) != null) return null;
+        return .{ .reduce = pair.lhs, .output = output };
+    }
+
     /// Elaborate the formula `ref`, whose enclosing scopes bind `context`.
     fn formula(e: *Elaborator, ref: Ref, context: []const Ref) Allocator.Error!*const Formula {
         // A single conjunct that is not an equality or a reduce needs no
@@ -421,6 +431,7 @@ const Elaborator = struct {
         // equality defines what the other side of a disjunction binds.
         switch (e.air.instructions[ref].data) {
             .logical_and, .equal, .reduce => {},
+            .exists => if (e.directResult(ref, context) == null) return e.atomic(ref, context),
             else => return e.atomic(ref, context),
         }
         var conjuncts: std.ArrayList(Ref) = .empty;
@@ -434,6 +445,16 @@ const Elaborator = struct {
             try e.binds(c, &list);
             dest.* = list.items;
             try scope.appendSlice(e.a, list.items);
+        }
+        // Keep independent reductions in the same conjunction, so group
+        // dependencies and opportunities to share a scan remain visible.
+        for (conjuncts.items, bound) |*c, *list| {
+            const direct = e.directResult(c.*, scope.items) orelse continue;
+            c.* = direct.reduce;
+            const result = try e.a.alloc(Ref, 1);
+            result[0] = direct.output;
+            list.* = result;
+            try scope.append(e.a, direct.output);
         }
         // Equalities define variables nothing else binds, first one wins.
         const defines = try e.a.alloc(?Ref, conjuncts.items.len);
@@ -476,11 +497,16 @@ const Elaborator = struct {
                 } });
             } else switch (e.air.instructions[c].data) {
                 .reduce => |r| blk: {
+                    const aggregates = if (r.aggregates.len == 1 and r.aggregates[0].result != bound[i][0]) renamed: {
+                        const copy = try e.a.dupe(Air.Aggregate, r.aggregates);
+                        copy[0].result = bound[i][0];
+                        break :renamed copy;
+                    } else r.aggregates;
                     // Groups are bound by the context or another conjunct.
                     // A variable defined from this reduce's results exists
                     // only per group, so it cannot bind a group.
                     var derived: std.ArrayList(Ref) = .empty;
-                    for (r.aggregates) |agg| try derived.append(e.a, agg.result);
+                    for (aggregates) |agg| try derived.append(e.a, agg.result);
                     var grew = true;
                     while (grew) {
                         grew = false;
@@ -521,7 +547,7 @@ const Elaborator = struct {
                         .groups = r.groups,
                         .input = if (r.input) |input| try e.formula(input, scope.items) else null,
                         .post = if (r.post) |post| try e.formula(post, inner.items) else null,
-                        .aggregates = r.aggregates,
+                        .aggregates = aggregates,
                         .unbound = unbound.items,
                         .undomained = undomained.items,
                     } });
@@ -598,6 +624,44 @@ pub fn termVariables(air: *const Air, a: Allocator, ref: Ref, out: *std.ArrayLis
             try termVariables(air, a, s.lhs, out);
             try termVariables(air, a, s.rhs, out);
         },
+        else => {},
+    }
+}
+
+/// Variables used to compute a value in this scope, including intermediates.
+/// Follow definitions in either branch, never comparisons or bindings inside
+/// a nested reduction, negation or universal quantifier. The growing output
+/// is also the worklist; each distinct variable is expanded once.
+pub fn valueDependencies(air: *const Air, scratch: Allocator, scope: ?*const Formula, value: Ref) Allocator.Error![]const Ref {
+    var bindings: std.ArrayList(Bind) = .empty;
+    defer bindings.deinit(scratch);
+    if (scope) |body| try collectBindings(scratch, body, &bindings);
+    var used: std.ArrayList(Ref) = .empty;
+    try termVariables(air, scratch, value, &used);
+    var i: usize = 0;
+    while (i < used.items.len) {
+        const variable = used.items[i];
+        if (std.mem.indexOfScalar(Ref, used.items[0..i], variable) != null) {
+            _ = used.swapRemove(i);
+            continue;
+        }
+        i += 1;
+        for (bindings.items) |binding| {
+            if (binding.variable == variable) try termVariables(air, scratch, binding.value, &used);
+        }
+    }
+    return used.toOwnedSlice(scratch);
+}
+
+fn collectBindings(a: Allocator, f: *const Formula, bindings: *std.ArrayList(Bind)) Allocator.Error!void {
+    switch (f.*) {
+        .bind => |b| try bindings.append(a, b),
+        .conj => |c| for (c.items) |item| try collectBindings(a, item, bindings),
+        .disj => |pair| {
+            try collectBindings(a, pair.lhs, bindings);
+            try collectBindings(a, pair.rhs, bindings);
+        },
+        .exists => |q| try collectBindings(a, q.body, bindings),
         else => {},
     }
 }
@@ -1251,7 +1315,7 @@ test "an objective is its value, a term" {
         \\  domain: exists _ { price(k, _) }
         \\
         \\define spend(t: f64)
-        \\  body: exists @sum { reduce { price(k, c) and buy(k, x) } sum(k, c, (c * x)) -> @sum and t := @sum }
+        \\  body: reduce { price(k, c) and buy(k, x) } sum(k, c, (c * x)) -> t
         \\
         \\minimize direct(value: f64)
         \\  body: reduce { buy(k, x) } sum(k, x) -> value

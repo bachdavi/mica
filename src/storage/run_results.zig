@@ -196,6 +196,13 @@ fn saveModel(w: *Writer, model: *const SolverModel) !void {
     for (model.alternatives) |alt| try rows.append(a, try w.row(&.{ .{ .u64 = alt.root }, .{ .u64 = alt.indicator }, .{ .bool = alt.active }, .{ .bool = alt.literal }, .{ .u64 = alt.start }, .{ .u64 = alt.end } }));
     try w.table("alternative", &.{ .u64, .u64, .bool, .bool, .u64, .u64 }, rows.items);
     rows = .empty;
+    for (model.alternatives) |alt| {
+        for (alt.start..alt.end, alt.comparisons) |row, cmp| {
+            try rows.append(a, try w.row(&.{ .{ .u64 = row }, .{ .f64 = cmp.bound }, .{ .bool = cmp.upper }, .{ .bool = cmp.encoding == .native } }));
+        }
+    }
+    try w.table("indicator_comparison", &.{ .u64, .f64, .bool, .bool }, rows.items);
+    rows = .empty;
     if (model.largest_big_m.value > 0) try rows.append(a, try w.row(&.{ .{ .f64 = model.largest_big_m.value }, .{ .u64 = model.largest_big_m.root } }));
     try w.table("largest_big_m", &.{ .f64, .u64 }, rows.items);
     try w.columns("objective_coefficient", &.{ .{ .u32 = objective_owners }, .{ .u32 = m.objective_columns }, .{ .f64 = m.objective_values } });
@@ -477,6 +484,19 @@ pub fn fromSnapshot(gpa: Allocator, db: *const DatabaseFile) !Loaded {
     {
         var table = try r.relation("alternative");
         defer table.deinit(gpa);
+        var stated = try r.relation("indicator_comparison");
+        defer stated.deinit(gpa);
+        // Stored relations are sorted by row ID, independently of the
+        // alternative order (root, indicator, polarity).
+        const comparisons = try ma.alloc(SolverModel.Alternative.Comparison, stated.row_count);
+        const offsets = try a.alloc(?usize, if (stated.row_count == 0) 0 else matrix.lower.len);
+        @memset(offsets, null);
+        for (comparisons, 0..) |*cmp, i| {
+            const row = std.math.cast(u32, stated.value(i, 0).u64) orelse return error.InvalidResults;
+            if (row >= offsets.len or offsets[row] != null) return error.InvalidResults;
+            offsets[row] = i;
+            cmp.* = .{ .bound = stated.value(i, 1).f64, .upper = stated.value(i, 2).bool, .encoding = if (stated.value(i, 3).bool) .native else .big_m };
+        }
         alternatives = try ma.alloc(SolverModel.Alternative, table.row_count);
         for (alternatives, 0..) |*alt, i| {
             alt.* = .{
@@ -488,6 +508,15 @@ pub fn fromSnapshot(gpa: Allocator, db: *const DatabaseFile) !Loaded {
                 .end = std.math.cast(u32, table.value(i, 5).u64) orelse return error.InvalidResults,
             };
             if (alt.root >= roots.len or alt.indicator >= variables.len or alt.start > alt.end or alt.end > matrix.lower.len) return error.InvalidResults;
+            if (alt.literal != (alt.start == alt.end)) return error.InvalidResults;
+            if (alt.literal) continue;
+            if (alt.end > offsets.len) return error.InvalidResults;
+            const start = offsets[alt.start] orelse return error.InvalidResults;
+            for (alt.start..alt.end, start..) |row, offset| {
+                if (offsets[row] != offset) return error.InvalidResults;
+                offsets[row] = null;
+            }
+            alt.comparisons = comparisons[start..][0 .. alt.end - alt.start];
         }
     }
     var largest_big_m: @FieldType(SolverModel, "largest_big_m") = .{};
@@ -682,6 +711,7 @@ test "results round-trip the solver model and the solve, as fromRun gives them" 
         \\choose ship(s: string, t: i64) -> (n: integer, on: binary) { route(s, t, _) and n >= 0 }
         \\require cap { forall s in source { exists total { total = sum { n for t, n where ship(s, t, n, _) } and total <= 10 } } }
         \\require link { forall s, t where route(s, t, _) { exists n, o { ship(s, t, n, o) and n <= 10.0 * o } } }
+        \\require batch { forall s, t where route(s, t, _) { exists n, o { ship(s, t, n, o) and (o <= 0 or (n >= 2 and n <= 4)) } } }
         \\minimize cost { sum { p * n + o for s, t, p, n, o where route(s, t, p) and ship(s, t, n, o) } }
     );
     defer tree.deinit(gpa);
@@ -695,7 +725,7 @@ test "results round-trip the solver model and the solve, as fromRun gives them" 
     var grounding = try Grounding.init(gpa);
     defer grounding.deinit();
     try Evaluator.execute(gpa, &plan, &state, .{ .grounding = &grounding });
-    var model = try model_builder.build(gpa, &plan, &state, &grounding, .{});
+    var model = try model_builder.buildFor(gpa, &plan, &state, &grounding, .{}, .{ .native_from = 5 });
     defer model.deinit();
 
     var tmp = std.testing.tmpDir(.{});
@@ -748,6 +778,14 @@ test "results round-trip the solver model and the solve, as fromRun gives them" 
     inline for (.{ "lower", "upper", "values", "objective_values" }) |field| try std.testing.expectEqualSlices(f64, @field(m, field), @field(l, field));
     inline for (.{ "starts", "columns", "roots", "objective_columns" }) |field| try std.testing.expectEqualSlices(u32, @field(m, field), @field(l, field));
     try std.testing.expectEqualDeep(m.objectives, l.objectives);
+    var native = false;
+    var big_m = false;
+    for (model.alternatives) |alt| for (alt.comparisons) |cmp| {
+        native = native or cmp.encoding == .native;
+        big_m = big_m or cmp.encoding == .big_m;
+    };
+    try std.testing.expect(native and big_m);
+    try std.testing.expectEqualDeep(model.alternatives, loaded.results.model.alternatives);
 
     // `fromRun` gives what `load` reads back, for a solved run and for an
     // infeasible one with a diagnosis.
@@ -786,7 +824,7 @@ test "results round-trip the solver model and the solve, as fromRun gives them" 
         try std.testing.expectEqualStrings(expected.written(), rendered.written()[rendered.written().len - expected.written().len ..]);
     }
     try snaptest.snap(@src(),
-        \\solver unknown , status 7, primal true, objective 12.5, selected 5
+        \\solver unknown , status 7, primal true, objective 12.5, selected 8
         \\conflict null (null), roots {  }
         \\values { 0, 1, 2, 3, 4, 5 }, duals false
         \\source 1: {}
@@ -795,12 +833,12 @@ test "results round-trip the solver model and the solve, as fromRun gives them" 
         \\metric best_bound = 12
         \\metric verification_violations = 0.5
         \\metric simplex_iterations = 3
-        \\model: 6 variables, 6 roots, 5 rows
+        \\model: 6 variables, 9 roots, 11 rows
         \\solver HiGHS 1, status 8, primal false, objective null, selected null
         \\conflict lp_certificate (why), roots { 0 }
-        \\multiplier row 4: -2.5
+        \\multiplier row 10: -2.5
         \\values {  }, duals false
-        \\model: 6 variables, 6 roots, 5 rows
+        \\model: 6 variables, 9 roots, 11 rows
         \\
     ).diff(rendered.written());
 }

@@ -187,7 +187,7 @@ fn compile(gpa: Allocator, a: Allocator, files: *Files, source: [:0]const u8, op
         error.OutOfMemory => return err,
         // Analysis promises an evaluation order (`Air.checkSafety`).
         error.UnplannablePredicate => {
-            std.debug.print("accepted by analysis, but: {s}\n", .{diagnostic.message()});
+            std.debug.print("accepted by analysis, but at {d}:{d} (optimize={}): {s}\n", .{ diagnostic.location.line, diagnostic.location.column, optimize, diagnostic.message() });
             return err;
         },
         else => {

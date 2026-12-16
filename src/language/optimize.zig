@@ -42,6 +42,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Air = @import("Air.zig");
+const EqualityClasses = @import("EqualityClasses.zig");
 const Ast = @import("Ast.zig");
 const types = @import("../types.zig");
 const constant_fold = @import("constant_fold.zig");
@@ -107,8 +108,8 @@ fn transform(gpa: Allocator, air: *Air, keep: []const bool, rewritable: []const 
         if (inlined) |set| if (set.definition[definition.relation] != null) continue;
         _ = window_state.reset(.retain_capacity);
         const local = window_state.allocator();
-        var window = if (inlined) |set| (if (set.calls(air, definition))
-            try Inliner.definition(local, air, set, definition)
+        var window = if (inlined) |set| (if (set.calls(air.instructions, definition))
+            try Inliner.definition(local, air.instructions, air.definitions, set, definition)
         else
             try Window.extract(local, air.instructions, definition)) else try Window.extract(local, air.instructions, definition);
         if (redundant) |elide| {
@@ -140,9 +141,46 @@ fn rewritableRelations(scratch: Allocator, air: *const Air) Allocator.Error![]bo
     return result;
 }
 
-/// Relations whose only call is replaced by their body,
-/// with the definition each is inlined from. Owned by the pass's scratch.
+/// Mandatory after binding and cycle checks, even without optimization.
+/// Merge identical keyed calls *before* copying templates, so repeated
+/// applications at each level of a function chain share the same witness.
+pub fn expandFunctions(scratch: Allocator, owned: Allocator, relations: []const Air.Relation, definitions: *std.ArrayList(Air.Definition), instructions: *std.ArrayList(Inst)) Allocator.Error!void {
+    for (relations) |relation| {
+        if (relation.metadata.properties.requires_binding) break;
+    } else return;
+    const set = Inlined{ .definition = try scratch.alloc(?u32, relations.len), .mandatory = true };
+    @memset(set.definition, null);
+    const sources = try scratch.dupe(Air.Definition, definitions.items);
+    for (sources, 0..) |source, i| {
+        if (relations[source.relation].metadata.properties.requires_binding)
+            set.definition[source.relation] = @intCast(i);
+    }
+    for (sources) |*source| {
+        if (!set.calls(instructions.items, source.*)) continue;
+        const window = try (try Window.extract(scratch, instructions.items, source.*)).compact(scratch);
+        var merger = try Merger.init(scratch, window.insts, relations);
+        merger.only = set;
+        try merger.plan();
+        if (merger.changed) {
+            const shared = try merger.rewrite(window);
+            source.* = try shared.commit(owned, instructions, source.relation);
+        }
+    }
+    definitions.clearRetainingCapacity();
+    for (sources) |source| {
+        if (set.definition[source.relation] != null) continue;
+        if (!set.calls(instructions.items, source)) {
+            definitions.appendAssumeCapacity(source);
+            continue;
+        }
+        const expanded = try Inliner.definition(scratch, instructions.items, sources, set, source);
+        definitions.appendAssumeCapacity(try expanded.commit(owned, instructions, source.relation));
+    }
+}
+
+/// Relations replaced by their bodies, indexed by relation ID.
 const Inlined = struct {
+    mandatory: bool = false,
     /// Indexed by relation ID: the index (into `Air.definitions`) of an
     /// inlined relation's only definition; null for relations kept as such.
     definition: []?u32,
@@ -164,6 +202,9 @@ const Inlined = struct {
         const eligible = try scratch.alloc(bool, relations);
         @memset(eligible, false);
         const sites = try scratch.alloc(Site, relations);
+        // AIR definitions own disjoint ref ranges. Only equalities from
+        // their positive outer conjunctions enter these classes.
+        const classes = try EqualityClasses.init(scratch, air.instructions.len);
         // Callees per definition, for the recursion check.
         const callees = try scratch.alloc(std.ArrayList(Air.RelationId), relations);
         for (callees) |*list| list.* = .empty;
@@ -171,6 +212,7 @@ const Inlined = struct {
             if (!keep[definition.relation]) continue;
             const consumer = definition.relation;
             const into = rewritable[consumer] and air.relations[consumer].kind == .relation;
+            if (into) collectEqualities(air, definition.body, classes);
             var walk: UseWalk = .{ .air = air, .uses = uses, .eligible = eligible, .sites = sites, .body = definition.body, .into = into, .consumer = consumer, .callees = &callees[consumer], .scratch = scratch };
             try walk.visit(definition.body, false);
             for (definition.parameters) |parameter| try walk.visit(parameter, false);
@@ -206,7 +248,7 @@ const Inlined = struct {
                     .logical_or, .logical_not => break true,
                     else => {},
                 } else false;
-                if (barrier and independentInput(air, sites[id].body, sites[id].call)) continue;
+                if (barrier and independentInput(air, sites[id].body, sites[id].call, classes)) continue;
             }
             const partial = for (air.instructions[definition.start..definition.end]) |inst| switch (inst.data) {
                 .add, .subtract, .multiply, .divide, .remainder, .math, .convert, .builtin, .reduce => break true,
@@ -228,8 +270,8 @@ const Inlined = struct {
     }
 
     /// Whether `definition` calls a relation that is inlined.
-    fn calls(set: Inlined, air: *const Air, definition: Air.Definition) bool {
-        for (air.instructions[definition.start..definition.end]) |inst| switch (inst.data) {
+    fn calls(set: Inlined, instructions: []const Inst, definition: Air.Definition) bool {
+        for (instructions[definition.start..definition.end]) |inst| switch (inst.data) {
             .call => |call| if (set.definition[call.relation] != null) return true,
             else => {},
         };
@@ -257,19 +299,34 @@ const Inlined = struct {
 
     const Site = struct { body: Ref, call: Ref };
 
+    fn collectEqualities(air: *const Air, ref: Ref, classes: EqualityClasses) void {
+        const inst = air.instructions[ref];
+        if (inst.value_guard or inst.domain_projection) return;
+        switch (inst.data) {
+            .logical_and => |pair| {
+                collectEqualities(air, pair.lhs, classes);
+                collectEqualities(air, pair.rhs, classes);
+            },
+            .exists => |q| collectEqualities(air, q.body, classes),
+            .equal => |pair| if (isVariable(air.instructions[pair.lhs].data) and isVariable(air.instructions[pair.rhs].data))
+                classes.merge(pair.lhs, pair.rhs),
+            else => {},
+        }
+    }
+
     /// Positive inputs in the same conjunction. A constant cannot carry a
     /// join key. Ignore inputs in other branches and aggregate scopes.
-    fn independentInput(air: *const Air, ref: Ref, target: Ref) bool {
+    fn independentInput(air: *const Air, ref: Ref, target: Ref, classes: EqualityClasses) bool {
         if (ref == target) return false;
         switch (air.instructions[ref].data) {
-            .logical_and => |pair| return independentInput(air, pair.lhs, target) or independentInput(air, pair.rhs, target),
-            .exists => |q| return independentInput(air, q.body, target),
+            .logical_and => |pair| return independentInput(air, pair.lhs, target, classes) or independentInput(air, pair.rhs, target, classes),
+            .exists => |q| return independentInput(air, q.body, target, classes),
             .call => |other| {
                 const args = air.instructions[target].data.call.arguments;
                 var has_variable = false;
                 for (other.arguments) |arg| {
                     if (!isVariable(air.instructions[arg].data)) continue;
-                    if (std.mem.indexOfScalar(Ref, args, arg) != null) return false;
+                    for (args) |key| if (classes.find(key) == classes.find(arg)) return false;
                     has_variable = true;
                 }
                 return has_variable;
@@ -291,28 +348,32 @@ const Inlined = struct {
         callees: *std.ArrayList(Air.RelationId),
         scratch: Allocator,
 
-        fn visit(w: *UseWalk, ref: Ref, in_aggregate: bool) Allocator.Error!void {
+        fn visit(w: *UseWalk, ref: Ref, protected: bool) Allocator.Error!void {
             const data = w.air.instructions[ref].data;
             switch (data) {
                 .call => |call| {
                     w.sites[call.relation] = .{ .body = w.body, .call = ref };
-                    try w.use(call.relation, w.into and !in_aggregate and call.relation != w.consumer);
+                    try w.use(call.relation, w.into and !protected and call.relation != w.consumer);
                 },
                 .forall => |q| try w.use(q.relation, false),
                 else => {},
             }
             const Visitor = struct {
                 walk: *UseWalk,
-                in_aggregate: bool,
+                protected: bool,
                 failed: ?Allocator.Error = null,
                 fn visit(v: *@This(), operand: Ref) void {
                     if (v.failed != null) return;
-                    v.walk.visit(operand, v.in_aggregate) catch |err| {
+                    v.walk.visit(operand, v.protected) catch |err| {
                         v.failed = err;
                     };
                 }
             };
-            var visitor: Visitor = .{ .walk = w, .in_aggregate = in_aggregate or data == .reduce };
+            // Candidate generation for `or` keeps calls but drops tests and
+            // negations. Expanding a call here could therefore expose a
+            // partial operation to rows excluded by the callee's filters.
+            var visitor: Visitor = .{ .walk = w, .protected = protected or data == .reduce or
+                (data == .logical_or and undefinable(w.air.instructions, ref)) };
             visitOperands(data, &visitor);
             if (visitor.failed) |err| return err;
         }
@@ -335,7 +396,8 @@ const Inlined = struct {
 /// users; everything is allocated in `local`.
 const Inliner = struct {
     local: Allocator,
-    air: *const Air,
+    instructions: []const Inst,
+    definitions: []const Air.Definition,
     set: Inlined,
     out: std.ArrayList(Inst) = .empty,
 
@@ -343,16 +405,17 @@ const Inliner = struct {
     /// their copies (parameters of an inlined body map to the arguments).
     const Instance = struct { start: Ref, map: []?Ref };
 
-    fn definition(local: Allocator, air: *const Air, set: Inlined, source: Air.Definition) Allocator.Error!Window {
-        assert(source.bounds.len == 0);
-        var inliner: Inliner = .{ .local = local, .air = air, .set = set };
+    fn definition(local: Allocator, instructions: []const Inst, definitions: []const Air.Definition, set: Inlined, source: Air.Definition) Allocator.Error!Window {
+        var inliner: Inliner = .{ .local = local, .instructions = instructions, .definitions = definitions, .set = set };
         try inliner.out.ensureTotalCapacity(local, source.end - source.start);
         var root = try inliner.instance(source);
         const parameters = try local.alloc(Ref, source.parameters.len);
         for (parameters, source.parameters) |*dest, ref| dest.* = try inliner.copy(&root, ref);
         const body = try inliner.copy(&root, source.body);
+        const bounds = try local.dupe(Air.Definition.Bound, source.bounds);
+        for (bounds) |*bound| bound.value = try inliner.copy(&root, bound.value);
         // Spliced bodies leave their `exists` and `and` unreferenced.
-        const window: Window = .{ .insts = inliner.out.items, .parameters = parameters, .bounds = &.{}, .body = body, .domain_columns = source.domain_columns };
+        const window: Window = .{ .insts = inliner.out.items, .parameters = parameters, .bounds = bounds, .body = body, .domain_columns = source.domain_columns };
         return window.compact(local);
     }
 
@@ -372,14 +435,16 @@ const Inliner = struct {
     fn copy(inliner: *Inliner, from: *Instance, ref: Ref) Allocator.Error!Ref {
         assert(ref >= from.start and ref - from.start < from.map.len);
         if (from.map[ref - from.start]) |done| return done;
-        const inst = inliner.air.instructions[ref];
+        const inst = inliner.instructions[ref];
         const result = switch (inst.data) {
             .call => |call| if (inliner.set.definition[call.relation]) |index|
-                try inliner.inlineCall(from, call.arguments, inliner.air.definitions[index])
+                try inliner.inlineCall(from, call.arguments, inliner.definitions[index])
             else
                 try inliner.mapped(from, inst),
-            .logical_and => try inliner.conjunction(from, ref, &.{}, inst),
-            .exists => |q| if (inliner.air.instructions[q.body].data == .logical_and or inliner.inlinedCall(q.body)) blk: {
+            // A reducer's coverage check owns the two sides of its input.
+            // During analysis only splice inside a witness scope.
+            .logical_and => if (inliner.set.mandatory) try inliner.mapped(from, inst) else try inliner.conjunction(from, ref, &.{}, inst),
+            .exists => |q| if (!inst.domain_projection and (inliner.instructions[q.body].data == .logical_and or inliner.inlinedCall(q.body))) blk: {
                 const variables = try inliner.local.alloc(Ref, q.variables.len);
                 for (variables, q.variables) |*dest, variable| dest.* = try inliner.copy(from, variable);
                 break :blk try inliner.conjunction(from, q.body, variables, inst);
@@ -391,7 +456,7 @@ const Inliner = struct {
     }
 
     fn inlinedCall(inliner: *const Inliner, ref: Ref) bool {
-        return switch (inliner.air.instructions[ref].data) {
+        return switch (inliner.instructions[ref].data) {
             .call => |call| inliner.set.definition[call.relation] != null,
             else => false,
         };
@@ -454,7 +519,7 @@ const Inliner = struct {
     /// `variables`.
     fn splice(inliner: *Inliner, ref: Ref, variables: *std.ArrayList(Ref), outputs: *std.ArrayList(Ref)) Allocator.Error!void {
         switch (inliner.out.items[ref].data) {
-            .exists => |q| if (inliner.out.items[q.body].data != .reduce) {
+            .exists => |q| if (!inliner.out.items[ref].domain_projection and inliner.out.items[q.body].data != .reduce) {
                 try variables.appendSlice(inliner.local, q.variables);
                 return inliner.splice(q.body, variables, outputs);
             },
@@ -468,7 +533,7 @@ const Inliner = struct {
     }
 
     fn flatten(inliner: *Inliner, ref: Ref, out: *std.ArrayList(Ref)) Allocator.Error!void {
-        switch (inliner.air.instructions[ref].data) {
+        switch (inliner.instructions[ref].data) {
             .logical_and => |pair| {
                 try inliner.flatten(pair.lhs, out);
                 try inliner.flatten(pair.rhs, out);
@@ -684,7 +749,7 @@ const Shift = struct {
 
 /// `data` with every operand ref replaced by `ctx.map(ref)`; operand slices
 /// are allocated in `a`, strings stay shared.
-pub fn mapData(a: Allocator, data: Inst.Data, ctx: anytype) Allocator.Error!Inst.Data {
+pub fn mapData(a: Allocator, data: Inst.Data, ctx: anytype) !Inst.Data {
     return switch (data) {
         .arg, .variable, .constant, .empty, .unit => data,
         .call => |call| .{ .call = .{ .relation = call.relation, .arguments = try mapRefs(a, call.arguments, ctx) } },
@@ -714,13 +779,13 @@ pub fn mapData(a: Allocator, data: Inst.Data, ctx: anytype) Allocator.Error!Inst
     };
 }
 
-pub fn mapRefs(a: Allocator, refs: []const Ref, ctx: anytype) Allocator.Error![]const Ref {
+pub fn mapRefs(a: Allocator, refs: []const Ref, ctx: anytype) ![]const Ref {
     const result = try a.alloc(Ref, refs.len);
     for (result, refs) |*dest, ref| dest.* = try ctx.map(ref);
     return result;
 }
 
-fn mapAggregate(a: Allocator, aggregate: Air.Aggregate, ctx: anytype) Allocator.Error!Air.Aggregate {
+fn mapAggregate(a: Allocator, aggregate: Air.Aggregate, ctx: anytype) !Air.Aggregate {
     return .{ .kind = aggregate.kind, .arguments = try mapRefs(a, aggregate.arguments, ctx), .result = try ctx.map(aggregate.result), .location = aggregate.location, .parameter = aggregate.parameter, .default = aggregate.default };
 }
 
@@ -1386,6 +1451,7 @@ const Merger = struct {
     /// Output ref per input ref, emitted once.
     copies: []?Ref,
     changed: bool = false,
+    only: ?Inlined = null,
 
     const Atom = struct {
         call: Ref,
@@ -1479,7 +1545,10 @@ const Merger = struct {
         };
         const call = m.input[call_ref].data.call;
         const relation = m.relations[call.relation];
-        if (relation.kind != .relation or relation.key.declared().len == 0) return null;
+        if (m.only) |set| {
+            // A zero-input function has an empty key, not an unknown key.
+            if (set.definition[call.relation] == null) return null;
+        } else if (relation.kind != .relation or relation.key.declared().len == 0) return null;
         if (m.claimed.isSet(call_ref)) return null;
         for (call.arguments) |argument| if (!isLeaf(m.input[argument].data)) return null;
         for (unread) |variable| if (std.mem.count(Ref, call.arguments, &.{variable}) != 1) return null;
@@ -1650,6 +1719,22 @@ fn renderRewritten(source: [:0]const u8, inline_calls: bool) ![]u8 {
     const inlined: ?Inlined = if (inline_calls) try .find(scratch.allocator(), &air, keep, rewritable) else null;
     try transform(gpa, &air, keep, rewritable, inlined, null);
     return air.renderAlloc(gpa);
+}
+
+test "coverage propagates through a chain of total keyed reads" {
+    const gpa = std.testing.allocator;
+    var source: std.Io.Writer.Allocating = .init(gpa);
+    defer source.deinit();
+    try source.writer.writeAll("define site { 1..3 } define p0(i in site) -> i64 { i } ");
+    for (1..17) |i| try source.writer.print("define p{d}(i in site) -> i64 {{ p{d}[i] }} ", .{ i, i - 1 });
+    const text = try gpa.dupeSentinel(u8, source.written(), 0);
+    defer gpa.free(text);
+    var tree = try Ast.parse(gpa, text);
+    defer tree.deinit(gpa);
+    var air = try Air.analyzeWithOptions(gpa, &tree, .{ .optimize = true });
+    defer air.deinit();
+    try std.testing.expectEqual(0, air.diagnostics.len);
+    try std.testing.expectEqual(18, air.definitions.len);
 }
 
 test "domain provenance: total keyed bounds and contributions only scan their inputs" {
@@ -1985,11 +2070,15 @@ test "propagation and folding: chains through arithmetic and contradictions" {
         \\  %27: i64 = arg("t") // 6:22
         \\  %28: i64 = constant(1) // 6:36
         \\  %29: formula = equal(%26, %28) // 6:34
-        \\  %30: i64 = variable("y") // 6:58
-        \\  %31: formula = call(@0, %26, %30) // 6:66
-        \\  %32: formula = reduce(groups=%26; input=%31; @sum -> %27) // 6:46
-        \\  %33: formula = logical_and(%29, %32) // 6:38
-        \\  yield %33
+        \\  %30: i64 = variable("@sum") // 6:46
+        \\  %31: i64 = variable("y") // 6:58
+        \\  %32: formula = call(@0, %26, %31) // 6:66
+        \\  %33: formula = reduce(groups=%26; input=%32; @sum -> %30) // 6:46
+        \\  %34: formula = equal(%27, %30) // 6:44
+        \\  %35: formula = logical_and(%33, %34) // 6:46
+        \\  %36: formula = exists(%30; %35) // 6:46
+        \\  %37: formula = logical_and(%29, %36) // 6:38
+        \\  yield %37
         \\# End Relation AIR: total
         \\
     ).diff(rendered);
@@ -2201,6 +2290,8 @@ test "inlining: a branch can fuse with a keyed caller but stays separate from an
         \\define allowed(u: i64) { user(u) and not banned(u) }
         \\define borrowed(u: i64, b: i64) { book(b) and eligible(u) and loan(u, b) }
         \\define reader(u: i64, b: i64) { loan(u, b) and allowed(u) }
+        \\define permitted(u: i64) { user(u) and not banned(u) }
+        \\define linked(u: i64, b: i64) { exists x, y { loan(u, b) and permitted(y) and y = x and x = u } }
     );
     defer tree.deinit(gpa);
     var air = try Air.analyze(gpa, &tree);
@@ -2219,6 +2310,7 @@ test "inlining: a branch can fuse with a keyed caller but stays separate from an
     }
     try snaptest.snap(@src(),
         \\inline allowed
+        \\inline permitted
         \\
     ).diff(out.written());
 }
@@ -2336,50 +2428,54 @@ test "inlining: single-use bodies without partial operations replace their call"
         \\  %49: i64 = arg("x") // 11:16
         \\  %50: u64 = arg("n") // 11:24
         \\  %51: formula = call(@8, %49) // 11:34
-        \\  %52: i64 = variable("z") // 11:62
-        \\  %53: formula = call(@0, %49, %52) // 11:70
-        \\  %54: formula = reduce(groups=%49; input=%53; @count -> %50) // 11:50
-        \\  %55: formula = logical_and(%51, %54) // 11:42
-        \\  yield %55
+        \\  %52: u64 = variable("@count") // 11:50
+        \\  %53: i64 = variable("z") // 11:62
+        \\  %54: formula = call(@0, %49, %53) // 11:70
+        \\  %55: formula = reduce(groups=%49; input=%54; @count -> %52) // 11:50
+        \\  %56: formula = equal(%50, %52) // 11:48
+        \\  %57: formula = logical_and(%55, %56) // 11:50
+        \\  %58: formula = exists(%52; %57) // 11:50
+        \\  %59: formula = logical_and(%51, %58) // 11:42
+        \\  yield %59
         \\# End Relation AIR: counted
         \\# Begin Relation AIR: total:
-        \\  %56: u64 = arg("n") // 12:14
-        \\  %57: i64 = variable("x") // 12:31
-        \\  %58: formula = call(@9, %57, %56) // 12:35
-        \\  %59: formula = exists(%57; %58) // 12:24
-        \\  yield %59
+        \\  %60: u64 = arg("n") // 12:14
+        \\  %61: i64 = variable("x") // 12:31
+        \\  %62: formula = call(@9, %61, %60) // 12:35
+        \\  %63: formula = exists(%61; %62) // 12:24
+        \\  yield %63
         \\# End Relation AIR: total
         \\# Begin Relation AIR: reach:
-        \\  %60: i64 = arg("x") // 13:14
-        \\  %61: i64 = arg("y") // 13:22
-        \\  %62: formula = call(@0, %60, %61) // 13:32
-        \\  %63: i64 = variable("z") // 13:53
-        \\  %64: formula = call(@11, %60, %63) // 13:57
-        \\  %65: formula = call(@0, %63, %61) // 13:73
-        \\  %66: formula = logical_and(%64, %65) // 13:69
-        \\  %67: formula = exists(%63; %66) // 13:46
-        \\  %68: formula = logical_or(%62, %67) // 13:43
-        \\  yield %68
+        \\  %64: i64 = arg("x") // 13:14
+        \\  %65: i64 = arg("y") // 13:22
+        \\  %66: formula = call(@0, %64, %65) // 13:32
+        \\  %67: i64 = variable("z") // 13:53
+        \\  %68: formula = call(@11, %64, %67) // 13:57
+        \\  %69: formula = call(@0, %67, %65) // 13:73
+        \\  %70: formula = logical_and(%68, %69) // 13:69
+        \\  %71: formula = exists(%67; %70) // 13:46
+        \\  %72: formula = logical_or(%66, %71) // 13:43
+        \\  yield %72
         \\# End Relation AIR: reach
         \\# Begin Relation AIR: fromOne:
-        \\  %69: i64 = arg("y") // 14:16
-        \\  %70: i64 = constant(1) // 14:32
-        \\  %71: formula = call(@11, %70, %69) // 14:26
-        \\  yield %71
+        \\  %73: i64 = arg("y") // 14:16
+        \\  %74: i64 = constant(1) // 14:32
+        \\  %75: formula = call(@11, %74, %73) // 14:26
+        \\  yield %75
         \\# End Relation AIR: fromOne
         \\# Begin Relation AIR: constantStep:
-        \\  %72: i64 = arg("y") // 16:21
-        \\  %73: i64 = constant(1) // 16:36
-        \\  %74: formula = call(@0, %73, %72) // 15:31
-        \\  %75: formula = not_equal(%73, %72) // 15:48
-        \\  %76: formula = logical_and(%74, %75) // 15:48
-        \\  %77: i64 = constant(1) // 16:57
-        \\  %78: formula = call(@0, %72, %77) // 16:49
-        \\  %79: formula = logical_not(%78) // 16:45
-        \\  %80: formula = call(@0, %72, %72) // 16:64
-        \\  %81: formula = logical_and(%79, %80) // 16:64
-        \\  %82: formula = logical_or(%76, %81) // 16:42
-        \\  yield %82
+        \\  %76: i64 = arg("y") // 16:21
+        \\  %77: i64 = constant(1) // 16:36
+        \\  %78: formula = call(@0, %77, %76) // 15:31
+        \\  %79: formula = not_equal(%77, %76) // 15:48
+        \\  %80: formula = logical_and(%78, %79) // 15:48
+        \\  %81: i64 = constant(1) // 16:57
+        \\  %82: formula = call(@0, %76, %81) // 16:49
+        \\  %83: formula = logical_not(%82) // 16:45
+        \\  %84: formula = call(@0, %76, %76) // 16:64
+        \\  %85: formula = logical_and(%83, %84) // 16:64
+        \\  %86: formula = logical_or(%80, %85) // 16:42
+        \\  yield %86
         \\# End Relation AIR: constantStep
         \\
     ).diff(rendered);
@@ -2592,88 +2688,92 @@ test "keyed call merging: calls of one conjunction with equal keys read one row"
         \\  %128: f64 = variable("_") // 14:50
         \\  %129: formula = call(@0, %124, %126, %127, %128) // 14:35
         \\  %130: formula = exists(%126, %127, %128; %129) // 14:35
-        \\  %131: i64 = variable("w") // 14:95
-        \\  %132: f64 = variable("a") // 14:98
-        \\  %133: f64 = variable("$field") // 14:72
-        \\  %134: f64 = multiply(%132, %133) // 14:69
-        \\  %135: f64 = variable("$field") // 14:81
-        \\  %136: f64 = multiply(%134, %135) // 14:78
-        \\  %137: f64 = variable("_") // 14:121
-        \\  %138: formula = call(@1, %124, %131, %132, %137) // 14:106
-        \\  %139: formula = exists(%137; %138) // 14:106
-        \\  %140: string = variable("_") // 14:72
-        \\  %141: formula = call(@0, %124, %140, %135, %133) // 14:72
-        \\  %142: formula = exists(%140; %141) // 14:72
-        \\  %143: formula = logical_and(%139, %142) // 14:72
-        \\  %144: formula = reduce(groups=%124; input=%143; @sum -> %125) // 14:61
-        \\  %145: formula = logical_and(%130, %144) // 14:53
-        \\  yield %145
+        \\  %131: f64 = variable("@sum") // 14:61
+        \\  %132: i64 = variable("w") // 14:95
+        \\  %133: f64 = variable("a") // 14:98
+        \\  %134: f64 = variable("$field") // 14:72
+        \\  %135: f64 = multiply(%133, %134) // 14:69
+        \\  %136: f64 = variable("$field") // 14:81
+        \\  %137: f64 = multiply(%135, %136) // 14:78
+        \\  %138: f64 = variable("_") // 14:121
+        \\  %139: formula = call(@1, %124, %132, %133, %138) // 14:106
+        \\  %140: formula = exists(%138; %139) // 14:106
+        \\  %141: string = variable("_") // 14:72
+        \\  %142: formula = call(@0, %124, %141, %136, %134) // 14:72
+        \\  %143: formula = exists(%141; %142) // 14:72
+        \\  %144: formula = logical_and(%140, %143) // 14:72
+        \\  %145: formula = reduce(groups=%124; input=%144; @sum -> %131) // 14:61
+        \\  %146: formula = equal(%125, %131) // 14:59
+        \\  %147: formula = logical_and(%145, %146) // 14:61
+        \\  %148: formula = exists(%131; %147) // 14:61
+        \\  %149: formula = logical_and(%130, %148) // 14:53
+        \\  yield %149
         \\# End Relation AIR: summed
         \\# Begin Relation AIR: make:
-        \\  %146: string = arg("p") // 15:13
-        \\  %147: f64 = arg("q") // 15:27
-        \\  %148: string = variable("_") // 15:53
-        \\  %149: f64 = variable("_") // 15:56
-        \\  %150: f64 = variable("_") // 15:59
-        \\  %151: formula = call(@0, %146, %148, %149, %150) // 15:44
-        \\  %152: formula = exists(%148, %149, %150; %151) // 15:44
-        \\  %153: f64 = constant(0) // 15:71
-        \\  %154: f64 = variable("$bound") // 15:68
-        \\  %155: formula = equal(%154, %153) // 15:68
-        \\  %156: formula = logical_and(%152, %155) // 15:62
-        \\  yield %156
+        \\  %150: string = arg("p") // 15:13
+        \\  %151: f64 = arg("q") // 15:27
+        \\  %152: string = variable("_") // 15:53
+        \\  %153: f64 = variable("_") // 15:56
+        \\  %154: f64 = variable("_") // 15:59
+        \\  %155: formula = call(@0, %150, %152, %153, %154) // 15:44
+        \\  %156: formula = exists(%152, %153, %154; %155) // 15:44
+        \\  %157: f64 = constant(0) // 15:71
+        \\  %158: f64 = variable("$bound") // 15:68
+        \\  %159: formula = equal(%158, %157) // 15:68
+        \\  %160: formula = logical_and(%156, %159) // 15:62
+        \\  yield %160
         \\# End Relation AIR: make
         \\# Begin Relation AIR: limit$domain:
-        \\  %157: string = arg("p") // 16:24
-        \\  %158: formula = call(@16, %157) // 16:29
-        \\  yield %158
+        \\  %161: string = arg("p") // 16:24
+        \\  %162: formula = call(@16, %161) // 16:29
+        \\  yield %162
         \\# End Relation AIR: limit$domain
         \\# Begin Relation AIR: limit:
-        \\  %159: string = arg("p") // 16:24
-        \\  %160: formula = call(@14, %159) // 16:1
-        \\  %161: f64 = variable("q") // 16:44
-        \\  %162: f64 = variable("$field") // 16:69
-        \\  %163: f64 = variable("$field") // 16:88
-        \\  %164: string = variable("_") // 16:69
-        \\  %165: formula = call(@0, %159, %164, %162, %163) // 16:69
-        \\  %166: formula = exists(%164; %165) // 16:69
-        \\  %167: formula = call(@12, %159, %161) // 16:48
-        \\  %168: formula = logical_and(%166, %167) // 16:48
-        \\  %169: formula = less_equal(%161, %162) // 16:65
-        \\  %170: formula = logical_and(%168, %169) // 16:65
-        \\  %171: f64 = multiply(%161, %163) // 16:85
-        \\  %172: f64 = constant(100) // 16:97
-        \\  %173: formula = less_equal(%171, %172) // 16:94
-        \\  %174: formula = logical_and(%170, %173) // 16:94
-        \\  %175: formula = exists(%162, %163; %174) // 16:69
-        \\  %176: formula = exists(%161; %175) // 16:37
-        \\  %177: formula = logical_and(%160, %176) // 16:1
-        \\  yield %177
+        \\  %163: string = arg("p") // 16:24
+        \\  %164: formula = call(@14, %163) // 16:1
+        \\  %165: f64 = variable("q") // 16:44
+        \\  %166: f64 = variable("$field") // 16:69
+        \\  %167: f64 = variable("$field") // 16:88
+        \\  %168: string = variable("_") // 16:69
+        \\  %169: formula = call(@0, %163, %168, %166, %167) // 16:69
+        \\  %170: formula = exists(%168; %169) // 16:69
+        \\  %171: formula = call(@12, %163, %165) // 16:48
+        \\  %172: formula = logical_and(%170, %171) // 16:48
+        \\  %173: formula = less_equal(%165, %166) // 16:65
+        \\  %174: formula = logical_and(%172, %173) // 16:65
+        \\  %175: f64 = multiply(%165, %167) // 16:85
+        \\  %176: f64 = constant(100) // 16:97
+        \\  %177: formula = less_equal(%175, %176) // 16:94
+        \\  %178: formula = logical_and(%174, %177) // 16:94
+        \\  %179: formula = exists(%166, %167; %178) // 16:69
+        \\  %180: formula = exists(%165; %179) // 16:37
+        \\  %181: formula = logical_and(%164, %180) // 16:1
+        \\  yield %181
         \\# End Relation AIR: limit
         \\# Begin Relation AIR: total:
-        \\  %178: f64 = arg("value") // 17:1
-        \\  %179: string = variable("p") // 17:52
-        \\  %180: f64 = variable("q") // 17:55
-        \\  %181: f64 = variable("$field") // 17:29
-        \\  %182: f64 = multiply(%180, %181) // 17:26
-        \\  %183: f64 = variable("$field") // 17:38
-        \\  %184: f64 = multiply(%182, %183) // 17:35
-        \\  %185: formula = call(@12, %179, %180) // 17:63
-        \\  %186: string = variable("_") // 17:29
-        \\  %187: formula = call(@0, %179, %186, %183, %181) // 17:29
-        \\  %188: formula = exists(%186; %187) // 17:29
-        \\  %189: formula = logical_and(%185, %188) // 17:29
-        \\  %190: formula = reduce(groups=; input=%189; @sum -> %178) // 17:18
-        \\  yield %190
+        \\  %182: f64 = arg("value") // 17:1
+        \\  %183: string = variable("p") // 17:52
+        \\  %184: f64 = variable("q") // 17:55
+        \\  %185: f64 = variable("$field") // 17:29
+        \\  %186: f64 = multiply(%184, %185) // 17:26
+        \\  %187: f64 = variable("$field") // 17:38
+        \\  %188: f64 = multiply(%186, %187) // 17:35
+        \\  %189: formula = call(@12, %183, %184) // 17:63
+        \\  %190: string = variable("_") // 17:29
+        \\  %191: formula = call(@0, %183, %190, %187, %185) // 17:29
+        \\  %192: formula = exists(%190; %191) // 17:29
+        \\  %193: formula = logical_and(%189, %192) // 17:29
+        \\  %194: formula = reduce(groups=; input=%193; @sum -> %182) // 17:18
+        \\  yield %194
         \\# End Relation AIR: total
         \\# Begin Relation AIR: Plant$keys:
-        \\  %191: string = arg("$key") // 16:29
-        \\  %192: string = variable("$other") // 16:29
-        \\  %193: f64 = variable("$other") // 16:29
-        \\  %194: f64 = variable("$other") // 16:29
-        \\  %195: formula = call(@0, %191, %192, %193, %194) // 16:29
-        \\  %196: formula = exists(%192, %193, %194; %195) // 16:29
-        \\  yield %196
+        \\  %195: string = arg("$key") // 16:29
+        \\  %196: string = variable("$other") // 16:29
+        \\  %197: f64 = variable("$other") // 16:29
+        \\  %198: f64 = variable("$other") // 16:29
+        \\  %199: formula = call(@0, %195, %196, %197, %198) // 16:29
+        \\  %200: formula = exists(%196, %197, %198; %199) // 16:29
+        \\  yield %200
         \\# End Relation AIR: Plant$keys
         \\
     ).diff(rendered);

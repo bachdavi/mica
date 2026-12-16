@@ -32,8 +32,10 @@ For example, a product still needs a demand constraint if no machine
 can make it.
 
 - `define item { 1; 2; 3 }` is a set. `define price(i: i64) -> (v: f64)`
-  promises at most one value per key. `i in item` instead of `i: i64`
-  requires exactly one for every item, with no extras.
+  promises at most one value per key. In `define` and `choose`, `i: i64`
+  constrains the type; rows or the body must bind `i`. `i in item`
+  supplies the keys and requires exactly one result per item, with no
+  extras. Use all typed keys or all `in` bindings in a keyed head.
 - `entity Plant(id: string) { capacity: f64 }` makes plant keys a type.
   Supply rows with `define Plant { ("A", 40.0) }`. A head `p: Plant`
   only specifies the key type; the body or data supplies values. Use
@@ -85,6 +87,7 @@ Use the same few forms throughout:
 | Need | Write |
 |---|---|
 | Bind names | `forall m in machine`, `exists m { recipe(p, m, _) }`, `for p, m where recipe(p, m, _)` |
+| Mix explicit and inferred names | `exists p in demand, m { recipe(p, m, _) }` binds `m` in the body. `forall` needs its names bound by `in` or `where`. |
 | Match a row (formula) | `recipe(p, m, rate)`; `(p, m) in recipe` for keys alone |
 | Compute a value (term) | `recipe[p, m] * make[p, m]`; read a scalar by name |
 | Derive a set | `define busy(m: string) { machine[m] > 30.0 }` |
@@ -94,19 +97,29 @@ Use the same few forms throughout:
 Use terms for arithmetic, objectives and output fields; formulas for
 `where`, `if`, rules and constraints. A `bool` term works as a condition.
 Use `if test { true } else { false }` for the reverse. A module `let` is a
-constant. Local bindings apply where used. Every `define` must bind its own
-columns. For caller-supplied inputs use `function double(x: f64) -> f64 { 2 * x }`.
-Call scalar functions with parentheses (`double(price[i])`, `std::math::sqrt(x)`),
-and read keyed relations with brackets. A function cannot enumerate inputs.
-Do not shadow outer names.
+constant. Local bindings apply where used. Do not shadow outer names.
+
+### Choose a relation or a function
+
+- Use `define` for rows you need to enumerate or look up. Every definition
+  must bind its own columns. `define cost(i in item) -> f64 { double(price[i]) }`
+  gives `cost[i]` for each item.
+- Use `function double(x: f64) -> f64 { 2 * x }` for a computation whose
+  caller supplies the inputs. A function returns at most one scalar. Bind
+  it with `y = double(x)`. Even a function reading a finite table cannot
+  enumerate `x`. Calls can nest (`std::math::sqrt(double(x))`) but cannot recurse.
+- For a partial function, end a guarded body with a named result assignment:
+  `function positive(x: i64) -> (v: i64) { x > 0 and v = x }`.
+  Use `positive(n) orelse 0` when the guard may fail.
 
 ### Choose results and constrain them
 
 1. **Numeric quantity:** `choose make((p, m) in recipe) -> (units: continuous) { units >= 0 }`.
    `integer` and `continuous` are otherwise unbounded; `binary` is 0/1.
    All read as `f64`. Put individual `=`, `<=`, `>=` bounds against data
-   in `choose`. A missing bound row may remove a key or fail exact coverage.
-   Use `v <= cap[i] orelse unbounded` to omit a missing cap explicitly.
+   in `choose`. With typed keys, a missing bound row can drop the decision.
+   With exact keys it fails coverage. To retain every item without requiring
+   a cap, use `choose qty(i in item) -> (v: integer) { v >= 0 and v <= cap[i] orelse unbounded }`.
 2. **Assignment:** `choose assigned(j in Job) -> (m: Machine) { eligible(j, m) }`.
    Use `-> Machine;` if all machines qualify. An empty candidate set makes
    an exact job infeasible; a typed `j: Job` would omit it. Multiple entity

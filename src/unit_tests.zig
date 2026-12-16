@@ -9,6 +9,7 @@ const optimize = @import("language/optimize.zig");
 const Plan = @import("planning/Plan.zig");
 const Model = @import("solver/Model.zig");
 const Matrix = @import("solver/Matrix.zig");
+const Constraints = @import("solver/Constraints.zig");
 const Propagation = @import("solver/Propagation.zig");
 const verify = @import("solver/verify.zig");
 const format = @import("language/format.zig");
@@ -93,6 +94,7 @@ comptime {
     _ = Plan;
     _ = Model;
     _ = Matrix;
+    _ = Constraints;
     _ = Propagation;
     _ = verify;
     _ = format;

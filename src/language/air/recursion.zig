@@ -33,7 +33,10 @@ pub fn checkRecursion(a: *Analyzer) Error!void {
     const components = (try Calls.components(a.scratch, try dependencies(a, false))).of;
     // Preserve the original source-order diagnostic when multiple edges fail.
     for (a.builder.edges.items) |edge| {
-        if (!edge.negative or components[edge.from] != components[edge.to]) continue;
+        if (components[edge.from] != components[edge.to]) continue;
+        if (a.builder.relations.items[edge.to].metadata.properties.requires_binding)
+            return a.fail(.recursion, edge.token, "cannot expand recursive function '{s}'", .{a.builder.relations.items[edge.to].name});
+        if (!edge.negative) continue;
         const from = a.builder.relations.items[edge.from].name;
         const to = a.builder.relations.items[edge.to].name;
         if (edge.from == edge.to) return a.fail(.recursion, edge.token, "'{s}' reads itself under a negation or aggregate: such a recursion has no well-defined result; break the cycle", .{from});

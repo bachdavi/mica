@@ -10,7 +10,8 @@ Use `mica docs --full` for the language reference and worked examples.
 | `(p, m) in recipe` | Binder naming an existing pair | `for`, `forall`, `exists`, exact heads |
 | `recipe[p, m]` | Term: hours per unit | Arithmetic, comparisons, objectives, outputs |
 | `recipe(p, m, r)` | Formula matching all columns | Rules, `where`, `if`, checks |
-| `recipe[p, m] > 0` | Formula comparing terms | Same places as a call |
+| `std::math::ceil(recipe[p, m])` | Function call returning a value | Anywhere a term fits |
+| `recipe[p, m] > 0` | Formula comparing terms | Rules, `where`, `if`, checks |
 
 ## A complete model
 
@@ -66,9 +67,16 @@ module plan {
 | `maximize profit { std::sum { price[i] * qty[i] for i } }` | One numeric term |
 | `output plan { for i in item { i, units: qty[i] } }` | Project solved rows; omit `for` for a summary |
 
-- `->` means at most one result row per key. `i: T` allows missing keys;
-  `i in item` requires exactly the stated domain. Use all typed keys or all
-  `in` bindings. Plain sets have no bracket lookup.
+- A `function` takes typed inputs and returns at most one scalar. Bind its
+  result with `y = double(x)`; the call cannot bind `x`. Calls can nest
+  but cannot recurse. A guard can leave the result absent:
+  `function positive(x: i64) -> (v: i64) { x > 0 and v = x }`.
+  Use `positive(n) orelse 0` to supply a fallback.
+- On a relation, `->` means at most one result row per key. In `define`
+  and `choose`, `i: T` gives a type, not values. Rows or the body must
+  bind `i`. `i in item` supplies the keys and requires one result per
+  item, with no extras. Use all typed keys or all `in` bindings.
+  Plain sets have no bracket lookup.
 - `r(a, b, v)` matches the row; `r(a, _, _)` ignores the last two
   arguments. `(a, b) in r` uses keys only for a keyed relation,
   all columns for a set. `r[a, b].cost` selects a named result.
@@ -85,7 +93,8 @@ module plan {
   `p in product, m in machine` (all pairs), optionally `where formula`,
   or `p, m, r where recipe(p, m, r)`. Bind names only; membership in a
   formula accepts terms like `i + 1 in item`. Never shadow outer variables.
-- `exists i { item(i) }` can bind from its body. `forall` needs `in` or
+- `exists` can bind some or all names from its body:
+  `exists p in product, m { recipe(p, m, _) }`. `forall` needs `in` or
   `where`. On an empty domain `exists` is false, `forall` true.
   A missing read in the body can falsify `forall`; in the filter it
   excludes the binding.
@@ -142,8 +151,9 @@ choose shipment(w: string, s: string) -> (pallets: integer) {
 }
 ```
 
-  A missing bound row can remove a typed key or fail exact coverage.
-  `v <= cap[i] orelse unbounded` skips the bound for missing caps.
+  With `i: i64`, `v <= cap[i]` selects keys with caps. With `i in item`,
+  a missing cap fails coverage. `v <= cap[i] orelse unbounded` keeps
+  every item and skips only the missing upper bound.
   Shared limits belong in `require`.
 - `choose assigned(j in Job) -> Machine;` selects one per job.
   `-> (m: Machine) { eligible(j, m) }` restricts candidates. No candidate

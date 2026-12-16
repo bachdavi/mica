@@ -68,6 +68,13 @@ pub const VariableId = u32;
 // Stored forms have u32 indices. The high bit distinguishes a bare
 // variable even when its index coincides with a stored form's.
 const variable_tag: FormId = 1 << 63;
+// A concrete row in a symbolic column still has data arithmetic. In
+// particular it is distinct from a constant affine form after cancellation.
+const data_tag: FormId = 1 << 62;
+
+pub inline fn isData(form: FormId) bool {
+    return form & data_tag != 0;
+}
 
 pub inline fn variableForm(id: VariableId) FormId {
     return variable_tag | id;
@@ -276,9 +283,21 @@ pub fn constant(self: *Grounding, value: f64) Error!FormId {
     return self.finish();
 }
 
+pub fn liftData(self: *Grounding, value: f64) Error!FormId {
+    return data_tag | try self.constant(value);
+}
+
+/// Round a data-only result before it participates in row identity.
+pub fn finishData(self: *Grounding) Error!FormId {
+    assert(self.accumulating and self.touched.items.len == 0);
+    const value = self.rounded(try self.settle(self.offset));
+    self.abort();
+    return self.liftData(value);
+}
+
 pub fn offsetOf(self: *const Grounding, form: FormId) Number {
     if (asVariable(form) != null) return 0;
-    return self.form_offset.items[@intCast(form)];
+    return self.form_offset.items[@intCast(form & ~data_tag)];
 }
 
 /// The f64 nearest to an interned number (offsets, coefficients and bounds
@@ -300,8 +319,9 @@ pub fn appendRounded(self: *const Grounding, gpa: Allocator, output: *std.ArrayL
 /// Stored forms only: handle `asVariable` first. Decode coefficients with `rounded`.
 pub fn termsOf(self: *const Grounding, form: FormId) struct { variables: []const VariableId, coefficients: []const Number } {
     assert(asVariable(form) == null);
-    const start = self.form_start.items[@intCast(form)];
-    const end = self.form_start.items[@intCast(form + 1)];
+    const index: usize = @intCast(form & ~data_tag);
+    const start = self.form_start.items[index];
+    const end = self.form_start.items[index + 1];
     return .{ .variables = self.term_variable.items[start..end], .coefficients = self.term_coefficient.items[start..end] };
 }
 

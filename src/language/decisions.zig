@@ -7,8 +7,8 @@
 //! relations reading it look decision-dependent.
 //!
 //! Two facts come out of a monotone fixed point over the declarations:
-//! - a *symbolic* variable or relation column: its value depends on a
-//!   decision (an affine form until the solve);
+//! - a variable or column's strongest dependency: data, integral decisions,
+//!   or continuous decisions. Either decision kind makes it symbolic;
 //! - a *guarded* formula or relation: whether a row holds depends on decision
 //!   values (it carries constraints). Only requirements may consume guards;
 //!   the rest of the model must not depend on them.
@@ -19,6 +19,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Air = @import("Air.zig");
 const Core = @import("Core.zig");
+const Calls = @import("Calls.zig");
 const Ref = Air.Ref;
 const Allocator = std.mem.Allocator;
 
@@ -35,31 +36,58 @@ pub const Result = struct {
     diagnostic: ?Air.Diagnostic,
 };
 
+/// A continuous input dominates an integral one: strict comparisons can
+/// only be tightened by one when every contributing decision is integral.
+const Dependency = enum {
+    data,
+    integral,
+    continuous,
+
+    fn join(x: Dependency, y: Dependency) Dependency {
+        return @fromBackingInt(@intCast(@max(@backingInt(x), @backingInt(y))));
+    }
+
+    fn symbolic(a: Allocator, deps: []const Dependency) ![]bool {
+        const flags = try a.alloc(bool, deps.len);
+        for (flags, deps) |*flag, dep| flag.* = dep != .data;
+        return flags;
+    }
+};
+
 /// Analyse `air`, which must have no diagnostics.
 pub fn run(scratch: Allocator, owned: Allocator, air: *const Air) Allocator.Error!Result {
     var core = try Core.elaborate(scratch, air);
     defer core.deinit();
-    const columns = try owned.alloc([]bool, air.relations.len);
+    const columns = try scratch.alloc([]Dependency, air.relations.len);
     for (air.relations, columns) |relation, *cols| {
-        cols.* = try owned.alloc(bool, relation.columns.len);
-        @memset(cols.*, false);
-        if (relation.kind == .variable) @memset(cols.*[relation.kind.variable.key_count..], true);
+        cols.* = try scratch.alloc(Dependency, relation.columns.len);
+        @memset(cols.*, .data);
+        if (relation.kind != .variable) continue;
+        const variable = relation.kind.variable;
+        const outputs = cols.*[variable.key_count..];
+        @memset(outputs, .integral);
+        for (variable.decisions, 0..) |kind, i| if (kind == .continuous) {
+            outputs[i] = .continuous;
+        };
     }
     var analysis: Analysis = .{
+        .scratch = scratch,
         .air = air,
-        .variables = try scratch.alloc(bool, air.instructions.len),
+        .variables = try scratch.alloc(Dependency, air.instructions.len),
         .guards = try scratch.alloc(bool, air.instructions.len),
         .columns = columns,
-        .guarded = try scratch.alloc(bool, air.relations.len),
+        .guarded = try owned.alloc(bool, air.relations.len),
     };
-    @memset(analysis.variables, false);
+    @memset(analysis.variables, .data);
     @memset(analysis.guards, false);
     @memset(analysis.guarded, false);
-    analysis.solve(core.declarations);
+    try analysis.solve(core.declarations);
+    const symbolic = try owned.alloc([]const bool, columns.len);
+    for (symbolic, columns) |*flags, deps| flags.* = try Dependency.symbolic(owned, deps);
     var result: Result = .{
-        .symbolic = columns,
-        .guarded = try owned.dupe(bool, analysis.guarded),
-        .variables = analysis.variables,
+        .symbolic = symbolic,
+        .guarded = analysis.guarded,
+        .variables = try Dependency.symbolic(scratch, analysis.variables),
         .diagnostic = try analysis.domainError(scratch, owned, core.declarations),
     };
     if (result.diagnostic != null) return result;
@@ -75,53 +103,29 @@ pub fn run(scratch: Allocator, owned: Allocator, air: *const Air) Allocator.Erro
             return result;
         }
     }
-    // The same fixed point seeded with only the `continuous` decision columns:
-    // which values depend on a continuous decision. A strict comparison of
-    // such a value (written, or the complement of a negated one) has no
-    // exact LP/MIP form; over integer decisions it tightens by one.
-    const real_columns = try scratch.alloc([]bool, air.relations.len);
-    for (air.relations, real_columns) |relation, *cols| {
-        cols.* = try scratch.alloc(bool, relation.columns.len);
-        @memset(cols.*, false);
-        if (relation.kind != .variable) continue;
-        for (relation.kind.variable.decisions, cols.*[relation.kind.variable.key_count..][0..relation.kind.variable.decisions.len]) |kind, *col| col.* = kind == .continuous;
-    }
-    var reals: Analysis = .{
-        .air = air,
-        .variables = try scratch.alloc(bool, air.instructions.len),
-        .guards = try scratch.alloc(bool, air.instructions.len),
-        .columns = real_columns,
-        .guarded = try scratch.alloc(bool, air.relations.len),
-    };
-    @memset(reals.variables, false);
-    @memset(reals.guards, false);
-    @memset(reals.guarded, false);
-    reals.solve(core.declarations);
-    analysis.reals = &reals;
     result.diagnostic = try analysis.membershipError(scratch, owned, core.declarations) orelse try analysis.modelError(owned, core.declarations);
     return result;
 }
 
 const Analysis = struct {
+    scratch: Allocator,
     air: *const Air,
     /// Per AIR instruction, for variables: whether the value depends on a
     /// decision.
-    variables: []bool,
+    variables: []Dependency,
     /// Per AIR instruction, for formulas (by `Core.Formula.ref`): whether the
     /// formula's truth depends on decision values. Read once `solve` is done.
     guards: []bool,
-    /// Per relation and column: f64 (owned by the caller).
-    columns: []const []bool,
+    /// Per relation and column, including dependencies through aliases.
+    columns: []const []Dependency,
     /// Per relation: some row of it holds only under decision values.
     guarded: []bool,
-    /// The analysis seeded with only `continuous` decision columns (`run`):
-    /// whether a value depends on a continuous decision.
-    reals: ?*const Analysis = null,
     changed: bool = false,
 
-    fn mark(an: *Analysis, value: *bool) void {
-        if (value.*) return;
-        value.* = true;
+    fn mark(an: *Analysis, value: *Dependency, dep: Dependency) void {
+        const next = value.join(dep);
+        if (next == value.*) return;
+        value.* = next;
         an.changed = true;
     }
 
@@ -134,34 +138,51 @@ const Analysis = struct {
 
     /// Whether the value `ref` depends on a decision.
     fn term(an: *const Analysis, ref: Ref) bool {
+        return an.dependency(ref) != .data;
+    }
+
+    fn dependency(an: *const Analysis, ref: Ref) Dependency {
         return switch (an.air.instructions[ref].data) {
             .arg, .variable => an.variables[ref],
-            .add, .subtract, .multiply, .divide, .remainder => |pair| an.term(pair.lhs) or an.term(pair.rhs),
-            .string_match => |s| an.term(s.lhs) or an.term(s.rhs),
-            .math => |m| an.term(m.input),
-            .convert => |c| an.term(c.input),
-            .builtin => |b| for (b.inputs) |input| {
-                if (an.term(input)) break true;
-            } else false,
-            else => false,
+            .add, .subtract, .multiply, .divide, .remainder => |pair| an.dependency(pair.lhs).join(an.dependency(pair.rhs)),
+            .string_match => |s| an.dependency(s.lhs).join(an.dependency(s.rhs)),
+            .math => |m| an.dependency(m.input),
+            .convert => |c| an.dependency(c.input),
+            .builtin => |b| blk: {
+                var dep: Dependency = .data;
+                for (b.inputs) |input| dep = dep.join(an.dependency(input));
+                break :blk dep;
+            },
+            else => .data,
         };
     }
 
-    /// The fixed point: every declaration is analysed until no variable,
-    /// column or relation changes.
-    fn solve(an: *Analysis, declarations: []const Core.Declaration) void {
-        while (true) {
-            an.changed = false;
-            for (declarations) |declaration| {
+    /// Settle local bindings before publishing a head. Only changed
+    /// columns and guards can affect the relation's callers.
+    fn solve(an: *Analysis, declarations: []const Core.Declaration) Allocator.Error!void {
+        var pending = try Calls.Worklist.init(an.scratch, an.air.relations.len);
+        for (declarations) |d| if (d.body != null) pending.add(d.definition.relation);
+        while (pending.pop()) |id| {
+            var published = false;
+            for (an.air.definitionsOf(id)) |index| {
+                const declaration = declarations[index];
                 const body = declaration.body orelse continue;
                 const definition = declaration.definition;
-                const guard = an.formula(body);
-                for (definition.parameters, an.columns[definition.relation]) |parameter, *column| {
-                    if (an.term(parameter)) an.mark(column);
+                const guard = while (true) {
+                    an.changed = false;
+                    const guarded = an.formula(body);
+                    if (!an.changed) break guarded;
+                };
+                for (definition.parameters, an.columns[id]) |parameter, *column| {
+                    an.mark(column, an.dependency(parameter));
                 }
-                if (guard and an.air.relations[definition.relation].kind != .variable) an.mark(&an.guarded[definition.relation]);
+                if (guard and !an.guarded[id] and an.air.relations[id].kind != .variable) {
+                    an.guarded[id] = true;
+                    an.changed = true;
+                }
+                published = published or an.changed;
             }
-            if (!an.changed) return;
+            if (published) for (an.air.calls.callers.get(id)) |caller| pending.add(caller);
         }
     }
 
@@ -177,11 +198,12 @@ const Analysis = struct {
                     // value (`Mica.Syntax`: such arguments are `cmp` tests).
                     var tests = false;
                     const columns = an.columns[relation];
-                    for (atom.args, columns, 0..) |arg, symbolic, i| {
-                        if (symbolic and an.isVariable(arg)) an.mark(&an.variables[arg]);
+                    for (atom.args, columns, 0..) |arg, dep, i| {
+                        const symbolic = dep != .data;
+                        if (symbolic and an.isVariable(arg)) an.mark(&an.variables[arg], dep);
                         if (symbolic and !an.isVariable(arg)) tests = true;
                         for (atom.args[0..i], columns[0..i]) |previous, previous_symbolic| {
-                            if (previous == arg and (symbolic or previous_symbolic)) tests = true;
+                            if (previous == arg and (symbolic or previous_symbolic != .data)) tests = true;
                         }
                     }
                     break :blk tests or an.guarded[relation];
@@ -190,7 +212,7 @@ const Analysis = struct {
             // A definition gives its variable the value's dependency; it
             // never decides whether a row holds.
             .bind => |b| blk: {
-                if (an.term(b.value)) an.mark(&an.variables[b.variable]);
+                an.mark(&an.variables[b.variable], an.dependency(b.value));
                 break :blk false;
             },
             .cmp => |c| an.term(c.lhs) or an.term(c.rhs),
@@ -219,7 +241,7 @@ const Analysis = struct {
                 for (r.aggregates) |agg| for (agg.arguments, 0..) |arg, i| {
                     const value = agg.kind != .count and i == agg.arguments.len - 1;
                     const local = std.mem.indexOfScalar(Ref, r.locals, arg) != null;
-                    if ((value or !local) and an.term(arg)) an.mark(&an.variables[agg.result]);
+                    if (value or !local) an.mark(&an.variables[agg.result], an.dependency(arg));
                 };
                 break :blk if (r.post) |post| an.formula(post) else false;
             },
@@ -371,21 +393,6 @@ const Analysis = struct {
         };
     }
 
-    /// Whether the value `ref` reads variable `v`.
-    fn reads(an: *const Analysis, ref: Ref, v: Ref) bool {
-        if (ref == v) return true;
-        return switch (an.air.instructions[ref].data) {
-            .add, .subtract, .multiply, .divide, .remainder => |pair| an.reads(pair.lhs, v) or an.reads(pair.rhs, v),
-            .string_match => |m| an.reads(m.lhs, v) or an.reads(m.rhs, v),
-            .math => |m| an.reads(m.input, v),
-            .convert => |c| an.reads(c.input, v),
-            .builtin => |b| for (b.inputs) |input| {
-                if (an.reads(input, v)) break true;
-            } else false,
-            else => false,
-        };
-    }
-
     /// `negated`: whether `f` stands under an odd number of negations, so
     /// its comparisons are complemented when it is lowered.
     fn formulaErrors(an: *const Analysis, owned: Allocator, f: *const Core.Formula, negated: bool, found: *?Air.Diagnostic) Allocator.Error!void {
@@ -408,8 +415,7 @@ const Analysis = struct {
                     .less, .greater, .not_equal => true,
                     .equal, .less_equal, .greater_equal => false,
                 } != negated;
-                const reals = an.reals.?;
-                if (strict and (reals.term(c.lhs) or reals.term(c.rhs))) report(found, location, if (negated)
+                if (strict and (an.dependency(c.lhs) == .continuous or an.dependency(c.rhs) == .continuous)) report(found, location, if (negated)
                     "negated, this comparison of continuous decisions is strict (<, >, !=), which has no LP/MIP form; state the other side with a margin (e.g. `x >= c + 1.0`), or make the decisions integer"
                 else
                     "a strict comparison (<, >, !=) of continuous decisions has no LP/MIP form; use <= or >= (with a margin if needed), or make the decisions integer");
@@ -433,8 +439,10 @@ const Analysis = struct {
                     // identity (`Air.dropDecisionIdentities`): rows that differ
                     // only in it would merge unless the value tells them apart.
                     const value: ?Ref = if (agg.kind == .count) null else agg.arguments[agg.arguments.len - 1];
+                    const used = if (value != null and an.term(value.?)) try Core.valueDependencies(an.air, an.scratch, r.input, value.?) else &.{};
+                    defer an.scratch.free(used);
                     for (r.locals) |local| {
-                        if (!an.variables[local] or (value != null and an.reads(value.?, local))) continue;
+                        if (!an.term(local) or std.mem.indexOfScalar(Ref, used, local) != null) continue;
                         reportTag(found, .stage, an.air.instructions[local].location, "this variable is decision-dependent, so it cannot tell contributions apart; use it in the value, or write `_` where it is bound");
                     }
                 }
@@ -475,11 +483,11 @@ const Analysis = struct {
                 };
                 const symbolic = an.columns[relation];
                 const reads_decision = for (atom.args, symbolic) |arg, column| {
-                    if (column and an.term(arg)) break true;
+                    if (column != .data and an.term(arg)) break true;
                 } else false;
                 if (!reads_decision) return;
                 for (atom.args, symbolic) |arg, column| {
-                    if (column) continue;
+                    if (column != .data) continue;
                     const name = switch (an.air.instructions[arg].data) {
                         .arg, .variable => |name| name,
                         else => continue,

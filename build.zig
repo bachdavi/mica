@@ -130,7 +130,7 @@ fn linkHighs(b: *std.Build, module: *std.Build.Module) void {
 
 /// The examples the playground offers: one file each, with inline data.
 const docs_examples = [_][]const u8{
-    "first_model", "production_plan", "machine_assignment",
+    "first_model", "functions_and_domains", "production_plan", "machine_assignment",
 };
 const project_examples = [_][]const u8{
     "staffing", "diet",              "network_flow",    "multi_commodity_network", "assembly_planning",
