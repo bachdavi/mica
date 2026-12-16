@@ -389,11 +389,20 @@ pub fn readProjection(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.In
     const read = Names.readOf(a, index).?;
     const token = a.tree.nodeMainToken(index);
     const resolved = try Names.resolveName(a, read.name);
+    const parens = a.tree.tokenTag(a.tree.lastToken(index)) == .paren_close;
+    if (Names.isFunction(a, resolved)) {
+        if (!parens) return a.fail(.invalid_declaration, token, "'{s}' is a function; call it with parentheses: `{s}(...)`", .{ resolved, resolved });
+        if (a.names.relations.get(resolved)) |id| {
+            const count = a.decls.heads.items[id].parameters.len - 1;
+            if (read.arguments.len != count) return a.fail(.arity_mismatch, token, "function '{s}' takes {d} input{s}, found {d}; its result is returned, not passed as an argument", .{ resolved, count, if (count == 1) "" else "s", read.arguments.len });
+        }
+    } else if (parens and !isStandard(resolved) and a.names.relations.contains(resolved))
+        return a.fail(.invalid_declaration, token, "'{s}' is a relation, not a function; use `{s}[...]` to read a value", .{ resolved, resolved });
     if (isStandard(resolved)) {
         if (default) |node| return a.fail(.invalid_declaration, a.tree.nodeMainToken(node), "'{s}' is a function and has a value for every input; `orelse` gives a default to a relation's missing row", .{resolved});
         return a.gpa.dupe(Ref, &.{try a.lowerStandardRead(token, resolved, read.arguments)});
     }
-    const id = try Names.referencedRelation(a, read.name);
+    const id = try Names.referencedValue(a, read.name);
     const name = a.builder.relations.items[id].name;
     const columns = a.inference.columns.items[id];
     if (Names.isBareRead(a, index)) {
@@ -469,6 +478,10 @@ pub fn readProjection(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.In
     var temporaries: std.ArrayList(Ref) = .empty;
     var next: usize = 0;
     var composite: ?Composite = null;
+    const argument_mark = a.lowering.pending.items.len;
+    const previous_base = a.lowering.pending_base;
+    if (default != null) a.lowering.pending_base = argument_mark;
+    defer a.lowering.pending_base = previous_base;
     for (arguments, anything, columns, 0..) |*argument, *any, ty, c| {
         if (std.mem.indexOfScalar(u32, keys, @intCast(c)) != null) {
             const node = key_nodes.items[next];
@@ -484,7 +497,9 @@ pub fn readProjection(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.In
             }
             var key = try Lowering.lowerTerm(a, node);
             try entity_analysis.unifyColumn(a, id, c, a.inference.inst_types.items[key].?, a.tree.firstToken(node));
-            if (!safety.isVariable(a, key) and a.builder.instructions.items[key].data != .constant) {
+            // A function input can also be a group variable in its body.
+            // Give even literal arguments a binding outside that aggregate.
+            if (!safety.isVariable(a, key) and (a.builder.relations.items[id].metadata.properties.requires_binding or a.builder.instructions.items[key].data != .constant)) {
                 // A computed key is a temporary equal to it, as for a
                 // call's argument; the witness of `orelse` reuses it.
                 const expression = key;
@@ -512,13 +527,29 @@ pub fn readProjection(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.In
     if (others.items.len != 0) formula = try a.emit(token, .{ .exists = .{ .variables = try others.toOwnedSlice(a.gpa), .body = formula } }, null);
     var may_drop = default == null;
     if (default) |node| {
+        // A missing argument means the whole read has no row. Scope
+        // argument witnesses inside both the lookup and its absence test.
+        const row = try a.emit(token, .{ .call = .{ .relation = id, .arguments = anything } }, null);
+        var witness = try a.emit(token, .{ .exists = .{ .variables = try fresh.toOwnedSlice(a.gpa), .body = row } }, null);
+        if (Lowering.mayDrop(a, argument_mark)) {
+            for (computed.items) |eq| {
+                formula = try a.emit(token, .{ .logical_and = .{ .lhs = eq, .rhs = formula } }, null);
+                witness = try a.emit(token, .{ .logical_and = .{ .lhs = eq, .rhs = witness } }, null);
+            }
+            if (temporaries.items.len != 0) {
+                formula = try a.emit(token, .{ .exists = .{ .variables = temporaries.items, .body = formula } }, null);
+                witness = try a.emit(token, .{ .exists = .{ .variables = temporaries.items, .body = witness } }, null);
+                computed.clearRetainingCapacity();
+                temporaries = .empty;
+            }
+            witness = try Lowering.withPending(a, argument_mark, witness);
+            formula = try Lowering.wrapPending(a, argument_mark, formula);
+        }
         const base = Lowering.enterPending(a);
         defer a.lowering.pending_base = base;
         const mark = a.lowering.pending_base;
         const value = try Lowering.lowerTerm(a, node);
         may_drop = Lowering.mayDrop(a, mark);
-        const row = try a.emit(token, .{ .call = .{ .relation = id, .arguments = anything } }, null);
-        const witness = try a.emit(token, .{ .exists = .{ .variables = try fresh.toOwnedSlice(a.gpa), .body = row } }, null);
         const none = try a.emit(token, .{ .logical_not = witness }, null);
         const missing = try Lowering.guardedValue(a, token, none, result, value, mark);
         formula = try a.emit(token, .{ .logical_or = .{ .lhs = formula, .rhs = missing } }, null);
@@ -534,6 +565,19 @@ pub fn fieldValue(a: *Analyzer, n: Ast.Node, default: ?Ast.Node.Index) Error!Ref
     const field = a.tree.tokenSlice(a.tree.nodeMainToken(n.data.node_and_node[1]));
     const base = n.data.node_and_node[0];
     if (try Lowering.recordRead(a, base) != null) return (try readProjection(a, base, default, null, .{ .field = field }))[0];
+    // A single named scalar result can be selected just like one of
+    // several. Entity-valued reads keep their entity field semantics.
+    if (Names.readOf(a, base)) |read| {
+        const name = try Names.resolveName(a, read.name);
+        if (a.names.relations.get(name)) |id| if (try declaredKeys(a, id)) |declared| {
+            const columns = a.inference.columns.items[id];
+            if (columns.len == declared.keys.len + 1) for (columns, 0..) |ty, c| {
+                if (std.mem.indexOfScalar(u32, declared.keys, @intCast(c)) != null) continue;
+                if (a.inference.info(ty).entity == no_entity and std.mem.eql(u8, columnName(a, id, c) orelse "", field))
+                    return lowerRead(a, base, default);
+            };
+        };
+    }
     if (a.tree.nodeTag(base) == .identifier) if (Lowering.lookupBinding(a, a.tree.tokenSlice(a.tree.nodeMainToken(base)))) |binding| if (binding.record) |id| {
         if (default != null) return (try readProjection(a, binding.local.?.source, default, null, .{ .field = field }))[0];
         const keys = (try declaredKeys(a, id)).?.keys;

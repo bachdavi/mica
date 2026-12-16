@@ -356,6 +356,7 @@ const Elaborator = struct {
                     .lower => "ge",
                     .upper => "le",
                     .fixed => "eq",
+                    .present => return error.Unsupported,
                 },
                 .lhs = try e.term(b.column),
                 .rhs = try e.term(b.endpoint),

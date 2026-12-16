@@ -24,6 +24,7 @@ pub const Token = struct {
         float,
         string,
         keyword_define,
+        keyword_function,
         keyword_let,
         keyword_if,
         keyword_orelse,
@@ -82,6 +83,7 @@ pub const Token = struct {
 
 const keywords = std.StaticStringMap(Token.Tag).initComptime(.{
     .{ "define", .keyword_define },
+    .{ "function", .keyword_function },
     .{ "let", .keyword_let },
     .{ "if", .keyword_if },
     .{ "orelse", .keyword_orelse },

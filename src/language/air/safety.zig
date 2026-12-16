@@ -32,19 +32,12 @@ pub fn bind(a: *const Analyzer, ref: Ref, bound: RefMask) bool {
     return true;
 }
 
-/// Propagation during lowering has no templates. Validation keeps the
-/// pre-expansion index only while inlining, and the diagnostic map until
-/// the final safety check. No pass state is stored on the analyzer.
 pub fn init(a: *Analyzer) Bindings {
     return .{ .a = a };
 }
 
 pub const Bindings = struct {
     a: *Analyzer,
-    definition_index: Air.DefinitionIndex = .{},
-    bound_relations: []bool = &.{},
-    binding_active: []bool = &.{},
-    expanded_formals: std.AutoHashMapUnmanaged(Ref, void) = .empty,
 
     // Binding analysis is a monotone fixed point, independent of conjunction
     // order. OR exports only the intersection; NOT and forall export nothing.
@@ -80,8 +73,13 @@ pub const Bindings = struct {
                 }
             },
             .call => |call| {
-                if (self.bound_relations.len != 0 and self.bound_relations[call.relation]) {
-                    changed = try self.propagateBoundCall(call.relation, call.arguments, bound);
+                if (a.builder.relations.items[call.relation].metadata.properties.requires_binding) {
+                    // A function never supplies its inputs, even if its
+                    // implementation happens to enumerate them.
+                    const last = call.arguments.len - 1;
+                    for (call.arguments[0..last]) |arg| {
+                        if (!isBound(a, arg, bound)) break;
+                    } else changed = bind(a, call.arguments[last], bound);
                 } else for (call.arguments) |arg| {
                     changed = bind(a, arg, bound) or changed;
                 }
@@ -145,10 +143,8 @@ pub const Bindings = struct {
             else => unreachable,
         };
         const failure = a.failAt(.unsafe_variable, inst.location, "variable '{s}' has no finite range in this branch", .{name});
-        if (failure == error.AnalysisFailed and inst.data == .variable and self.expanded_formals.contains(ref))
-            a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "'{s}' is a parameter of the helper called here, whose body computes from it and does not bind it; pass a value that is bound around the call.", .{name});
         if (failure == error.AnalysisFailed and inst.data == .arg)
-            a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "'{s}' is a head parameter, and only an entity type ranges a parameter over its rows; a scalar type does not. Bind '{s}' in the body, e.g. `{s} in 1..10` or a relation call `r({s})`.", .{ name, name, name, name });
+            a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "Bind '{s}' to a finite domain, e.g. `r({s})` in the body or `{s} in domain` in a keyed head. If the caller supplies it, declare a `function` returning one value.", .{ name, name, name });
         return failure;
     }
 
@@ -206,6 +202,9 @@ pub const Bindings = struct {
     fn validateSaturated(self: *const Bindings, ref: Ref, bound: RefMask) Error!void {
         const a = self.a;
         switch (a.builder.instructions.items[ref].data) {
+            .call => |call| if (a.builder.relations.items[call.relation].metadata.properties.requires_binding) {
+                for (call.arguments[0 .. call.arguments.len - 1]) |arg| try self.requireBound(arg, bound);
+            },
             .external => |external| for (external.arguments) |arg| {
                 try self.requireBound(arg, bound);
             },
@@ -264,97 +263,34 @@ pub const Bindings = struct {
         }
     }
 
-    /// Infer the bindings a symbolic call can produce from its caller's inputs.
-    /// Every union branch must provide a finite binding for an exported column.
-    fn propagateBoundCall(self: *const Bindings, relation_id: RelationId, arguments: []const Ref, bound: RefMask) Allocator.Error!bool {
-        const a = self.a;
-        assert(arguments.len == a.builder.relations.items[relation_id].columns.len);
-        if (self.binding_active[relation_id]) return false;
-        self.binding_active[relation_id] = true;
-        defer self.binding_active[relation_id] = false;
-        const outputs = try a.scratch.alloc(bool, arguments.len);
-        defer a.scratch.free(outputs);
-        @memset(outputs, true);
-        for (self.definition_index.get(relation_id)) |index| {
-            const definition = a.builder.definitions.items[index];
-            switch (a.builder.instructions.items[definition.body].data) {
-                .facts, .empty => continue,
-                else => {},
-            }
-            const inner = try RefMask.init(a.scratch, definition.start, definition.end);
-            defer inner.deinit(a.scratch);
-            for (definition.parameters, arguments) |parameter, arg| inner.set(parameter, isBound(a, arg, bound));
-            try self.saturate(definition.body, inner);
-            for (definition.parameters, outputs) |parameter, *output| output.* = output.* and inner.get(parameter);
-        }
-        var changed = false;
-        for (arguments, outputs) |arg, output| if (output) {
-            changed = bind(a, arg, bound) or changed;
-        };
-        return changed;
-    }
-
-    /// Relations that cannot be enumerated independently become call-site
-    /// predicates. This semantic expansion runs even with plan optimization off.
+    /// Check inputs before expansion, so a function's internal joins cannot
+    /// supply an otherwise unbound argument. Expand even without optimization.
     pub fn inlineBoundRelations(self: *Bindings) Error!void {
         const a = self.a;
         const block = profile.beginBlock("air.inline_bound_relations");
         defer profile.endBlock(block);
-        const has_predicates = for (a.builder.definitions.items) |definition| {
-            switch (a.builder.instructions.items[definition.body].data) {
-                .facts, .empty => {},
-                else => break true,
-            }
-        } else false;
-        if (!has_predicates) return;
-        // Later checks see only finite calls. Keep the provenance needed
-        // for diagnostics but never reuse pre-expansion definition indices.
-        defer self.* = .{ .a = a, .expanded_formals = self.expanded_formals };
-        self.definition_index = try .init(a.scratch, a.builder.relations.items.len, a.builder.definitions.items);
-        self.bound_relations = try a.scratch.alloc(bool, a.builder.relations.items.len);
-        self.binding_active = try a.scratch.alloc(bool, a.builder.relations.items.len);
-        @memset(self.bound_relations, false);
-        @memset(self.binding_active, false);
-        while (true) {
-            var changed = false;
-            for (a.builder.definitions.items) |definition| {
-                if (self.bound_relations[definition.relation] or a.builder.relations.items[definition.relation].kind != .relation) continue;
-                // An expectation's instances are enumerated, never a predicate of
-                // its callers: an unbounded one is an error (`checkSafety`).
-                if (a.builder.relations.items[definition.relation].metadata.role == .instances) continue;
-                switch (a.builder.instructions.items[definition.body].data) {
-                    .facts, .empty => continue,
-                    else => {},
-                }
-                const bound = try RefMask.init(a.scratch, definition.start, definition.end);
-                defer bound.deinit(a.scratch);
-                try self.saturate(definition.body, bound);
-                for (definition.parameters) |parameter| if (!bound.get(parameter)) {
-                    self.bound_relations[definition.relation] = true;
-                    changed = true;
-                    break;
-                };
-            }
-            if (!changed) break;
+        for (a.builder.relations.items) |relation| {
+            if (relation.metadata.properties.requires_binding) break;
+        } else return;
+        try self.checkSafety();
+        const templates = try a.scratch.alloc(?Definition, a.builder.relations.items.len);
+        @memset(templates, null);
+        for (a.builder.definitions.items) |def| {
+            if (a.builder.relations.items[def.relation].metadata.properties.requires_binding) templates[def.relation] = def;
         }
-        if (std.mem.indexOfScalar(bool, self.bound_relations, true) == null) return;
         var expansion: BoundExpansion = .{
-            .bindings = self,
             .a = a,
-            .templates = try a.scratch.dupe(Definition, a.builder.definitions.items),
-            .active = try a.scratch.alloc(bool, self.bound_relations.len),
-            .used = try a.scratch.alloc(bool, self.bound_relations.len),
-            .fact_relations = try a.scratch.alloc(?RelationId, a.builder.definitions.items.len),
+            .templates = templates,
+            .active = try a.scratch.alloc(bool, templates.len),
         };
         @memset(expansion.active, false);
-        @memset(expansion.used, false);
-        @memset(expansion.fact_relations, null);
-        for (expansion.templates) |definition| {
-            if (self.bound_relations[definition.relation]) continue;
-            if (!expansion.needsExpansion(definition.body)) {
-                try expansion.definitions.append(a.gpa, definition);
-                continue;
-            }
+        var kept: usize = 0;
+        for (a.builder.definitions.items) |definition| {
+            if (templates[definition.relation] != null) continue;
+            const dest = &a.builder.definitions.items[kept];
+            kept += 1;
+            dest.* = definition;
+            if (!expansion.needsExpansion(definition.body)) continue;
             var mapping: std.AutoHashMapUnmanaged(Ref, Ref) = .empty;
             defer mapping.deinit(a.scratch);
             const start: Ref = @intCast(a.builder.instructions.items.len);
@@ -362,54 +298,27 @@ pub const Bindings = struct {
             const body = try expansion.clone(definition.body, &mapping);
             const bounds = try a.gpa.dupe(Definition.Bound, definition.bounds);
             for (bounds) |*bound| bound.value = mapping.get(bound.value).?;
-            try expansion.definitions.append(a.gpa, .{
-                .relation = definition.relation,
-                .parameters = parameters,
-                .bounds = bounds,
-                .start = start,
-                .end = @intCast(a.builder.instructions.items.len),
-                .body = body,
-                .domain_columns = definition.domain_columns,
-            });
+            dest.parameters = parameters;
+            dest.bounds = bounds;
+            dest.start = start;
+            dest.end = @intCast(a.builder.instructions.items.len);
+            dest.body = body;
         }
-        // A standalone unsafe definition still has no caller supplying a domain.
-        // Outputs are analyzed with the model later (`query.checkOutputs`):
-        // one of them may be the caller, and that analysis checks the rest.
-        // Callers first: a helper only another unused helper calls is not
-        // the mistake (`define inv(x: f64) { double(x, 4.0) }` leaves `x` open).
-        for ([_]bool{ false, true }) |called| for (expansion.templates) |definition| {
-            if (a.mode.hasDeferredChecks()) break;
-            if (!self.bound_relations[definition.relation] or expansion.used[definition.relation]) continue;
-            const has_caller = for (a.builder.edges.items) |edge| {
-                if (edge.to == definition.relation and edge.from != edge.to) break true;
-            } else false;
-            if (has_caller != called) continue;
-            const bound = try RefMask.init(a.scratch, definition.start, definition.end);
-            defer bound.deinit(a.scratch);
-            try self.saturate(definition.body, bound);
-            for (definition.parameters) |parameter| try self.requireBound(parameter, bound);
-        };
-        a.builder.definitions = expansion.definitions;
-        for (self.bound_relations, a.builder.relations.items[0..self.bound_relations.len]) |symbolic, *signature|
-            signature.metadata.properties.requires_binding = symbolic;
+        a.builder.definitions.shrinkRetainingCapacity(kept);
     }
 
     const BoundExpansion = struct {
-        bindings: *Bindings,
         a: *Analyzer,
-        templates: []const Definition,
+        templates: []const ?Definition,
         active: []bool,
-        used: []bool,
-        fact_relations: []?RelationId,
-        definitions: std.ArrayList(Definition) = .empty,
 
         fn needsExpansion(e: *const BoundExpansion, ref: Ref) bool {
             return switch (e.a.builder.instructions.items[ref].data) {
-                .call => |call| e.bindings.bound_relations[call.relation],
+                .call => |call| e.templates[call.relation] != null,
                 .logical_and, .logical_or => |pair| e.needsExpansion(pair.lhs) or e.needsExpansion(pair.rhs),
                 .logical_not => |operand| e.needsExpansion(operand),
                 .exists => |q| e.needsExpansion(q.body),
-                .forall => |q| e.bindings.bound_relations[q.relation] or e.needsExpansion(q.body),
+                .forall => |q| e.needsExpansion(q.body),
                 .reduce => |r| (if (r.input) |input| e.needsExpansion(input) else false) or (if (r.post) |post| e.needsExpansion(post) else false),
                 else => false,
             };
@@ -436,7 +345,7 @@ pub const Bindings = struct {
                 .external => |external| .{ .external = .{ .table = external.table, .width = external.width, .columns = external.columns, .arguments = try e.refs(external.arguments, mapping) } },
                 .call => |call| blk: {
                     const args = try e.refs(call.arguments, mapping);
-                    if (e.bindings.bound_relations[call.relation]) {
+                    if (e.templates[call.relation] != null) {
                         const result = try e.expand(call.relation, args, original);
                         try mapping.put(e.a.scratch, ref, result);
                         return result;
@@ -451,7 +360,6 @@ pub const Bindings = struct {
                 .logical_not => |operand| .{ .logical_not = try e.clone(operand, mapping) },
                 .exists => |q| .{ .exists = .{ .variables = try e.refs(q.variables, mapping), .body = try e.clone(q.body, mapping) } },
                 .forall => |q| blk: {
-                    if (e.bindings.bound_relations[q.relation]) return e.a.failAt(.unsafe_variable, original.location, "this forall needs a finite range, but '{s}' only filters values given to it; range over a relation with rows", .{e.a.builder.relations.items[q.relation].name});
                     break :blk .{ .forall = .{ .variable = try e.clone(q.variable, mapping), .relation = q.relation, .body = try e.clone(q.body, mapping) } };
                 },
                 .reduce => |r| blk: {
@@ -482,57 +390,18 @@ pub const Bindings = struct {
         }
 
         fn expand(e: *BoundExpansion, relation_id: RelationId, args: []const Ref, call: Inst) Error!Ref {
-            assert(e.bindings.bound_relations[relation_id]);
             assert(args.len == e.a.builder.relations.items[relation_id].columns.len);
-            assert(e.templates.len == e.fact_relations.len);
-            if (e.active[relation_id]) return e.a.failAt(.unsafe_variable, call.location, "'{s}' is recursive, so it needs its own range for these columns; it cannot take them from the caller", .{e.a.builder.relations.items[relation_id].name});
+            if (e.active[relation_id]) return e.a.failAt(.unsafe_variable, call.location, "cannot expand recursive function '{s}'", .{e.a.builder.relations.items[relation_id].name});
             e.active[relation_id] = true;
-            e.used[relation_id] = true;
             defer e.active[relation_id] = false;
-            var combined: ?Ref = null;
-            for (e.bindings.definition_index.get(relation_id)) |index| {
-                const definition = e.templates[index];
-                const branch = if (e.a.builder.instructions.items[definition.body].data == .facts or e.a.builder.instructions.items[definition.body].data == .empty) blk: {
-                    // Keep finite fact/range branches as ordinary scans, even
-                    // when another definition makes their union symbolic.
-                    const finite_id = e.fact_relations[index] orelse create: {
-                        const id: RelationId = @intCast(e.a.builder.relations.items.len);
-                        var signature = e.a.builder.relations.items[relation_id];
-                        signature.name = try std.fmt.allocPrint(e.a.gpa, "$boundFacts{d}", .{index});
-                        try e.a.builder.relations.append(e.a.gpa, signature);
-                        var facts = definition;
-                        facts.relation = id;
-                        try e.definitions.append(e.a.gpa, facts);
-                        e.fact_relations[index] = id;
-                        break :create id;
-                    };
-                    break :blk try e.emit(call, .{ .call = .{ .relation = finite_id, .arguments = args } });
-                } else blk: {
-                    var mapping: std.AutoHashMapUnmanaged(Ref, Ref) = .empty;
-                    defer mapping.deinit(e.a.scratch);
-                    const formals = try e.a.gpa.alloc(Ref, definition.parameters.len);
-                    for (definition.parameters, formals) |parameter, *formal| {
-                        const inst = e.a.builder.instructions.items[parameter];
-                        assert(inst.data == .arg);
-                        // Located at the call: a parameter the call leaves
-                        // without a finite range is reported there.
-                        var located = inst;
-                        located.location = call.location;
-                        formal.* = try e.emit(located, .{ .variable = inst.data.arg });
-                        try e.bindings.expanded_formals.put(e.a.scratch, formal.*, {});
-                        try mapping.put(e.a.scratch, parameter, formal.*);
-                    }
-                    var body = try e.clone(definition.body, &mapping);
-                    for (formals, args) |formal, arg| {
-                        const equality = try e.emit(call, .{ .equal = .{ .lhs = formal, .rhs = arg } });
-                        body = try e.emit(call, .{ .logical_and = .{ .lhs = equality, .rhs = body } });
-                    }
-                    break :blk try e.emit(call, .{ .exists = .{ .variables = formals, .body = body } });
-                };
-                combined = if (combined) |left| try e.emit(call, .{ .logical_or = .{ .lhs = left, .rhs = branch } }) else branch;
-            }
-            assert(combined != null);
-            return combined.?;
+            const definition = e.templates[relation_id].?;
+            var mapping: std.AutoHashMapUnmanaged(Ref, Ref) = .empty;
+            defer mapping.deinit(e.a.scratch);
+            // The read supplies a fresh result variable. Substitute it
+            // directly, so its defining equality keeps its direction.
+            try mapping.ensureTotalCapacity(e.a.scratch, @intCast(args.len));
+            for (definition.parameters, args) |parameter, arg| mapping.putAssumeCapacity(parameter, arg);
+            return e.clone(definition.body, &mapping);
         }
     };
 
@@ -549,8 +418,11 @@ pub const Bindings = struct {
             }
             const bound = try RefMask.init(a.scratch, def.start, def.end);
             defer bound.deinit(a.scratch);
-            try self.validatePredicate(def.body, bound);
             const signature = a.builder.relations.items[def.relation];
+            if (signature.metadata.properties.requires_binding) {
+                for (signature.key.declared()) |key| bound.set(def.parameters[key], true);
+            }
+            try self.validatePredicate(def.body, bound);
             const parameters = if (signature.kind == .variable) def.parameters[0..signature.kind.variable.key_count] else def.parameters;
             for (parameters) |param| try self.requireBound(param, bound);
         }

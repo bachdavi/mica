@@ -36,7 +36,8 @@ can make it.
   requires exactly one for every item, with no extras.
 - `entity Plant(id: string) { capacity: f64 }` makes plant keys a type.
   Supply rows with `define Plant { ("A", 40.0) }`. A head `p: Plant`
-  ranges over plants but allows a subset. Read `p.capacity`; use `s as Plant`
+  only specifies the key type; the body or data supplies values. Use
+  `p in Plant` for all plants. Read `p.capacity`; use `s as Plant`
   for checked conversion, `s in Plant` to filter. Keep composite keys whole
   (`j: Op`, `start[j]`) and use fields for their parts.
 - Choose `(p, m) in recipe` for sparse pairs. `p in product, m in machine`
@@ -93,7 +94,10 @@ Use the same few forms throughout:
 Use terms for arithmetic, objectives and output fields; formulas for
 `where`, `if`, rules and constraints. A `bool` term works as a condition.
 Use `if test { true } else { false }` for the reverse. A module `let` is a
-constant. Local bindings apply where used; use `define` to take parameters.
+constant. Local bindings apply where used. Every `define` must bind its own
+columns. For caller-supplied inputs use `function double(x: f64) -> f64 { 2 * x }`.
+Call scalar functions with parentheses (`double(price[i])`, `std::math::sqrt(x)`),
+and read keyed relations with brackets. A function cannot enumerate inputs.
 Do not shadow outer names.
 
 ### Choose results and constrain them
@@ -102,6 +106,7 @@ Do not shadow outer names.
    `integer` and `continuous` are otherwise unbounded; `binary` is 0/1.
    All read as `f64`. Put individual `=`, `<=`, `>=` bounds against data
    in `choose`. A missing bound row may remove a key or fail exact coverage.
+   Use `v <= cap[i] orelse unbounded` to omit a missing cap explicitly.
 2. **Assignment:** `choose assigned(j in Job) -> (m: Machine) { eligible(j, m) }`.
    Use `-> Machine;` if all machines qualify. An empty candidate set makes
    an exact job infeasible; a typed `j: Job` would omit it. Multiple entity
@@ -129,7 +134,8 @@ Do not shadow outer names.
   `sum` and `count` give zero for empty groups; other aggregates need
   `orelse` after the braces. Guard invalid arithmetic with `if`, not `orelse`.
 - Keep the solver model linear. Multiply unknowns by data, never by each
-  other. Use finite bounds for logical alternatives. Strict comparisons
+  other. HiGHS needs finite bounds for logical alternatives; Gurobi can
+  use native indicators without them. Strict comparisons
   and `!=` on unknowns require integral expressions. Definitions used
   only after solving can test and multiply solved values.
 - For a large constraint family, see *Lazy requirements* in `mica docs --full`.

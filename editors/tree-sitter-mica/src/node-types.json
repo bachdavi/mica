@@ -1444,6 +1444,10 @@
             "named": false
           },
           {
+            "type": "function",
+            "named": false
+          },
+          {
             "type": "insert",
             "named": false
           },
@@ -3580,6 +3584,10 @@
   },
   {
     "type": "forall",
+    "named": false
+  },
+  {
+    "type": "function",
     "named": false
   },
   {

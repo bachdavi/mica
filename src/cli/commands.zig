@@ -56,7 +56,7 @@ pub const Command = union(enum) {
             \\    mica clean [--artifacts] [--failed] [--keep <n>]
             \\
             \\DESCRIPTION
-            \\    Remove completed runs and their artifacts. This does not shrink
+            \\    Remove completed runs and their artifacts, then compact
             \\    .mica/mica.db. Running executions are skipped.
             \\
             \\OPTIONS

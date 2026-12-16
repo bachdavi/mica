@@ -1,5 +1,6 @@
 //! Saved decision values and relations read between solves.
 const std = @import("std");
+const choice_analysis = @import("choices.zig");
 const Ast = @import("../Ast.zig");
 const Air = @import("../Air.zig");
 const Analyzer = @import("Analyzer.zig");
@@ -39,10 +40,6 @@ pub const Mode = union(enum) {
 
     pub fn skippedOutputCount(mode: *const Mode) usize {
         return if (mode.* == .grounding) mode.grounding.skipped_outputs.count() else 0;
-    }
-
-    pub fn hasDeferredChecks(mode: *const Mode) bool {
-        return mode.* == .grounding and (mode.grounding.skipped_outputs.count() != 0 or mode.grounding.skipped_expects.count() != 0);
     }
 
     pub fn resultRelations(mode: *const Mode) []const Results {
@@ -284,6 +281,9 @@ pub fn noteSavedDecisions(a: *Analyzer) Error!void {
         const logical = def.parameters.len - def.decisions.len;
         const keys = if (logical == 0) 0 else params[logical - 1].column + params[logical - 1].width;
         try a.decls.noteHead(a.scratch, id, def.parameters);
+        // The prelude declares one parameter per physical column. Field
+        // lookup indexes the logical head through the composite layout.
+        if (!choice_analysis.entityChoice(a, def)) a.decls.heads.items[id].parameters = def.parameters;
         a.decls.heads.items[id].saved_keys = keys;
     }
 }

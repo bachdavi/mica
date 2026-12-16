@@ -34,10 +34,10 @@ module source {
     define Order(id, customer, depot, placed, due, pallets) {
         exists raw_customer, raw_depot, raw_placed, raw_due {
             export(id as string, raw_customer, raw_depot, raw_placed, raw_due, pallets) and
-            customer = trim[raw_customer] and
-            depot = splitPart[lower[trim[raw_depot]], "-", 1] as Depot and
-            placed = parseDate[raw_placed] and
-            due = parseDate[raw_due]
+            customer = trim(raw_customer) and
+            depot = splitPart(lower(trim(raw_depot)), "-", 1) as Depot and
+            placed = parseDate(raw_placed) and
+            due = parseDate(raw_due)
         }
     }
     // A date that does not parse has no day number and drops its order.
@@ -52,7 +52,7 @@ module source {
     define holiday(day: i64) {
         exists text {
             holidayText(text) and
-            parseDate(text, day)
+            day = parseDate(text)
         }
     }
     define holidayText {
@@ -70,7 +70,7 @@ module calendar {
     // Three weeks from Monday 14 December 2026.
     define horizon(day: i64) {
         exists first, offset {
-            makeDate(2026, 12, 14, first) and
+            first = makeDate(2026, 12, 14) and
             offset in 0..28 and
             day = first + offset
         }
@@ -78,7 +78,7 @@ module calendar {
     // Trucks run Monday (1) to Friday (5), except on holidays.
     define workday(day: i64) {
         horizon(day) and
-        weekday[day] <= 5 and
+        weekday(day) <= 5 and
         not holiday(day)
     }
 }
@@ -94,7 +94,7 @@ module plan {
         workday(day) and
         day > o.placed and
         day <= o.due + 7 and
-        cost = ((day - o.placed) + 10 * max[0, day - o.due]) as f64
+        cost = ((day - o.placed) + 10 * max(0, day - o.due)) as f64
     }
 
     choose deliver(o: Order, day: i64) -> (go: binary) {
@@ -169,9 +169,9 @@ module report {
     define weekLabel(day: i64) -> (label: string) {
         exists week, pad {
             workday(day) and
-            isoWeek(day, week) and
+            week = isoWeek(day) and
             ((week < 10 and pad = "-W0") or (week >= 10 and pad = "-W")) and
-            label = concat[isoYear[day] as string, pad, week as string]
+            label = concat(isoYear(day) as string, pad, week as string)
         }
     }
 
@@ -179,9 +179,9 @@ module report {
         for (o, day) in deliver where deliver[o, day] > 0.5 {
             o,
             customer: o.customer,
-            date: formatDate[day],
-            weekday: dayName[weekday[day]],
-            late: max[0, day - o.due],
+            date: formatDate(day),
+            weekday: dayName[weekday(day)],
+            late: max(0, day - o.due),
         }
     }
     define week(label: string) {

@@ -57,6 +57,7 @@ module plan {
 | `define item { 1; 2; 3 }` | Literal rows; `0..3` gives 0, 1, 2 |
 | `define live(i: i64) { item(i) and stock[i] > 0 }` | Formula selecting a set |
 | `define cost(i: i64) -> f64 { price[i] * 2 }` | Term computing a value |
+| `function double(x: f64) -> f64 { 2 * x }` | Caller supplies inputs: `double(price[i])`. Every `define` must bind its own columns. |
 | `define cost(i in item) -> (v: f64) { v = price[i] * 2 }` | Formula binding a named value for every item |
 | `choose useIt(i in item) -> binary;` | No further restrictions |
 | `choose qty(i in item) -> (v: integer) { v >= 0 }` | Formula selecting keys and bounding values |
@@ -73,7 +74,8 @@ module plan {
   all columns for a set. `r[a, b].cost` selects a named result.
   Read a scalar (`define fee -> f64 { 2 }`) by name.
 - `entity Plant(id: string) { capacity: f64 }` declares a key type.
-  `define Plant { ("A", 40.0) }` supplies rows. `p: Plant` ranges over keys,
+  `define Plant { ("A", 40.0) }` supplies rows. `p: Plant` only specifies
+  the key type. `p in Plant` in a keyed head requires every plant.
   `p.capacity` reads a field, `s as Plant` checks a key, `s in Plant` filters.
   Pass composite keys whole (`start[j]`); build one with `(o, s) as Op`.
 
@@ -99,6 +101,7 @@ module plan {
   Keep identifiers to preserve distinct rows. Inner locals can also serve
   the filter: `{ let v = price[i]; i, v for i where v > 0 }`.
 - `price[i] orelse 0` defaults an absent row. Bind `i` elsewhere.
+  This covers missing nested reads and computed locals too.
   `not active[i]` includes missing rows; `active[i] = false` does not.
   Parenthesize arithmetic after defaults: `(fee orelse 2) * 3`.
   Guard errors separately: `if n = 0 { 0 } else { 12 / n }`.
@@ -140,7 +143,8 @@ choose shipment(w: string, s: string) -> (pallets: integer) {
 ```
 
   A missing bound row can remove a typed key or fail exact coverage.
-  Use a default if appropriate. Shared limits belong in `require`.
+  `v <= cap[i] orelse unbounded` skips the bound for missing caps.
+  Shared limits belong in `require`.
 - `choose assigned(j in Job) -> Machine;` selects one per job.
   `-> (m: Machine) { eligible(j, m) }` restricts candidates. No candidate
   means infeasible for `j in Job`, omitted for `j: Job`. Multiple entity
@@ -151,9 +155,10 @@ choose shipment(w: string, s: string) -> (pallets: integer) {
   means one instance. Keys are data, including decision keys.
 - Before solving, use linear terms: data times decisions, never products
   of unknowns. `or`, `not`, `implies` over decision comparisons need
-  finite bounds; strict comparisons and `!=` need integral expressions.
+  finite bounds with HiGHS; Gurobi can use native indicators.
+  Strict comparisons and `!=` need integral expressions.
   As a whole constraint use `peak >= max { load[m] for m }` or `<= min`
-  without an empty-group default. `dev >= std::math::abs[a - b]` also works.
+  without an empty-group default. `dev >= std::math::abs(a - b)` also works.
 - No objective means feasibility; select one of several with `.objective`.
   After solving, definitions used only for reporting can filter and multiply
   solved values. Import `use solution;` for diagnostics in a model.
@@ -164,10 +169,13 @@ choose shipment(w: string, s: string) -> (pallets: integer) {
 ## Files and data
 
 `module data;` loads `data.mica` beside the root. Import `use data::item;`,
-`use super::item;` or `use std::math::sqrt as root;`. Call `root[x]`.
+`use super::item;` or `use std::math::sqrt as root;`. Call `root(x)`.
 External tables are positional: `@"csv://demand"(p, units)` or
 `@"duckdb://inputs.machines"(m, _, hours)`. Declare column types in a
 `define` head. CSV needs a header.
+Set `.columns = .{ "item", "qty" }` in a CSV entry for named lookup.
+Use `.optional = true` with named columns for absent files or
+`.skip_nulls = true` to omit rows with unquoted empty inputs.
 
 ## Project
 

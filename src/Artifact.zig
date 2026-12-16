@@ -98,11 +98,11 @@ fn absolutePath(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const
 fn absoluteSources(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sources: anytype) ![]@TypeOf(sources[0]) {
     const Source = @TypeOf(sources[0]);
     const result = try a.alloc(Source, sources.len);
-    for (result, sources) |*absolute, source| absolute.* = .{
-        .name = source.name,
+    for (result, sources) |*absolute, source| {
+        absolute.* = source;
         // A missing file is reported when it is read.
-        .path = absolutePath(a, io, dir, source.path) catch source.path,
-    };
+        absolute.path = absolutePath(a, io, dir, source.path) catch source.path;
+    }
     return result;
 }
 

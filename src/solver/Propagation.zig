@@ -155,6 +155,11 @@ pub fn init(gpa: Allocator, model: *const Model) !Propagation {
         cursor[col] += 1;
     };
     @memset(self.active, true);
+    // A native indicator's stated comparison is conditional. It is not
+    // a valid source of unconditional bounds for the LP relaxation.
+    for (model.alternatives) |alt| for (alt.start..alt.end) |row| {
+        if (alt.native(&model.matrix, row)) self.active[row] = false;
+    };
     return self;
 }
 

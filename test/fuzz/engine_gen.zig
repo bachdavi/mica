@@ -478,11 +478,11 @@ const Body = struct {
         const y = try g.freshVar(.f64);
         if (g.rarely(8)) {
             try b.bind(y, top);
-            return try g.same("std::math::pi({s})", .{y.name});
+            return try g.same("{s} = std::math::pi()", .{y.name});
         }
         const x = b.pickNumeric() orelse return null;
         try b.bind(y, top);
-        return try g.same("std::math::{s}({s}, {s})", .{ functions[g.below(functions.len)], x.name, y.name });
+        return try g.same("{s} = std::math::{s}({s})", .{ y.name, functions[g.below(functions.len)], x.name });
     }
 
     /// A `std::` function of several inputs or with a non-`f64` output
@@ -494,24 +494,24 @@ const Body = struct {
             const other = (b.pick(.string) orelse text).name;
             const Form = struct { []const u8, Ty };
             const forms = [_]Form{
-                .{ "std::string::lower({[text]s}, {[out]s})", .string }, .{ "std::string::upper({[text]s}, {[out]s})", .string },
-                .{ "std::string::trim({[text]s}, {[out]s})", .string },  .{ "std::string::length({[text]s}, {[out]s})", .i64 },
-                .{ "{[out]s} = {[text]s} as i64", .i64 },                .{ "{[out]s} = {[text]s} as f64", .f64 },
-                .{ "{[out]s} = {[text]s} as bool", .bool },              .{ "std::date::parseDate({[text]s}, {[out]s})", .i64 },
+                .{ "{[out]s} = std::string::lower({[text]s})", .string }, .{ "{[out]s} = std::string::upper({[text]s})", .string },
+                .{ "{[out]s} = std::string::trim({[text]s})", .string },  .{ "{[out]s} = std::string::length({[text]s})", .i64 },
+                .{ "{[out]s} = {[text]s} as i64", .i64 },                 .{ "{[out]s} = {[text]s} as f64", .f64 },
+                .{ "{[out]s} = {[text]s} as bool", .bool },               .{ "{[out]s} = std::date::parseDate({[text]s})", .i64 },
             };
             const y = try g.freshVar(.string);
             if (g.rarely(3)) {
                 try b.bind(y, top);
                 const tails = [_][]const u8{ "0, 2", "1, 0", "2, 9" };
-                return try g.same("std::string::substring({s}, {s}, {s})", .{ text.name, tails[g.below(tails.len)], y.name });
+                return try g.same("{s} = std::string::substring({s}, {s})", .{ y.name, text.name, tails[g.below(tails.len)] });
             }
             if (g.rarely(3)) {
                 try b.bind(y, top);
-                return try g.same("std::string::concat({s}, \"-\", {s}, {s})", .{ text.name, other, y.name });
+                return try g.same("{s} = std::string::concat({s}, \"-\", {s})", .{ y.name, text.name, other });
             }
             if (g.rarely(3)) {
                 try b.bind(y, top);
-                return try g.same("std::string::splitPart({s}, \"a\", {d}, {s})", .{ text.name, g.below(3), y.name });
+                return try g.same("{s} = std::string::splitPart({s}, \"a\", {d})", .{ y.name, text.name, g.below(3) });
             }
             switch (g.below(forms.len)) {
                 inline 0...forms.len - 1 => |i| {
@@ -529,28 +529,28 @@ const Body = struct {
                 const other = (b.pick(x.ty) orelse x).name;
                 try b.bind(y, top);
                 const functions = [_][]const u8{ "min", "max" };
-                return try g.same("std::math::{s}({s}, {s}, {s})", .{ functions[g.below(functions.len)], x.name, other, y.name });
+                return try g.same("{s} = std::math::{s}({s}, {s})", .{ y.name, functions[g.below(functions.len)], x.name, other });
             },
             1 => {
                 const y = try g.freshVar(x.ty);
                 try b.bind(y, top);
-                return try g.same("std::math::abs({s}, {s})", .{ x.name, y.name });
+                return try g.same("{s} = std::math::abs({s})", .{ y.name, x.name });
             },
             2 => {
                 const y = try g.freshVar(.f64);
                 const other = (b.pickNumeric() orelse x).name;
                 try b.bind(y, top);
                 const functions = [_][]const u8{ "pow", "atan2" };
-                return try g.same("std::math::{s}({s}, {s}, {s})", .{ functions[g.below(functions.len)], x.name, other, y.name });
+                return try g.same("{s} = std::math::{s}({s}, {s})", .{ y.name, functions[g.below(functions.len)], x.name, other });
             },
             else => {
                 // Dates take integers.
                 const d = b.pick(.i64) orelse return null;
                 const y = try g.freshVar(if (g.coin()) .string else .i64);
                 try b.bind(y, top);
-                if (y.ty == .string) return try g.same("std::date::formatDate({s}, {s})", .{ d.name, y.name });
+                if (y.ty == .string) return try g.same("{s} = std::date::formatDate({s})", .{ y.name, d.name });
                 const parts = [_][]const u8{ "year", "month", "day", "weekday", "dayOfYear", "isoWeek", "isoYear" };
-                return try g.same("std::date::{s}({s}, {s})", .{ parts[g.below(parts.len)], d.name, y.name });
+                return try g.same("{s} = std::date::{s}({s})", .{ y.name, parts[g.below(parts.len)], d.name });
             },
         }
     }

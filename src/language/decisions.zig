@@ -356,11 +356,11 @@ const Analysis = struct {
         const kind = @tagName(r.aggregates[0].kind);
         for (r.unbound) |g| {
             const variable = an.variableName(g);
-            reportTag(found, .invalid_aggregate, location, try std.fmt.allocPrint(owned, "{s} reads '{s}', but nothing outside it binds '{s}'; range '{s}' over its domain outside the aggregate, e.g. a head parameter `{s}: Entity` or `forall {s} in relation`", .{ kind, variable, variable, variable, variable, variable }));
+            reportTag(found, .invalid_aggregate, location, try std.fmt.allocPrint(owned, "{s} reads '{s}', but nothing outside it binds '{s}'; range '{s}' over its domain outside the aggregate, e.g. a head parameter `{s} in Entity` or `forall {s} in relation`", .{ kind, variable, variable, variable, variable, variable }));
         }
         for (r.undomained) |g| {
             const variable = an.variableName(g);
-            reportTag(found, .invalid_aggregate, location, try std.fmt.allocPrint(owned, "'{s}' takes its values from a call that leaves a key column open (`_` or a variable it hides), so {s} has groups only for the values the data happens to have; range '{s}' over its domain: an entity (`{s}: Entity`), a relation's keys (`{s} in relation`), or a call of every column", .{ variable, kind, variable, variable, variable }));
+            reportTag(found, .invalid_aggregate, location, try std.fmt.allocPrint(owned, "'{s}' takes its values from a call that leaves a key column open (`_` or a variable it hides), so {s} has groups only for the values the data happens to have; range '{s}' over its domain: an entity (`{s} in Entity`), a relation's keys (`{s} in relation`), or a call of every column", .{ variable, kind, variable, variable, variable }));
         }
     }
 
@@ -507,9 +507,9 @@ const Analysis = struct {
             .convert => |c| if (an.term(c.input)) "converting a decision-dependent value to another number type is not linear; declare the decision with the type you need" else null,
             .builtin => |b| for (b.inputs) |input| {
                 if (an.term(input)) break switch (b.function) {
-                    .abs => "the absolute value of a decision-dependent value is linear only as a lower bound's other side: write `x >= std::math::abs[...]`",
-                    .max => "the larger of decision-dependent values is linear only as a lower bound's other side: write `x >= std::math::max[a, b]`",
-                    .min => "the smaller of decision-dependent values is linear only as an upper bound's other side: write `x <= std::math::min[a, b]`",
+                    .abs => "the absolute value of a decision-dependent value is linear only as a lower bound's other side: write `x >= std::math::abs(...)`",
+                    .max => "the larger of decision-dependent values is linear only as a lower bound's other side: write `x >= std::math::max(a, b)`",
+                    .min => "the smaller of decision-dependent values is linear only as an upper bound's other side: write `x <= std::math::min(a, b)`",
                     else => "this std:: function of a decision-dependent value is not linear; LP/MIP backends accept linear requirements only",
                 };
             } else null,

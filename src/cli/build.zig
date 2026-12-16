@@ -61,6 +61,7 @@ pub fn run(env: *const Env, dir: std.Io.Dir, command: Command, options: Options)
     const compiled = try compilation.init(gpa, a, io, .{
         .dir = dir,
         .roots = roots,
+        .modules = config.modules,
         .duckdb = config.external.duckdb,
         .csv = config.external.csv,
         .color = env.color,

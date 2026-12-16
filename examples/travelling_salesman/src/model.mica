@@ -27,7 +27,7 @@ module data {
     // Streets run along a grid.
     define dist(i: City, j: City) -> (blocks: f64) {
         i != j and
-        blocks = abs[i.x - j.x] + abs[i.y - j.y]
+        blocks = abs(i.x - j.x) + abs(i.y - j.y)
     }
 }
 

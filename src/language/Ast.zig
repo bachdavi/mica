@@ -592,6 +592,7 @@ fn tokenSymbol(tag: Token.Tag) []const u8 {
         .float => "float",
         .string => "string",
         .keyword_define => "'define'",
+        .keyword_function => "'function'",
         .keyword_choose => "'choose'",
         .keyword_require => "'require'",
         .keyword_minimize => "'minimize'",

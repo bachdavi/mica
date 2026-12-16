@@ -21,6 +21,7 @@
 //! Lifetimes: everything `load` returns, and every string in `Diagnostic`, is
 //! allocated in the caller's arena.
 const std = @import("std");
+const ProjectConfig = @import("../ProjectConfig.zig");
 const assert = std.debug.assert;
 const Tokenizer = @import("Tokenizer.zig");
 const SourceSet = @import("../diagnostics/SourceSet.zig");
@@ -47,7 +48,11 @@ pub const Diagnostic = struct {
 /// stay relative when the roots are.
 pub fn load(arena: Allocator, io: std.Io, dir: std.Io.Dir, roots: []const []const u8, diagnostic: *Diagnostic) ![]SourceSet.File {
     assert(roots.len != 0);
-    var loader: Loader = .{ .arena = arena, .io = io, .dir = dir, .diagnostic = diagnostic };
+    return loadMapped(arena, io, dir, roots, &.{}, diagnostic);
+}
+
+pub fn loadMapped(arena: Allocator, io: std.Io, dir: std.Io.Dir, roots: []const []const u8, modules: []const ProjectConfig.Module, diagnostic: *Diagnostic) ![]SourceSet.File {
+    var loader: Loader = .{ .arena = arena, .io = io, .dir = dir, .diagnostic = diagnostic, .modules = modules };
     for (roots) |root| {
         const path = try std.fs.path.resolveAlloc(arena, &.{root});
         // A root given twice (the model and an include) is one root.
@@ -61,6 +66,7 @@ pub fn load(arena: Allocator, io: std.Io, dir: std.Io.Dir, roots: []const []cons
 }
 
 const Loader = struct {
+    modules: []const ProjectConfig.Module,
     arena: Allocator,
     io: std.Io,
     dir: std.Io.Dir,
@@ -162,6 +168,12 @@ const Loader = struct {
         }
         const prefix = if (module.len == 0) inline_path.items else if (inline_path.items.len == 0) module else try std.fmt.allocPrint(self.arena, "{s}::{s}", .{ module, inline_path.items });
         const child = if (prefix.len == 0) name else try std.fmt.allocPrint(self.arena, "{s}::{s}", .{ prefix, name });
+        for (self.modules) |mapping| {
+            if (!std.mem.eql(u8, child, mapping.name)) continue;
+            const path = try std.fs.path.resolveAlloc(self.arena, &.{mapping.path});
+            const subdir = try std.fs.path.resolveAlloc(self.arena, &.{ std.fs.path.dirname(path) orelse ".", std.fs.path.stem(path) });
+            return self.visit(path, child, subdir, site);
+        }
         const file_name = try std.fmt.allocPrint(self.arena, "{s}.mica", .{name});
         const child_path = try std.fs.path.resolveAlloc(self.arena, &.{ inline_directory.items, file_name });
         const child_directory = try std.fs.path.resolveAlloc(self.arena, &.{ inline_directory.items, name });
@@ -201,6 +213,10 @@ test "file modules load as a tree, beside a root and in a file's directory" {
         \\src/what_if.mica is ''
         \\
     ).diff(out.written());
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared.mica", .data = "define e { 4 }\n" });
+    const mapped = try loadMapped(arena.allocator(), io, tmp.dir, &.{"src/model.mica"}, &.{.{ .name = "plan::extra", .path = "shared.mica" }}, &diagnostic);
+    try std.testing.expectEqualStrings("shared.mica", mapped[3].path);
+    try std.testing.expectEqualStrings("plan::extra", mapped[3].module);
 }
 
 test "load failures point at the declaration" {

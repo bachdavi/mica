@@ -984,33 +984,29 @@ test "disjunctions lower to big-M rows; binary literals are their own indicators
         \\x3: n#0 decision integer [0, 9]
         \\x4: split#0 indicator binary [0, 1]
         \\x5: split#1 indicator binary [0, 1]
-        \\x6: link#1 indicator binary [0, 1]
-        \\x7: skip#0 indicator binary [0, 1]
-        \\x8: skip#1 indicator binary [0, 1]
-        \\x9: shared#0 indicator binary [0, 1]
-        \\x10: shared#1 indicator binary [0, 1]
-        \\x11: closed#1 indicator binary [0, 1]
+        \\x6: skip#0 indicator binary [0, 1]
+        \\x7: skip#1 indicator binary [0, 1]
+        \\x8: shared#0 indicator binary [0, 1]
+        \\x9: shared#1 indicator binary [0, 1]
         \\split:
         \\  -inf <= 1*x0 8*x4 <= 10  (alternative: x4 = 1)
         \\  0.9999989999999999 <= 1*x0 -7.000001*x5 <= inf  (alternative: x5 = 1)
         \\  1 <= 1*x4 1*x5 <= inf
         \\link:
-        \\  -inf <= 1*x1 5*x6 <= 5  (alternative: x6 = 1)
-        \\  1 <= 1*x2 1*x6 <= inf
+        \\  -inf <= 1*x1 -5*x2 <= 0  (alternative: x2 = 0)
         \\  literal alternative: x2 = 1
         \\skip:
-        \\  -inf <= 1*x3 6*x7 <= 9  (alternative: x7 = 1)
-        \\  0 <= 1*x3 -5*x8 <= inf  (alternative: x8 = 1)
-        \\  1 <= 1*x7 1*x8 <= inf
+        \\  -inf <= 1*x3 6*x6 <= 9  (alternative: x6 = 1)
+        \\  0 <= 1*x3 -5*x7 <= inf  (alternative: x7 = 1)
+        \\  1 <= 1*x6 1*x7 <= inf
         \\shared:
         \\  1 <= 1*x0 <= inf
-        \\  -inf <= 1*x1 2*x9 <= 5  (alternative: x9 = 1)
-        \\  0 <= 1*x3 -2*x10 <= inf  (alternative: x10 = 1)
-        \\  1 <= 1*x9 1*x10 <= inf
+        \\  -inf <= 1*x1 2*x8 <= 5  (alternative: x8 = 1)
+        \\  0 <= 1*x3 -2*x9 <= inf  (alternative: x9 = 1)
+        \\  1 <= 1*x8 1*x9 <= inf
         \\implied:
         \\closed:
-        \\  -inf <= 1*x3 7*x11 <= 9  (alternative: x11 = 1)
-        \\  0 <= -1*x2 1*x11 <= inf
+        \\  -inf <= 7*x2 1*x3 <= 9  (alternative: x2 = 1)
         \\  literal alternative: x2 = 0
         \\
     ).diff(rendered);
@@ -1153,7 +1149,7 @@ test "solved models reach their optimal objectives" {
         .{ .model = "define witnesses(k: i64) { k = 1 or k =  2 } choose x -> (v: continuous); require bound { exists k,v { witnesses(k) and x(v) and v>=3.0 } } minimize cost { x[] }", .objective = 3 },
         // Rounded real costs multiply binary decisions directly.
         .{ .model = "use std::math::{sqrt,floor}; " ++
-            "define cost -> (c: f64) { exists d { sqrt(10.0,d) and floor(d+0.5,c) } } " ++
+            "define cost -> (c: f64) { exists d { d = sqrt(10.0) and c = floor(d+0.5) } } " ++
             "choose chosen -> (v: binary); require take { exists v { chosen(v) and v=1 } } " ++
             "expect conversions { exists a,b,c { a = 3 as u64 and b = a as f64 and c = b as i64 and c=3 } } " ++
             "minimize total { cost[]*chosen[] }", .objective = 3 },
@@ -1284,36 +1280,36 @@ test "std functions and statistics evaluate over a saved run" {
         \\use std::math::{abs, min, max, pow, atan2, round, ceil, trunc, exp, ln, log10};
         \\use std::date::{parseDate, formatDate, makeDate, year, month, day, weekday, dayOfYear, isoWeek, isoYear};
         \\output text { for i, word, n, head, tag, cut, swapped, dock where
-        \\    exists raw, t, k, t2 { model::item(i, raw, _, _) and trim(raw, t) and lower(t, word) and length(word, n) and
-        \\        splitPart(word, "-", 0, head) and k = i as string and upper(head, t2) and concat(t2, "#", k, tag) and
-        \\        substring(word, 1, 3, cut) and replace(word, "-", "_", swapped) and
+        \\    exists raw, t, k, t2 { model::item(i, raw, _, _) and t = trim(raw) and word = lower(t) and n = length(word) and
+        \\        head = splitPart(word, "-", 0) and k = i as string and t2 = upper(head) and tag = concat(t2, "#", k) and
+        \\        cut = substring(word, 1, 3) and swapped = replace(word, "-", "_") and
         \\        ((endsWith(word, "dock") and dock = true) or (not endsWith(word, "dock") and dock = false)) }
         \\{ i, word, n, head, tag, cut, swapped, dock } }
         \\output dates { for i, d, y, m, dd, wd, yd, w, wy, later where
-        \\    exists s { model::item(i, _, _, s) and parseDate(s, d) and year(d, y) and month(d, m) and day(d, dd) and
-        \\        weekday(d, wd) and dayOfYear(d, yd) and isoWeek(d, w) and isoYear(d, wy) and formatDate(d + 7, later) }
+        \\    exists s { model::item(i, _, _, s) and d = parseDate(s) and y = year(d) and m = month(d) and dd = day(d) and
+        \\        wd = weekday(d) and yd = dayOfYear(d) and w = isoWeek(d) and wy = isoYear(d) and later = formatDate(d + 7) }
         \\{ i, d, y, m, dd, wd, yd, w, wy, later } }
         \\output numbers { for a, lo, hi, p, angle, r, c, t, e, l, g, n, f, made where
-        \\    abs(-4, a) and min(3, -9, lo) and max("a", "b", hi) and pow(2, 10, p) and atan2(1, 0, angle) and
-        \\    round(-2.5, r) and ceil(1.2, c) and trunc(-1.7, t) and
-        \\    exp(0, e) and ln(1, l) and log10(1000, g) and n = "-12" as i64 and f = "2.5e1" as f64 and makeDate(1970, 1, 2, made)
+        \\    a = abs(-4) and lo = min(3, -9) and hi = max("a", "b") and p = pow(2, 10) and angle = atan2(1, 0) and
+        \\    r = round(-2.5) and c = ceil(1.2) and t = trunc(-1.7) and
+        \\    e = exp(0) and l = ln(1) and g = log10(1000) and n = "-12" as i64 and f = "2.5e1" as f64 and made = makeDate(1970, 1, 2)
         \\{ a, lo, hi, p, angle, r, c, t, e, l, g, n, f, made } }
-        \\define depots(d: string) { exists raw { model::item(_, raw, _, _) and trim(raw, d) } }
+        \\define depots(d: string) { exists raw { model::item(_, raw, _, _) and d = trim(raw) } }
         \\output stats { for depot in depots {
         \\    depot,
-        \\    cheapest: argmin { i, c for i, c, r where model::item(i, r, c, _) and trim(r, depot) } orelse 0,
-        \\    dearest: argmax { i, c for i, c, r where model::item(i, r, c, _) and trim(r, depot) } orelse 0,
-        \\    median: median { c for i, c, r where model::item(i, r, c, _) and trim(r, depot) } orelse 0.0,
-        \\    p90: quantile { c, 0.9 for i, c, r where model::item(i, r, c, _) and trim(r, depot) } orelse 0.0,
-        \\    spread: stddev { c for i, c, r where model::item(i, r, c, _) and trim(r, depot) } orelse 0.0,
-        \\    items: stringAgg { s, "+" for i, r, s where model::item(i, r, _, _) and trim(r, depot) and s = i as string } orelse "",
+        \\    cheapest: argmin { i, c for i, c, r where model::item(i, r, c, _) and depot = trim(r) } orelse 0,
+        \\    dearest: argmax { i, c for i, c, r where model::item(i, r, c, _) and depot = trim(r) } orelse 0,
+        \\    median: median { c for i, c, r where model::item(i, r, c, _) and depot = trim(r) } orelse 0.0,
+        \\    p90: quantile { c, 0.9 for i, c, r where model::item(i, r, c, _) and depot = trim(r) } orelse 0.0,
+        \\    spread: stddev { c for i, c, r where model::item(i, r, c, _) and depot = trim(r) } orelse 0.0,
+        \\    items: stringAgg { s, "+" for i, r, s where model::item(i, r, _, _) and depot = trim(r) and s = i as string } orelse "",
         \\} }
     }, &out.writer, &err.writer);
     try snaptest.snap(@src(),
-        \\query:12:44: error: 'parseDate' has no result for 1 row of 'dates' (the text is not a valid YYYY-MM-DD date)
+        \\query:12:48: error: 'parseDate' has no result for 1 row of 'dates' (the text is not a valid YYYY-MM-DD date)
         \\   |
-        \\12 |     exists s { model::item(i, _, _, s) and parseDate(s, d) and year(d, y) and month(d, m) and day(d, dd) and
-        \\   |                                            ^~~~~~~~~
+        \\12 |     exists s { model::item(i, _, _, s) and d = parseDate(s) and y = year(d) and m = month(d) and dd = day(d) and
+        \\   |                                                ^~~~~~~~~
         \\Rows are missing above: operations without a result are errors; guard them (e.g. `c != 0.0 and r = l / c`).
         \\
     ).diff(err.written());
@@ -1371,7 +1367,7 @@ test "reads, function terms, key iteration and element bounds solve, and queries
         \\choose peak -> (v: continuous);
         \\choose dev(i: i64) -> (d: continuous) { i in item }
         \\require top { peak[] >= std::max { 2.0 * take[i] for i where i in item } }
-        \\require near { forall i in item { dev[i] >= abs[take[i] - target[i]] } }
+        \\require near { forall i in item { dev[i] >= abs(take[i] - target[i]) } }
         \\minimize spread { peak[] + sum { dev[i] for i where i in item } }
     ;
     const path = try db.solveAndSave(a, directory, model);
@@ -1383,7 +1379,7 @@ test "reads, function terms, key iteration and element bounds solve, and queries
     const ok = try db.query(a, .{ .results = path }, .{ .model = model, .query =
         \\use std::math::{abs, max, sqrt};
         \\output plan { for i, x, d, top where i in model::item and x = model::take[i] and d = model::dev[i] and top = model::peak[] { i, x, d, top } }
-        \\output data { for i, e, r, m where i in model::item and e = model::extra[i] orelse 0.0 and r = sqrt[model::target[i]] and m = max[abs[e - 1.0], model::item[i]] { i, e, r, m } }
+        \\output data { for i, e, r, m where i in model::item and e = model::extra[i] orelse 0.0 and r = sqrt(model::target[i]) and m = max(abs(e - 1.0), model::item[i]) { i, e, r, m } }
         \\output heavy { for i where i in model::item and not model::item[i] < 2.0 { i } }
         \\output elements { for i, s where solution::top::status(i, s) { i, s } }
     }, &out.writer, &err.writer);
@@ -1428,9 +1424,9 @@ test "floor and sqrt ground numeric data and roundtrip through solve and check" 
     defer db.deinit();
     try db.exec("CREATE TABLE measurements(id BIGINT, value DOUBLE, expected DOUBLE); INSERT INTO measurements VALUES(1,-1.2,-2.0),(2,3.9,3.0),(3,4.0,4.0)");
     const source = "use std::math::{floor,sqrt}; " ++
-        "define rounded(k: i64,n: f64) { exists v { @\"duckdb://measurements\"(k, v, _) and floor(v,n) } } " ++
+        "define rounded(k: i64,n: f64) { exists v { @\"duckdb://measurements\"(k, v, _) and n = floor(v) } } " ++
         "choose x -> (v: continuous); " ++
-        "require lower { exists v,s,n { x(v) and sqrt(10,s) and floor(s,n) and v>=n } } " ++
+        "require lower { exists v,s,n { x(v) and s = sqrt(10) and n = floor(s) and v>=n } } " ++
         "expect rounding { forall k, n where rounded(k,n) { @\"duckdb://measurements\"(k, _, n) } } " ++
         "minimize cost { x[] }";
     var model = try db.ground(a, source);
@@ -1496,6 +1492,26 @@ test "exact domains check both differences, including external rows" {
             break;
         } else return error.MissingExpectation;
     }
+}
+
+test "typed keys keep sparse rows while exact heads supply empty groups" {
+    var db = try Harness.init();
+    defer db.deinit();
+    var model = try db.ground(std.testing.allocator,
+        \\entity Plant(id: string) { capacity: i64 }
+        \\define Plant { ("a", 2); ("b", 0) }
+        \\define busy(p: Plant) { p.capacity > 0 }
+        \\define loads(p: Plant) -> i64 { ("a", 4) }
+        \\define units(p in Plant) -> i64 { loads[p] orelse 0 }
+        \\define total(p in Plant) -> i64 { std::sum { v for v where loads(p, v) } }
+        \\define jobs(p in Plant) -> u64 { std::count { for v where loads(p, v) } }
+        \\expect empty { units["b"] = 0 and total["b"] = 0 and jobs["b"] = 0 }
+        \\choose active(p: Plant) -> binary { busy(p) }
+        \\choose open(p in Plant) -> binary;
+    );
+    defer model.deinit();
+    try std.testing.expectEqual(0, model.expect_failures.len);
+    try std.testing.expectEqual(3, model.variables.len);
 }
 
 test "exact domains cross sparse tuples with independent keys" {
@@ -2450,20 +2466,17 @@ test "query exposes the grounded terms and limits of requirements and the bounds
         \\(1 row)
         \\
         \\needOpenTerm:
-        \\s | i | kind      | d        | keys | column | c
-        \\--+---+-----------+----------+------+--------+---------
-        \\a | 0 | decision  | ship     | "a"  | 0      | 1
-        \\a | 0 | indicator | needOpen | "a"  | 1      | 30.00003
-        \\a | 1 | decision  | open     | "a"  | 0      | 1
-        \\a | 1 | indicator | needOpen | "a"  | 1      | 1
-        \\(4 rows)
+        \\s | i | kind     | d    | keys | column | c
+        \\--+---+----------+------+------+--------+----------
+        \\a | 0 | decision | open | "a"  | 0      | -30.00003
+        \\a | 0 | decision | ship | "a"  | 0      | 1
+        \\(2 rows)
         \\
         \\needOpenLimit:
         \\s | i | bound | limit
-        \\--+---+-------+---------
-        \\a | 0 | upper | 30.00003
-        \\a | 1 | lower | 1
-        \\(2 rows)
+        \\--+---+-------+------
+        \\a | 0 | upper | 0
+        \\(1 row)
         \\
         \\shipBound:
         \\s | column | bound | limit

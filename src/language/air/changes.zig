@@ -127,6 +127,8 @@ pub fn resolveDeltas(a: *Analyzer) Error!void {
         a.names.resolved_names[declaration.target] = a.builder.relations.items[declaration.relation].name;
         const name = a.builder.relations.items[target].name;
         const signature = a.builder.relations.items[target];
+        if (signature.metadata.properties.requires_binding)
+            return a.fail(.change, declaration.token, "'{s}' is a function; only relations can be changed", .{name});
         if (signature.kind != .relation or Names.isOutput(a, target) or signature.choiceBits() != null)
             return a.fail(.change, declaration.token, "insert, remove and update change relations declared with 'define'; '{s}' is {s}", .{ name, switch (signature.kind) {
                 .relation => if (signature.choiceBits() != null) "a decision" else "an output",

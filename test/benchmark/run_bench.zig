@@ -306,6 +306,41 @@ test "benchmark: query over a saved run" {
     bench.timing("query (load + analyze + plan + evaluate + print)", elapsed);
 }
 
+test "benchmark: saved query with equated lookup keys" {
+    const gpa = std.testing.allocator;
+    var bench: Bench = .init(@src());
+    defer bench.deinit();
+    var workload: Workload = undefined;
+    try workload.init(bench.parameter("stores", 20, 50_000));
+    defer workload.deinit();
+    try workload.snapshot();
+    {
+        var model = try workload.ground();
+        defer model.deinit();
+        try workload.save(&model, std.testing.io);
+    }
+    // Equality propagation must connect the lookup before enumerating
+    // stores × shipments. Count each (warehouse, store) exactly once.
+    const text =
+        \\define delivered(w: i64, s: i64) -> (v: f64) {
+        \\    exists k { model::shipment(w, s, v) and k = s and model::store(k, _) }
+        \\}
+        \\output result { total: std::sum { delivered[w, s] for w, s } }
+    ;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    bench.start();
+    const ok = try query.run(gpa, std.testing.io, .{ .results = workload.database_path }, .{ .model = model_source, .query = text, .format = .csv }, &out.writer, &err.writer);
+    const elapsed = bench.stop();
+    try std.testing.expectEqualStrings("", err.written());
+    try std.testing.expect(ok);
+    var buffer: [64]u8 = undefined;
+    try std.testing.expect(std.mem.endsWith(u8, out.written(), try std.fmt.bufPrint(&buffer, "{d}\n", .{workload.routes()})));
+    bench.timing("saved lookup", elapsed);
+}
+
 // Reference (2026-11-24, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit de241aa + uncommitted changes):
 //     stores=100000
 //     assignments=500000

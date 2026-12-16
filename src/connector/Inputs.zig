@@ -60,7 +60,7 @@ fn lookup(context: *anyopaque, scratch: Allocator, table: []const u8) Allocator.
                 .message = try std.fmt.allocPrint(scratch, "no CSV source '{s}'; list it under .csv in {s}", .{ location.name, ProjectConfig.filename }),
             } };
             var diagnostic: external.Diagnostic = .{};
-            const names = csv.header(scratch, self.io, self.dir, file.path, &diagnostic) catch |e| switch (e) {
+            const names = if (file.columns.len != 0) file.columns else csv.header(scratch, self.io, self.dir, file.path, &diagnostic) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return .{ .failure = .{
                     .kind = .catalog_error,
@@ -81,6 +81,16 @@ fn lookup(context: *anyopaque, scratch: Allocator, table: []const u8) Allocator.
 fn csvFile(self: *const Inputs, name: []const u8) ?ProjectConfig.CsvFile {
     for (self.csv_files) |file| if (std.mem.eql(u8, file.name, name)) return file;
     return null;
+}
+
+fn csvText(self: *const Inputs, gpa: Allocator, file: ProjectConfig.CsvFile, diagnostic: *external.Diagnostic) !?[]u8 {
+    return self.dir.readFileAlloc(self.io, file.path, gpa, .unlimited) catch |e| {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        if (e == error.FileNotFound and file.optional) return null;
+        var buffer: [512]u8 = undefined;
+        diagnostic.setMessage(std.fmt.bufPrint(&buffer, "cannot read {s}: {s}", .{ file.path, @errorName(e) }) catch @errorName(e));
+        return error.ReadFailed;
+    };
 }
 
 /// Read every source and atomically write them to `path`, one entry per
@@ -122,16 +132,17 @@ pub fn stage(self: *const Inputs, gpa: Allocator, list: []const external.Source,
             const location = external.locate(source.table) orelse break :csv_input try self.load(gpa, source, diagnostic);
             if (location.scheme != .csv) break :csv_input try self.load(gpa, source, diagnostic);
             const file = self.csvFile(location.name) orelse break :csv_input try self.load(gpa, source, diagnostic);
-            const text = self.dir.readFileAlloc(self.io, file.path, gpa, .unlimited) catch |e| {
-                if (e == error.OutOfMemory) return error.OutOfMemory;
-                var buffer: [512]u8 = undefined;
-                diagnostic.setMessage(std.fmt.bufPrint(&buffer, "cannot read {s}: {s}", .{ file.path, @errorName(e) }) catch @errorName(e));
-                return error.ReadFailed;
-            };
-            defer gpa.free(text);
+            const text = try self.csvText(gpa, file, diagnostic);
+            defer if (text) |bytes| gpa.free(bytes);
             var hash = std.crypto.hash.Blake3.init(.{});
-            hash.update("mica.csv.1");
-            hash.update(text);
+            hash.update("mica.csv.2");
+            hash.update(&.{ @intFromBool(text != null), @intFromBool(file.skip_nulls), @intFromBool(file.missing_as_empty) });
+            hash.update(std.mem.asBytes(&file.columns.len));
+            for (file.columns) |column| {
+                hash.update(std.mem.asBytes(&column.len));
+                hash.update(column);
+            }
+            hash.update(text orelse "");
             var fingerprint: DatabaseFile.Fingerprint = undefined;
             hash.final(std.mem.asBytes(&fingerprint));
             if (try db.cached(name, fingerprint)) |entry| {
@@ -139,7 +150,7 @@ pub fn stage(self: *const Inputs, gpa: Allocator, list: []const external.Source,
                 continue;
             }
             key = fingerprint;
-            break :csv_input try csv.parse(gpa, text, source, diagnostic);
+            break :csv_input try csv.parseFile(gpa, text, source, diagnostic, file);
         };
         defer relation.deinit(gpa);
         // DuckDB exposes no durable table revision across opens. Hash the
@@ -167,13 +178,9 @@ pub fn load(self: *const Inputs, gpa: Allocator, source: external.Source, diagno
                 diagnostic.message = "not listed under .csv in " ++ ProjectConfig.filename;
                 return error.UnknownSource;
             };
-            return csv.load(gpa, self.io, self.dir, file.path, source, diagnostic) catch |e| {
-                if (e == error.ReadFailed) {
-                    var buffer: [512]u8 = undefined;
-                    diagnostic.setMessage(std.fmt.bufPrint(&buffer, "cannot read {s}: {s}", .{ file.path, diagnostic.message }) catch diagnostic.message);
-                }
-                return e;
-            };
+            const text = try self.csvText(gpa, file, diagnostic);
+            defer if (text) |bytes| gpa.free(bytes);
+            return csv.parseFile(gpa, text, source, diagnostic, file);
         },
         .run => {
             diagnostic.message = "views of a saved run are not inputs";

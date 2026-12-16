@@ -13,6 +13,7 @@
 
 [
   "define"
+  "function"
   "choose"
   "require"
   "expect"

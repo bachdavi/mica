@@ -8,12 +8,8 @@
 //! model row and side; duals, certificates and IIS members fold back through
 //! it so callers only ever see model rows.
 //!
-//! A disjunction's alternatives are big-M rows (`Model.Alternative`). Where
-//! the big-M is large, Gurobi also gets the alternative's rows as stated as
-//! indicator constraints on its indicator: the big-M row still maps duals
-//! and IIS members, while an indicator within integrality tolerance of on
-//! (which loosens a big-M row by `M` times that tolerance) enforces the
-//! rows exactly.
+//! Large or unbounded relaxations use native indicator constraints instead
+//! of linear rows. Their order follows the alternatives for IIS reporting.
 const std = @import("std");
 const builtin = @import("builtin");
 const Model = @import("../Model.zig");
@@ -338,15 +334,25 @@ pub fn load(self: *Gurobi, model: *const Model, requested: ?Model.RootIndex) Err
     for (model.variables, 0..) |variable, i| {
         self.lower[i] = clamp(if (variable.kind == .binary) @max(0, variable.lower) else variable.lower);
         self.upper[i] = clamp(if (variable.kind == .binary) @min(1, variable.upper) else variable.upper);
-        self.types[i] = if (variable.kind == .continuous) 'C' else 'I';
+        self.types[i] = switch (variable.kind) {
+            .continuous => 'C',
+            .integer => 'I',
+            .binary => 'B',
+        };
         if (variable.kind != .continuous) self.integer = true;
         if (self.lower[i] > self.upper[i]) self.infeasible = true;
     }
 
     // Size the native rows first so every buffer is allocated once.
+    var guarded = try std.DynamicBitSetUnmanaged.initEmpty(self.arena.child_allocator, m.lower.len);
+    defer guarded.deinit(self.arena.child_allocator);
+    for (model.alternatives) |alt| for (alt.start..alt.end) |row| {
+        if (alt.native(&m, row)) guarded.set(row);
+    };
     var native_rows: usize = 0;
     var native_nonzeros: usize = 0;
     for (m.lower, m.upper, 0..) |lo, hi, row| {
+        if (guarded.isSet(row)) continue;
         const width = m.starts[row + 1] - m.starts[row];
         const copies: usize = if (std.math.isFinite(lo) and std.math.isFinite(hi) and lo != hi) 2 else 1;
         native_rows += copies;
@@ -370,6 +376,7 @@ pub fn load(self: *Gurobi, model: *const Model, requested: ?Model.RootIndex) Err
     var next: usize = 0;
     var nonzeros: usize = 0;
     for (m.lower, m.upper, 0..) |lo, hi, row| {
+        if (guarded.isSet(row)) continue;
         for (nativeSides(lo, hi)) |side| {
             begins[next] = nonzeros;
             for (m.columns[m.starts[row]..m.starts[row + 1]], m.values[m.starts[row]..m.starts[row + 1]]) |col, value| {
@@ -408,7 +415,7 @@ pub fn load(self: *Gurobi, model: *const Model, requested: ?Model.RootIndex) Err
     self.loaded = true;
 }
 
-/// A big-M coefficient from which the alternative's rows are also stated as
+/// A big-M coefficient from which the alternative's rows are stated as
 /// indicator constraints: at Gurobi's integrality tolerance (1e-5) its rows
 /// would be loose by 1e-2 and more.
 pub const indicator_big_m = 1e3;
@@ -423,31 +430,20 @@ fn addIndicators(self: *Gurobi, s: std.mem.Allocator, model: *const Model) Error
         for (alternative.start..alternative.end) |row| {
             const columns = m.columns[m.starts[row]..m.starts[row + 1]];
             const values = m.values[m.starts[row]..m.starts[row + 1]];
-            const at = std.mem.indexOfScalar(u32, columns, alternative.indicator) orelse continue;
-            const big_m = values[at];
-            if (!(@abs(big_m) >= indicator_big_m)) continue;
-            const indices = try s.alloc(c_int, columns.len - 1);
-            const coefficients = try s.alloc(f64, columns.len - 1);
-            var next: usize = 0;
-            for (columns, values) |col, value| {
-                if (col == alternative.indicator) continue;
-                indices[next] = @intCast(col);
-                coefficients[next] = value;
-                next += 1;
-            }
-            // The row as stated: the indicator's term at its active value.
-            const shift = if (alternative.active) big_m else 0;
+            if (!alternative.native(m, row)) continue;
+            const indices = try s.alloc(c_int, columns.len);
+            for (columns, indices) |col, *index| index.* = @intCast(col);
             const upper = std.math.isFinite(m.upper[row]);
             try check(api.GRBaddgenconstrIndicator(
                 self.native.?,
                 null,
                 @intCast(alternative.indicator),
                 @intFromBool(alternative.active),
-                @intCast(next),
+                @intCast(columns.len),
                 indices.ptr,
-                coefficients.ptr,
+                values.ptr,
                 if (upper) '<' else '>',
-                (if (upper) m.upper[row] else m.lower[row]) - shift,
+                if (upper) m.upper[row] else m.lower[row],
             ));
         }
     }
@@ -615,6 +611,17 @@ fn iis(gpa: std.mem.Allocator, model: *const Model, seconds: f64, rows: []Solver
     // Per model row: bit 0 lower side, bit 1 upper side.
     const sides = try a.alloc(u2, self.model_rows);
     @memset(sides, 0);
+    var general: std.ArrayList(usize) = .empty;
+    for (model.alternatives) |alt| for (alt.start..alt.end) |row| {
+        if (alt.native(&model.matrix, row)) try general.append(a, row);
+    };
+    if (general.items.len != 0) {
+        const members = try a.alloc(c_int, general.items.len);
+        try check(api.GRBgetintattrarray(native, "IISGenConstr", 0, @intCast(members.len), members.ptr));
+        for (general.items, members) |row, member| if (member != 0) {
+            sides[row] = if (std.math.isFinite(model.matrix.upper[row])) 2 else 1;
+        };
+    }
     for (self.rows, in_row) |row, member| if (member != 0) {
         sides[row.row] |= switch (row.side) {
             .lower => 1,

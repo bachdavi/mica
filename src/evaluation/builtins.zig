@@ -437,12 +437,23 @@ fn makeDate(year: i128, month: i128, day: i128) ?i64 {
     return daysFromCivil(@intCast(year), @intCast(month), @intCast(day));
 }
 
-/// Exactly `YYYY-MM-DD`.
+/// Calendar date, optionally followed by a time. Keep the written date,
+/// without applying timezone shifts.
 fn parseDate(text: []const u8) ?i64 {
-    if (text.len != 10 or text[4] != '-' or text[7] != '-') return null;
+    const end = std.mem.indexOfAny(u8, text, " T") orelse text.len;
+    if (end < 8 or end > 10 or text[4] != '-') return null;
+    if (end < text.len) {
+        const time = text[end + 1 ..];
+        if (time.len < 8 or time[2] != ':' or time[5] != ':') return null;
+        if ((digits(time[0..2]) orelse return null) > 23 or (digits(time[3..5]) orelse return null) > 59 or (digits(time[6..8]) orelse return null) > 59) return null;
+        const suffix = if (time[time.len - 1] == 'Z') time[8 .. time.len - 1] else time[8..];
+        if (suffix.len != 0 and (suffix[0] != '.' or suffix.len < 2 or std.mem.indexOfNone(u8, suffix[1..], "0123456789") != null)) return null;
+    }
+    const sep = std.mem.indexOfScalarPos(u8, text[0..end], 5, '-') orelse return null;
+    if (sep < 6 or sep > 7 or end < sep + 2 or end > sep + 3) return null;
     const year = digits(text[0..4]) orelse return null;
-    const month = digits(text[5..7]) orelse return null;
-    const day = digits(text[8..10]) orelse return null;
+    const month = digits(text[5..sep]) orelse return null;
+    const day = digits(text[sep + 1 .. end]) orelse return null;
     return makeDate(year, month, day);
 }
 
@@ -593,7 +604,9 @@ test "dates are day numbers" {
     try expectValue(.{ .i64 = 20784 }, .parse_date, &.{.{ .string = "2026-11-27" }});
     try expectValue(null, .parse_date, &.{.{ .string = "2026-02-29" }});
     try expectValue(.{ .i64 = 11016 }, .parse_date, &.{.{ .string = "2000-02-29" }});
-    try expectValue(null, .parse_date, &.{.{ .string = "2026-1-27" }});
+    try expectValue(.{ .i64 = 0 }, .parse_date, &.{.{ .string = "1970-1-1" }});
+    try expectValue(.{ .i64 = 0 }, .parse_date, &.{.{ .string = "1970-01-01T23:59:00.123Z" }});
+    try expectValue(null, .parse_date, &.{.{ .string = "1970-01-01 25:00:00" }});
     try expectValue(null, .parse_date, &.{.{ .string = "0000-01-01" }});
     try expectValue(.{ .string = "2026-11-27" }, .format_date, &.{.{ .i64 = 20784 }});
     try expectValue(.{ .string = "0001-01-01" }, .format_date, &.{.{ .i64 = min_day }});

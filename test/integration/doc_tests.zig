@@ -119,12 +119,12 @@ const expectations = [_]Expectation{
     // "A complete first model": three decisions of 2, objective 6.
     .{ .anchor = "output amounts {", .arguments = &.{"total"}, .csv = "value\n6\n" },
     .{ .anchor = "output amounts {", .arguments = &.{"amounts"}, .csv = "k,value\n0,2\n1,2\n2,2\n" },
-    .{ .anchor = "define factor(p: Product)", .arguments = &.{"summary"}, .csv = "total\n28\n" },
+    .{ .anchor = "function factor(p: Product)", .arguments = &.{"summary"}, .csv = "total\n28\n" },
     .{ .anchor = "output charges {", .arguments = &.{"charges"}, .csv = "warehouse,s,price,total\nA,X,2.5,30\nB,X,1,24\n" },
     // *Partial operations*: `ratio` only for i = 1.
     .{ .anchor = "define ratio(i: i64, r: f64)", .arguments = &.{"ratio"}, .csv = "i,r\n1,0.5\n" },
     // `std::math`: "This complete model has objective 3".
-    .{ .anchor = "floor(distance+0.5, c)", .arguments = &.{"total"}, .csv = "value\n3\n" },
+    .{ .anchor = "floor(distance+0.5)", .arguments = &.{"total"}, .csv = "value\n3\n" },
     // Reducers: the total is 18; each distinct cost once is 13.
     .{ .anchor = "define itemCount(n: u64)", .arguments = &.{"total"}, .csv = "t\n18\n" },
     .{ .anchor = "define itemCount(n: u64)", .arguments = &.{ "--expr", "use std::{sum}; output distinct { t: sum { cost for cost where model::price(_, cost) } }" }, .csv = "t\n13\n" },

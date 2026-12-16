@@ -33,6 +33,17 @@ pub const Evaluation = struct {
     started: std.Io.Timestamp,
     calls: usize = 0,
     reported: bool = false,
+    peak_join: u64 = 0,
+
+    pub fn joined(self: *Evaluation, rows: u64) void {
+        self.peak_join = @max(self.peak_join, rows);
+    }
+
+    pub fn retained(self: *Evaluation, rows: u64) void {
+        const n = notices orelse return;
+        if (self.peak_join < 10_000_000 or self.peak_join < rows *| 100) return;
+        n.err.print("info: evaluating {s}: a join produced {d} intermediate rows; the stage kept {d}\n", .{ self.name, self.peak_join, rows }) catch {};
+    }
 
     pub fn init(name: []const u8) Evaluation {
         return .{ .name = name, .started = if (notices) |n| .now(n.io, .awake) else .zero };

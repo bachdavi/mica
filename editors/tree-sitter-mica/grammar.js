@@ -31,7 +31,7 @@ module.exports = grammar({
   // Hard keywords, never identifiers (Tokenizer.zig).
   reserved: {
     global: (_) => [
-      'define', 'choose', 'require', 'minimize', 'maximize', 'output', 'module', 'use',
+      'define', 'function', 'choose', 'require', 'minimize', 'maximize', 'output', 'module', 'use',
       'and', 'or', 'not', 'exists', 'forall', 'in', 'for', 'where', 'else', 'true', 'false',
       'implies', 'entity', 'expect', 'insert', 'remove', 'update', 'let', 'if', 'orelse', 'as',
     ],
@@ -89,7 +89,7 @@ module.exports = grammar({
 
     definition: ($) =>
       seq(
-        field('kind', choice('define', 'require', 'expect', 'minimize', 'maximize', 'insert', 'remove', 'update')),
+        field('kind', choice('define', 'function', 'require', 'expect', 'minimize', 'maximize', 'insert', 'remove', 'update')),
         field('name', $.relation_name),
         optional(field('parameters', choice($.parameters, $.head_domain))),
         optional(seq('->', field('result', choice($.type, $.parameters)))),
@@ -199,7 +199,7 @@ module.exports = grammar({
     call: ($) => seq(field('name', $.relation_name), $.call_arguments),
 
     // `cost[w, s]`: the value of the row of `cost` with these keys, a term.
-    // `std::math::sqrt[x]` applies a function the same way. A name alone
+    // `std::math::sqrt(x)` is a call instead. A name alone
     // reads a relation without keys, as `peak[]` does: `plan::total`.
     // A plain `peak` stays an identifier.
     read: ($) =>

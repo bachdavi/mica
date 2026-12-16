@@ -312,7 +312,7 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
             else => false,
         };
         const declaration = check_keyword or bracket_depth == 0 and switch (token.tag) {
-            .keyword_define, .keyword_choose, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_output, .keyword_module, .keyword_use, .keyword_let => true,
+            .keyword_define, .keyword_function, .keyword_choose, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_output, .keyword_module, .keyword_use, .keyword_let => true,
             else => false,
         };
         if (empty_read[i]) {
@@ -327,7 +327,7 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
         const text = source[token.loc.start..token.loc.end];
         switch (tag) {
             .eof => break,
-            .keyword_define, .keyword_choose, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_output, .keyword_module, .keyword_use, .keyword_let => {
+            .keyword_define, .keyword_function, .keyword_choose, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_output, .keyword_module, .keyword_use, .keyword_let => {
                 // `uses` are in token order, as the tokens are visited.
                 while (next_use < uses.items.len and uses.items[next_use].token < i) next_use += 1;
                 const canonical: ?Use = if (tag == .keyword_use and bracket_depth == 0 and next_use < uses.items.len and uses.items[next_use].token == i) uses.items[next_use] else null;
@@ -923,7 +923,7 @@ fn headParen(tokens: []const Tokenizer.Token, open: usize) bool {
     assert(tokens[open].tag == .paren_open);
     if (open > 0 and tokens[open - 1].tag == .arrow) return true;
     return switch (nameKeyword(tokens, open) orelse return false) {
-        .keyword_define, .keyword_choose, .keyword_output, .keyword_insert, .keyword_remove, .keyword_update => true,
+        .keyword_define, .keyword_function, .keyword_choose, .keyword_output, .keyword_insert, .keyword_remove, .keyword_update => true,
         else => false,
     };
 }

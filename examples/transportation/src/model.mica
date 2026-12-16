@@ -53,13 +53,13 @@ module plan {
         pallets <= r.capacity
     }
 
-    // A head typed by an entity ranges all its keys, so a warehouse or store
+    // Explicit domains supply all keys, so a warehouse or store
     // without routes still has a total, 0, and its requirement still holds
     // an instance.
-    define sent(w: Warehouse) -> f64 {
+    define sent(w in Warehouse) -> f64 {
         sum { shipment[w, s] for s }
     }
-    define received(s: Store) -> f64 {
+    define received(s in Store) -> f64 {
         sum { shipment[w, s] for w }
     }
 

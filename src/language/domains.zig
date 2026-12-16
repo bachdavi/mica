@@ -1,4 +1,4 @@
-//! Prove coverage from the definitions, never from the promise alone.
+//! Prove coverage from the definitions or independently checked inputs.
 //! One plain relation scan identifies a domain, with the entire tuple in
 //! column order. All tables here are scratch, indexed by AIR relation ID.
 const std = @import("std");
@@ -12,6 +12,9 @@ const Coverage = struct {
     width: usize,
     within: bool = false,
     complete: bool = false,
+    /// Literal and external tables retain both checks. Their consumers
+    /// may rely on them, but never use this to rewrite a contribution.
+    checked_input: bool = false,
 };
 
 /// Facts about a conjunction over one tuple of keys. A single subset
@@ -39,6 +42,40 @@ const Proof = struct {
         p.total = false;
     }
 
+    fn available(p: *const Proof, ref: Ref) bool {
+        return p.air.instructions[ref].data == .constant or p.bound.isSet(ref) or
+            std.mem.indexOfScalar(Ref, p.keys, ref) != null;
+    }
+
+    /// Match `x(k, v) or (not exists w { x(k, w) } and v = default)`.
+    /// The absence test must cover exactly the same inputs, with a fresh
+    /// witness in the output position. Neither branch supplies the key.
+    fn defaulted(p: *Proof, some: Ref, missing: Ref) void {
+        const insts = p.air.instructions;
+        const call = switch (insts[some].data) {
+            .call => |c| c,
+            else => return p.reject(),
+        };
+        const branch = insts[missing].data;
+        if (branch != .logical_and) return p.reject();
+        const guard = insts[branch.logical_and.lhs].data;
+        const fallback = insts[branch.logical_and.rhs].data;
+        if (guard != .logical_not or fallback != .equal or !p.available(fallback.equal.rhs)) return p.reject();
+        const witness = insts[guard.logical_not].data;
+        if (witness != .exists or witness.exists.variables.len != 1) return p.reject();
+        const row = insts[witness.exists.body].data;
+        if (row != .call or row.call.relation != call.relation) return p.reject();
+        var found = false;
+        for (call.arguments, row.call.arguments) |arg, other| {
+            if (other == witness.exists.variables[0]) {
+                if (found or arg != fallback.equal.lhs) return p.reject();
+                found = true;
+            } else if (arg != other or !p.available(arg)) return p.reject();
+        }
+        if (!found) return p.reject();
+        p.bind(fallback.equal.lhs);
+    }
+
     fn visit(p: *Proof, ref: Ref, head: bool) void {
         switch (p.air.instructions[ref].data) {
             .logical_and => |pair| {
@@ -46,6 +83,17 @@ const Proof = struct {
                 p.visit(pair.rhs, head);
             },
             .exists => |q| p.visit(q.body, head),
+            .logical_or => |pair| if (head) p.defaulted(pair.lhs, pair.rhs) else p.reject(),
+            .reduce => |reduce| {
+                if (!head or reduce.post != null) return p.reject();
+                for (reduce.groups) |group| if (!p.available(group)) return p.reject();
+                // Empty groups produce zero. Overflow still fails grounding
+                // independently, so never remove the reduction itself.
+                for (reduce.aggregates) |agg| {
+                    if (agg.kind != .sum and agg.kind != .count) return p.reject();
+                    p.bind(agg.result);
+                }
+            },
             .call => |call| {
                 if (call.arguments.len < p.keys.len or !std.mem.eql(Ref, call.arguments[0..p.keys.len], p.keys)) return p.reject();
                 if (call.relation == p.domain) {
@@ -54,16 +102,16 @@ const Proof = struct {
                 }
                 const fact = p.facts[call.relation] orelse return p.reject();
                 if (fact.domain != p.domain or fact.width != p.keys.len) return p.reject();
-                p.within = p.within or fact.within;
-                if (!fact.complete) return p.reject();
+                const checked = head and fact.checked_input;
+                p.within = p.within or fact.within or checked;
+                if (!fact.complete and !checked) return p.reject();
                 for (call.arguments[p.keys.len..]) |arg| p.bind(arg);
             },
             .equal => |pair| {
                 // A result or bound may copy a constant, key or earlier
                 // lookup. Never treat a comparison on the key as a binding.
                 if (!head) return p.reject();
-                if (p.air.instructions[pair.rhs].data != .constant and !p.bound.isSet(pair.rhs) and
-                    std.mem.indexOfScalar(Ref, p.keys, pair.rhs) == null) return p.reject();
+                if (!p.available(pair.rhs)) return p.reject();
                 p.bind(pair.lhs);
             },
             else => p.reject(),
@@ -80,14 +128,8 @@ fn scan(air: *const Air, body: Ref, keys: []const Ref) ?Id {
     return data.call.relation;
 }
 
-/// Clear `keep` for proven checks. The returned mask identifies contribution
-/// sites where the projection alone already restricts rows to the binder.
-pub fn analyze(a: Allocator, air: *const Air, keep: []bool) Allocator.Error!?[]const bool {
+fn prove(a: Allocator, air: *const Air, counts: []usize, bound: *std.DynamicBitSetUnmanaged, deferred: bool) Allocator.Error![]?Coverage {
     const n = air.relations.len;
-    for (air.relations) |r| {
-        if (r.headDomain() != null) break;
-    } else return null;
-    const counts = try a.alloc(usize, n);
     for (counts, 0..) |*count, id| count.* = air.definitionCount(@intCast(id));
     for (air.changes) |change| counts[change.target] = 0;
     const facts = try a.alloc(?Coverage, n);
@@ -99,22 +141,24 @@ pub fn analyze(a: Allocator, air: *const Air, keep: []bool) Allocator.Error!?[]c
         const domain = scan(air, promised.body, promised.parameters) orelse continue;
         const target = air.relations[check.target];
         if (target.choiceBits() != null or target.choiceView() != null or target.metadata.properties.reads_results or
-            (target.kind != .variable and target.metadata.properties.reads_decisions)) continue;
+            (!deferred and target.kind != .variable and target.metadata.properties.reads_decisions)) continue;
         const width = promised.parameters.len;
         if (target.kind == .variable) {
             if (target.kind.variable.key_count != width) continue;
         } else {
             if (target.key.declared().len != width) continue;
-            for (target.key.declared(), 0..) |col, i| {
-                if (col != i) break;
-            } else {
-                facts[check.target] = .{ .domain = domain, .width = width };
-            }
-            continue;
+            const prefix = for (target.key.declared(), 0..) |col, i| {
+                if (col != i) break false;
+            } else true;
+            if (!prefix) continue;
         }
-        facts[check.target] = .{ .domain = domain, .width = width };
+        const body = air.firstDefinition(check.target).?.body;
+        const input = switch (air.instructions[body].data) {
+            .facts, .external => true,
+            else => false,
+        };
+        facts[check.target] = .{ .domain = domain, .width = width, .checked_input = input };
     }
-    var bound = try std.DynamicBitSetUnmanaged.initEmpty(a, air.instructions.len);
     // Facts only grow. A short chain of exact lookups is common; leave
     // longer chains checked rather than iterating without a bound.
     for (0..8) |_| {
@@ -125,7 +169,7 @@ pub fn analyze(a: Allocator, air: *const Air, keep: []bool) Allocator.Error!?[]c
             const d = air.firstDefinition(@intCast(id)).?;
             if (d.parameters.len < fact.width) continue;
             bound.setRangeValue(.{ .start = d.start, .end = d.end }, false);
-            var p: Proof = .{ .air = air, .facts = facts, .domain = fact.domain, .keys = d.parameters[0..fact.width], .bound = &bound };
+            var p: Proof = .{ .air = air, .facts = facts, .domain = fact.domain, .keys = d.parameters[0..fact.width], .bound = bound };
             p.visit(d.body, true);
             if (!p.within) continue;
             if (!fact.within or p.total) changed = true;
@@ -134,6 +178,35 @@ pub fn analyze(a: Allocator, air: *const Air, keep: []bool) Allocator.Error!?[]c
         }
         if (!changed) break;
     }
+    return facts;
+}
+
+/// Decision-dependent definitions are sliced out before the optimizer.
+/// Prove their checks while their bodies and promised domains still exist.
+pub fn redundantDeferred(a: Allocator, air: *const Air) Allocator.Error![]const bool {
+    var bound = try std.DynamicBitSetUnmanaged.initEmpty(a, air.instructions.len);
+    const counts = try a.alloc(usize, air.relations.len);
+    const facts = try prove(a, air, counts, &bound, true);
+    const redundant = try a.alloc(bool, air.relations.len);
+    @memset(redundant, false);
+    for (air.relations, 0..) |r, id| {
+        const check = r.headDomain() orelse continue;
+        const fact = facts[check.target] orelse continue;
+        redundant[id] = if (check.complete) fact.complete else fact.within;
+    }
+    return redundant;
+}
+
+/// Clear `keep` for proven checks. The returned mask identifies contribution
+/// sites where the projection alone already restricts rows to the binder.
+pub fn analyze(a: Allocator, air: *const Air, keep: []bool) Allocator.Error!?[]const bool {
+    const n = air.relations.len;
+    for (air.relations) |r| {
+        if (r.headDomain() != null) break;
+    } else return null;
+    const counts = try a.alloc(usize, n);
+    var bound = try std.DynamicBitSetUnmanaged.initEmpty(a, air.instructions.len);
+    const facts = try prove(a, air, counts, &bound, false);
     for (air.relations, 0..) |r, id| {
         const check = r.headDomain() orelse continue;
         const fact = facts[check.target] orelse continue;

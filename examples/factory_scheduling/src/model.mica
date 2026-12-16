@@ -39,7 +39,7 @@ choose production(f: FactoryMonth) -> (units: integer) {
     units >= 0 and
     units <= (f.max_production as f64)
 }
-choose unmet(m: MonthlyDemand) -> (units: continuous) {
+choose unmet(m in MonthlyDemand) -> (units: continuous) {
     units >= 0
 }
 

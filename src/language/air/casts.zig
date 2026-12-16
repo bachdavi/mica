@@ -86,7 +86,8 @@ pub fn lowerCast(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
         // entity's key, is cast as to an entity: it keeps its value
         // and loses the entity.
         const operand_mask = a.inference.info(a.inference.inst_types.items[operand].?).mask;
-        if (target.isNumeric() or operand_mask != bit(target)) {
+        const entity_key = a.inference.info(a.inference.inst_types.items[operand].?).entity != no_entity;
+        if (operand_mask != bit(target) or (target.isNumeric() and !entity_key)) {
             try Types.annotate(a, ty, type_node, null);
             return a.emit(token, .{ .convert = .{ .function = .into(target), .input = operand } }, ty);
         }

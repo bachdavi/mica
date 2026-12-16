@@ -32,6 +32,7 @@ const progress = @import("../diagnostics/progress.zig");
 const types = @import("../types.zig");
 const constant_fold = @import("constant_fold.zig");
 const decision_analysis = @import("decisions.zig");
+const domain_analysis = @import("domains.zig");
 const snaptest = @import("../testing/snaptest.zig");
 const SourceSet = @import("../diagnostics/SourceSet.zig");
 const SourceDiagnostic = @import("../diagnostics/source.zig");
@@ -260,7 +261,8 @@ pub fn isResultsTable(table: []const u8) bool {
     return std.mem.startsWith(u8, table, results_scheme);
 }
 pub const Definition = struct {
-    pub const Bound = struct { decision: usize, side: enum { lower, upper, fixed }, value: Ref };
+    /// `present` is a 0/1 column guarding the immediately following bound.
+    pub const Bound = struct { decision: usize, side: enum { lower, upper, fixed, present }, value: Ref };
     bounds: []const Bound = &.{},
     relation: RelationId,
     parameters: []const Ref,
@@ -268,8 +270,7 @@ pub const Definition = struct {
     start: Ref,
     end: Ref,
     body: Ref,
-    /// The positions in `parameters` of the head parameters typed by an
-    /// entity (`p: Plant`), which range over its keys: a domain for the
+    /// The positions in `parameters` of explicit `in` keys: a domain for the
     /// groups of the body's aggregates (`Core.Reduce.undomained`).
     /// Positions, not refs, so passes that renumber instructions
     /// (`optimize`) copy them unchanged.
@@ -686,13 +687,20 @@ fn groundingSlice(scratch: Allocator, owned: Allocator, air: *const Air, after_s
     // (`{name}${i}`), each with its instances (`{name}$domain`): if one reads
     // a decision, all of them hold after solving.
     var names: std.StringArrayHashMapUnmanaged(void) = .empty;
-    for (air.relations) |relation| {
+    var redundant: ?[]const bool = null;
+    for (air.relations, 0..) |relation, id| {
         if (relation.headDomain()) |check| if (air.relations[check.target].kind == .variable) continue;
         const props = relation.metadata.properties;
-        if (relation.metadata.role == .expectation and relation.kind == .requirement and (props.reads_decisions or props.reads_results))
-            try names.put(scratch, displayName(relation.name), {});
+        if (relation.metadata.role != .expectation or relation.kind != .requirement or !(props.reads_decisions or props.reads_results)) continue;
+        const name = displayName(relation.name);
+        const entry = try names.getOrPut(scratch, name);
+        if (entry.found_existing) continue;
+        if (air.optimized and relation.headDomain() != null and name.len == relation.name.len) {
+            if (redundant == null) redundant = try domain_analysis.redundantDeferred(scratch, air);
+            if (redundant.?[id]) continue;
+        }
+        try after_solve.append(owned, name);
     }
-    for (names.keys()) |name| try after_solve.append(owned, name);
     var roots: std.ArrayList(RelationId) = try .initCapacity(scratch, air.relations.len);
     for (air.relations, 0..) |relation, id| {
         const role = relation.metadata.role;
@@ -1614,7 +1622,7 @@ test "semantic diagnostics" {
         // An open column with no step column.
         .{ .source = "define e { (1, 2, 0.5) } define d(n: i64, c: f64) { n = 1 and c = 0.0 } define d(n: i64, c: f64) { exists m, c0, w { d(m, c0) and e(m, n, w) and c = c0 + w } }", .tag = .unsafe_variable },
         .{ .source = "define a(i: i64) { i = 0 } define a(i: i64) { exists j { b(j) and i = j * 2 } } define b(i: i64) { a(i) }", .tag = .unsafe_variable },
-        .{ .source = "define s(t: string) { t = \"a\" } define s(t: string) { exists u { s(u) and std::string::concat(u, \"a\", t) } }", .tag = .unsafe_variable },
+        .{ .source = "define s(t: string) { t = \"a\" } define s(t: string) { exists u { s(u) and t = std::string::concat(u, \"a\") } }", .tag = .unsafe_variable },
         // A reducer that hides a key of the decision value it adds up.
         .{ .source = "use std::{sum}; define k { 1; 2 } choose u(i: i64) -> (x: continuous) { k(i) } minimize tot { sum { x for x where u(_, x) } }", .tag = .invalid_aggregate },
         .{ .source = "use std::{sum}; define k { 1; 2 } define pair { (1, 7) } choose u(i: i64) -> (x: continuous) { k(i) } minimize tot { sum { x for p, x where exists i { pair(i, p) and u(i, x) } } }", .tag = .invalid_aggregate },
@@ -1675,7 +1683,7 @@ test "finite ranges are order independent and respect boolean scopes" {
         "define day { 0..9 } define n(i: i64) { i = 0 } define n(i: i64) { exists j { n(j) and ((i = j + 1 and day(i)) or (i = j + 2 and day(i))) } }",
         "define day { 0..4 } define n(i: i64) { i = 0 } define n(i: i64) { exists j { n(j) and i = j + 1 and day(i) } }",
         "define e { (1, 2) } define r(a: i64, b: i64) { e(a, b) } define r(a: i64, b: i64) { exists c { r(a, c) and e(c, b) and b != a + 1 } }",
-        "define m(i: i64) { i = 3 } define m(i: i64) { exists j, k { m(j) and m(k) and std::math::min(j, k, i) } }",
+        "define m(i: i64) { i = 3 } define m(i: i64) { exists j, k { m(j) and m(k) and i = std::math::min(j, k) } }",
         // The width of a headless table's numbers is inferred; their kind is not.
         "define w { (1, 5); (2, 6.5) } define p(x: f32) { w(_, x) } define q(k: u8) { w(k, _) }",
         "use std::{sum}; define k { 1; 2 } choose u(i: i64) -> (x: continuous) { k(i) } define per(i: i64, t: f64) { k(i) and t = sum { x for x where u(i, x) } }",
@@ -1739,7 +1747,7 @@ test "allocation failure cleanup" {
     // the allocate/copy path so failure indices are reproducible across runs.
     var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
     try std.testing.checkAllAllocationFailures(backing.allocator(), allocationCheck, .{
-        "define addOne(x: i64,y: i64) { y=x+1 } define addOne(x: i64,y: i64) { x = 0 and y = 0 } define out(x: i64,y: i64) { x in 0..3 and addOne(x,y) }",
+        "function addOne(x: i64) -> i64 { x+1 } define out(x: i64,y: i64) { x in 0..3 and y=addOne(x) }",
     });
     try std.testing.checkAllAllocationFailures(backing.allocator(), allocationCheck, .{
         "define p(x: string) { x = \"a\" } define q(x: string) { p(x) and exists y {y = x or y = \"b\"} }",
@@ -1776,7 +1784,7 @@ test "module and use diagnostics" {
         \\7: name: 1:17: `use` of 'sqrt' conflicts with a local definition
         \\8: name: 1:47: `use` of 'sqrt' conflicts with a local definition
         \\9: name: 1:101: `use` brings 'f' into scope twice
-        \\10: unknown_relation: 1:60: unknown relation 'sqrt'
+        \\10: unknown_relation: 1:64: unknown relation 'sqrt'
         \\11: unknown_relation: 1:11: `use` names 'std::mode', which does not exist
         \\12: unknown_relation: 1:64: unknown relation 'p'
         \\
@@ -1790,7 +1798,7 @@ test "module and use diagnostics" {
         "use std::math::{sqrt}; define sqrt(x: i64) { x = 1 }",
         "define sqrt(x: i64) { x = 1 } use std::math::{sqrt};",
         "module a { define f(x: i64) { x = 1 } } module b { define f(x: i64) { x = 1 } } use a::{f}; use b::{f};",
-        "module app { use std::math::{sqrt}; } define out(n: f64) { sqrt(1.0,n) }",
+        "module app { use std::math::{sqrt}; } define out(n: f64) { n = sqrt(1.0) }",
         "use std::{mode};",
         "module app { define p(x: i64) { x = 1 } } define out(x: i64) { p(x) }",
     }));
@@ -2041,9 +2049,9 @@ test "use follows Rust: paths, groups, nested groups, renames and modules" {
     defer out.deinit();
     const sources = [_][]const u8{
         "use std::sum;\ndefine r { 1.0; 4.0 }\ndefine t(x: f64) { x = sum { v for v in r } }\n",
-        "use std::{count, math::{sqrt as root}};\ndefine r { 1.0; 4.0 }\ndefine t(x: f64, y: f64) { r(x) and root(x, y) }\ndefine n(c: u64) { c = count { for v in r } }\n",
+        "use std::{count, math::{sqrt as root}};\ndefine r { 1.0; 4.0 }\ndefine t(x: f64, y: f64) { r(x) and y = root(x) }\ndefine n(c: u64) { c = count { for v in r } }\n",
         "use std::sum as total;\ndefine r { 1.0; 4.0 }\ndefine t(x: f64) { x = total { v for v in r } }\n",
-        "module data { define r { 1.0; 4.0 } }\nmodule plan { use std::math; define t(x: f64, y: f64) { data::r(x) and math::floor(x, y) } }\n",
+        "module data { define r { 1.0; 4.0 } }\nmodule plan { use std::math; define t(x: f64, y: f64) { data::r(x) and y = math::floor(x) } }\n",
         "module data { define r { 1.0 } define s { 2.0 } }\nmodule plan { use data::{r, s as other}; define t(x: f64) { r(x) or other(x) } }\n",
         "module data { define r { 1.0 } }\nuse data;\n",
         "use std::{sum, math::sum};\n",
@@ -2205,7 +2213,7 @@ test "keys, entities, and updates: diagnostics" {
         "entity E(id: string); define E(id: string) { id = \"a\" } define ok(e: E) { E(e) }",
         "entity E(id: string) { cost: f64 } define E { (\"a\", 1.0) } update E(e, c) { e = \"a\" and exists old { E(e, old) and c = 2.0 * old } }",
         // The key field of a one-column key is of its stated scalar type, as a composite key's are.
-        "entity D(m: u64) { q: f64 } entity F(id: string, m: u64); define ok(f: F, d: D, n: u64) { f.m = d.m and n = d.m }",
+        "entity D(m: u64) { q: f64 } entity F(id: string, m: u64); define ok(f: F, d: D, n: u64) { f in F and d in D and f.m = d.m and n = d.m }",
     }) |source| {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
@@ -2294,7 +2302,7 @@ test "a dot reads only fields an entity declares: diagnostics" {
     // A relation keyed by an entity is read with brackets.
     for ([_][:0]const u8{
         "entity E(id: string) { cap: f64 } define load(e: E) -> (l: f64) { e in E and l = 1.0 } define r(e: E) { e in E and load[e] <= e.cap }",
-        "entity E(id: string) { cap: f64 } choose x(e: E) -> (v: continuous) { v >= 0.0 } require fits { forall e in E { x[e] <= e.cap } }",
+        "entity E(id: string) { cap: f64 } choose x(e in E) -> (v: continuous) { v >= 0.0 } require fits { forall e in E { x[e] <= e.cap } }",
     }) |source| {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
@@ -2474,10 +2482,10 @@ test "help for a function of std used without `use`" {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for ([_][:0]const u8{
-        "define r(x: f64) { std::math::sqrt(2.0, x) } define s(x: f64) { sqrt(2.0, x) }",
-        "define r(x: f64) { x = abs[-2.0] }",
+        "define r(x: f64) { x = std::math::sqrt(2.0) } define s(x: f64) { x = sqrt(2.0) }",
+        "define r(x: f64) { x = abs(-2.0) }",
         "define r(x: f64) { x = pi }",
-        "define r(x: i64) { length(\"ab\", x) }",
+        "define r(x: i64) { x = length(\"ab\") }",
     }) |source| {
         var air = try analyzeSource(gpa, source);
         defer air.deinit();
@@ -2486,13 +2494,13 @@ test "help for a function of std used without `use`" {
         try out.writer.print("\n  help: {s}\n", .{air.diagnostics[0].help.?});
     }
     try snaptest.snap(@src(),
-        \\1:65: unknown relation 'sqrt'
+        \\1:70: unknown relation 'sqrt'
         \\  help: Add `use std::math::sqrt;` to this file, or write std::math::sqrt.
         \\1:24: unknown relation 'abs'
         \\  help: Add `use std::math::abs;` to this file, or write std::math::abs.
         \\1:24: variable 'pi' is not declared; use a head parameter or quantifier
         \\  help: Add `use std::math::pi;` to this file, or write std::math::pi.
-        \\1:20: unknown relation 'length'
+        \\1:24: unknown relation 'length'
         \\  help: Add `use std::string::length;` to this file, or write std::string::length.
         \\
     ).diff(out.written());
@@ -2709,10 +2717,10 @@ test "aggregate and expanded AIR own their data after scratch and source teardow
                     \\use std::{sum};
                     \\module app {
                     \\    define pricedItem(id: string, cost: i64) { (id = "a" and cost =  10) or (id = "b" and cost =  20) }
-                    \\    define adjust(x: i64, y: i64) { y = x + 1 }
+                    \\    function adjust(x: i64) -> i64 { x + 1 }
                     \\    define total(value: i64) {
                     \\        value = sum { adjusted for id, cost, adjusted where
-                    \\            pricedItem(id, cost) and adjust(cost, adjusted) }
+                    \\            pricedItem(id, cost) and adjusted = adjust(cost) }
                     \\    }
                     \\}
                     \\define out(value: i64) { app::total(value) }
@@ -2798,8 +2806,8 @@ test "an objective has no head, and its value is one number" {
 
 test "a group defined from the reducer's own result is not bound outside it" {
     try snaptest.snapOwned(@src(),
-        \\1: invalid_aggregate: 1:78: sum reads 'g', but nothing outside it binds 'g'; range 'g' over its domain outside the aggregate, e.g. a head parameter `g: Entity` or `forall g in relation`
-        \\2: invalid_aggregate: 1:113: sum reads 'g', but nothing outside it binds 'g'; range 'g' over its domain outside the aggregate, e.g. a head parameter `g: Entity` or `forall g in relation`
+        \\1: invalid_aggregate: 1:78: sum reads 'g', but nothing outside it binds 'g'; range 'g' over its domain outside the aggregate, e.g. a head parameter `g in Entity` or `forall g in relation`
+        \\2: invalid_aggregate: 1:113: sum reads 'g', but nothing outside it binds 'g'; range 'g' over its domain outside the aggregate, e.g. a head parameter `g in Entity` or `forall g in relation`
         \\
     , diagnosticsFor(&.{
         "use std::{sum}; define r { (5, 2); (3, 2) } define out(g: i64, t: i64) { t = sum { x for x where r(g, x) } and g = t + 1 }",
@@ -2850,8 +2858,8 @@ test "rejects invalid builtin aggregates" {
         \\9: unsafe_variable: 1:28: variable 's' has no finite range in this branch
         \\10: arity_mismatch: 1:74: expected 1 columns, found 2
         \\11: type_mismatch: 1:59: 'r' is a domain; use it after `in`
-        \\12: invalid_aggregate: 1:95: sum reads 'k', but nothing outside it binds 'k'; range 'k' over its domain outside the aggregate, e.g. a head parameter `k: Entity` or `forall k in relation`
-        \\13: invalid_aggregate: 1:107: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k: Entity`), a relation's keys (`k in relation`), or a call of every column
+        \\12: invalid_aggregate: 1:95: sum reads 'k', but nothing outside it binds 'k'; range 'k' over its domain outside the aggregate, e.g. a head parameter `k in Entity` or `forall k in relation`
+        \\13: invalid_aggregate: 1:107: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k in Entity`), a relation's keys (`k in relation`), or a call of every column
         \\14: invalid_aggregate: 1:42: max of a group without contributions has no value: give it one with `orelse`
         \\15: invalid_aggregate: 1:74: sum of a group without contributions is 0, so it takes no `orelse`
         \\16: recursion: 1:87: 'p' reads itself under a negation or aggregate: such a recursion has no well-defined result; break the cycle
@@ -2946,11 +2954,11 @@ test "math builtins validate arity types names and bound inputs" {
         "define out(x: i64) { x=0 and std::math::pi(1) }",
         "define out(x: f64) { std::math::pi(x) and x in 0..3 }",
         "define out(y: i64) { std::math::sin(y) }",
-        "define out(y: i64) { std::math::sin(0,1,y) }",
-        "define out(y: i64) { std::math::sin(\"text\",y) }",
-        "define out(y: i64) { std::math::sqrt(true,y) }",
-        "define out(y: i64) { y = 1 as i64 and std::math::sin(0,y) }",
-        "define out(y: f64) { exists x { std::math::sin(x,y) } }",
+        "define out(y: i64) { y = std::math::sin(0,1) }",
+        "define out(y: i64) { y = std::math::sin(\"text\") }",
+        "define out(y: i64) { y = std::math::sqrt(true) }",
+        "define out(y: i64) { y = 1 as i64 and y = std::math::sin(0) }",
+        "define out(y: f64) { exists x { y = std::math::sin(x) } }",
         "define out(y: i64) { y=0 and std::math::sin(0,1) }",
         "define out(y: i64) { std::math::unknown(0,y) }",
         "use std::math::{unknown}; define out(y: i64) { y=0 }",
@@ -2962,7 +2970,39 @@ test "math builtins validate arity types names and bound inputs" {
     }
 }
 
-test "symbolic relations reject callers without finite inputs" {
+test "functions take values, relations must enumerate their own inputs" {
+    for ([_][:0]const u8{
+        "define sq(x: i64) -> i64 { x*x } define result -> i64 { sq[2] }",
+        "define sq(x: i64) -> i64 { x*x }",
+        "define price(i: i64) -> i64 { (1, 5) } function f(i: i64) -> i64 { price[i] } define out(i: i64) -> i64 { f(i) }",
+    }) |source| {
+        var air = try analyzeSource(std.testing.allocator, source);
+        defer air.deinit();
+        try std.testing.expectEqual(1, air.diagnostics.len);
+        try std.testing.expectEqual(Diagnostic.Tag.unsafe_variable, air.diagnostics[0].tag);
+        try std.testing.expect(std.mem.indexOf(u8, air.diagnostics[0].help.?, "function") != null);
+    }
+    const f = "function sq(x: i64) -> i64 { x*x } ";
+    for ([_][:0]const u8{
+        f ++ "define r -> i64 { sq[2] }",
+        f ++ "define r(v: i64) { sq(2, v) }",
+        f ++ "define r(v: i64) { v in sq }",
+        f ++ "define sq { (1, 1) }",
+        "define r(i: i64) -> i64 { (1, 2) } define s -> i64 { r(1) }",
+        "define r -> f64 { std::math::sqrt[4.0] }",
+        "define r(x: f64) { std::math::sqrt(4.0, x) }",
+        "function bad(x: i64) -> (a: i64, b: i64) { a=x and b=x }",
+        "function bad(x: i64) -> (v: i64) { v=1 or v=2 }",
+        "function bad(x: i64) -> (v: i64) { v in 1..4 and v=v }",
+    }) |source| {
+        errdefer std.debug.print("expected rejection: {s}\n", .{source});
+        var air = try analyzeSource(std.testing.allocator, source);
+        defer air.deinit();
+        try std.testing.expectEqual(1, air.diagnostics.len);
+    }
+}
+
+test "unbound relation heads are invalid even with bound callers" {
     for ([_][:0]const u8{
         "define addOne(x: i64,y: i64) { y=x+1 } define out(x: i64,y: i64) { addOne(x,y) }",
         "define addOne(x: i64,y: i64) { y=x+1 } define out(x: i64) { addOne(x,2) }",
@@ -3214,12 +3254,12 @@ test "a definition of a decision value does not select rows" {
 test "a group ranges over a domain, not over a projection of data" {
     try snaptest.snapOwned(@src(),
         \\1: ok
-        \\2: invalid_aggregate: 1:99: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k: Entity`), a relation's keys (`k in relation`), or a call of every column
-        \\3: invalid_aggregate: 1:122: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k: Entity`), a relation's keys (`k in relation`), or a call of every column
+        \\2: invalid_aggregate: 1:99: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k in Entity`), a relation's keys (`k in relation`), or a call of every column
+        \\3: invalid_aggregate: 1:122: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k in Entity`), a relation's keys (`k in relation`), or a call of every column
         \\4: ok
         \\5: ok
-        \\6: ok
-        \\7: invalid_aggregate: 1:151: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k: Entity`), a relation's keys (`k in relation`), or a call of every column
+        \\6: invalid_aggregate: 1:145: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k in Entity`), a relation's keys (`k in relation`), or a call of every column
+        \\7: invalid_aggregate: 1:151: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k in Entity`), a relation's keys (`k in relation`), or a call of every column
         \\8: ok
         \\9: ok
         \\
@@ -3234,7 +3274,7 @@ test "a group ranges over a domain, not over a projection of data" {
         "use std::{sum}; define e { (1, 2); (2, 3) } define keys { 1; 2 } choose x(k: i64) -> (v: continuous) { keys(k) } require r { forall k in keys where e(k, _) { sum { x[j] for j where e(j, k) } <= 1.0 } }",
         // An expectation checked after solving keeps the domains of the
         // definitions it reaches (`optimize.retain`).
-        "use std::{sum}; entity Item(id: i64); define Item { 1; 2 } define e(k: Item, v: i64) { (1, 2) } define typed(k: Item, s: i64) { e(k, _) and s = sum { v for v where e(k, v) } } choose x(k: Item, s: i64) -> (on: binary) { typed(k, s) } expect known { forall (k, s) in x { typed(k, s) } }",
+        "use std::{sum}; entity Item(id: i64); define Item { 1; 2 } define e(k: Item, v: i64) { (1, 2) } define typed(k in Item) -> (s: i64) { s = sum { v for v where e(k, v) } } choose x(k: Item, s: i64) -> (on: binary) { typed(k, s) } expect known { forall (k, s) in x { typed(k, s) } }",
     }));
 }
 
@@ -3260,11 +3300,11 @@ test "columns that hold decision values are read off the syntax before lowering,
     var air = try analyzeSource(std.testing.allocator,
         \\use std::{sum};
         \\define k { 1; 2 }
-        \\require cap { forall i where k(i) { exists t, d { total(i, t) and t = sum { x for x where u(i, x) } and double(t, d) and d <= 8.0 } } }
+        \\require cap { forall i where k(i) { exists t, d { total(i, t) and t = sum { x for x where u(i, x) } and d = double(t) and d <= 8.0 } } }
         \\define total(i: i64, t: f64) { exists s { alias(i, s) and t = 2.0 * s } }
         \\define total(i: i64, t: f64) { k(i) and i > 5 and t = 0.0 }
         \\define alias(i: i64, s: f64) { exists x { u(i, x) and s = x + 1.0 } }
-        \\define double(a: f64, b: f64) { b = 2.0 * a }
+        \\function double(a: f64) -> f64 { 2.0 * a }
         \\choose u(i: i64) -> (x: continuous) { k(i) }
     );
     defer air.deinit();
@@ -3299,9 +3339,9 @@ test "the columns that depend on decisions are inferred" {
         \\define weight(k: i64, w: f64) { k = 1 and w = 2.0 }
         \\define spend(k: i64, s: f64) { exists v, w { x(k, v) and weight(k, w) and s = w * v } }
         \\define spend(k: i64, s: f64) { k = 2 and s = 0.0 }
-        \\define double(a: f64, b: f64) { b = 2.0 * a }
-        \\define doubled(k: i64, d: f64) { exists w { weight(k, w) and double(w, d) } }
-        \\require cap { forall k where x(k, _) { exists s, d { spend(k, s) and double(s, d) and d <= 1.0 } } }
+        \\function double(a: f64) -> f64 { 2.0 * a }
+        \\define doubled(k: i64, d: f64) { exists w { weight(k, w) and d = double(w) } }
+        \\require cap { forall k where x(k, _) { exists s, d { spend(k, s) and d = double(s) and d <= 1.0 } } }
         \\minimize constant { 1.0 }
     );
     defer air.deinit();
@@ -3361,10 +3401,10 @@ test "model compiler allocation failures and borrowed source teardown" {
                     \\        exists name { source(id, name) }
                     \\    }
                     \\    choose scalar -> (value: continuous);
-                    \\    define offset(x: f64, y: f64) { y = x + 1 }
+                    \\    function offset(x: f64) -> f64 { x + 1 }
                     \\    require capacity { forall id where
                     \\        source(id, _) { exists selected, amount, adjusted {
-                    \\            assigned(id, selected, amount) and offset(amount, adjusted) and adjusted >= selected
+                    \\            assigned(id, selected, amount) and adjusted = offset(amount) and adjusted >= selected
                     \\        }
                     \\    } }
                     \\    minimize cost { scalar[] }
@@ -3395,7 +3435,7 @@ test "staffing example compiles without an attached database" {
     var objectives: usize = 0;
     for (air.relations) |signature| switch (signature.kind) {
         .variable => variables += 1,
-        .requirement => requirements += 1,
+        .requirement => requirements += @intFromBool(signature.metadata.role != .expectation),
         .minimize, .maximize => objectives += 1,
         .relation => {},
     };
@@ -3475,7 +3515,7 @@ test "a dot after a read, terms before `in`, a reducer's default: diagnostics" {
         \\4: syntax_error: 1:212: `forall`, `exists` and `for` declare variables: write names here, e.g. forall k in r { ... } or forall (a, b) in r { ... }; to test a term, write `k + 1 in r` as a formula, e.g. after `where`
         \\5: syntax_error: 1:251: `forall`, `exists` and `for` declare variables: write names here, e.g. forall k in r { ... } or forall (a, b) in r { ... }; to test a term, write `k + 1 in r` as a formula, e.g. after `where`
         \\6: type_mismatch: 1:236: incompatible types: i64 and E
-        \\7: syntax_error: 1:266: a reducer's default follows its braces: `min { ... } orelse 0.0`
+        \\7: invalid_declaration: 1:256: 'one' is a relation, not a function; use `one[...]` to read a value
         \\8: invalid_aggregate: 1:287: sum of a group without contributions is 0, so it takes no `orelse`
         \\
     , diagnosticsFor(&.{
@@ -3505,7 +3545,7 @@ test "reads, key iteration and bounding reducers: diagnostics" {
         \\6: invalid_declaration: 1:216: 'item' has several value columns (w, t), and brackets read one value; bind them with a call, `item(i, w, t)`
         \\7: invalid_declaration: 1:217: 'std::string::contains' is a test, not a value: write it as a formula, std::string::contains(text, fragment)
         \\8: invalid_declaration: 1:244: 'std::math::sqrt' is a function and has a value for every input; `orelse` gives a default to a relation's missing row
-        \\9: arity_mismatch: 1:216: 'std::math::sqrt' takes 1 input in its brackets, found 2
+        \\9: arity_mismatch: 1:216: 'std::math::sqrt' takes 1 input, found 2
         \\10: arity_mismatch: 1:217: 'pair' has 2 columns and declares no keys, but 1 variable is bound with `in`; bind every column, declare keys with `->`, or use `where pair(...)`
         \\11: arity_mismatch: 1:230: 'item' has 3 columns, 1 of them keys, but 2 variables are bound with `in`; bind its keys or every column
         \\12: syntax_error: 1:219: `in` binds one variable, or several in parentheses: forall (a, b) in relation { ... }; `forall a, b where ...` takes a filter
@@ -3513,8 +3553,8 @@ test "reads, key iteration and bounding reducers: diagnostics" {
         \\14: stage: 1:259: 'v' holds a value of decision 'x', but the `for` variables of a max that bounds a requirement name its constraints, one per element, so they must be data
         \\15: nonlinear: 1:231: a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element
         \\16: nonlinear: 1:236: a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element
-        \\17: nonlinear: 1:214: the absolute value of a decision-dependent value is linear only as a lower bound's other side: write `x >= std::math::abs[...]`
-        \\18: nonlinear: 1:215: the larger of decision-dependent values is linear only as a lower bound's other side: write `x >= std::math::max[a, b]`
+        \\17: nonlinear: 1:214: the absolute value of a decision-dependent value is linear only as a lower bound's other side: write `x >= std::math::abs(...)`
+        \\18: nonlinear: 1:215: the larger of decision-dependent values is linear only as a lower bound's other side: write `x >= std::math::max(a, b)`
         \\19: unbound_variable: 1:246: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
         \\20: unbound_variable: 1:246: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
         \\21: unbound_variable: 1:245: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
@@ -3529,8 +3569,8 @@ test "reads, key iteration and bounding reducers: diagnostics" {
         prefix ++ "define p(v: f64) { v = item[1] }",
         // Functions: a test is no value, and a function needs no default.
         prefix ++ "define p(v: bool) { v = std::string::contains[\"a\", \"b\"] }",
-        prefix ++ "define p(v: f64) { v = std::math::sqrt[4.0] orelse 0.0 }",
-        prefix ++ "define p(v: f64) { v = std::math::sqrt[4.0, 2.0] }",
+        prefix ++ "define p(v: f64) { v = std::math::sqrt(4.0) orelse 0.0 }",
+        prefix ++ "define p(v: f64) { v = std::math::sqrt(4.0, 2.0) }",
         // `in` binds the keys or every column.
         prefix ++ "define p(a: i64) { a in pair }",
         prefix ++ "define p(a: i64, b: i64) { (a, b) in item }",
@@ -3541,8 +3581,8 @@ test "reads, key iteration and bounding reducers: diagnostics" {
         // The other direction, an equation, and part of a constraint are not linear.
         prefix ++ "use std::{max}; require r { peak[] <= max { x[i] for i where i in item } orelse 0.0 }",
         prefix ++ "use std::{max}; require r { exists m { m = max { x[i] for i where i in item } orelse 0.0 and peak[] >= m } }",
-        prefix ++ "require r { peak[] = std::math::abs[x[1]] }",
-        prefix ++ "require r { peak[] <= std::math::max[x[1], 2.0] }",
+        prefix ++ "require r { peak[] = std::math::abs(x[1]) }",
+        prefix ++ "require r { peak[] <= std::math::max(x[1], 2.0) }",
         // Without `where` or `in`, the reads of the value range the `for` variables.
         prefix ++ "use std::{sum}; define p(t: f64) { t = sum { 1.0 for i } }",
         prefix ++ "use std::{count}; define p(n: u64) { n = count { for i } }",
@@ -3550,8 +3590,8 @@ test "reads, key iteration and bounding reducers: diagnostics" {
     }));
 }
 
-test "a scalar-typed head parameter the body does not bind explains that only entity types range" {
-    var air = try analyzeSource(std.testing.allocator, "entity Job(id: string); define Job { \"a\" } define f(j: Job, x: i64) { x > 0 }");
+test "a typed head parameter the body does not bind explains how to supply a range" {
+    var air = try analyzeSource(std.testing.allocator, "entity Job(id: string); define Job { \"a\" } choose x(j: Job) -> (v: continuous) { v >= 0 }");
     defer air.deinit();
     try std.testing.expectEqual(@as(usize, 1), air.diagnostics.len);
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -3560,8 +3600,8 @@ test "a scalar-typed head parameter the body does not bind explains that only en
     try renderDiagnostic(air.diagnostics[0], &out.writer);
     try out.writer.print("\nhelp: {s}\n", .{air.diagnostics[0].help.?});
     try snaptest.snap(@src(),
-        \\unsafe_variable: 1:61: variable 'x' has no finite range in this branch
-        \\help: 'x' is a head parameter, and only an entity type ranges a parameter over its rows; a scalar type does not. Bind 'x' in the body, e.g. `x in 1..10` or a relation call `r(x)`.
+        \\unsafe_variable: 1:53: variable 'j' has no finite range in this branch
+        \\help: Bind 'j' to a finite domain, e.g. `r(j)` in the body or `j in domain` in a keyed head. If the caller supplies it, declare a `function` returning one value.
         \\
     ).diff(out.written());
 }

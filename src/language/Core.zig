@@ -1074,6 +1074,7 @@ fn renderFormula(core: *const Core, f: *const Formula, w: *std.Io.Writer, domain
                 .lower => ">=",
                 .upper => "<=",
                 .fixed => "=",
+                .present => "present",
             } });
             try core.renderTerm(b.endpoint, w);
         },
@@ -1604,7 +1605,7 @@ test "a key of an entity with a composite key is one variable per key column" {
         \\  facts
         \\
         \\define next(j.order: string, j.step: i64, n.order: string, n.step: i64)
-        \\  body: exists $cast, $cast { $cast = j.order and $cast = (j.step + 1) and Op$as0($cast, $cast) and exists $other { Op(j.order, j.step, $other) } and n.order := $cast and n.step := $cast }
+        \\  body: exists $other { Op(n.order, n.step, $other) } and exists $cast, $cast { $cast = j.order and $cast = (j.step + 1) and Op$as0($cast, $cast) and exists $other { Op(j.order, j.step, $other) } and n.order = $cast and n.step = $cast }
         \\
         \\define pair(i.order: string, i.step: i64, k.order: string, k.step: i64)
         \\  body: exists $field, $field { Op(i.order, i.step, $field) and Op(k.order, k.step, $field) and exists $other { Op(i.order, i.step, $other) } and exists $other { Op(k.order, k.step, $other) } and (i.order < k.order or i.order = k.order and i.step < k.step) and $field = $field }
@@ -1616,7 +1617,7 @@ test "a key of an entity with a composite key is one variable per key column" {
         \\  body: exists $other { Op($key, $key, $other) }
         \\
         \\define Op$as0$missing($value: string, $value: i64)
-        \\  body: exists j.step, j.order { exists $other { Op(j.order, j.step, $other) } and $value := j.order and $value := (j.step + 1) and not (Op$as0($value, $value)) }
+        \\  body: exists n.step, n.order, j.step, j.order { exists $other { Op(n.order, n.step, $other) } and exists $other { Op(j.order, j.step, $other) } and $value := j.order and $value := (j.step + 1) and not (Op$as0($value, $value)) }
         \\
     , renderSource(
         \\entity Order(id: string) { due: f64 }
@@ -1680,7 +1681,7 @@ test "a read is the value of the row with its keys, joined to the formula around
         \\define total(s: Site) -> (t: f64) { s in Site and t = x[s] * tax[s] + base[] }
         \\define cheap(s: Site) { s in Site and not cost[s] > 3.0 }
         \\define filled(s: Site, c: f64) { s in Site and c = tax[s as Site] orelse 0.0 }
-        \\define root(s: Site, r: f64) { s in Site and r = std::math::sqrt[s.cap] + std::math::max[s.cap, 1.0] }
+        \\define root(s: Site, r: f64) { s in Site and r = std::math::sqrt(s.cap) + std::math::max(s.cap, 1.0) }
         \\require r { forall s in Site { total[s] <= s.cap } }
     ));
 }
@@ -1792,8 +1793,8 @@ test "a max or min bounding a requirement is one constraint per element; abs, ma
         \\choose peak -> (v: continuous);
         \\require top { peak[] >= max { item[i] * x[i] for i where i in item } }
         \\require bottom { forall k in 1..3 { min { x[i] for i where i in item and i != k } >= peak[] } }
-        \\require near { forall i in item { peak[] >= std::math::abs[x[i] - item[i]] } }
-        \\require under { forall i in item { x[i] <= std::math::min[item[i], peak[]] } }
+        \\require near { forall i in item { peak[] >= std::math::abs(x[i] - item[i]) } }
+        \\require under { forall i in item { x[i] <= std::math::min(item[i], peak[]) } }
         \\define data(m: f64) { m = max { w for i, w where item(i, w) } orelse 0.0 }
     ));
 }
@@ -1815,12 +1816,7 @@ test "a change reads the rows it changes by key" {
     ));
 }
 
-test "a head parameter typed by an entity ranges over its keys where nothing else binds it" {
-    // `next` gains a call of `Op` per parameter, and `total` one of `Plant`:
-    // its `p` is read only inside the aggregate, which needs it bound
-    // outside. The field read of `big` and the call of `named` bind their
-    // parameters already, and `site` is literal rows, kept as data (its
-    // `"c"` is reported).
+test "entity parameters get their keys from body bindings or data" {
     try snaptest.snapOwned(@src(),
         \\define Plant(id: string, cap: f64)
         \\  facts
@@ -1847,7 +1843,10 @@ test "a head parameter typed by an entity ranges over its keys where nothing els
         \\  body: site(p)
         \\
         \\define total(p: string, t: f64)
-        \\  body: exists $other { Plant(p, $other) } and reduce by p { Plant(p, c) } sum(c, c) -> t
+        \\  body: Plant$keys(p) and reduce by p { Plant(p, c) } sum(c, c) -> t
+        \\
+        \\define Plant$keys($key: string)
+        \\  body: exists $other { Plant($key, $other) }
         \\
     , renderSource(
         \\entity Plant(id: string) { cap: f64 }
@@ -1855,10 +1854,10 @@ test "a head parameter typed by an entity ranges over its keys where nothing els
         \\define Plant { ("a", 9.0); ("b", 1.0) }
         \\define Op { ("a", 1); ("a", 2) }
         \\define big(p: Plant) { p.cap > 5.0 }
-        \\define next(j: Op) -> (n: Op) { n.plant = j.plant and n.step = j.step + 1 }
+        \\define next(j: Op) -> (n: Op) { j in Op and n.plant = j.plant and n.step = j.step + 1 }
         \\define site(s: Plant) { "a"; "c" }
         \\define named(p: Plant) { site(p) }
-        \\define total(p: Plant, t: f64) { t = std::sum { c for c where Plant(p, c) } }
+        \\define total(p: Plant, t: f64) { p in Plant and t = std::sum { c for c where Plant(p, c) } }
     ));
 }
 

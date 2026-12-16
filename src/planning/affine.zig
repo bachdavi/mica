@@ -499,7 +499,8 @@ const Builder = struct {
                     if (rule.target != scan.source.relation) continue;
                     // A decision value read through a relation (`define s(v) { q(v) }`)
                     // is a handle of its rows like any other affine column.
-                    if (!plan.graph.get(rule.root).columns[source_col].symbolic) return null;
+                    // The rule sink lifts a concrete numeric branch into a
+                    // constant form when another branch is symbolic.
                     if (!try b.affine(rule.root, @intCast(source_col))) return null;
                     found = true;
                 }

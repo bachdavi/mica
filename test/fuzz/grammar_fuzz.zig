@@ -561,7 +561,7 @@ const Generator = struct {
             },
             else => blk: {
                 const function = g.pickOf([]const u8, &.{ "sqrt", "floor", "sin", "cos", "asin", "degreesToRadians", "radiansToDegrees", "tan", "acos", "atan", "exp", "ln", "log10", "ceil", "round", "trunc" });
-                break :blk .{ .node = .{ .leaf = try g.print("std::math::{s}({s}, {s})", .{ function, try g.expr(scope.items, ty, 1), name }) }, .ty = .f64 };
+                break :blk .{ .node = .{ .leaf = try g.print("{s} = std::math::{s}({s})", .{ name, function, try g.expr(scope.items, ty, 1) }) }, .ty = .f64 };
             },
         };
         try scope.append(g.a, .{ .name = name, .ty = result.ty });

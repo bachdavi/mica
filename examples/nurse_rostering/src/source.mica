@@ -20,15 +20,14 @@ define Shift {
     "day";
     "night"
 }
-define demand(day: i64, shift: Shift) -> (needed: f64) {
-    calendar::day(day) and
+define demand(day in calendar::day, shift in Shift) -> (needed: f64) {
     needed = 1
 }
 
 // Every nurse can cover days; night duty requires an additional qualification.
 define qualified(nurse: Nurse, shift: Shift) {
-    shift = "day" or
-    (shift = "night" and nurse != "Dara")
+    nurse in Nurse and
+    (shift = "day" or (shift = "night" and nurse != "Dara"))
 }
 // One preferred shift per nurse.
 define preferred(nurse: Nurse) -> (shift: Shift) {

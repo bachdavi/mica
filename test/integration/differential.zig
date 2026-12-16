@@ -2498,8 +2498,8 @@ test "differential: arithmetic, conversions, math, and strings" {
         \\define n { (7, 2); (-7, 2); (9, 3) }
         \\define ops(a: i64, b: i64, s: i64, d: i64, p: i64, q: i64) { n(a, b) and s = a + b and d = a - b and p = a * b and q = a / b }
         \\define halves(a: i64, f: f64, h: f64) { n(a, _) and f = a as f64 and h = f / 2.0 }
-        \\define rounded(f: f64, r: f64, i: i64) { exists a { n(a, _) and f = a as f64 and std::math::floor(f / 2.0, r) and i = r as i64 } }
-        \\define roots(x: f64, r: f64) { x = 16.0 and std::math::sqrt(x, r) }
+        \\define rounded(f: f64, r: f64, i: i64) { exists a { n(a, _) and f = a as f64 and r = std::math::floor(f / 2.0) and i = r as i64 } }
+        \\define roots(x: f64, r: f64) { x = 16.0 and r = std::math::sqrt(x) }
         \\define word { "apple"; "banana"; "cherry" }
         \\define hasAn(w: string) { word(w) and std::string::contains(w, "an") }
         \\define startsC(w: string) { word(w) and std::string::startsWith(w, "c") }
@@ -3574,10 +3574,10 @@ test "differential: an empty conjunct guards a partial operation computed on its
         \\define r4(x: i64) { r3(x) and x = 0 }
         \\define r5 { (1, 5); (2, 3) }
         \\define r6 { 1; 2 }
-        \\define guarded() { exists t, y { t = max { b for a, b where r3(a) and std::math::sqrt((1 - a), b) } orelse 0.0 and r4(y) } }
-        \\define grouped(y: i64, g: i64, t: f64) { r4(y) and r6(g) and t = max { b for a, b where r5(g, a) and std::math::sqrt((1 - a), b) } orelse 0.0 }
-        \\define reached(y: i64, g: i64, t: f64) { r3(y) and r6(g) and t = max { b for a, b where r5(g, a) and std::math::sqrt((1 - a), b) } orelse 0.0 }
-        \\define extended() { exists a, y { r3(a) and (exists b { std::math::sqrt((1 - a), b) }) and r4(y) } }
+        \\define guarded() { exists t, y { t = max { b for a, b where r3(a) and b = std::math::sqrt((1 - a)) } orelse 0.0 and r4(y) } }
+        \\define grouped(y: i64, g: i64, t: f64) { r4(y) and r6(g) and t = max { b for a, b where r5(g, a) and b = std::math::sqrt((1 - a)) } orelse 0.0 }
+        \\define reached(y: i64, g: i64, t: f64) { r3(y) and r6(g) and t = max { b for a, b where r5(g, a) and b = std::math::sqrt((1 - a)) } orelse 0.0 }
+        \\define extended() { exists a, y { r3(a) and (exists b { b = std::math::sqrt((1 - a)) }) and r4(y) } }
     , .{}));
 }
 
@@ -4022,7 +4022,7 @@ test "differential: a false assertion in an expectation guards a partial operati
         \\
     , run(
         \\define r2 { -1; 8 }
-        \\expect d0 { forall k where r2(k) { exists r { std::math::asin(k, r) and 1 >= 9 } } }
+        \\expect d0 { forall k where r2(k) { exists r { r = std::math::asin(k) and 1 >= 9 } } }
     , .{}));
 }
 

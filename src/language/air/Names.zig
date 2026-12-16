@@ -493,6 +493,8 @@ pub fn resolveTermNames(a: *Analyzer, declarations: []const Declaration) Error!v
         a.names.scope = entry.scope;
         binders.clearRetainingCapacity();
         try collectBinders(a, &binders, entry.node, start);
+        if (a.tree.tokenTag(a.tree.nodeMainToken(entry.node)) == .keyword_function)
+            try checkFunctionResult(a, entry.node, term);
         for (start..entry.node) |i| {
             const index: Ast.Node.Index = @intCast(i);
             switch (tags[index]) {
@@ -511,6 +513,29 @@ pub fn resolveTermNames(a: *Analyzer, declarations: []const Declaration) Error!v
             }
         }
         start = entry.node + 1;
+    }
+}
+
+/// Unlike a keyed table there is no materialized result to check for
+/// duplicates. A guard may filter the inputs, but never bind the result.
+fn checkFunctionResult(a: *Analyzer, decl: Ast.Node.Index, term: []const bool) Error!void {
+    const def = a.tree.fullDefinition(decl).?;
+    const result = a.tree.nodeData(def.parameters[def.parameters.len - 1]).binding.name;
+    const token = a.tree.nodeMainToken(result);
+    if (a.tree.tokenTag(token) == .arrow) return;
+    const output = a.tree.tokenSlice(token);
+    var last = a.ungrouped(def.body.?);
+    if (a.tree.nodeTag(last) == .block) last = a.ungrouped(a.tree.nodeData(last).block.body);
+    while (a.tree.nodeTag(last) == .logical_and) last = a.ungrouped(a.tree.nodeData(last).node_and_node[1]);
+    const lhs = if (a.tree.nodeTag(last) == .equal) a.ungrouped(a.tree.nodeData(last).node_and_node[0]) else last;
+    if (a.tree.nodeTag(last) != .equal or a.tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, output, a.tree.tokenSlice(a.tree.nodeMainToken(lhs))))
+        return a.fail(.invalid_declaration, token, "end the function body with `{s} = expression` to return a single value", .{output});
+    for (result + 1..decl) |i| {
+        const node: Ast.Node.Index = @intCast(i);
+        if (node == lhs or !term[node] or a.tree.nodeTag(node) != .identifier) continue;
+        const at = a.tree.nodeMainToken(node);
+        if (std.mem.eql(u8, output, a.tree.tokenSlice(at)))
+            return a.fail(.invalid_declaration, at, "the function result '{s}' can only appear on the left of its final assignment", .{output});
     }
 }
 
@@ -632,7 +657,17 @@ pub fn standardAggregate(a: *const Analyzer, index: Ast.Node.Index) ?Aggregate.K
 /// name (`bare_reads`), a read without keys.
 pub fn readOf(a: *const Analyzer, index: Ast.Node.Index) ?Ast.full.Call {
     if (isBareRead(a, index)) return .{ .name = index, .arguments = &.{} };
+    if (a.tree.fullCall(index)) |call| {
+        const name = a.names.resolved_names[call.name] orelse return null;
+        if (isFunction(a, name)) return call;
+    }
     return a.tree.fullRead(index);
+}
+
+pub fn isFunction(a: *const Analyzer, name: []const u8) bool {
+    if (isStandard(name)) return mathFunction(name) != null or builtinFunction(name) != null or std.mem.eql(u8, name, "std::math::pi");
+    const id = a.names.relations.get(name) orelse return false;
+    return a.builder.relations.items[id].metadata.properties.requires_binding;
 }
 
 pub fn isBareRead(a: *const Analyzer, index: Ast.Node.Index) bool {
@@ -640,7 +675,7 @@ pub fn isBareRead(a: *const Analyzer, index: Ast.Node.Index) bool {
 }
 
 pub fn isRead(a: *const Analyzer, index: Ast.Node.Index) bool {
-    return a.tree.nodeTag(index) == .read or isBareRead(a, index);
+    return readOf(a, index) != null;
 }
 
 /// Resolves the `use` declarations from `std` (`.standard`), which need no
@@ -815,6 +850,14 @@ fn helpResults(a: *Analyzer, written: []const u8, name: []const u8) void {
 }
 
 pub fn referencedRelation(a: *Analyzer, index: Ast.Node.Index) Error!RelationId {
+    const id = try referencedValue(a, index);
+    const signature = a.builder.relations.items[id];
+    if (signature.metadata.properties.requires_binding)
+        return a.fail(.invalid_declaration, a.tree.nodeMainToken(index), "'{s}' is a function, not a relation; call it as `{s}(...)`", .{ signature.name, signature.name });
+    return id;
+}
+
+pub fn referencedValue(a: *Analyzer, index: Ast.Node.Index) Error!RelationId {
     if (a.decls.range_domains.get(index)) |id| return id;
     const id = try relation(a, index);
     const name = a.builder.relations.items[id].name;

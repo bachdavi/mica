@@ -35,6 +35,8 @@ const Propagation = @import("../solver/Propagation.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Options = struct {
+    /// At and above this M, store the stated row with a native guard.
+    native_threshold: ?f64 = null,
     batch_size: usize = 1024,
     disk_buffer: Relation.DiskIterator.BufferOptions = .{},
     /// Set to the relation a data-dependent error is about
@@ -616,11 +618,11 @@ const Builder = struct {
                 const hi = b.grounding.rounded(b.grounding.row_upper.items[row]);
                 if (range.min > hi or range.max < lo) break false;
                 if (range.max > hi) {
-                    if (!std.math.isFinite(range.max)) return b.fail(pending.declaration, error.UnboundedDisjunct);
+                    if (b.options.native_threshold == null and !std.math.isFinite(range.max - hi)) return b.fail(pending.declaration, error.UnboundedDisjunct);
                     try sides.append(a, .{ .row = row, .upper = true, .bound = hi, .big_m = range.max - hi });
                 }
                 if (range.min < lo) {
-                    if (!std.math.isFinite(range.min)) return b.fail(pending.declaration, error.UnboundedDisjunct);
+                    if (b.options.native_threshold == null and !std.math.isFinite(lo - range.min)) return b.fail(pending.declaration, error.UnboundedDisjunct);
                     try sides.append(a, .{ .row = row, .upper = false, .bound = lo, .big_m = lo - range.min });
                 }
             } else true;
@@ -641,6 +643,25 @@ const Builder = struct {
             },
             else => {},
         }
+        // `y = a or rows` is exactly `y != a implies rows`. Use the
+        // opposite polarity of y, unless a row already contains y (we
+        // must retain its original coefficient for verification).
+        if (lowered.items.len == 2) for (lowered.items, 0..) |arm, i| {
+            if (arm != .literal or lowered.items[1 - i] != .sides) continue;
+            const literal = arm.literal;
+            const sides = lowered.items[1 - i].sides.sides;
+            for (sides) |side| {
+                if (std.mem.indexOfScalar(u32, b.grounding.rowTerms(side.row).variables, literal.column) != null) break;
+            } else {
+                const start = try solverIndex(b.lower.items.len);
+                for (sides) |side| try b.addBigM(pending.root, side, literal.column, !literal.active);
+                try b.alternatives.appendSlice(b.gpa, &.{
+                    .{ .root = pending.root, .indicator = literal.column, .active = literal.active, .literal = true, .start = 0, .end = 0 },
+                    .{ .root = pending.root, .indicator = literal.column, .active = !literal.active, .literal = false, .start = start, .end = try solverIndex(b.lower.items.len) },
+                });
+                return;
+            }
+        };
         const root = b.roots.items[pending.root];
         // Indicator terms of the row that some alternative holds, by column.
         var coupling: std.AutoArrayHashMapUnmanaged(u32, f64) = .empty;
@@ -667,7 +688,7 @@ const Builder = struct {
                 });
                 try coupling.put(a, indicator, 1);
                 const start = try solverIndex(b.lower.items.len);
-                for (alternative.sides) |side| try b.addBigM(pending.root, side, indicator);
+                for (alternative.sides) |side| try b.addBigM(pending.root, side, indicator, true);
                 try b.alternatives.append(b.gpa, .{ .root = pending.root, .indicator = indicator, .active = true, .literal = false, .start = start, .end = try solverIndex(b.lower.items.len) });
             },
         };
@@ -732,19 +753,34 @@ const Builder = struct {
     }
 
     /// `terms + M·z <= bound + M`, or `terms - M·z >= bound - M`.
-    fn addBigM(b: *Builder, root: u32, side: Side, indicator: u32) Error!void {
+    /// For an active-low indicator substitute `1 - z` for `z`.
+    fn addBigM(b: *Builder, root: u32, side: Side, indicator: u32, active: bool) Error!void {
         const terms = b.grounding.rowTerms(side.row);
-        assert(terms.variables.len == 0 or terms.variables[terms.variables.len - 1] < indicator);
+        if (b.options.native_threshold) |threshold| if (side.big_m >= threshold) {
+            const infinity = std.math.inf(f64);
+            try b.starts.append(b.gpa, try solverIndex(b.columns.items.len));
+            try b.lower.append(b.gpa, if (side.upper) -infinity else side.bound);
+            try b.upper.append(b.gpa, if (side.upper) side.bound else infinity);
+            try b.row_roots.append(b.gpa, root);
+            try b.columns.appendSlice(b.gpa, terms.variables);
+            try b.grounding.appendRounded(b.gpa, &b.values, terms.coefficients);
+            return;
+        };
+        const shift = if (active) side.big_m else 0;
         try b.starts.append(b.gpa, try solverIndex(b.columns.items.len));
         const inf = std.math.inf(f64);
-        try b.lower.append(b.gpa, if (side.upper) -inf else side.bound - side.big_m);
-        try b.upper.append(b.gpa, if (side.upper) side.bound + side.big_m else inf);
+        try b.lower.append(b.gpa, if (side.upper) -inf else side.bound - shift);
+        try b.upper.append(b.gpa, if (side.upper) side.bound + shift else inf);
         try b.row_roots.append(b.gpa, root);
         try b.columns.ensureUnusedCapacity(b.gpa, terms.variables.len + 1);
-        for (terms.variables) |variable| b.columns.appendAssumeCapacity(variable);
-        b.columns.appendAssumeCapacity(indicator);
+        const at = for (terms.variables, 0..) |variable, i| {
+            assert(variable != indicator);
+            if (variable > indicator) break i;
+        } else terms.variables.len;
+        b.columns.appendSliceAssumeCapacity(terms.variables);
+        b.columns.insertAssumeCapacity(b.columns.items.len - terms.variables.len + at, indicator);
         try b.grounding.appendRounded(b.gpa, &b.values, terms.coefficients);
-        try b.values.append(b.gpa, if (side.upper) side.big_m else -side.big_m);
+        try b.values.insert(b.gpa, b.values.items.len - terms.variables.len + at, if (side.upper == active) side.big_m else -side.big_m);
         if (side.big_m > b.largest_big_m.value) b.largest_big_m = .{ .value = side.big_m, .root = root };
     }
 

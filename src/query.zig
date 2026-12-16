@@ -545,7 +545,9 @@ const Builder = struct {
         @memset(slacks, std.math.inf(f64));
         const has_rows = try b.a.alloc(bool, loaded.model.roots.len);
         @memset(has_rows, false);
-        for (m.roots, m.lower, m.upper, activity) |root, lo, hi, value| {
+        const inactive = try verify.inactiveRows(b.a, &loaded.model, loaded.values);
+        for (m.roots, m.lower, m.upper, activity, 0..) |root, lo, hi, value, row| {
+            if (inactive.isSet(row)) continue;
             const r: usize = @intCast(root);
             has_rows[r] = true;
             slacks[r] = @min(slacks[r], @min(if (std.math.isFinite(lo)) value - lo else std.math.inf(f64), if (std.math.isFinite(hi)) hi - value else std.math.inf(f64)));
@@ -1221,6 +1223,7 @@ const Session = struct {
         assert(outputs.len + expectations.len != 0);
         try analyzed.air.retainReachable(self.gpa, try groundedRoots(self.a, &analyzed.air, outputs, expectations));
         try self.fillComputed(&analyzed.air, err);
+        try optimize.query(self.gpa, &analyzed.air);
         var diagnostic: Plan.Diagnostic = .{};
         var plan = Plan.initWithDiagnostic(self.gpa, &analyzed.air, &diagnostic) catch |e| {
             if (e == error.OutOfMemory or diagnostic.len == 0) return e;
@@ -1942,7 +1945,7 @@ pub fn catalog(a: Allocator, air: *const Air, model: *const Air, generated: []co
     try listed.ensureTotalCapacity(a, model.relations.len + air.outputs.len + generated.len);
     for (model.relations, 0..) |relation, model_id| {
         // Synthesized relations (e.g. inline range domains) are not nameable.
-        if (!nameable(relation.name) or relation.metadata.role == .module_constant or relation.choiceView() != null) continue;
+        if (!nameable(relation.name) or relation.metadata.role == .module_constant or relation.metadata.properties.requires_binding or relation.choiceView() != null) continue;
         const name = try std.fmt.allocPrint(a, "model::{s}", .{relation.name});
         const entry: Entry = switch (relation.kind) {
             .relation => if (relation.choiceBits() != null) .{ .name = name, .description = "entity choice at its saved value", .needs = .assignment } else .{ .name = name, .description = "relation" },

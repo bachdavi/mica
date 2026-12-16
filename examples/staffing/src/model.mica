@@ -102,7 +102,7 @@ module domain {
         d in 0..7
     }
     define terminalTask(t: Task) {
-        forall other in Task {
+        t in Task and forall other in Task {
             not precedes(t, other)
         }
     }
@@ -120,7 +120,7 @@ module plan {
     }
 
     // Every worker has both decisions. Only overtime needs an explicit bound.
-    choose overtime(w: Worker) -> (hours: integer) {
+    choose overtime(w in Worker) -> (hours: integer) {
         hours >= 0
     }
     choose active(w: Worker) -> binary {
@@ -128,7 +128,7 @@ module plan {
     }
 
     // Real-valued decisions per task.
-    choose start(t: Task) -> (hour: continuous) {
+    choose start(t in Task) -> (hour: continuous) {
         hour >= 0.0
     }
     choose end(t: Task) -> (hour: continuous) {
@@ -144,13 +144,13 @@ module plan {
     // from existing decisions, and can be reused in requirements or objectives.
     // A sum ranges over the rows its value reads: the workers that may be
     // assigned to `t`.
-    define covered(t: Task) -> (total: f64) {
+    define covered(t in Task) -> (total: f64) {
         total = sum { assigned[w, t] for w }
     }
 
     // Without `in`, the tasks `w` may be assigned to: `for t in Task` would
     // read a decision for every task, and a run reports the missing ones.
-    define load(w: Worker) -> (total: f64) {
+    define load(w in Worker) -> (total: f64) {
         total = sum { t.effort * assigned[w, t] for t }
     }
 

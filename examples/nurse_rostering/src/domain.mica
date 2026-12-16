@@ -10,7 +10,7 @@ define candidate(nurse: Nurse, day: i64, shift: Shift) {
     not unavailable(nurse, day)
 }
 // A shift other than the nurse's preferred one costs a point.
-define penalty(nurse: Nurse, shift: Shift) -> f64 {
+define penalty(nurse in Nurse, shift in Shift) -> f64 {
     if preferred[nurse] = shift {
         0
     } else {

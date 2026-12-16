@@ -69,7 +69,7 @@ const queries = [_]Query{
         \\    @"duckdb://lineitem"(o, _, _, l, quantity, price, discount, tax, flag, status, ship, _, _, _, _, _)
         \\}
         \\define q1Item(o: i64, l: i64, quantity: f64, price: f64, discount: f64, tax: f64, flag: string, status: string) {
-        \\    exists ship { item(o, l, quantity, price, discount, tax, flag, status, ship) and ship <= parseDate["1998-09-02"] }
+        \\    exists ship { item(o, l, quantity, price, discount, tax, flag, status, ship) and ship <= parseDate("1998-09-02") }
         \\}
         \\define q1Group(flag: string, status: string) { q1Item(_, _, _, _, _, _, flag, status) }
         \\define q1(flag: string, status: string) -> (sum_qty: f64, sum_base_price: f64, sum_disc_price: f64, sum_charge: f64, avg_qty: f64, avg_price: f64, avg_disc: f64, count_order: u64) {
@@ -139,10 +139,10 @@ const queries = [_]Query{
         \\define customer(c: i64) -> (segment: string) { @"duckdb://customer"(c, _, _, _, _, _, segment, _) }
         \\define order(o: i64) -> (c: i64, date: i64, priority: i64) { @"duckdb://orders"(o, c, _, _, date, _, _, priority, _) }
         \\define q3Order(o: i64, date: i64, priority: i64) {
-        \\    exists c { customer(c, "BUILDING") and order(o, c, date, priority) and date < parseDate["1995-03-15"] }
+        \\    exists c { customer(c, "BUILDING") and order(o, c, date, priority) and date < parseDate("1995-03-15") }
         \\}
         \\define q3Item(o: i64, l: i64, price: f64, discount: f64) {
-        \\    exists ship { item(o, l, price, discount, ship) and ship > parseDate["1995-03-15"] }
+        \\    exists ship { item(o, l, price, discount, ship) and ship > parseDate("1995-03-15") }
         \\}
         \\define q3(o: i64) -> (revenue: f64, date: i64, priority: i64) {
         \\    q3Order(o, date, priority) and q3Item(o, _, _, _) and
@@ -168,7 +168,7 @@ const queries = [_]Query{
         \\define order(o: i64) -> (date: i64, priority: string) { @"duckdb://orders"(o, _, _, _, date, priority, _, _, _) }
         \\define late(o: i64) { exists l, commit, receipt { item(o, l, commit, receipt) and commit < receipt } }
         \\define q4Order(o: i64, priority: string) {
-        \\    (exists date { order(o, date, priority) and date >= parseDate["1993-07-01"] and date < parseDate["1993-10-01"] }) and late(o)
+        \\    (exists date { order(o, date, priority) and date >= parseDate("1993-07-01") and date < parseDate("1993-10-01") }) and late(o)
         \\}
         \\define priorities(priority: string) { exists o { q4Order(o, priority) } }
         \\define q4(priority: string) -> (n: u64) { priorities(priority) and n = count { for o where q4Order(o, priority) } }
@@ -196,7 +196,7 @@ const queries = [_]Query{
         \\define region(r: i64) -> (name: string) { @"duckdb://region"(r, name, _) }
         \\define q5Line(o: i64, l: i64, name: string, price: f64, discount: f64) {
         \\    exists c, s, n, r, date {
-        \\        order(o, c, date) and date >= parseDate["1994-01-01"] and date < parseDate["1995-01-01"] and
+        \\        order(o, c, date) and date >= parseDate("1994-01-01") and date < parseDate("1995-01-01") and
         \\        item(o, l, s, price, discount) and customer(c, n) and supplier(s, n) and nation(n, name, r) and region(r, "ASIA")
         \\    }
         \\}
@@ -225,7 +225,7 @@ const queries = [_]Query{
         \\define q6 -> (revenue: f64) {
         \\    revenue = sum {
         \\        p * d for o, l, q, p, d, ship
-        \\        where item(o, l, q, p, d, ship) and ship >= parseDate["1994-01-01"] and ship < parseDate["1995-01-01"] and
+        \\        where item(o, l, q, p, d, ship) and ship >= parseDate("1994-01-01") and ship < parseDate("1995-01-01") and
         \\            d >= 0.05 and d <= 0.07 and q < 24.0
         \\    }
         \\}
@@ -251,10 +251,10 @@ const queries = [_]Query{
         \\define nation(n: i64) -> (name: string) { @"duckdb://nation"(n, name, _, _) }
         \\define q7Line(o: i64, l: i64, supplier_nation: string, customer_nation: string, y: i64, price: f64, discount: f64) {
         \\    exists s, c, sn, cn, ship {
-        \\        item(o, l, s, price, discount, ship) and ship >= parseDate["1995-01-01"] and ship <= parseDate["1996-12-31"] and
+        \\        item(o, l, s, price, discount, ship) and ship >= parseDate("1995-01-01") and ship <= parseDate("1996-12-31") and
         \\        order(o, c) and customer(c, cn) and supplier(s, sn) and nation(sn, supplier_nation) and nation(cn, customer_nation) and
         \\        ((supplier_nation = "FRANCE" and customer_nation = "GERMANY") or (supplier_nation = "GERMANY" and customer_nation = "FRANCE")) and
-        \\        y = year[ship]
+        \\        y = year(ship)
         \\    }
         \\}
         \\define q7Group(supplier_nation: string, customer_nation: string, y: i64) {
@@ -292,9 +292,9 @@ const queries = [_]Query{
         \\define q8Line(o: i64, l: i64, y: i64, price: f64, discount: f64, supplier_nation: string) {
         \\    exists pk, s, c, date, cn, r, sn {
         \\        part(pk, "ECONOMY ANODIZED STEEL") and item(o, l, pk, s, price, discount) and order(o, c, date) and
-        \\        date >= parseDate["1995-01-01"] and date <= parseDate["1996-12-31"] and
+        \\        date >= parseDate("1995-01-01") and date <= parseDate("1996-12-31") and
         \\        customer(c, cn) and nation(cn, _, r) and region(r, "AMERICA") and
-        \\        supplier(s, sn) and nation(sn, supplier_nation, _) and y = year[date]
+        \\        supplier(s, sn) and nation(sn, supplier_nation, _) and y = year(date)
         \\    }
         \\}
         \\define q8Year(y: i64) { exists o, l, p, d, n { q8Line(o, l, y, p, d, n) } }
@@ -334,7 +334,7 @@ const queries = [_]Query{
         \\define q9Line(o: i64, l: i64, nation_name: string, y: i64, quantity: f64, price: f64, discount: f64, cost: f64) {
         \\    exists pk, s, name, date, n {
         \\        part(pk, name) and contains(name, "green") and item(o, l, pk, s, quantity, price, discount) and
-        \\        partsupp(pk, s, cost) and supplier(s, n) and nation(n, nation_name) and order(o, date) and y = year[date]
+        \\        partsupp(pk, s, cost) and supplier(s, n) and nation(n, nation_name) and order(o, date) and y = year(date)
         \\    }
         \\}
         \\define q9Group(nation_name: string, y: i64) { exists o, l, q, p, d, c { q9Line(o, l, nation_name, y, q, p, d, c) } }
@@ -365,7 +365,7 @@ const queries = [_]Query{
         \\}
         \\define nation(n: i64) -> (name: string) { @"duckdb://nation"(n, name, _, _) }
         \\define q10Line(c: i64, o: i64, l: i64, price: f64, discount: f64) {
-        \\    exists date { order(o, c, date) and date >= parseDate["1993-10-01"] and date < parseDate["1994-01-01"] and item(o, l, price, discount, "R") }
+        \\    exists date { order(o, c, date) and date >= parseDate("1993-10-01") and date < parseDate("1994-01-01") and item(o, l, price, discount, "R") }
         \\}
         \\define q10Customer(c: i64) { exists o, l, p, d { q10Line(c, o, l, p, d) } }
         \\define q10(c: i64) -> (name: string, revenue: f64, balance: f64, nation_name: string, address: string, phone: string, comment: string) {
@@ -423,7 +423,7 @@ const queries = [_]Query{
         \\define q12Line(o: i64, l: i64, mode: string, priority: string) {
         \\    exists ship, commit, receipt {
         \\        item(o, l, ship, commit, receipt, mode) and (mode = "MAIL" or mode = "SHIP") and commit < receipt and ship < commit and
-        \\        receipt >= parseDate["1994-01-01"] and receipt < parseDate["1995-01-01"] and order(o, priority)
+        \\        receipt >= parseDate("1994-01-01") and receipt < parseDate("1995-01-01") and order(o, priority)
         \\    }
         \\}
         \\define modes(mode: string) { exists o, l, p { q12Line(o, l, mode, p) } }
@@ -477,7 +477,7 @@ const queries = [_]Query{
         \\define item(o: i64, l: i64) -> (pk: i64, price: f64, discount: f64, ship: i64) { @"duckdb://lineitem"(o, pk, _, l, _, price, discount, _, _, _, ship, _, _, _, _, _) }
         \\define part(p: i64) -> (kind: string) { @"duckdb://part"(p, _, _, _, kind, _, _, _, _) }
         \\define q14Line(o: i64, l: i64, kind: string, price: f64, discount: f64) {
-        \\    exists pk, ship { item(o, l, pk, price, discount, ship) and ship >= parseDate["1995-09-01"] and ship < parseDate["1995-10-01"] and part(pk, kind) }
+        \\    exists pk, ship { item(o, l, pk, price, discount, ship) and ship >= parseDate("1995-09-01") and ship < parseDate("1995-10-01") and part(pk, kind) }
         \\}
         \\define q14 -> (promotion: f64) {
         \\    exists promoted, total {
@@ -504,7 +504,7 @@ const queries = [_]Query{
         \\define item(o: i64, l: i64) -> (s: i64, price: f64, discount: f64, ship: i64) { @"duckdb://lineitem"(o, _, s, l, _, price, discount, _, _, _, ship, _, _, _, _, _) }
         \\define supplier(s: i64) -> (name: string, address: string, phone: string) { @"duckdb://supplier"(s, name, address, _, phone, _, _) }
         \\define q15Line(o: i64, l: i64, s: i64, price: f64, discount: f64) {
-        \\    exists ship { item(o, l, s, price, discount, ship) and ship >= parseDate["1996-01-01"] and ship < parseDate["1996-04-01"] }
+        \\    exists ship { item(o, l, s, price, discount, ship) and ship >= parseDate("1996-01-01") and ship < parseDate("1996-04-01") }
         \\}
         \\define q15Supplier(s: i64) { exists o, l, p, d { q15Line(o, l, s, p, d) } }
         \\define revenue(s: i64) -> (total: f64) { q15Supplier(s) and total = sum { p * (1.0 - d) for o, l, p, d where q15Line(o, l, s, p, d) } }
@@ -651,7 +651,7 @@ const queries = [_]Query{
         \\define nation(n: i64) -> (name: string) { @"duckdb://nation"(n, name, _, _) }
         \\define forest(p: i64) { exists name { part(p, name) and startsWith(name, "forest") } }
         \\define q20Line(o: i64, l: i64, p: i64, s: i64, quantity: f64) {
-        \\    exists ship { item(o, l, p, s, quantity, ship) and ship >= parseDate["1994-01-01"] and ship < parseDate["1995-01-01"] }
+        \\    exists ship { item(o, l, p, s, quantity, ship) and ship >= parseDate("1994-01-01") and ship < parseDate("1995-01-01") }
         \\}
         \\define q20Pair(p: i64, s: i64) { forest(p) and partsupp(p, s, _) and (exists o, l, q { q20Line(o, l, p, s, q) }) }
         \\define shipped(p: i64, s: i64) -> (total: f64) { q20Pair(p, s) and total = sum { q for o, l, q where q20Line(o, l, p, s, q) } }
@@ -716,7 +716,7 @@ const queries = [_]Query{
         \\define order(o: i64) -> (c: i64) { @"duckdb://orders"(o, c, _, _, _, _, _, _, _) }
         \\define coded(c: i64) -> (code: string, balance: f64) {
         \\    exists phone {
-        \\        customer(c, phone, balance) and code = substring[phone, 0, 2] and
+        \\        customer(c, phone, balance) and code = substring(phone, 0, 2) and
         \\        (code = "13" or code = "31" or code = "23" or code = "29" or code = "30" or code = "18" or code = "17")
         \\    }
         \\}

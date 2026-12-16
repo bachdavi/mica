@@ -122,6 +122,7 @@ fn executeStage(gpa: Allocator, plan: *const Plan, state: *Database, stage: Plan
     defer {
         var rows: u64 = 0;
         for (stage.relations) |id| rows += state.relations[id].row_count;
+        timer.retained(rows);
         stage_status.endWith(.{ .output_rows = rows });
     }
     if (!stage.recursive and stage.initial_rules.len == 1) if (snapshotEntry(plan, state, stage.initial_rules[0])) |entry| {

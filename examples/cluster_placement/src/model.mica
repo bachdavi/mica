@@ -79,7 +79,7 @@ module plan {
     }
 
     // What the jobs placed on a machine use of each resource.
-    define used(m: Machine) -> (cpu: f64, memory: f64, gpus: f64, disk: f64) {
+    define used(m in Machine) -> (cpu: f64, memory: f64, gpus: f64, disk: f64) {
         cpu = sum { j.cpu * assign[j, m] for j } and
         memory = sum { j.memory * assign[j, m] for j } and
         gpus = sum { j.gpus * assign[j, m] for j } and

@@ -142,7 +142,7 @@ fn mapReal(comptime location: std.builtin.SourceLocation, kernel: []const u8, sm
 //     kernel: 20.499 ms
 //     kernel throughput: 48782670 rows/s
 test "benchmark: kernel math sqrt" {
-    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { input(i, x) and std::math::sqrt(x, y) } }", 3_000, 1_000_000);
+    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { input(i, x) and y = std::math::sqrt(x) } }", 3_000, 1_000_000);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
@@ -153,7 +153,7 @@ test "benchmark: kernel math sqrt" {
 //     kernel: 24.393 ms
 //     kernel throughput: 40995648 rows/s
 test "benchmark: kernel math sin" {
-    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { input(i, x) and std::math::sin(x, y) } }", 3_000, 1_000_000);
+    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { input(i, x) and y = std::math::sin(x) } }", 3_000, 1_000_000);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
@@ -164,7 +164,7 @@ test "benchmark: kernel math sin" {
 //     kernel: 29.537 ms
 //     kernel throughput: 33855365 rows/s
 test "benchmark: kernel math exp" {
-    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { input(i, x) and std::math::exp(x, y) } }", 3_000, 1_000_000);
+    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { input(i, x) and y = std::math::exp(x) } }", 3_000, 1_000_000);
 }
 
 // Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
@@ -197,7 +197,7 @@ test "benchmark: kernel f64 divide" {
 //     kernel: 51.430 ms
 //     kernel throughput: 19443889 rows/s
 test "benchmark: kernel builtin pow" {
-    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { input(i, x) and std::math::pow(x, 2.5, y) } }", 3_000, 1_000_000);
+    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { input(i, x) and y = std::math::pow(x, 2.5) } }", 3_000, 1_000_000);
 }
 
 fn mapInteger(comptime location: std.builtin.SourceLocation, kernel: []const u8, smoke: u64, rows: u64) !void {
@@ -343,7 +343,7 @@ test "benchmark: kernel builtin string length" {
     defer bench.deinit();
     const input = try strings(gpa, bench.parameter("rows", 3_000, 500_000));
     defer gpa.free(input.definition);
-    try measure(&bench, input, "define result(i: i64, n: i64) { exists s { input(i, s) and std::string::length(s, n) } }", "i, n", input.rows);
+    try measure(&bench, input, "define result(i: i64, n: i64) { exists s { input(i, s) and n = std::string::length(s) } }", "i, n", input.rows);
 }
 
 /// `aggregate` over `groupedReals`, one result row per group.

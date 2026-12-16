@@ -81,6 +81,14 @@ pub fn run(env: *const Env, args: []const []const u8) !u8 {
             defer project.close(env.io);
             const deleted = try Artifact.clean(a, env.io, project.dir, .{ .artifacts = options.artifacts, .failed = options.failed, .keep = options.keep });
             try out.print("Deleted {s}{d} run{s}.\n", .{ if (options.artifacts) "artifacts for " else "", deleted, if (deleted == 1) "" else "s" });
+            if (!options.artifacts and deleted != 0) {
+                const compacted = DatabaseFile.compact(env.gpa, env.io, project.dir) catch |e| {
+                    if (e == error.FileNotFound) return 0;
+                    try err.print("Could not compact database: {s}\n", .{@errorName(e)});
+                    return 1;
+                };
+                if (!compacted) try err.writeAll("Compaction deferred: another writer is active.\n");
+            }
             return 0;
         },
         .config => |options| {
@@ -169,7 +177,7 @@ pub fn run(env: *const Env, args: []const []const u8) !u8 {
             roots[0] = config.model;
             @memcpy(roots[1..], config.include);
             var diagnostic: file_modules.Diagnostic = .{};
-            const files = file_modules.load(a, env.io, project.dir, roots, &diagnostic) catch |e| {
+            const files = file_modules.loadMapped(a, env.io, project.dir, roots, config.modules, &diagnostic) catch |e| {
                 if (e != error.LoadFailed) return e;
                 try diagnostic.render(err, false);
                 return 1;
@@ -417,7 +425,7 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\--- status 0
         \\$ mica build
         \\Model: src/model.mica
-        \\Declarations: 1 decision, 1 requirement, 0 expectations, 1 objective, 1 definition, 1 output
+        \\Declarations: 1 decision, 1 requirement, 2 expectations, 1 objective, 1 definition, 1 output
         \\Objective: plan::profit (maximize)
         \\Ready: mica build run
         \\--- status 0

@@ -36,7 +36,8 @@ pub const Variable = struct {
 /// within the decisions' bounds when the indicator is off, and are the rows
 /// as stated when it is on. A `literal` alternative is one binary decision
 /// at a value (`open[w] >= 1`): it reuses that decision as its indicator and
-/// has no rows (`start = end = 0`). Each instance has one more row, outside its alternatives,
+/// has no rows (`start = end = 0`). Opposite polarities of the same
+/// decision need no coupling row; otherwise one more row enforces
 /// that at least one indicator is on.
 pub const Alternative = struct {
     root: u32,
@@ -45,6 +46,12 @@ pub const Alternative = struct {
     literal: bool,
     start: u32,
     end: u32,
+
+    /// A native indicator stores the stated comparison without a big-M
+    /// coefficient. The indicator never occurs in the original terms.
+    pub fn native(alt: Alternative, m: *const Matrix, row: usize) bool {
+        return std.mem.indexOfScalar(u32, m.columns[m.starts[row]..m.starts[row + 1]], alt.indicator) == null;
+    }
 
     /// The activity of matrix row `row` (one of this alternative's) as
     /// stated: with the indicator at its active value.

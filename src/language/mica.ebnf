@@ -1,12 +1,14 @@
 (* Mica concrete syntax. = definition, | alternative, [ ] optional,
    { } repetition; quoted text is a terminal. EOF is end of source.
    Types, binding safety, arity, recursion and catalog schemas are checked by
-   Air.zig. Builtins are relations: called with their value as the last
-   argument, or read as a term with their inputs in brackets. Aggregates
+   Air.zig. Scalar functions take inputs in parentheses. Aggregates
    (std::sum, ...) are terms. *)
 
 program       = { declaration }, EOF ;
-declaration   = module | use | definition | decision | entity | constant ;
+declaration   = module | use | definition | function | decision | entity | constant ;
+function      = "function", relation-name, "(", [typed-parameters], ")", "->",
+                ( qualified-name, "{", {local}, term, "}"
+                | "(", typed-parameter, ")", "{", {local}, implication, "}" ) ;
 constant      = "let", relation-name, [":", qualified-name], "=", term, ";" ;
 local         = "let", (identifier, [":", qualified-name] | "(", variables, [","], ")"), "=", (term | implication | domain), ";" ;
 comprehension = "{", {local}, term, {",", term}, "for", binder, "}" ;
@@ -130,6 +132,7 @@ operand       = identifier | unsigned-literal | aggregate | read | conditional
                    as Op`. A field may follow a cast, `(o, 2) as Op.due`. *)
 field         = ".", identifier ;
 read          = relation-name, "[", [ term, { ",", term }, [ "," ] ], "]"
+              | relation-name, "(", [ term, { ",", term }, [ "," ] ], ")"
               | identifier, "::", qualified-name ;
                 (* A bare identifier is a variable or the value of a
                    relation without keys (`fee`, the same as `fee[]`); a
@@ -173,7 +176,7 @@ escape        = "\", ('"' | "\" | "/" | "b" | "f" | "n" | "r" | "t"
                         | "u", hex, hex, hex, hex) ;
 hex           = digit | "a" | "b" | "c" | "d" | "e" | "f"
                       | "A" | "B" | "C" | "D" | "E" | "F" ;
-keyword       = "define" | "choose" | "require" | "expect" | "minimize" | "maximize"
+keyword       = "define" | "function" | "choose" | "require" | "expect" | "minimize" | "maximize"
               | "output" | "module" | "use" | "entity" | "insert"
               | "remove" | "update" | "as" | "and" | "or"
               | "not" | "implies" | "exists" | "forall" | "in" | "for"
@@ -239,11 +242,11 @@ keyword       = "define" | "choose" | "require" | "expect" | "minimize" | "maxim
      relation with several uses a field (`route[w,s].cost`) or a call (`route(w, s, cost, cap)`).
      `.name` after a read reads the field of the entity the value is a key
      of (`owner[k].region`). `r[k] orelse d` is d where r has no row. A `std`
-     function's brackets hold its inputs: `std::math::sqrt[x]`.
+     function's parentheses hold its inputs: `std::math::sqrt(x)`.
    - As a requirement's whole constraint, `x >= max { v for k where p }` is
      one instance `x >= v` per element (`k` joins the instance keys, `p` the
-     selecting part), and `x <= min { ... }` likewise. `x >= abs[e]`,
-     `x >= max[a, b]` and `x <= min[a, b]` (std::math) are the conjunction
+     selecting part), and `x <= min { ... }` likewise. `x >= abs(e)`,
+     `x >= max(a, b)` and `x <= min(a, b)` (std::math) are the conjunction
      of their parts.
    - A variable cannot shadow one of an enclosing scope, nor a nested
      module a top-level one. A variable may take the name of a

@@ -463,10 +463,10 @@ const Generator = struct {
                         1 => "w >= 0.0 and ",
                         else => "w >= -1.0 and w <= 1.0 and ",
                     };
-                    try g.split("define r{d}(k, r) {{ exists w {{ weight(k, w) and {s}std::math::{s}(w, r) }} }}\n", .{ id, guard, function }, "define r{d}(k, r) {{ exists w {{ std::math::{s}(w, r) and {s}weight(k, w) }} }}\n", .{ id, function, guard });
+                    try g.split("define r{d}(k, r) {{ exists w {{ weight(k, w) and {s}r = std::math::{s}(w) }} }}\n", .{ id, guard, function }, "define r{d}(k, r) {{ exists w {{ r = std::math::{s}(w) and {s}weight(k, w) }} }}\n", .{ id, function, guard });
                 } else {
                     const domain = g.anyUnary();
-                    try g.split("define r{d}(x, r) {{ {s}(x) and std::math::{s}(x - 2, r) }}\n", .{ id, domain, function }, "define r{d}(x, r) {{ std::math::{s}(x - 2, r) and {s}(x) }}\n", .{ id, function, domain });
+                    try g.split("define r{d}(x, r) {{ {s}(x) and r = std::math::{s}(x - 2) }}\n", .{ id, domain, function }, "define r{d}(x, r) {{ r = std::math::{s}(x - 2) and {s}(x) }}\n", .{ id, function, domain });
                 }
             },
             // Conversions that fail for negative or unrepresentable values.

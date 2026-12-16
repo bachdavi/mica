@@ -981,7 +981,7 @@ const path_routes =
     \\    exists mid, above, route_above, qty_above, each {
     \\        result(item, mid, above, route_above, qty_above) and edge(mid, part, each) and
     \\        level = above + 1 and depth(level) and
-    \\        route = std::string::concat[route_above, "/", part as string] and
+    \\        route = std::string::concat(route_above, "/", part as string) and
     \\        qty = qty_above * each
     \\    }
     \\}

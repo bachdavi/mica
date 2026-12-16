@@ -39,7 +39,7 @@ module plan {
     choose assigned(nurse: Nurse, day: i64, shift: Shift) -> binary {
         candidate(nurse, day, shift)
     }
-    choose deviation(nurse: Nurse) -> (points: integer) {
+    choose deviation(nurse in Nurse) -> (points: integer) {
         // Nonnegativity is a solver variable bound, not a separate constraint.
         points >= 0
     }
@@ -52,15 +52,13 @@ module plan {
         (day, shift) in demand and
         total = sum { assigned[nurse, day, shift] for nurse }
     }
-    define dailyLoad(nurse: Nurse, day: i64) -> (total: f64) {
-        day(day) and
+    define dailyLoad(nurse in Nurse, day in day) -> (total: f64) {
         total = sum { assigned[nurse, day, shift] for shift }
     }
-    define workload(nurse: Nurse) -> f64 {
+    define workload(nurse in Nurse) -> f64 {
         sum { assigned[nurse, day, shift] for day, shift }
     }
-    define windowLoad(nurse: Nurse, first: i64) -> (total: f64) {
-        windowStart(first) and
+    define windowLoad(nurse in Nurse, first in windowStart) -> (total: f64) {
         total = sum {
             assigned[nurse, day, shift]
             for day, shift
@@ -103,7 +101,7 @@ module plan {
     // Minimization makes the bound tight: deviation = |workload - target|.
     require workloadDeviation {
         forall nurse in Nurse {
-            deviation[nurse] >= abs[workload[nurse] - nurse.target]
+            deviation[nurse] >= abs(workload[nurse] - nurse.target)
         }
     }
     define preferenceCost -> f64 {

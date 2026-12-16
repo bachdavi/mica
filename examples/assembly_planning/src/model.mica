@@ -112,7 +112,7 @@ module bom {
             bom(mid, part, each) and
             level = above + 1 and
             depth(level) and
-            route = concat[route_above, "/", part as string] and
+            route = concat(route_above, "/", part as string) and
             qty = qty_above * each
         }
     }

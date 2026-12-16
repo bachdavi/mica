@@ -158,7 +158,8 @@ choose production(p in product) -> (x: continuous) { x >= 0.0 }
 expectations: `forall p in product { p in price }` (`price::complete`)
 and `forall p in price { p in product }` (`price::withinDomain`).
 An unexpected input row fails the check rather than disappearing.
-An ordinary typed head allows missing keys.
+An ordinary typed head allows missing keys. The compiler skips checks
+it can prove redundant, for example when every key gets a constant.
 
 The domain supplies keys the body leaves free. A tuple ranges over
 existing combinations, so `shippingCost` has two rows. Separate binders
@@ -211,9 +212,35 @@ or produce a value for arbitrarily many keys.
 
 Start with a literal, variable, constant or read. Combine terms with
 arithmetic, `as` conversions, field selection, `if`, defaults and
-aggregates. Standard functions are relations too: `std::math::sqrt[x]`
-is a term, while `std::math::sqrt(x, root)` binds the result in a formula.
-Use brackets to nest a function in another term.
+aggregates. Call scalar functions with parentheses: `std::math::sqrt(x)`
+is a term, while `root = std::math::sqrt(x)` binds the result in a formula.
+
+### Functions and relations
+
+Every `define` must supply a finite range for its columns, even if every
+caller passes a literal. Use `function` when the caller supplies the inputs.
+
+```mica
+use std::math::max;
+define price(i: i64) -> f64 { (1, 12.0); (2, 8.0) }
+function net(i: i64, discount: f64) -> f64 {
+    max(0.0, price[i] - discount)
+}
+function percent(s: string) -> (v: f64) {
+    s != "" and v = (s as f64) / 100.0
+}
+output offers { for i in price { i, cost: net(i, 3.0), rate: percent("") orelse 0.0 } }
+```
+
+Functions take typed inputs and return one scalar. A named result allows
+a guard followed by `v = expression`. A missing lookup or false guard
+gives no value; `orelse` supplies a default. It does not catch arithmetic
+or conversion errors. Calls expand in place and may nest, but cannot recurse.
+Even a function backed by a finite table cannot enumerate its inputs:
+write `for i in price`, not `for i in net`. `price(i, p)` matches a row,
+`price[i]` reads a value, and `net(i, 3.0)` computes a value.
+
+### Conditional expressions
 
 `if condition { a } else { b }` takes a formula and two terms of compatible
 types. Only the selected branch supplies a value or reports an error for
@@ -246,6 +273,8 @@ define idle(w: i64) { worker(w) and not eligible(w, _) }
 - `not` tests absence. Bind its free variables outside it. `not eligible(w, _)`
   means there is no task for `w`, because the wildcard belongs to the call.
 - `exists` looks for at least one match, hiding its local variables.
+  Mix ranged and inferred bindings: `exists w in worker, t { eligible(w, t) }`.
+  Tuple membership accepts wildcards: `(w, _) in eligible`.
   `forall` checks every binding. On an empty domain `exists` is false
   and `forall` true.
 
@@ -285,7 +314,9 @@ value; `cost[k] orelse (2 * 3)` uses 6 only for missing rows. The ungrouped
 `v` as described below. To pass a defaulted scalar value there, write
 `(fee orelse 0.0)` or `fee[] orelse 0.0`.
 
-The default applies only where the row is absent. In `cost[k] orelse
+The default applies only where the row is absent. A missing argument
+also makes a read absent: `num[raw[k]] orelse 1.0` covers either missing
+row. In `cost[k] orelse
 backup[k]`, `backup` needs no row for keys already in `cost`. If neither
 has a row, the result is absent. Likewise, an aggregate default applies
 only to empty groups. An error computing the original value is still an
@@ -341,6 +372,18 @@ Item 1 needs only `regular[1]`, and item 2 needs only `special[2]`.
 `sale orelse normal` would also work here: the default attaches to the
 lookup named by `sale`. To require a row regardless of which branch uses
 its value, put the relation call in the surrounding condition.
+
+A computed local can also take a default: `let x = price[i] * 2; x orelse 0`.
+Chain conditions with `if a { 1 } else if b { 2 } else { 3 }`.
+You can select a named result even when it is the only one (`price[i].v`).
+To reuse a whole row, declare the result fields and forward a read in
+the same order:
+
+```mica
+define raw(i: i64) -> (cost: i64, qty: i64) { (2, 3, 4) }
+define offer(i in 1..2) -> (cost: i64, qty: i64) { raw[i + 1] }
+output quote { cost: offer[1].cost, qty: offer[1].qty }
+```
 
 ### Local formulas
 
@@ -562,9 +605,11 @@ module source {
 - `Plant` has columns `id`, `region` and `capacity`. Supply rows with
   `define Plant { ... }` or `define Plant(id, region, capacity) { @"csv://plants"(id, region, capacity) }`.
   The declaration supplies the types. Without rows the entity is empty.
-- `p: Plant` in a rule or decision head ranges over plant keys. Thus
-  `define big(p: Plant) { p.capacity > 100.0 }` selects a subset.
-  `p in Plant` in a keyed head requires full coverage. `Plant` and
+- `p: Plant` in a head constrains `p` to be a plant key. Like `p: u64`,
+  it supplies no values. In `define big(p: Plant) { p.capacity > 100.0 }`
+  the field read supplies the keys and the comparison selects a subset.
+  Use `p in Plant` in a keyed head to supply all plant keys and require
+  full coverage, e.g. `define fee(p in Plant) -> f64 { 5.0 }`. `Plant` and
   `Store` are distinct even though both use strings.
 - `p.id` gives the underlying key; `p.capacity` reads the row. The key
   type must be known at the dot, for example from a head or `in` binder.
@@ -600,7 +645,7 @@ module shop {
 
     define Order { ("A17", 6.0) }
     define Op { ("A17", 1, 3.0); ("A17", 2, 1.5) }
-    define next(j: Op) -> (n: Op) { n.order = j.order and n.step = j.step + 1 }
+    define next(j: Op) -> (n: Op) { j in Op and n in Op and n.order = j.order and n.step = j.step + 1 }
     define first(j: Op) { j in Op and not exists i in Op { i < j and i.order = j.order } }
     define ends(j: Op, at: f64) { exists n in Op { (j, n) in next and at = j.hours + n.hours } }
 }
@@ -609,9 +654,11 @@ module shop {
 - `j: Op` in a head is one parameter of two columns, `j.order` and
   `j.step` (the names outputs show). Rows and external data give them one
   by one: a row of `next` has four values.
-- A variable holds a key when its head states it (`j: Op`, which also
-  ranges it over the keys of `Op`) or `in` ranges it over keys of `Op`:
-  `forall j in Op`, `exists (i, k) in pair`, `for j in next`. Any other variable is one value, and passing it where a
+- A variable holds a key when its head states its type (`j: Op`) or
+  `in` ranges it over keys of `Op`:
+  `forall j in Op`, `exists (i, k) in pair`, `for j in next`. A bare
+  aggregate binder can also infer a composite key from a keyed read
+  in its value, as in `sum { cost[j] for j }`. Otherwise a variable is one value, and passing it where a
   key belongs is an arity error.
 - A key passes whole: `start[j]`, `next(j, n)`, `j in next`; `_` stands for
   a whole key where the arguments are fewer than the columns, as in
@@ -638,12 +685,12 @@ use std::sum;
 let scale: f64 = 2;
 entity Product(id: string) { price: f64 }
 define Product { ("A", 12.0); ("B", 4.0) }
-define factor(p: Product) -> f64 {
+function factor(p: Product) -> f64 {
     if p.price > 10 { scale } else { 1 }
 }
 define total -> f64 {
     sum {
-        let adjusted = factor[p] * p.price;
+        let adjusted = factor(p) * p.price;
         adjusted for p in Product
     }
 }
@@ -716,8 +763,10 @@ values cannot select keys.
 With a typed head, data in the body selects keys as it does in a rule.
 Even `pallets <= routeCapacity[w, s]` needs a matching capacity row.
 With an exact head, losing a required key fails the domain check. To keep
-a key with missing data, supply a meaningful default or move the comparison
-to a requirement where a missing value makes the constraint false.
+a key with missing data, supply a meaningful default. In a `choose`
+inequality, `v <= cap[i] orelse unbounded` omits just this upper bound
+when `cap[i]` is absent. The same works for lower bounds. Bind `i`
+independently, for example with `i in item` in the head.
 
 ### Choosing an entity
 
@@ -778,7 +827,7 @@ minimize cost { sum { route[w, s] * shipment[w, s] for w, s } }
 `received[s]` is a sum of unknowns. It can feed another linear expression,
 a constraint or an objective. It cannot select keys or filter rows during
 model construction. A helper with an input supplied by its caller, such as
-`define double(a: f64, b: f64) { b = 2.0 * a }`, can be expanded at the
+`function double(a: f64) -> f64 { 2.0 * a }`, expands at the
 call with either data or a decision expression.
 
 ## Requirements and objectives
@@ -998,7 +1047,7 @@ choose load(m: string) -> (hours: continuous) { m in machine and hours >= 1.0 }
 choose peak -> (hours: continuous);
 choose off(m: string) -> (amount: continuous) { m in machine }
 require highest { peak >= max { load[m] for m } }
-require deviation { forall m in machine { off[m] >= abs[load[m] - machine[m]] } }
+require deviation { forall m in machine { off[m] >= abs(load[m] - machine[m]) } }
 minimize spread { peak + sum { off[m] for m } }
 ```
 
@@ -1010,8 +1059,8 @@ minimize spread { peak + sum { off[m] for m } }
   read decision values in the value. With no
   element there is no instance. The other direction (`x <= max { ... }`), an
   equation, and a max inside a larger formula are not linear and are errors.
-- `x >= std::math::abs[e]` is `x >= e and x >= -e`, `x >= std::math::max[a,
-  b]` is `x >= a and x >= b`, and `x <= std::math::min[a, b]` is `x <= a and
+- `x >= std::math::abs(e)` is `x >= e and x >= -e`, `x >= std::math::max(a,
+  b)` is `x >= a and x >= b`, and `x <= std::math::min(a, b)` is `x <= a and
   x <= b`, wherever they stand. Minimizing `x` (or what it bounds) makes the
   bound tight.
 
@@ -1045,16 +1094,19 @@ require skip { level != 4 and not (level > 8) }
 minimize cost { sum { start[j] for j } + sum { open[w] for w } - level }
 ```
 
-The solver gets one binary indicator per alternative and a row that one of
+In general the solver gets one binary indicator per alternative and a row that one of
 them is on; each row of an alternative is relaxed by a big-M term that
 switches it off when its indicator is off. An alternative that fixes one
-binary decision (`open[w] >= 1`) uses that decision as its indicator. `M` is
+binary decision (`open[w] >= 1`) uses that decision as its indicator.
+With two alternatives, if the other does not mention that binary,
+its opposite value activates the other alternative directly. `M` is
 how far the row can be violated within the decisions' bounds (tightened by
 what the other requirements imply), so:
 
-- every decision an alternative constrains needs finite bounds, declared in
-  its `choose` or implied by other requirements; otherwise grounding fails with
-  an unbounded alternative. A run warns when `M` exceeds 10^6, where the
+- HiGHS needs finite bounds on the relevant sides, declared in `choose`
+  or implied by other requirements. Gurobi uses native indicators for
+  unbounded sides and for `M` at least 1,000, without a redundant linear
+  row. A run warns when a linear `M` exceeds 10^6, where the
   relaxation gets weak and numerically fragile; tighter bounds help.
 - negation complements comparisons (`not (x <= c)` is `x > c`, `not (x =
   c)` is `x != c`), and a strict comparison or `!=` is exact only over
@@ -1127,7 +1179,7 @@ module data {
         ("d", 9.0, 9.0); ("e", 10.0, 9.0); ("f", 9.0, 10.0)
     }
     define dist(i: City, j: City) -> (blocks: f64) {
-        i != j and blocks = std::math::abs[i.x - j.x] + std::math::abs[i.y - j.y]
+        i != j and blocks = std::math::abs(i.x - j.x) + std::math::abs(i.y - j.y)
     }
 }
 
@@ -1276,7 +1328,7 @@ pick a format. Between `u8`, `u32`, `u64`, `u128`, `i32`, `i64`, `f32`, and
 A value the target does not represent has no result (*Partial
 operations*); `mica build run` reports an error with the cast's source
 location and the number of rows. `1.5 as i64` has none: round explicitly
-first, `std::math::round[x] as i64`. `9007199254740993 as f64` has none
+first, `std::math::round(x) as i64`. `9007199254740993 as f64` has none
 because it would lose precision; some larger even integers, such as
 9007199254740994, remain exactly representable. Only data converts, not
 values computed from decisions.
@@ -1332,43 +1384,39 @@ Both branches of `or` and every witness of `exists` are evaluated, so
 
 ### `std::math`
 
-Every builtin is a relation whose last argument is its output, which must be
-a variable in a call. Read as a term, its inputs stand in brackets and the
-output is the value: `std::math::sqrt[x]` in place of `exists y {
-std::math::sqrt(x, y) and ... y ... }`, `pi`, `max[a, b]`. The tables list
-the call form. These take one input of any numeric type; their output is
-`f64`:
+Use scalar calls such as `std::math::sqrt(x)` and `std::math::pi()`.
+These functions return `f64` and accept any numeric input type:
 
-| Relation | Meaning |
+| Function | Meaning |
 |---|---|
-| `sin(x,y)`, `cos(x,y)`, `tan(x,y)` | Trigonometry; x in radians |
-| `asin(x,y)`, `acos(x,y)`, `atan(x,y)` | Inverse trigonometry; result in radians |
-| `sqrt(x,y)` | Square root |
-| `exp(x,y)`, `ln(x,y)`, `log10(x,y)` | Exponential, natural and base-10 logarithm |
-| `floor(x,y)`, `ceil(x,y)` | Round down, round up |
-| `round(x,y)` | Round to the nearest integer; halves away from zero |
-| `trunc(x,y)` | Round toward zero |
-| `degreesToRadians(x,y)`, `radiansToDegrees(x,y)` | Angle conversion |
-| `pi(y)` | Bind y to pi |
+| `sin(x)`, `cos(x)`, `tan(x)` | Trigonometry; x in radians |
+| `asin(x)`, `acos(x)`, `atan(x)` | Inverse trigonometry; result in radians |
+| `sqrt(x)` | Square root |
+| `exp(x)`, `ln(x)`, `log10(x)` | Exponential, natural and base-10 logarithm |
+| `floor(x)`, `ceil(x)` | Round down, round up |
+| `round(x)` | Round to the nearest integer; halves away from zero |
+| `trunc(x)` | Round toward zero |
+| `degreesToRadians(x)`, `radiansToDegrees(x)` | Angle conversion |
+| `pi()` | The constant π |
 
-These take several inputs:
+Other numeric functions:
 
-| Relation | Meaning |
+| Function | Meaning |
 |---|---|
-| `abs(x,y)` | Absolute value; same type as x |
-| `min(a,b,y)`, `max(a,b,y)` | The smaller or larger of a and b (numbers or strings of one type) |
-| `pow(x,e,y)` | x to the power e; `f64` |
-| `atan2(a,b,y)` | Angle of the point (b, a) in radians; `f64` |
+| `abs(x)` | Absolute value; same type as x |
+| `min(a,b)`, `max(a,b)` | The smaller or larger of a and b (numbers or strings of one type) |
+| `pow(x,e)` | x to the power e; `f64` |
+| `atan2(a,b)` | Angle of the point (b, a) in radians; `f64` |
 
-Results remain real-valued: `round(2.5,y)` binds `y` to `3.0`, not to an
+Results remain real-valued: `y = round(2.5)` binds `y` to `3.0`, not to an
 `i64`; convert with `as i64` (*Converting values*). An input outside the domain or a
-non-finite result has no output (*Partial operations*): `sqrt(-1.0, y)` holds
+non-finite result has no output (*Partial operations*): `y = sqrt(-1.0)` holds
 for no `y` and `abs` of the least `i64` has none. Composite formulas are written
 from these, as the great-circle distance below (the haversine formula).
 
 ```mica
 define roundedDistance(cost: i64) {
-    cost = std::math::round[std::math::sqrt[10.0]] as i64
+    cost = std::math::round(std::math::sqrt(10.0)) as i64
 }
 // (depot, latitude, longitude)
 define depot {
@@ -1380,10 +1428,10 @@ use std::math::{sin, cos, asin, sqrt, pi};
 define greatCircle(la: f64, oa: f64, lb: f64, ob: f64, km: f64) {
     depot(_, la, oa) and depot(_, lb, ob) and
     exists h {
-        h = sin[(lb - la) * pi / 360.0] * sin[(lb - la) * pi / 360.0] +
-            cos[la * pi / 180.0] * cos[lb * pi / 180.0] *
-            sin[(ob - oa) * pi / 360.0] * sin[(ob - oa) * pi / 360.0] and
-        km = 2.0 * 6371.0 * asin[sqrt[h]]
+        h = sin((lb - la) * pi() / 360.0) * sin((lb - la) * pi() / 360.0) +
+            cos(la * pi() / 180.0) * cos(lb * pi() / 180.0) *
+            sin((ob - oa) * pi() / 360.0) * sin((ob - oa) * pi() / 360.0) and
+        km = 2.0 * 6371.0 * asin(sqrt(h))
     }
 }
 define roadKm(a: string, b: string, km: f64) {
@@ -1401,7 +1449,7 @@ decisions. This complete model has objective 3:
 use std::math::{floor, sqrt};
 define cost -> (c: f64) {
     exists distance {
-        sqrt(10.0, distance) and floor(distance+0.5, c)
+        distance = sqrt(10.0) and c = floor(distance+0.5)
     }
 }
 choose used -> (selected: binary);
@@ -1462,18 +1510,18 @@ These are two-input predicates, not calls with an output argument:
 | `endsWith(text, suffix)` | Text ends with suffix |
 | `like(text, pattern)` | SQL LIKE matching (`%` any sequence, `_` one character) |
 
-These compute a value into their last argument. Lengths and positions count
+These functions return a value. Lengths and positions count
 characters (Unicode code points) from 0:
 
-| Relation | Meaning |
+| Function | Meaning |
 |---|---|
-| `length(text, n)` | Number of characters; `i64` |
-| `lower(text, s)`, `upper(text, s)` | ASCII letters in lower or upper case |
-| `trim(text, s)` | Without leading and trailing ASCII whitespace |
-| `concat(a, b, ..., s)` | Two or more strings joined |
-| `substring(text, start, count, s)` | `count` characters from `start`, fewer at the end; none if `start` is past the end |
-| `replace(text, from, to, s)` | Every occurrence of `from` replaced by `to` |
-| `splitPart(text, separator, i, s)` | Part `i` of `text` split at `separator`; none past the last part |
+| `length(text)` | Number of characters; `i64` |
+| `lower(text)`, `upper(text)` | ASCII letters in lower or upper case |
+| `trim(text)` | Without leading and trailing ASCII whitespace |
+| `concat(a, b, ...)` | Two or more strings joined |
+| `substring(text, start, count)` | `count` characters from `start`, fewer at the end; none if `start` is past the end |
+| `replace(text, from, to)` | Every occurrence of `from` replaced by `to` |
+| `splitPart(text, separator, i)` | Part `i` of `text` split at `separator`; none past the last part |
 
 Text converts to and from numbers and bools with `as`, `text as i64` and
 `n as string` (*Converting values*).
@@ -1495,8 +1543,8 @@ define raw {
 }
 define cleaned(row: i64, region: string, quantity: i64) {
     exists code, text, trimmed {
-        raw(row, code, text) and trim(code, trimmed) and
-        exists low { lower(trimmed, low) and splitPart(low, "-", 1, region) } and
+        raw(row, code, text) and trimmed = trim(code) and
+        exists low { low = lower(trimmed) and region = splitPart(low, "-", 1) } and
         quantity = text as i64
     }
 }
@@ -1510,15 +1558,15 @@ quantity (*Partial operations*).
 A date is an `i64` day number: days since 1970-01-01, for years 1 to 9999.
 Day numbers add and compare as integers (`d + 7`, `d1 - d0`, `d < cutoff`).
 
-| Relation | Meaning |
+| Function | Meaning |
 |---|---|
-| `parseDate(text, d)` | The date written `YYYY-MM-DD`; none for an invalid date |
-| `formatDate(d, text)` | The date as `YYYY-MM-DD` |
-| `makeDate(year, month, day, d)` | The date of a year, month and day |
-| `year(d, y)`, `month(d, m)`, `day(d, n)` | Calendar parts |
-| `weekday(d, w)` | ISO weekday: 1 for Monday to 7 for Sunday |
-| `dayOfYear(d, n)` | 1 to 366 |
-| `isoWeek(d, w)`, `isoYear(d, y)` | ISO 8601 week (1 to 53) and the year it belongs to |
+| `parseDate(text)` | `YYYY-MM-DD` (month and day may omit leading zeros), optionally followed by a space or `T` and `HH:MM:SS` with optional fractional seconds and `Z`. Keeps the written date. |
+| `formatDate(d)` | The date as `YYYY-MM-DD` |
+| `makeDate(year, month, day)` | The date of a year, month and day |
+| `year(d)`, `month(d)`, `day(d)` | Calendar parts |
+| `weekday(d)` | ISO weekday: 1 for Monday to 7 for Sunday |
+| `dayOfYear(d)` | 1 to 366 |
+| `isoWeek(d)`, `isoYear(d)` | ISO 8601 week (1 to 53) and the year it belongs to |
 
 ```mica
 use std::date::{isoWeek, parseDate, weekday};
@@ -1529,8 +1577,8 @@ define orderDate {
 }
 define weekly(order: i64, week: i64, weekend: bool) {
     exists text, d, w {
-        orderDate(order, text) and parseDate(text, d) and
-        isoWeek(d, week) and weekday(d, w) and
+        orderDate(order, text) and d = parseDate(text) and
+        week = isoWeek(d) and w = weekday(d) and
         ((w >= 6 and weekend = true) or (w < 6 and weekend = false))
     }
 }
@@ -1546,7 +1594,7 @@ module plan {
     use source::item;
     use std::math::{floor, sqrt};
     define rounded(k: i64, n: f64) {
-        item(k) and exists r { sqrt(k, r) and floor(r, n) }
+        item(k) and exists r { r = sqrt(k) and n = floor(r) }
     }
 }
 ```
@@ -1559,7 +1607,7 @@ path may end in a module, whose members are then named through it
 (`use std::math;` reads `math::sqrt`); a path of one segment brings in a
 top-level declaration (`use window;`). `mica fmt` sorts the names in
 braces and drops braces around a single path. Qualified calls such as
-`source::item(k)` or `std::math::sqrt(k, r)` work without `use`.
+`source::item(k)` or `r = std::math::sqrt(k)` work without `use`.
 
 In a model, import run results explicitly: `use solution;` makes
 `solution::status` available, while `use solution::status;` imports `status`.
@@ -1681,7 +1729,15 @@ that would otherwise change results silently: a first line that reads as data
 earlier one (relations are sets, so it would count once; add a column that
 tells such rows apart, e.g. a line number).
 
-References are positional, but the source's column names are checked against
+For varying headers, set `.columns = .{ "store", "qty" }` on a CSV entry
+in `mica.zon`. Arguments then follow this list, matching headers by exact
+name. Extra file columns are ignored. With `.columns`, `.optional = true`
+treats a missing file as an empty table, and `.missing_as_empty = true`
+substitutes empty cells for missing columns. `.skip_nulls = true` omits
+rows with an unquoted empty or missing cell in a column read by that
+reference. A quoted `""` remains a string; `_` skips a column entirely.
+
+By default references are positional, but the source's column names are checked against
 the variables: a variable named after another column of its source (`store`
 reading the column named `qty` while another column is named `store`) is an
 error, since the columns are then in a different order than the reference
@@ -1727,6 +1783,11 @@ effective settings, and `mica config --help` describes each one.
 - `model` (default `src/model.mica`): the root file of the model; the files
   it names with `module data;` are part of it (see "Model files and
   modules"). `include`: more root files, such as a what-if.
+- `modules`: map a fully qualified module name to a shared file relative
+  to the project, e.g. `.modules = .{ .{ .name = "data", .path = "../common/data.mica" } }`.
+  Keep `module data;` in the model.
+- `allow_empty_requirements`: names such as `.{ "plan::optionalCap" }`
+  suppress the no-instances warning just for those requirements.
 - `external`: every external source the model reads (see "External data"):
   `duckdb` lists DuckDB databases, opened read-only, and `csv` CSV files.
 - `objective`: the objective to solve, fully qualified; required when the
@@ -1812,7 +1873,8 @@ accept `--jsonl` (one object per relation or one storage report).
 `mica clean` removes finished runs, `--failed` the failed and stopped ones,
 and `--keep <n>` all but the newest n finished runs. Add `--artifacts` to
 remove only run directories and keep published snapshots queryable.
-Manual cleanup does not shrink the database file.
+After deleting runs, `mica clean` compacts the database unless another
+writer is active. `--artifacts` skips compaction.
 `mica query` explores the latest published run without solving again (see
 "Querying a saved run"); `--run <id|path>` selects a particular ID or the
 latest snapshot of another project database. Its assignment checks validate a saved
@@ -2100,6 +2162,10 @@ The overview `mica query` prints is the place to confirm that a requirement
 has the instances you expect: its count per declaration is the number of
 distinct key bindings the requirement's selecting part selects. A false entry of `constant` is a false
 instance, for example one whose body reads a data row that does not exist.
+
+The run prints the backend's status separately from verification. If checks
+fail, the solution line warns and reports the failures even if the backend
+reported `optimal`.
 
 `solution::checks` recomputes a saved assignment: decision values outside their
 bounds, non-integral, or missing (`decisions`, detailed in

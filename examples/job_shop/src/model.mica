@@ -48,9 +48,10 @@ module source {
 module plan {
     use source::{Machine, Op, Order, expedite, maintenance};
 
-    // The step after `j` in its order. A head typed `Op` ranges over its
-    // keys, so a last step has no row.
+    // Match two existing steps so a last step has no successor.
     define next(j: Op) -> (n: Op) {
+        j in Op and
+        n in Op and
         n.order = j.order and
         n.step = j.step + 1
     }

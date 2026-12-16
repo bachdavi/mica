@@ -16,6 +16,7 @@ const ProjectConfig = @import("../ProjectConfig.zig");
 const Air = @import("../language/Air.zig");
 const Plan = @import("../planning/Plan.zig");
 const SolverModel = @import("../solver/Model.zig");
+const Gurobi = @import("../solver/backend/Gurobi.zig");
 const Solver = @import("../solver/Solver.zig");
 const backend = @import("../solver/backend.zig");
 const solve = @import("../solver/solve.zig");
@@ -52,14 +53,15 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
     defer rounds.deinit(gpa);
     // Wall time of grounding, summed over the rounds of lazy requirements.
     var grounding_seconds: f64 = 0;
-    var model = (try ground(gpa, io, compilation, artifact, err, &rounds, &grounding_seconds)) orelse return 1;
+    const threshold: ?f64 = if (config.solver == .gurobi) Gurobi.indicator_big_m else null;
+    var model = (try ground(gpa, io, compilation, artifact, err, &rounds, &grounding_seconds, threshold)) orelse return 1;
     defer model.deinit();
     // Only lazy requirements need the evaluation again.
     if (!rounds.active()) rounds.deinit(gpa);
     try report.falseInstances(&model);
     try report.falseBounds(&model);
     try report.drops(&model);
-    try report.emptyRequirements(&model);
+    try report.emptyRequirements(&model, config.allow_empty_requirements);
     try report.largeBigM(&model);
     if (try report.expectFailures(&model)) {
         try artifact.failure("An expectation failed.");
@@ -149,7 +151,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
         }
         var failed: ?Plan.RelationId = null;
         const rebuilding: std.Io.Timestamp = .now(io, .awake);
-        const next = model_builder.build(gpa, plan, &rounds.state.?, &rounds.grounding.?, .{ .failed = &failed, .lazy = &rounds.lazy.? }) catch |e| {
+        const next = model_builder.build(gpa, plan, &rounds.state.?, &rounds.grounding.?, .{ .failed = &failed, .lazy = &rounds.lazy.?, .native_threshold = threshold }) catch |e| {
             if (e == error.OutOfMemory) return e;
             try artifact.failure(@errorName(e));
             try report.groundingFailure(e, failed, &.{});
@@ -228,7 +230,14 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
     if (artifact.database != null) try err.writeAll("Results: " ++ DatabaseFile.path ++ "\n");
     try err.print("Status: {s} ({s} {d})\n", .{ label, result.backend.name, result.status });
     if (rounds.active()) try err.print("Solves: {d}\n", .{solves});
-    try err.writeAll(solutionLine(result.status, result.has_primal));
+    if (result.has_primal and !outcome.verification.passed()) {
+        const check = outcome.verification;
+        try err.writeAll("Solution: warning: verification failed.\n");
+        if (check.violations != 0) try err.print("  {d} bound, integrality or constraint violation{s}; largest excess {d}.\n", .{ check.violations, plural(check.violations), check.largest_violation });
+        if (check.objective_mismatch) try err.writeAll("  The recomputed objective differs from the solver's value.\n");
+        if (check.dual_violations) |count| if (count != 0) try err.print("  {d} dual violation{s}.\n", .{ count, plural(count) });
+        if (artifact.database != null) try err.writeAll("Inspect with: mica query solution::checks solution::invalidDecision\n");
+    } else try err.writeAll(solutionLine(result.status, result.has_primal));
     if (chosen) |index| {
         const root = model.getRoot(index);
         try err.print("Objective: {s} ({t})\n", .{ root.name, root.kind });
@@ -397,7 +406,7 @@ fn nextRound(gpa: std.mem.Allocator, compilation: *const Compilation, rounds: *R
 /// read) into the private catalog, then ground.
 /// Null after reporting a failure, which is recorded in the artifact.
 /// Sets `seconds` to the wall time of grounding, without the snapshot.
-fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, artifact: *Artifact, err: *std.Io.Writer, rounds: *Rounds, seconds: *f64) !?SolverModel {
+fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, artifact: *Artifact, err: *std.Io.Writer, rounds: *Rounds, seconds: *f64, threshold: ?f64) !?SolverModel {
     const plan = &compilation.plan.?;
     const air = &compilation.air.?;
     const report = compilation.reporter(err);
@@ -480,7 +489,7 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
         }
         // The instances lazy requirements select without a solution.
         _ = model_builder.absorb(gpa, plan, state, grounding, .{ .failed = &failed }, lazy) catch |e| break :blk e;
-        break :blk model_builder.build(gpa, plan, state, grounding, .{ .failed = &failed, .lazy = lazy });
+        break :blk model_builder.build(gpa, plan, state, grounding, .{ .failed = &failed, .lazy = lazy, .native_threshold = threshold });
     };
     const model = evaluated catch |e| {
         if (e == error.OutOfMemory) return e;
@@ -568,6 +577,207 @@ fn expectRun(model: []const u8, config: ProjectConfig, snapshot: anytype) !void 
     const got = try runForTest(model, config);
     defer std.testing.allocator.free(got);
     try snapshot.diff(got);
+}
+
+fn testOutput(got: []const u8) []const u8 {
+    if (!std.mem.endsWith(u8, got, "--- status 0\n")) return got;
+    return got[0..std.mem.indexOf(u8, got, "--- stderr").?];
+}
+
+test "Gurobi enforces unbounded alternatives and verifies only active native rows" {
+    const got = try runForTest(
+        \\choose x -> (v: continuous) { v >= 0.0 }
+        \\choose y -> binary;
+        \\require off { y >= 1 or x <= 0.0 }
+        \\require on { y <= 0 or x <= 9.0 }
+        \\maximize z { x }
+        \\output o { x: x, y: y }
+    , .{ .solver = .gurobi });
+    defer std.testing.allocator.free(got);
+    if (std.mem.indexOf(u8, got, "Gurobi: no libgurobi") != null or std.mem.indexOf(u8, got, "Gurobi: the environment did not start") != null) return error.SkipZigTest;
+    try std.testing.expect(std.mem.indexOf(u8, got, "Solution: optimal\n") != null);
+    try snaptest.snap(@src(),
+        \\o:
+        \\x | y
+        \\--+--
+        \\9 | 1
+        \\(1 row)
+        \\
+    ).diff(testOutput(got));
+}
+
+test "integer and aggregate casts bind entity keys" {
+    const got = try runForTest(
+        \\define raw(a: i64, v: i64) { (2, 3); (1, 7) }
+        \\entity Q(n: i64) { v: i64 }
+        \\define Q(n, v) { raw(n as i64, v) }
+        \\entity P(n: i64) { v: i64 }
+        \\define P(n, v) { exists a { raw(a, v) and n = std::count { for b where raw(b, _) and b < a } as i64 as P } }
+        \\output o { for p in P, q in Q where p.v = q.v { p, q, v: p.v } }
+    , .{});
+    defer std.testing.allocator.free(got);
+    try snaptest.snap(@src(),
+        \\o:
+        \\p | q | v
+        \\--+---+--
+        \\0 | 1 | 7
+        \\1 | 2 | 3
+        \\(2 rows)
+        \\
+    ).diff(testOutput(got));
+}
+
+test "mixed data and decision definitions contribute affine values" {
+    const got = try runForTest(
+        \\define first(i: i64) -> f64 { (1, 3.0) }
+        \\choose x(i in 1..4) -> (v: continuous) { v >= 0.0 and v <= 5.0 }
+        \\define before(i: i64) -> (v: f64) { i = 1 and v = first[i] }
+        \\define before(i: i64) -> (v: f64) { i in 2..4 and exists j { j in 1..4 and j + 1 = i and v = x[j] } }
+        \\require r { forall i in 1..4 { x[i] <= before[i] } }
+        \\maximize z { std::sum { x[i] for i } }
+        \\output o { total: std::sum { x[i] for i } }
+    , .{});
+    defer std.testing.allocator.free(got);
+    try snaptest.snap(@src(),
+        \\o:
+        \\total
+        \\-----
+        \\9
+        \\(1 row)
+        \\
+    ).diff(testOutput(got));
+}
+
+test "forwarded records and optional bounds retain uncapped decisions" {
+    const got = try runForTest(
+        \\define item { 1; 2 }
+        \\define data(k: i64) -> (lo: i64, hi: f64) { (2, 1, 2.0) }
+        \\define capped { 1 }
+        \\define cap(i in capped) -> (lo: i64, hi: f64) { data[i + 1] }
+        \\choose x(i in item) -> (v: continuous) {
+        \\    v >= cap[i].lo orelse unbounded and v <= cap[i].hi orelse unbounded
+        \\}
+        \\require total { x[2] <= 7.0 }
+        \\maximize z { std::sum { x[i] for i } }
+        \\output o { for i in item { i, x: x[i] } }
+    , .{});
+    defer std.testing.allocator.free(got);
+    try snaptest.snap(@src(),
+        \\o:
+        \\i | x
+        \\--+--
+        \\1 | 2
+        \\2 | 7
+        \\(2 rows)
+        \\
+    ).diff(testOutput(got));
+}
+
+test "solved fields after composite keys and inferred aggregate binders" {
+    const got = try runForTest(
+        \\entity S(a: string, b: string);
+        \\define S { ("x", "y") }
+        \\choose st(k: S, t: i64) -> (a: continuous, b: continuous, c: continuous) {
+        \\    k in S and t = 1 and a <= 10.0 and b <= 20.0 and c <= 30.0
+        \\}
+        \\define first -> f64 { std::sum { st[k, 1].a for k } }
+        \\maximize z { std::sum { a + b + c for k in S, a, b, c where st(k, 1, a, b, c) } }
+        \\output o { for k in S { via: first, a: st[k, 1].a, b: st[k, 1].b, c: st[k, 1].c } }
+    , .{});
+    defer std.testing.allocator.free(got);
+    try snaptest.snap(@src(),
+        \\o:
+        \\via | a  | b  | c
+        \\----+----+----+---
+        \\10  | 10 | 20 | 30
+        \\(1 row)
+        \\
+    ).diff(testOutput(got));
+}
+
+test "implicit entity heads check scalar bindings in calls and equalities" {
+    const got = try runForTest(
+        \\entity B(id: string);
+        \\define B { "b1" }
+        \\define text(k: string) -> (v: string) { ("x", "b1"); ("y", ""); ("z", "nope") }
+        \\define byEq(k: string) -> (b: B) { b.id = text[k].v }
+        \\define byCall(k: string) -> (b: B) { text(k, b.id) }
+        \\output o { eq: std::count { for k, b where byEq(k, b) }, call: std::count { for k, b where byCall(k, b) } }
+    , .{});
+    defer std.testing.allocator.free(got);
+    try snaptest.snap(@src(),
+        \\o:
+        \\eq | call
+        \\---+-----
+        \\1  | 1
+        \\(1 row)
+        \\
+    ).diff(testOutput(got));
+}
+
+test "literal function inputs bind aggregate groups, including empty groups" {
+    const got = try runForTest(
+        \\define sale { (1, 3); (1, 5); (2, 7) }
+        \\function revenue(i: i64) -> i64 { std::sum { n for n where sale(i, n) } }
+        \\output o { first: revenue(1), missing: revenue(3) }
+    , .{});
+    defer std.testing.allocator.free(got);
+    try snaptest.snap(@src(),
+        \\o:
+        \\first | missing
+        \\------+--------
+        \\8     | 0
+        \\(1 row)
+        \\
+    ).diff(testOutput(got));
+}
+
+test "functions over finite data, nested calls, Boolean guards and affine arguments" {
+    const got = try runForTest(
+        \\module prices {
+        \\    define raw(i: i64) -> i64 { (1, 4); (2, 9) }
+        \\    function lookup(i: i64) -> i64 { raw[i] }
+        \\    function unused(x: i64) -> i64 { x + 1 }
+        \\}
+        \\use prices::lookup as price;
+        \\function large(i: i64) -> bool { if price(i) > 5 { true } else { false } }
+        \\function twice(v: f64) -> f64 { v * 2.0 }
+        \\choose x -> binary;
+        \\maximize total { twice(x) }
+        \\output o { for i in prices::raw where large(i) {
+        \\    i, n: std::math::sqrt(price(i)), fallback: price(3) orelse 7, value: twice(x)
+        \\} }
+    , .{});
+    defer std.testing.allocator.free(got);
+    try snaptest.snap(@src(),
+        \\o:
+        \\i | n | fallback | value
+        \\--+---+----------+------
+        \\2 | 3 | 7        | 2
+        \\(1 row)
+        \\
+    ).diff(testOutput(got));
+}
+
+test "nested reads and computed local defaults preserve missing keys" {
+    const got = try runForTest(
+        \\define raw(k: string) -> string { ("x", "2.5") }
+        \\function num(s: string) -> (v: f64) { s != "" and v = s as f64 }
+        \\define key { "x"; "y" }
+        \\define price(k in key) -> f64 { num(raw[k]) orelse 1.0 }
+        \\define cost(k in key) -> f64 { let v = num(raw[k]) * 2.0; v orelse 3.0 }
+        \\output o { for k in key { k, p: price[k], c: cost[k] } }
+    , .{});
+    defer std.testing.allocator.free(got);
+    try snaptest.snap(@src(),
+        \\o:
+        \\k | p   | c
+        \\--+-----+--
+        \\x | 2.5 | 5
+        \\y | 1   | 3
+        \\(2 rows)
+        \\
+    ).diff(testOutput(got));
 }
 
 test "a run solves, prints its summary and outputs, and reports failed expectations" {

@@ -125,7 +125,10 @@ pub fn solution(gpa: std.mem.Allocator, model: *const Model, objective: ?Model.M
             report.largest_violation = @max(report.largest_violation, checked.fraction);
         }
     }
+    var inactive = try inactiveRows(gpa, model, values);
+    defer inactive.deinit(gpa);
     for (0..m.lower.len) |row| {
+        if (inactive.isSet(row)) continue;
         const place = position(m.activity(row, values), m.lower[row], m.upper[row]);
         if (place.excess > 0) {
             report.violations += 1;
@@ -179,6 +182,18 @@ pub fn solution(gpa: std.mem.Allocator, model: *const Model, objective: ?Model.M
         dualCondition(&report, sign * y[row], 1 + @abs(y[row]), place);
     }
     return report;
+}
+
+/// Native comparisons are conditional even in the saved matrix.
+pub fn inactiveRows(gpa: std.mem.Allocator, model: *const Model, values: []const f64) !std.DynamicBitSetUnmanaged {
+    var inactive = try std.DynamicBitSetUnmanaged.initEmpty(gpa, model.matrix.lower.len);
+    for (model.alternatives) |alt| {
+        if ((values[alt.indicator] >= 0.5) == alt.active) continue;
+        for (alt.start..alt.end) |row| if (alt.native(&model.matrix, row)) {
+            inactive.set(row);
+        };
+    }
+    return inactive;
 }
 
 /// How far `alternative`'s rows as stated (a literal: its decision at its

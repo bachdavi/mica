@@ -951,7 +951,15 @@ pub const Graph = struct {
                 // above it rely on (`Properties.Facts.distinct`); a region
                 // reordered through it would repeat each row once per
                 // dropped binding.
-                if (project.unguard or project.distinct) break :blk false;
+                if (project.unguard) break :blk false;
+                if (project.distinct) {
+                    // Dropping an existential witness that is functionally
+                    // determined by the remaining columns removes no rows.
+                    // Keep both sides in the region so a later selective
+                    // scan can connect otherwise independent inputs.
+                    const program = graph.options.program orelse break :blk false;
+                    if (!Properties.distinctOn(program.properties.operators[project.input], project.indices)) break :blk false;
+                }
                 const input = graph.plan.get(project.input).columns;
                 for (project.indices, op.columns) |index, column| {
                     if (column.symbolic != input[index].symbolic) break :blk false;
@@ -1154,6 +1162,47 @@ pub const Graph = struct {
         return current;
     }
 
+    /// Trace a data column through a derived leaf to its stored domain.
+    /// In a defaulted lookup the two arms usually carry the same keys;
+    /// using the row count as the distinct count for e.g. period would
+    /// make a many-to-many join look like a point lookup. Bound the walk
+    /// because the input graph can share subexpressions.
+    fn domainDistinct(graph: *Graph, scratch: Allocator, id: Plan.OpId, col: usize, budget: *usize) Allocator.Error!?f64 {
+        if (budget.* == 0) return null;
+        budget.* -= 1;
+        switch (graph.plan.get(id).data) {
+            .scan => |scan| {
+                if (scan.source != .relation) return null;
+                for (scan.arguments, 0..) |arg, i| {
+                    if (arg == .column and arg.column == col)
+                        return try join_order.sampleDistinct(scratch, &graph.state.relations[scan.source.relation], i);
+                }
+                return null;
+            },
+            .project => |p| return graph.domainDistinct(scratch, p.input, p.indices[col], budget),
+            inline .filter, .select, .extend => |op| {
+                if (col >= graph.plan.get(op.input).columns.len) return null;
+                return graph.domainDistinct(scratch, op.input, col, budget);
+            },
+            .anti_join => |j| return graph.domainDistinct(scratch, j.left, col, budget),
+            .join => |j| {
+                const width = graph.plan.get(j.left).columns.len;
+                if (col < width) return graph.domainDistinct(scratch, j.left, col, budget);
+                return graph.domainDistinct(scratch, j.right, j.right_columns[col - width], budget);
+            },
+            .union_set => |u| {
+                const left = try graph.domainDistinct(scratch, u.left, col, budget) orelse return null;
+                const right = try graph.domainDistinct(scratch, u.right, col, budget) orelse return null;
+                return @max(left, right);
+            },
+            .reduce => |r| {
+                if (col >= r.groups.len) return null;
+                return graph.domainDistinct(scratch, r.input, r.groups[col], budget);
+            },
+            else => return null,
+        }
+    }
+
     /// Estimated rows of an opened leaf and distinct values per variable:
     /// sampled from a stored relation it scans, else its row bound (capped
     /// by the planner's value bounds).
@@ -1177,7 +1226,8 @@ pub const Graph = struct {
         const rows: f64 = if (leaf.rowBound()) |bound| @floatFromInt(bound) else 10_000;
         const facts: []const ?Properties.Bounds = if (graph.options.program) |program| program.properties.operators[id].bounds else &.{};
         for (distinct, 0..) |*d, col| {
-            d.* = rows;
+            var budget: usize = 32;
+            d.* = @min(rows, try graph.domainDistinct(scratch, id, col, &budget) orelse rows);
             if (col >= facts.len) continue;
             const range = facts[col] orelse continue;
             const integral = range.min.ty().isInteger() and range.max.ty() == range.min.ty();
@@ -2101,7 +2151,16 @@ pub const Decisions = struct {
                         lo.* = if (kind == .binary) 0 else -std.math.inf(f64);
                         hi.* = if (kind == .binary) 1 else std.math.inf(f64);
                     }
+                    var present = true;
                     for (d.bounds, bound_values) |bound, column| for (column[start..end]) |value| {
+                        if (!bound.lower and !bound.upper) {
+                            present = value != 0;
+                            continue;
+                        }
+                        if (!present) {
+                            present = true;
+                            continue;
+                        }
                         if (bound.lower) lower[bound.decision] = @max(lower[bound.decision], value);
                         if (bound.upper) upper[bound.decision] = @min(upper[bound.decision], value);
                     };
@@ -2469,6 +2528,7 @@ pub const Join = struct {
         if (join.index == null) {
             const cross = !join.anti and join.keys.len == 0;
             join.span = progress.Stream.start(if (join.anti) "Anti join" else if (cross) "Cross product" else "Hash join", .{
+                .stage = if (progress.evaluation) |timer| timer.name else null,
                 .keys = join.keys.len,
                 .probe_bound = join.left.rowBound(),
                 .build_bound = join.right.rowBound(),
@@ -2566,6 +2626,7 @@ pub const Join = struct {
                 },
             };
             join.output_rows += count;
+            if (progress.evaluation) |timer| timer.joined(join.output_rows);
             join.batches += 1;
             return join.output.batch(count);
         }

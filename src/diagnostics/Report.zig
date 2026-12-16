@@ -168,7 +168,7 @@ pub fn recursiveChanges(self: Report, air: *const Air) !void {
 /// A requirement whose selecting part holds for no key tuple constrains
 /// nothing, which a requirement rarely means to do (a filter that is always
 /// false, data missing).
-pub fn emptyRequirements(self: Report, model: *const SolverModel) !void {
+pub fn emptyRequirements(self: Report, model: *const SolverModel, allowed: []const []const u8) !void {
     const plan = self.plan;
     for (plan.rules, 0..) |rule, i| {
         if (rule.sink != .requirement or plan.relations[rule.target].role == .expectation) continue;
@@ -182,6 +182,10 @@ pub fn emptyRequirements(self: Report, model: *const SolverModel) !void {
             if (root.declaration == rule.target) break true;
         } else false;
         if (instances) continue;
+        const optional = for (allowed) |name| {
+            if (std.mem.eql(u8, name, plan.relations[rule.target].name)) break true;
+        } else false;
+        if (optional) continue;
         var buffer: [512]u8 = undefined;
         const message = std.fmt.bufPrint(&buffer, "requirement {s} has no instances: nothing satisfies the part that selects them, so it constrains nothing", .{plan.relations[rule.target].name}) catch continue;
         const location = plan.graph.get(rule.root).location;

@@ -75,7 +75,26 @@ pub fn projectionDomain(a: *const Analyzer, r: @FieldType(Ast.Node.Data, "reduce
 }
 
 pub fn projectionBinders(a: *Analyzer, r: @FieldType(Ast.Node.Data, "reducer")) Error![]Ref {
-    return Lowering.declareBinders(a, a.tree.listItems(r.variables).?, projectionDomain(a, r), a.lowering.bindings.items.len);
+    const names = a.tree.listItems(r.variables).?;
+    const scope = a.lowering.bindings.items.len;
+    if (r.body != 0 or r.value == 0 or a.entities.layouts.count() == 0)
+        return Lowering.declareBinders(a, names, projectionDomain(a, r), scope);
+    // An inferred binder needs its physical width before declaration,
+    // even when the read that determines it follows a field access.
+    const layout = try a.scratch.alloc(entity_analysis.Param, names.len);
+    for (layout) |*param| param.* = .{ .column = 0, .width = 1, .entity = Analyzer.no_entity };
+    for (symbolic_analysis.nodesBetween(a, a.tree.firstToken(r.value), a.tree.lastToken(r.value))) |node| {
+        if (a.tree.nodeTag(node) != .read) continue;
+        const read = Names.readOf(a, node).?;
+        const params = (try entity_analysis.binderParams(a, read.name, read.arguments.len)) orelse continue;
+        for (read.arguments, params) |arg, param| {
+            if (param.entity == Analyzer.no_entity or a.tree.nodeTag(arg) != .identifier) continue;
+            for (names, layout) |name, *slot| {
+                if (std.mem.eql(u8, a.tree.tokenSlice(a.tree.nodeMainToken(name)), a.tree.tokenSlice(a.tree.nodeMainToken(arg)))) slot.* = param;
+            }
+        }
+    }
+    return Lowering.declareLayout(a, names, layout, scope);
 }
 
 // `for p in Product where active`: establish the entity of p before

@@ -807,7 +807,7 @@ const Builder = struct {
             const bounds = try b.gpa.alloc(Operator.Decisions.Bound, definition.bounds.len);
             for (definition.bounds, inputs[relation.kind.variable.key_count..], bounds) |bound, *input, *out| {
                 input.* = b.variable(bound.value);
-                out.* = .{ .decision = bound.decision, .lower = bound.side != .upper, .upper = bound.side != .lower };
+                out.* = .{ .decision = bound.decision, .lower = bound.side == .lower or bound.side == .fixed, .upper = bound.side == .upper or bound.side == .fixed };
             }
             const keys = try b.project(definition.body, domain, inputs);
             if (b.ops.items[keys].guarded) return b.fail(error.ConditionalDecisionDomain, definition.body, "the domain of decision '{s}' depends on a comparison of decision values; derive decision keys from data only", .{relation.name});
@@ -2933,6 +2933,7 @@ test "staffing model plans domains decisions guards and objective roots" {
     }
     for (plan.rules) |rule| if (rule.sink) |sink| switch (sink) {
         .requirement => {
+            if (plan.relations[rule.target].role == .expectation) continue;
             requirements += 1;
             try std.testing.expect(plan.graph.get(rule.root).guarded);
         },

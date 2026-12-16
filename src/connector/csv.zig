@@ -21,6 +21,7 @@
 //! returning, and returns a frozen set the caller owns. `header` returns
 //! names in the caller's scratch allocator.
 const std = @import("std");
+const ProjectConfig = @import("../ProjectConfig.zig");
 const assert = std.debug.assert;
 const Relation = @import("../storage/Relation.zig");
 const types = @import("../types.zig");
@@ -43,6 +44,7 @@ pub const Records = struct {
     /// Why `next` failed with `error.MalformedCsv`.
     message: []const u8 = "",
     fields: std.ArrayList([]const u8) = .empty,
+    quoted_fields: std.ArrayList(bool) = .empty,
     /// Text of quoted fields that held `""`, for the current record.
     unescaped: std.ArrayList(u8) = .empty,
     pending: std.ArrayList(Pending) = .empty,
@@ -56,6 +58,7 @@ pub const Records = struct {
 
     pub fn deinit(self: *Records, gpa: Allocator) void {
         self.fields.deinit(gpa);
+        self.quoted_fields.deinit(gpa);
         self.unescaped.deinit(gpa);
         self.pending.deinit(gpa);
     }
@@ -73,11 +76,14 @@ pub const Records = struct {
             self.line += 1;
         }
         self.fields.clearRetainingCapacity();
+        self.quoted_fields.clearRetainingCapacity();
         self.unescaped.clearRetainingCapacity();
         self.pending.clearRetainingCapacity();
         self.record_line = self.line;
         while (true) {
-            if (self.pos < text.len and text[self.pos] == '"') {
+            const is_quoted = self.pos < text.len and text[self.pos] == '"';
+            try self.quoted_fields.append(gpa, is_quoted);
+            if (is_quoted) {
                 self.pos += 1;
                 const start = self.pos;
                 var escaped = false;
@@ -193,8 +199,19 @@ pub fn load(gpa: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, sourc
 
 /// Parse `text` (header first) as `source`'s columns; see `load`.
 pub fn parse(gpa: Allocator, text: []const u8, source: external.Source, diagnostic: *external.Diagnostic) Error!Relation {
+    return parseFile(gpa, text, source, diagnostic, .{ .name = "", .path = "" });
+}
+
+pub fn parseFile(gpa: Allocator, text: ?[]const u8, source: external.Source, diagnostic: *external.Diagnostic, file: ProjectConfig.CsvFile) Error!Relation {
     assert(source.columns.len == source.types.len);
-    var records: Records = .init(text);
+    var relation = try Relation.init(gpa, source.types);
+    errdefer relation.deinit(gpa);
+    if (text == null) {
+        assert(file.optional);
+        try relation.freeze(gpa);
+        return relation;
+    }
+    var records: Records = .init(text.?);
     defer records.deinit(gpa);
     const names = (records.next(gpa) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -203,7 +220,32 @@ pub fn parse(gpa: Allocator, text: []const u8, source: external.Source, diagnost
         diagnostic.* = .{ .table = source.table, .line = 1, .message = "the file is empty; a CSV source needs a header" };
         return error.MalformedCsv;
     };
-    if (names.len == source.width) if (dataLike(source, names)) |column| {
+    const width = if (file.columns.len == 0) source.width else names.len;
+    const mapping = try gpa.alloc(?usize, source.columns.len);
+    defer gpa.free(mapping);
+    for (mapping, source.columns) |*at, column| {
+        if (file.columns.len == 0) {
+            at.* = column;
+            continue;
+        }
+        const wanted = file.columns[column];
+        at.* = null;
+        for (names, 0..) |name, pos| {
+            if (!std.mem.eql(u8, name, wanted)) continue;
+            if (at.* != null) {
+                diagnostic.* = .{ .table = source.table, .line = 1, .column = @intCast(pos), .message = "ambiguous CSV column name" };
+                return error.MalformedCsv;
+            }
+            at.* = pos;
+        }
+        if (at.* == null and !file.missing_as_empty) {
+            var buffer: [256]u8 = undefined;
+            diagnostic.* = .{ .table = source.table, .line = 1 };
+            diagnostic.setMessage(std.fmt.bufPrint(&buffer, "missing CSV column '{s}'", .{wanted}) catch "missing CSV column");
+            return error.MalformedCsv;
+        }
+    }
+    if (file.columns.len == 0 and names.len == source.width) if (dataLike(source, names)) |column| {
         diagnostic.* = .{ .table = source.table, .line = 1, .column = column, .message = "the first line reads as data, not as a header; a CSV source starts with a line naming its columns" };
         return error.MalformedCsv;
     };
@@ -212,13 +254,11 @@ pub fn parse(gpa: Allocator, text: []const u8, source: external.Source, diagnost
     var seen: std.AutoHashMapUnmanaged(u128, usize) = .empty;
     defer seen.deinit(gpa);
     try seen.ensureTotalCapacity(gpa, @intCast(std.mem.count(u8, records.text[records.pos..], "\n") + 1));
-    var relation = try Relation.init(gpa, source.types);
-    errdefer relation.deinit(gpa);
     // Records are at most lines, so this bounds the row count.
     try relation.ensureTotalCapacityPrecise(gpa, std.mem.count(u8, records.text[records.pos..], "\n") + 1);
     const row = try gpa.alloc(Value, source.columns.len);
     defer gpa.free(row);
-    while (true) {
+    rows: while (true) {
         const fields = (records.next(gpa) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.MalformedCsv => {
@@ -226,6 +266,14 @@ pub fn parse(gpa: Allocator, text: []const u8, source: external.Source, diagnost
                 return error.MalformedCsv;
             },
         }) orelse break;
+        if (fields.len != width) {
+            diagnostic.* = .{ .table = source.table, .line = records.record_line, .message = if (fields.len < width) "fewer fields than the header" else "more fields than the header" };
+            return error.MalformedCsv;
+        }
+        if (file.skip_nulls) for (mapping) |at| {
+            const pos = at orelse continue :rows;
+            if (fields[pos].len == 0 and !records.quoted_fields.items[pos]) continue :rows;
+        };
         const entry = seen.getOrPutAssumeCapacity(recordHash(fields));
         if (entry.found_existing) {
             var buffer: [160]u8 = undefined;
@@ -234,13 +282,10 @@ pub fn parse(gpa: Allocator, text: []const u8, source: external.Source, diagnost
             return error.MalformedCsv;
         }
         entry.value_ptr.* = records.record_line;
-        if (fields.len != source.width) {
-            diagnostic.* = .{ .table = source.table, .line = records.record_line, .message = if (fields.len < source.width) "fewer fields than the header" else "more fields than the header" };
-            return error.MalformedCsv;
-        }
-        for (row, source.columns, source.types) |*value, column, ty| {
-            value.* = cell(ty, fields[column]) orelse {
-                diagnostic.* = .{ .table = source.table, .line = records.record_line, .column = column, .message = invalidMessage(ty, fields[column]) };
+        for (row, mapping, source.types) |*value, at, ty| {
+            const field = if (at) |pos| fields[pos] else "";
+            value.* = cell(ty, field) orelse {
+                diagnostic.* = .{ .table = source.table, .line = records.record_line, .column = if (at) |pos| @intCast(pos) else null, .message = invalidMessage(ty, field) };
                 return error.InvalidSourceValue;
             };
         }
@@ -333,6 +378,22 @@ fn render(writer: *std.Io.Writer, relation: *const Relation) !void {
 
 fn drain(gpa: Allocator, records: *Records) !void {
     while (try records.next(gpa)) |_| {}
+}
+
+test "CSV named projection distinguishes missing files, nulls and quoted empty strings" {
+    const gpa = std.testing.allocator;
+    const file: ProjectConfig.CsvFile = .{ .name = "items", .path = "items.csv", .columns = &.{ "name", "qty" }, .optional = true, .skip_nulls = true };
+    const source: external.Source = .{ .table = "csv://items", .width = 2, .columns = &.{ 0, 1 }, .types = &.{ .string, .i64 } };
+    var d: external.Diagnostic = .{};
+    var missing = try parseFile(gpa, null, source, &d, file);
+    defer missing.deinit(gpa);
+    try std.testing.expectEqual(0, missing.row_count);
+    var rows = try parseFile(gpa, "qty,extra,name\n3,x,\n4,y,\"\"\n,z,n\n", source, &d, file);
+    defer rows.deinit(gpa);
+    try std.testing.expectEqual(1, rows.row_count);
+    try std.testing.expectEqualStrings("", rows.value(0, 0).string);
+    try std.testing.expectEqual(4, rows.value(0, 1).i64);
+    try std.testing.expectError(error.MalformedCsv, parseFile(gpa, "qty\n4\n", source, &d, file));
 }
 
 test "csv records follow RFC 4180 quoting and line endings" {

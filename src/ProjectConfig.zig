@@ -20,6 +20,8 @@ model: []const u8 = "src/model.mica",
 /// More root files, beside `model`: their declarations are top-level too.
 /// A profile sets these to add a what-if (`src/scenarios/peak.mica`).
 include: []const []const u8 = &.{},
+/// Override the file of a `module name;` by fully qualified module name.
+modules: []const Module = &.{},
 /// Every external source a model reads (`@"<scheme>://..."`).
 external: External = .{},
 /// Fully qualified objective; required when the model has several.
@@ -29,6 +31,8 @@ solver_options: []const []const u8 = &.{},
 solver_files: SolverFiles = .{},
 /// After each run, delete the oldest runs beyond this many; null keeps all.
 keep_runs: ?u32 = null,
+/// Fully qualified names of requirements allowed to have no instances.
+allow_empty_requirements: []const []const u8 = &.{},
 /// The most solves of one run. A model with lazy requirements (requirements
 /// that read the run's results) is solved again while they add constraint
 /// rows; a run that still adds rows after this many solves fails.
@@ -38,6 +42,8 @@ max_rounds: u32 = 50,
 progress: bool = false,
 /// Named overrides selected with `mica build run --profile <name>`.
 profiles: []const Profile = &.{},
+
+pub const Module = struct { name: []const u8, path: []const u8 };
 
 pub const External = struct {
     /// DuckDB input databases, opened read-only. Models read their tables as
@@ -60,6 +66,12 @@ pub const CsvFile = struct {
     name: []const u8,
     /// Relative to the project directory.
     path: []const u8,
+    /// Logical columns in argument order; empty means positional.
+    columns: []const []const u8 = &.{},
+    optional: bool = false,
+    missing_as_empty: bool = false,
+    /// Omit rows with unquoted empty fields in the read projection.
+    skip_nulls: bool = false,
 };
 
 /// Profile overrides of `External`; unset lists keep the base list.
@@ -176,7 +188,7 @@ pub const starter =
     \\
     \\    // One decision per product. Individual bounds go directly to the
     \\    // solver as variable bounds.
-    \\    choose make(p: Product) -> (units: integer) {
+    \\    choose make(p in Product) -> (units: integer) {
     \\        units >= 0
     \\    }
     \\
@@ -233,6 +245,16 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const
         return error.InvalidConfig;
     }
     try validateDatabases(config.external.duckdb, err);
+    for (config.modules, 0..) |mapping, i| {
+        if (mapping.path.len == 0 or mapping.name.len == 0) {
+            try err.writeAll("mica.zon: a module mapping needs a name and path.\n");
+            return error.InvalidConfig;
+        }
+        for (config.modules[0..i]) |other| if (std.mem.eql(u8, other.name, mapping.name)) {
+            try err.print("mica.zon: duplicate module mapping '{s}'.\n", .{mapping.name});
+            return error.InvalidConfig;
+        };
+    }
     try validateCsv(config.external.csv, err);
     if (config.keep_runs) |keep| if (keep == 0) {
         try err.writeAll("mica.zon: keep_runs must be at least 1, or null to keep all runs.\n");
@@ -467,6 +489,15 @@ fn validateDatabases(databases: []const Database, err: *std.Io.Writer) !void {
 /// Names must be unique identifiers, the whole of `@"csv://<name>"`.
 fn validateCsv(files: []const CsvFile, err: *std.Io.Writer) !void {
     for (files, 0..) |file, i| {
+        if ((file.optional or file.missing_as_empty) and file.columns.len == 0) {
+            try err.print("mica.zon: CSV source '{s}' needs .columns when the file or columns may be missing.\n", .{file.name});
+            return error.InvalidConfig;
+        }
+        for (file.columns, 0..) |column, j| {
+            if (column.len != 0 and indexOfName(file.columns[0..j], column) == null) continue;
+            try err.print("mica.zon: CSV source '{s}' needs distinct nonempty column names.\n", .{file.name});
+            return error.InvalidConfig;
+        }
         if (!isIdentifier(file.name)) {
             try err.print("mica.zon: CSV name '{s}' must be an identifier (letters, digits, underscores).\n", .{file.name});
             return error.InvalidConfig;
@@ -480,6 +511,11 @@ fn validateCsv(files: []const CsvFile, err: *std.Io.Writer) !void {
             return error.InvalidConfig;
         };
     }
+}
+
+fn indexOfName(names: []const []const u8, name: []const u8) ?usize {
+    for (names, 0..) |candidate, i| if (std.mem.eql(u8, candidate, name)) return i;
+    return null;
 }
 
 test "project config parses defaults, databases, and backend overrides" {

@@ -326,6 +326,7 @@ pub fn next(join: *Leapfrog, graph: *operators.Graph) operators.Error!?Relation.
         if (progress.spans != null) {
             try graph.traced_leapfrogs.append(graph.arena.allocator(), join);
             join.span = progress.Stream.start("Leapfrog join", .{
+                .stage = if (progress.evaluation) |timer| timer.name else null,
                 .keys = join.key_width,
                 .stored_inputs = join.cursors.len,
                 .driven = join.driver != null,
@@ -341,6 +342,7 @@ pub fn next(join: *Leapfrog, graph: *operators.Graph) operators.Error!?Relation.
     const result = if (join.driver != null) try join.nextDriven(graph) else join.nextStored();
     if (result) |batch| {
         join.output_rows += batch.row_count;
+        if (progress.evaluation) |timer| timer.joined(join.output_rows);
         join.batches += 1;
     }
     if (join.done) join.endSpan();

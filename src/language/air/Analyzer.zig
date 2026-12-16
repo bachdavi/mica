@@ -197,6 +197,14 @@ fn declareRelations(a: *Analyzer) Error!void {
             }
             const name = try Names.headName(a, def.name);
             const token = a.tree.nodeMainToken(decl);
+            const function = a.tree.tokenTag(token) == .keyword_function;
+            if (function) {
+                const inputs = for (def.parameters, 0..) |param, i| {
+                    if (a.tree.nodeTag(param) != .key_binding) break i;
+                } else def.parameters.len;
+                if (inputs + 1 != def.parameters.len or def.domain_checks[0] != 0 or def.body == null or a.tree.nodeTag(def.body.?) == .rows)
+                    return a.fail(.invalid_declaration, token, "a function needs typed inputs and one scalar result, e.g. `function square(x: f64) -> f64 {{ x * x }}`", .{});
+            }
             if (try solution.skipDeclaration(a, entry, def, name)) continue;
             a.decls.entries.items[kept] = entry;
             kept += 1;
@@ -228,7 +236,7 @@ fn declareRelations(a: *Analyzer) Error!void {
                 else => unreachable,
             };
             if (a.names.relations.get(name)) |id| {
-                if (a.tree.tokenTag(token) == .keyword_let or a.decls.constants.contains(id)) return a.fail(.name, token, "duplicate declaration '{s}'", .{name});
+                if (function or a.builder.relations.items[id].metadata.properties.requires_binding or a.tree.tokenTag(token) == .keyword_let or a.decls.constants.contains(id)) return a.fail(.name, token, "duplicate declaration '{s}'", .{name});
                 if (kind != .relation or a.builder.relations.items[id].kind != .relation or def.kind == .output_decl or Names.isOutput(a, id) or a.builder.relations.items[id].choiceBits() != null)
                     return a.fail(.name, token, "duplicate declaration '{s}'", .{name});
                 try a.checkArity(a.inference.columns.items[id].len, a.arity(def), a.tree.nodeMainToken(decl));
@@ -276,6 +284,8 @@ fn declareRelations(a: *Analyzer) Error!void {
                 if (def.kind == .output_decl) try a.builder.outputs.append(a.gpa, .{ .relation = id, .in_query = Names.inQuery(a, token) });
             }
             const id = a.names.relations.get(name).?;
+            if (function) a.builder.relations.items[id].metadata.properties.requires_binding = true;
+            if (function and def.parameters.len == 1) a.builder.relations.items[id].key = .{ .prefix = 0 };
             try a.declareKeys(id, decl, def);
             const define = def.kind == .definition and a.tree.tokenTag(token) == .keyword_define;
             if (define or !def.headless) try a.decls.noteHead(a.scratch, id, if (def.headless) &.{} else def.parameters);
@@ -476,22 +486,6 @@ pub fn deltaCall(a: *Analyzer, id: RelationId, arguments: []const Ref, negative:
     return a.emit(token, .{ .call = .{ .relation = id, .arguments = try a.gpa.dupe(Ref, arguments) } }, null);
 }
 
-/// `std::<module>::<function>(inputs..., output)`: the output, a
-/// variable, equals the function of the inputs (`types.Builtin`).
-pub fn lowerBuiltin(a: *Analyzer, token: Ast.TokenIndex, function: types.Builtin, arguments: []const Ast.Node.Index) Error!Ref {
-    if (function.arity()) |count| {
-        try a.checkArity(count + 1, arguments.len, token);
-    } else if (arguments.len < 3) {
-        return a.fail(.arity_mismatch, token, "std::{t}::{s} takes two or more inputs and an output", .{ function.module(), types.stdName(function) });
-    }
-    const inputs = try a.gpa.alloc(Ref, arguments.len - 1);
-    for (inputs, arguments[0..inputs.len]) |*input, argument| input.* = try Lowering.lowerTerm(a, argument);
-    const result = try Lowering.lowerTerm(a, arguments[arguments.len - 1]);
-    if (!safety.isVariable(a, result)) return a.fail(.invalid_declaration, token, "the output of std::{t}::{t} (its last argument) must be a variable", .{ function.module(), function });
-    const expression = try a.builtinExpression(token, function, inputs, a.inference.inst_types.items[result].?);
-    return a.emit(token, .{ .equal = .{ .lhs = result, .rhs = expression } }, null);
-}
-
 /// The value of `function` at the lowered `inputs`, of type
 /// `result_type`; the inputs' count is checked by the caller.
 fn builtinExpression(a: *Analyzer, token: Ast.TokenIndex, function: types.Builtin, inputs: []const Ref, result_type: TypeVar) Error!Ref {
@@ -523,12 +517,10 @@ fn builtinExpression(a: *Analyzer, token: Ast.TokenIndex, function: types.Builti
 }
 
 fn checkInputs(a: *Analyzer, name: []const u8, expected: usize, actual: usize, token: Ast.TokenIndex) Error!void {
-    if (expected != actual) return a.fail(.arity_mismatch, token, "'{s}' takes {d} input{s} in its brackets, found {d}", .{ name, expected, if (expected == 1) "" else "s", actual });
+    if (expected != actual) return a.fail(.arity_mismatch, token, "'{s}' takes {d} input{s}, found {d}", .{ name, expected, if (expected == 1) "" else "s", actual });
 }
 
-/// `std::math::sqrt[x]`: a `std` function as a term, its inputs in the
-/// brackets. The same functions as the call form, whose last argument
-/// is this value.
+/// Lower a scalar standard-library call.
 pub fn lowerStandardRead(a: *Analyzer, token: Ast.TokenIndex, name: []const u8, arguments: []const Ast.Node.Index) Error!Ref {
     if (stringFunction(name) != null) return a.fail(.invalid_declaration, token, "'{s}' is a test, not a value: write it as a formula, {s}(text, fragment)", .{ name, name });
     if (std.mem.eql(u8, name, "std::math::pi")) {
@@ -850,6 +842,8 @@ fn lowerBody(a: *Analyzer, def: Ast.full.Definition, token: Ast.TokenIndex, name
     const params = try a.gpa.alloc(Ref, a.inference.columns.items[id].len);
     var ranged: std.ArrayList(RangedParam) = .empty;
     try a.lowerHead(def, token, named, id, params, &ranged);
+    if (a.builder.relations.items[id].metadata.properties.requires_binding and params.len != a.builder.relations.items[id].key.declared().len + 1)
+        return a.fail(.invalid_declaration, token, "a function must return one scalar value", .{});
     if (def.kind == .choose_decl) {
         const keys = a.builder.relations.items[id].kind.variable.key_count;
         a.lowering.decision_params = params[keys..];
@@ -859,7 +853,15 @@ fn lowerBody(a: *Analyzer, def: Ast.full.Definition, token: Ast.TokenIndex, name
     const body = if (def.body) |body| blk: {
         if (a.tree.nodeTag(body) != .rows) {
             a.lowering.body_tokens = .{ a.tree.firstToken(body), a.tree.lastToken(body) };
-            var formula = try Lowering.lowerPredicate(a, body, false);
+            const keys = a.builder.relations.items[named].key.declared();
+            var formula = formula: {
+                if (def.kind == .definition and a.tree.nodeTag(body) == .is_true and params.len > keys.len + 1 and keys.len != 0) {
+                    const expr = a.ungrouped(a.tree.nodeData(body).node);
+                    if (try Lowering.recordRead(a, expr) != null)
+                        break :formula try Lowering.forwardRecord(a, expr, params[keys.len..]);
+                }
+                break :formula try Lowering.lowerPredicate(a, body, false);
+            };
             if (removes == null and updates == null) formula = try a.rangeHeads(def, named, params, ranged.items, formula);
             if (removes) |delta| formula = try a.emit(token, .{ .logical_and = .{ .lhs = try a.deltaCall(delta.base, params, false, token), .rhs = formula } }, null);
             if (updates) |delta| {
@@ -906,24 +908,38 @@ fn lowerBody(a: *Analyzer, def: Ast.full.Definition, token: Ast.TokenIndex, name
         try Lowering.lowerPredicate(a, a.tree.nodeData(def.domain_checks[0]).forall.filter, false)
     else
         try a.emit(token, if (def.kind == .choose_decl) .unit else .empty, null);
-    var domain_columns: std.ArrayList(u32) = .empty;
-    for (ranged.items) |param| for (0..a.entities.types.items[param.entity].width) |offset| try domain_columns.append(a.gpa, param.column + @as(u32, @intCast(offset)));
-    try a.finishDefinition(params, domain_columns.items, body);
+    const keys = if (def.domain_checks[0] != 0) a.builder.relations.items[named].key.declared() else &.{};
+    try a.finishDefinition(params, keys, body);
 }
 
 pub const RangedParam = struct { entity: u32, column: u32, token: Ast.TokenIndex };
 
-/// A head parameter typed by an entity ranges over its keys: the body
-/// of `define next(j: Op) -> (n: Op) { ... }` is `j in Op and n in Op and
-/// ...`. Keys reach a body only from data whose keys a run checks, or
-/// from checked casts, so the conjunct removes only what a run reports
-/// (a misspelled literal). It is
-/// added where nothing else in the body binds the parameter (outside an
-/// aggregate), where it gives it a range; elsewhere it would be one more join for the planner
-/// to place, which can make it enumerate the entity. Only for `define`,
-/// `choose` and `output`, and not for data: the entity's own rows (which
-/// make its keys), nor a body reading external data, whose keys a run
-/// checks and reports instead (`recordEntityColumns`).
+/// A positive scan of the entity or its key projection already checks
+/// membership. Do not put a second scan outside an existential: it can
+/// force the outer product before a selective inner join.
+fn checksKey(a: *Analyzer, formula: Ref, entity: u32, parts: []const Ref) bool {
+    const e = a.entities.types.items[entity];
+    return switch (a.builder.instructions.items[formula].data) {
+        .logical_and => |pair| a.checksKey(pair.lhs, entity, parts) or a.checksKey(pair.rhs, entity, parts),
+        .logical_or => |pair| a.checksKey(pair.lhs, entity, parts) and a.checksKey(pair.rhs, entity, parts),
+        .exists => |q| a.checksKey(q.body, entity, parts),
+        .call => |call| blk: {
+            if (call.relation == e.relation) break :blk std.mem.eql(Ref, call.arguments[e.key..][0..parts.len], parts);
+            if (entity_analysis.keysOf(a, e.relation) == call.relation) break :blk std.mem.eql(Ref, call.arguments, parts);
+            // A composite parameter of another relation carries the
+            // whole key, not just independently matched components.
+            if (parts.len > 1) for (entity_analysis.groupsOf(a, call.relation)) |group| {
+                if (group.entity == entity and std.mem.eql(Ref, call.arguments[group.column..][0..parts.len], parts)) break :blk true;
+            };
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Supply explicit domains and entity choice candidates. Typed parameters
+/// only check membership of already bound keys: binding the scalar fields
+/// of a composite key does not prove that the tuple exists.
 pub fn rangeHeads(a: *Analyzer, def: Ast.full.Definition, named: RelationId, params: []const Ref, ranged: []const RangedParam, formula: Ref) Error!Ref {
     const start = a.lowering.start;
     const explicit = def.domain_checks[0] != 0;
@@ -966,10 +982,26 @@ pub fn rangeHeads(a: *Analyzer, def: Ast.full.Definition, named: RelationId, par
     for (ranged) |param| {
         const e = a.entities.types.items[param.entity];
         const parts = params[param.column..][0..e.width];
-        const unbound = for (parts) |part| {
-            if (!bound.get(part)) break true;
-        } else false;
-        if (!unbound and a.builder.relations.items[named].choiceBits() == null) continue;
+        const bound_key = for (parts) |part| {
+            if (!bound.get(part)) break false;
+        } else true;
+        const relation = a.builder.relations.items[named];
+        const candidate = relation.choiceBits() != null and param.column >= relation.key.declared().len;
+        if (!candidate) {
+            if (!bound_key) continue;
+            // Single-column keys retain their nominal type through
+            // calls and checked casts. A projection to the plain key
+            // type (`b.id` or `b as string`) can bind it in reverse.
+            if (parts.len == 1) {
+                const exposed = for (a.builder.instructions.items[start..]) |inst| {
+                    if (inst.data != .equal) continue;
+                    const eq = inst.data.equal;
+                    if (eq.rhs == parts[0] and a.inference.info(a.inference.inst_types.items[eq.lhs].?).entity != param.entity) break true;
+                } else false;
+                if (!exposed) continue;
+            }
+            if (a.checksKey(formula, param.entity, parts)) continue;
+        }
         const columns = a.inference.columns.items[e.relation];
         const row = try a.scratch.alloc(Ref, columns.len);
         @memset(row, params[param.column]);

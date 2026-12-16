@@ -113,8 +113,14 @@ pub fn markSymbolicHeads(a: *Analyzer) Error!void {
             if (callee >= heads.len) continue;
             const width = heads[callee].len;
             const arguments = call.arguments;
-            if (arguments.len != width) continue;
-            try calls.append(a.scratch, .{ .callee = callee, .arguments = arguments });
+            if (arguments.len == width) {
+                try calls.append(a.scratch, .{ .callee = callee, .arguments = arguments });
+            } else if (a.entities.layouts.get(callee)) |layout| {
+                if (layout.len != arguments.len) continue;
+                const expanded = try a.scratch.alloc(Ast.Node.Index, width);
+                for (arguments, layout) |arg, param| @memset(expanded[param.column..][0..param.width], arg);
+                try calls.append(a.scratch, .{ .callee = callee, .arguments = expanded });
+            }
         }
         var reads: std.ArrayList(SymbolicBody.Read) = .empty;
         for (siteRange(Site, read_sites.items, first, last)) |site| {
@@ -132,15 +138,21 @@ pub fn markSymbolicHeads(a: *Analyzer) Error!void {
             } else try equations.append(a.scratch, data.node_and_node);
         }
         const keyed = def.kind == .choose_decl or def.kind == .require_decl or def.kind == .expect_decl;
-        const parameters = try a.scratch.alloc(?[]const u8, if (keyed or def.parameters.len != heads[id].len) 0 else def.parameters.len);
-        for (parameters, def.parameters[0..parameters.len]) |*name, marked| {
+        const layout = a.entities.layouts.get(id);
+        const expanded = layout != null and layout.?.len == def.parameters.len;
+        const parameters = try a.scratch.alloc(?[]const u8, if (keyed or (!expanded and def.parameters.len != heads[id].len)) 0 else heads[id].len);
+        if (parameters.len != 0) for (def.parameters, 0..) |marked, i| {
             const param = if (a.tree.nodeTag(marked) == .key_binding) a.tree.nodeData(marked).node else marked;
-            name.* = switch (a.tree.nodeTag(param)) {
+            const name: ?[]const u8 = switch (a.tree.nodeTag(param)) {
                 .typed_binding => a.tree.tokenSlice(a.tree.nodeMainToken(a.tree.nodeData(param).binding.name)),
                 .identifier => a.tree.tokenSlice(a.tree.nodeMainToken(param)),
                 else => null,
             };
-        }
+            if (expanded) {
+                const p = layout.?[i];
+                @memset(parameters[p.column..][0..p.width], name);
+            } else parameters[i] = name;
+        };
         bodies.appendAssumeCapacity(.{ .relation = id, .parameters = parameters, .calls = calls.items, .reads = reads.items, .equations = equations.items });
     }
     var helpers = false;

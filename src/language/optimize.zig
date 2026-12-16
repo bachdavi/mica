@@ -78,6 +78,18 @@ pub fn run(gpa: Allocator, air: *Air) Allocator.Error!void {
     try transform(gpa, air, keep, rewritable, inlined, redundant);
 }
 
+/// A query has already selected its own roots. Preserve each materialized
+/// relation, but propagate equalities before planning joins, just as for
+/// grounding. In particular, two reads through a key field share a key.
+pub fn query(gpa: Allocator, air: *Air) Allocator.Error!void {
+    assert(!air.optimized);
+    const keep = try gpa.alloc(bool, air.relations.len);
+    defer gpa.free(keep);
+    @memset(keep, true);
+    try transform(gpa, air, keep, keep, null, null);
+    air.optimized = true;
+}
+
 /// Keeps the definitions of the relations in `keep`, replaces the calls of
 /// `inlined` relations by their bodies, and rewrites each kept definition:
 /// constant folding, equality propagation and formula simplification
@@ -151,6 +163,7 @@ const Inlined = struct {
         @memset(uses, 0);
         const eligible = try scratch.alloc(bool, relations);
         @memset(eligible, false);
+        const sites = try scratch.alloc(Site, relations);
         // Callees per definition, for the recursion check.
         const callees = try scratch.alloc(std.ArrayList(Air.RelationId), relations);
         for (callees) |*list| list.* = .empty;
@@ -158,7 +171,7 @@ const Inlined = struct {
             if (!keep[definition.relation]) continue;
             const consumer = definition.relation;
             const into = rewritable[consumer] and air.relations[consumer].kind == .relation;
-            var walk: UseWalk = .{ .air = air, .uses = uses, .eligible = eligible, .into = into, .consumer = consumer, .callees = &callees[consumer], .scratch = scratch };
+            var walk: UseWalk = .{ .air = air, .uses = uses, .eligible = eligible, .sites = sites, .body = definition.body, .into = into, .consumer = consumer, .callees = &callees[consumer], .scratch = scratch };
             try walk.visit(definition.body, false);
             for (definition.parameters) |parameter| try walk.visit(parameter, false);
         }
@@ -184,6 +197,17 @@ const Inlined = struct {
                 else => {},
             }
             if (!distinctArguments(air.instructions, definition.parameters)) continue;
+            // A union or anti join captures the caller's entire prefix.
+            // Keep a branch separate when it could force an independent
+            // input into that prefix before a later join connects them.
+            // A caller already joined on the branch's keys can inline it.
+            if (callees[id].items.len > 1) {
+                const barrier = for (air.instructions[definition.start..definition.end]) |inst| switch (inst.data) {
+                    .logical_or, .logical_not => break true,
+                    else => {},
+                } else false;
+                if (barrier and independentInput(air, sites[id].body, sites[id].call)) continue;
+            }
             const partial = for (air.instructions[definition.start..definition.end]) |inst| switch (inst.data) {
                 .add, .subtract, .multiply, .divide, .remainder, .math, .convert, .builtin, .reduce => break true,
                 else => {},
@@ -231,11 +255,36 @@ const Inlined = struct {
         return false;
     }
 
+    const Site = struct { body: Ref, call: Ref };
+
+    /// Positive inputs in the same conjunction. A constant cannot carry a
+    /// join key. Ignore inputs in other branches and aggregate scopes.
+    fn independentInput(air: *const Air, ref: Ref, target: Ref) bool {
+        if (ref == target) return false;
+        switch (air.instructions[ref].data) {
+            .logical_and => |pair| return independentInput(air, pair.lhs, target) or independentInput(air, pair.rhs, target),
+            .exists => |q| return independentInput(air, q.body, target),
+            .call => |other| {
+                const args = air.instructions[target].data.call.arguments;
+                var has_variable = false;
+                for (other.arguments) |arg| {
+                    if (!isVariable(air.instructions[arg].data)) continue;
+                    if (std.mem.indexOfScalar(Ref, args, arg) != null) return false;
+                    has_variable = true;
+                }
+                return has_variable;
+            },
+            else => return false,
+        }
+    }
+
     /// Counts the calls of one definition's formula.
     const UseWalk = struct {
         air: *const Air,
         uses: []u32,
         eligible: []bool,
+        sites: []Site,
+        body: Ref,
         /// Whether the definition may receive inlined bodies.
         into: bool,
         consumer: Air.RelationId,
@@ -245,7 +294,10 @@ const Inlined = struct {
         fn visit(w: *UseWalk, ref: Ref, in_aggregate: bool) Allocator.Error!void {
             const data = w.air.instructions[ref].data;
             switch (data) {
-                .call => |call| try w.use(call.relation, w.into and !in_aggregate and call.relation != w.consumer),
+                .call => |call| {
+                    w.sites[call.relation] = .{ .body = w.body, .call = ref };
+                    try w.use(call.relation, w.into and !in_aggregate and call.relation != w.consumer);
+                },
                 .forall => |q| try w.use(q.relation, false),
                 else => {},
             }
@@ -1633,6 +1685,45 @@ test "domain provenance: total keyed bounds and contributions only scan their in
     ).diff(calls.written());
 }
 
+test "domain provenance: empty groups, defaults and exact reads preserve coverage" {
+    const gpa = std.testing.allocator;
+    var tree = try Ast.parse(gpa,
+        \\entity Period(id: i64);
+        \\define Period { 1; 2 }
+        \\define x(t: Period) -> i64 { (1, 5) }
+        \\define discount(t in Period) -> i64 { x[t] orelse 0 }
+        \\define copy(t in Period) -> i64 { discount[t] }
+        \\define rate(t in Period) -> i64 { (1, 3); (2, 5) }
+        \\define copiedRate(t in Period) -> i64 { rate[t] }
+        \\define total(t in Period) -> i64 { std::sum { v for v where x(t, v) } }
+        \\define size(t in Period) -> u64 { std::count { for v where x(t, v) } }
+        \\define partial(t in Period) -> i64 { x[t] }
+        \\define filtered(t in Period) -> (v: i64) { v = discount[t] and v > 0 }
+        \\choose units(t in Period) -> binary;
+        \\define selected(t in Period) -> f64 { std::sum { units[i] for i in Period where i = t } }
+    );
+    defer tree.deinit(gpa);
+    var air = try Air.analyzeWithOptions(gpa, &tree, .{ .optimize = true });
+    defer air.deinit();
+    for (air.diagnostics) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try std.testing.expectEqual(0, air.diagnostics.len);
+    try std.testing.expectEqual(0, air.after_solve.len);
+    var checks: std.Io.Writer.Allocating = .init(gpa);
+    defer checks.deinit();
+    for (air.definitions) |d| {
+        const r = air.relations[d.relation];
+        if (r.headDomain() != null) try checks.writer.print("{s}\n", .{r.name});
+    }
+    try snaptest.snap(@src(),
+        \\rate::complete
+        \\rate::withinDomain
+        \\partial::complete
+        \\partial::withinDomain
+        \\filtered::complete
+        \\
+    ).diff(checks.written());
+}
+
 test "constant folding: comparisons, conversions and truth constants, defined values only" {
     const rendered = try renderRewritten(
         \\define p { 1; 2 }
@@ -1644,8 +1735,8 @@ test "constant folding: comparisons, conversions and truth constants, defined va
         \\define twice(x: i64) { p(x) and x = 1 and x = 2 }
         \\define undefinedKept(x: i64) { p(x) and ("ab" = "ab" or 1 / 0 = 1) }
         \\define text(x: i64) { p(x) and std::string::startsWith("abc", "ab") }
-        \\define dated(x: i64) { p(x) and x < std::date::parseDate["1970-01-03"] }
-        \\define invalidDate(x: i64) { p(x) and x < std::date::parseDate["1970-02-30"] }
+        \\define dated(x: i64) { p(x) and x < std::date::parseDate("1970-01-03") }
+        \\define invalidDate(x: i64) { p(x) and x < std::date::parseDate("1970-02-30") }
     , false);
     defer std.testing.allocator.free(rendered);
     try snaptest.snap(@src(),
@@ -2095,6 +2186,39 @@ test "dead definitions are dropped; relations keep their IDs and external source
         \\  yield %23
         \\# End Relation AIR: used
         \\source duckdb://t/1(0: i64)
+        \\
+    ).diff(out.written());
+}
+
+test "inlining: a branch can fuse with a keyed caller but stays separate from an independent input" {
+    const gpa = std.testing.allocator;
+    var tree = try Ast.parse(gpa,
+        \\define user { 1; 2 }
+        \\define banned { 2 }
+        \\define book { 10; 20 }
+        \\define loan { (1, 10); (2, 20) }
+        \\define eligible(u: i64) { user(u) and not banned(u) }
+        \\define allowed(u: i64) { user(u) and not banned(u) }
+        \\define borrowed(u: i64, b: i64) { book(b) and eligible(u) and loan(u, b) }
+        \\define reader(u: i64, b: i64) { loan(u, b) and allowed(u) }
+    );
+    defer tree.deinit(gpa);
+    var air = try Air.analyze(gpa, &tree);
+    defer air.deinit();
+    try std.testing.expectEqual(0, air.diagnostics.len);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const keep = try scratch.alloc(bool, air.relations.len);
+    @memset(keep, true);
+    const inlined = try Inlined.find(scratch, &air, keep, try rewritableRelations(scratch, &air));
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for (air.relations, inlined.definition) |relation, index| {
+        if (index != null) try out.writer.print("inline {s}\n", .{relation.name});
+    }
+    try snaptest.snap(@src(),
+        \\inline allowed
         \\
     ).diff(out.written());
 }

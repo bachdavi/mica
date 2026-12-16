@@ -173,6 +173,30 @@ const Model = struct {
         return @exp(model.estimate(set)) + @max(model.leaves[j].rows, 1);
     }
 
+    /// Neighbours sharing a natural key or an explicit equality. Multiple
+    /// correlated predicates can make the estimated prefix shrink to one
+    /// row. In that case a product can look cheaper than building a large
+    /// keyed table even though the prefix actually has millions of rows.
+    fn neighbours(model: *const Model, i: usize) u64 {
+        var mask: u64 = 0;
+        for (model.leaves, 0..) |leaf, j| {
+            if (i == j) continue;
+            for (leaf.variables) |v| if (model.leaf_bits[i].isSet(model.index(v).?)) {
+                mask |= bit(j);
+                break;
+            };
+            for (model.predicates) |p| {
+                if (!p.equates) continue;
+                const x = model.index(p.variables[0]) orelse continue;
+                const y = model.index(p.variables[1]) orelse continue;
+                const l = model.leaf_bits[i];
+                const r = model.leaf_bits[j];
+                if ((l.isSet(x) and r.isSet(y)) or (l.isSet(y) and r.isSet(x))) mask |= bit(j);
+            }
+        }
+        return mask;
+    }
+
     /// `bit(i)` as an index of `dynamic`'s tables, which hold every subset
     /// of at most `exhaustive` leaves.
     fn subsetBit(i: usize) usize {
@@ -186,9 +210,14 @@ const Model = struct {
         const subsets = @as(usize, 1) << @intCast(n);
         const cost = try scratch.alloc(f64, subsets);
         const last = try scratch.alloc(u8, subsets);
+        const products = try scratch.alloc(u8, subsets);
+        @memset(products, std.math.maxInt(u8));
+        const edges = try scratch.alloc(u64, n);
+        for (edges, 0..) |*edge, i| edge.* = model.neighbours(i);
         @memset(cost, std.math.inf(f64));
         for (0..n) |i| {
             cost[subsetBit(i)] = 0;
+            products[subsetBit(i)] = 0;
             last[subsetBit(i)] = @intCast(i);
         }
         for (1..subsets) |set| {
@@ -202,8 +231,12 @@ const Model = struct {
                     added = @exp(model.estimate(set));
                     first = false;
                 }
+                // A connected component can always be built without a
+                // product. Minimize products first, then estimated work.
+                const count = products[rest] + @as(u8, @intFromBool(edges[j] & rest == 0));
                 const candidate = cost[rest] + added + @max(model.leaves[j].rows, 1);
-                if (candidate < cost[set]) {
+                if (count < products[set] or (count == products[set] and candidate < cost[set])) {
+                    products[set] = count;
                     cost[set] = candidate;
                     last[set] = @intCast(j);
                 }
@@ -226,10 +259,13 @@ const Model = struct {
         // Sets are tracked as bits, so only the first 64 leaves are ordered;
         // the rest follow in their given order.
         const ordered = @min(n, 64);
+        var edges: [64]u64 = undefined;
+        for (edges[0..ordered], 0..) |*edge, i| edge.* = model.neighbours(i);
         var best_pair: [2]usize = .{ 0, if (n > 1) 1 else 0 };
         var best_cost = std.math.inf(f64);
         for (0..ordered) |i| for (0..ordered) |j| {
             if (i == j) continue;
+            if (edges[i] != 0 and edges[i] & bit(j) == 0) continue;
             const c = model.step(bit(i) | bit(j), j);
             if (c < best_cost) {
                 best_cost = c;
@@ -245,10 +281,15 @@ const Model = struct {
             count += 1;
         }
         while (count < ordered) {
+            var frontier: u64 = 0;
+            for (edges[0..ordered], 0..) |edge, i| if (set & bit(i) != 0) {
+                frontier |= edge & ~set;
+            };
             var pick: usize = 0;
             var pick_cost = std.math.inf(f64);
             for (0..ordered) |j| {
                 if (used[j]) continue;
+                if (frontier != 0 and frontier & bit(j) == 0) continue;
                 const c = model.step(set | bit(j), j);
                 if (c < pick_cost) {
                     pick_cost = c;
@@ -325,6 +366,23 @@ fn render(gpa: Allocator, leaves: []const Leaf, predicates: []const Predicate) !
     errdefer out.deinit();
     for (result) |leaf| try out.writer.print("{d} ", .{leaf});
     return out.toOwnedSlice();
+}
+
+test "join order: correlated keys never split a connected component" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const columns = [_]Plan.VariableId{ 1, 2, 3, 4, 5 };
+    const counts = [_]f64{ 400000, 400000, 400000, 400000, 1921 };
+    var leaves: [exhaustive + 2]Leaf = undefined;
+    for (&leaves) |*leaf| leaf.* = .{ .rows = 400000, .variables = columns[0..4], .distinct = counts[0..4] };
+    leaves[0] = .{ .rows = 1921, .variables = columns[4..], .distinct = counts[4..] };
+    leaves[1] = .{ .rows = 410000, .variables = &columns, .distinct = &counts };
+    for ([_]usize{ 4, leaves.len }) |n| {
+        const ordered = try order(arena.allocator(), leaves[0..n], &.{});
+        const isolated = std.mem.indexOfScalar(u32, ordered, 0).?;
+        const bridge = std.mem.indexOfScalar(u32, ordered, 1).?;
+        try std.testing.expect(bridge < isolated or (isolated == 0 and bridge == 1));
+    }
 }
 
 test "join order: selective dimension first, products last, equated variables connect" {

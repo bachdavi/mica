@@ -47,6 +47,7 @@ pub const Options = struct {
     dir: std.Io.Dir,
     /// The model's root files: `model`, then `include`.
     roots: []const []const u8,
+    modules: []const ProjectConfig.Module = &.{},
     duckdb: []const ProjectConfig.Database = &.{},
     csv: []const ProjectConfig.CsvFile = &.{},
     color: bool = false,
@@ -61,7 +62,7 @@ pub fn init(self: *Compilation, gpa: std.mem.Allocator, arena: std.mem.Allocator
     self.* = .{ .gpa = gpa, .color = options.color, .inputs = .{ .io = io, .dir = options.dir, .csv_files = options.csv } };
     const color = options.color;
     var load_diagnostic: file_modules.Diagnostic = .{};
-    const files = file_modules.load(arena, io, options.dir, options.roots, &load_diagnostic) catch |e| {
+    const files = file_modules.loadMapped(arena, io, options.dir, options.roots, options.modules, &load_diagnostic) catch |e| {
         if (e != error.LoadFailed) return e;
         try load_diagnostic.render(err, color);
         return false;
