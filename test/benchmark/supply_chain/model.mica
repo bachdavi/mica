@@ -15,8 +15,8 @@ define product {
 }
 entity Slot(d: i64, p: i64);
 define Slot(d, p) {
-    depot(d) and
-    product(p)
+    d in depot and
+    p in product
 }
 define schedule(k: Slot, w: Week) {
     k in Slot and
@@ -47,7 +47,7 @@ define prices {
 }
 entity Rate(id: i64) { multiplier: f64 }
 define Rate(id, multiplier) {
-    prices(id as i64, multiplier)
+    (id as i64, multiplier) in prices
 }
 define code(p: i64) -> i64 {
     (0, 1);
@@ -82,32 +82,32 @@ function kilograms(grams: f64) -> f64 {
 }
 
 choose load(k: Slot, w: Week) -> (sent: continuous, stored: continuous) {
-    schedule(k, w) and
+    (k, w) in schedule and
     sent >= 0.0 and
     sent <= 20.0 and
     stored >= 0.0 and
     stored <= ceiling[w].units orelse unbounded
 }
 choose dispatch(k: Slot, w: Week) -> binary {
-    schedule(k, w)
+    (k, w) in schedule
 }
 
 define initial(k: Slot, w: Week) -> (v: f64) {
-    schedule(k, w) and
+    (k, w) in schedule and
     w.n = 0 and
     k.d = 0 and
     v = 1.0
 }
 function inbound(k: Slot, w: Week) -> f64 {
-    sum { load[s, w].sent for s in Slot where arrival(k, s) and schedule(s, w) } + (initial[k, w] orelse 0.0)
+    sum { load[s, w].sent for s in Slot where (k, s) in arrival and (s, w) in schedule } + (initial[k, w] orelse 0.0)
 }
 define opening(k: Slot, w: Week) -> (v: f64) {
-    schedule(k, w) and
+    (k, w) in schedule and
     w.n = 0 and
     v = 0.0
 }
 define opening(k: Slot, w: Week) -> (v: f64) {
-    schedule(k, w) and
+    (k, w) in schedule and
     exists t in Week {
         t.n + 1 = w.n and
         v = load[k, t].stored
@@ -130,7 +130,7 @@ require shelf {
     }
 }
 require closed {
-    forall (k, w) in schedule where shutdown(k.d) {
+    forall (k, w) in schedule where k.d in shutdown {
         dispatch[k, w] = 0
     }
 }
@@ -143,7 +143,7 @@ function workload(d: i64, w: Week) -> f64 {
     handling(d, w, 0) + 2.0 * handling(d, w, 1) + 3.0 * handling(d, w, 2) + 4.0 * handling(d, w, 3) + 5.0 * handling(d, w, 4) + 6.0 * handling(d, w, 5) + 7.0 * handling(d, w, 6) + 8.0 * handling(d, w, 7)
 }
 require dock {
-    forall d, w where depot(d) and w in Week {
+    forall d, w where d in depot and w in Week {
         workload(d, w) <= 800.0
     }
 }
@@ -155,8 +155,8 @@ define Window {
     0..64
 }
 define candidate(d: i64, p: i64, label: string, id: i64) {
-    depot(d) and
-    product(p) and
+    d in depot and
+    p in product and
     exists w in Week {
         label = w.label
     } and
@@ -166,7 +166,7 @@ define inspection(k: Slot, w: Week, a: Window) {
     k in Slot and
     w in Week and
     exists b in Window, i {
-        candidate(k.d, k.p, w.label, i) and
+        (k.d, k.p, w.label, i) in candidate and
         b.id = i and
         i = (k.d + k.p + w.n) % 64 and
         a = b
@@ -174,7 +174,7 @@ define inspection(k: Slot, w: Week, a: Window) {
 }
 require inspectionLimit {
     forall a in Window, w in Week {
-        sum { load[k, w].sent for k in Slot where inspection(k, w, a) } <= 500.0
+        sum { load[k, w].sent for k in Slot where (k, w, a) in inspection } <= 500.0
     }
 }
 
@@ -184,7 +184,7 @@ function reference(k: Slot, w: Week) -> string {
     ((k.d * 16 + k.p) * 8 + w.n) as string
 }
 define manifest(ref: string) -> (slot: Slot, period: Week, packs: string) {
-    schedule(slot, period) and
+    (slot, period) in schedule and
     ref = reference(slot, period) and
     packs = (1 + slot.p % 2) as string
 }
@@ -202,7 +202,7 @@ define charge(ref in manifest) -> f64 {
     number(manifest[ref].packs) * number(quote[ref].price)
 }
 define freight -> f64 {
-    sum { charge[r] * load[k, w].sent for k in Slot, r, w where manifest(r, k, w, _) }
+    sum { charge[r] * load[k, w].sent for k in Slot, r, w where (r, k, w, _) in manifest }
 }
 minimize expense {
     freight + sum {
@@ -218,36 +218,36 @@ define volume(w in Week) -> f64 {
 // each member once rather than enumerating pairs within a group.
 define linked(a: Window, ref: string) {
     exists k in Slot, w in Week {
-        inspection(k, w, a) and
+        (k, w, a) in inspection and
         ref in quote and
-        manifest(ref, k, w, _)
+        (ref, k, w, _) in manifest
     }
 }
 define members(a in Window) -> u64 {
-    count { for r where linked(a, r) }
+    count { for r where (a, r) in linked }
 }
 expect rates {
-    count { for p, r where rate(p, r) } = 2 and
+    count { for p, r where (p, r) in rate } = 2 and
     tariff[2] = 1.0
 }
 expect windows {
     sum { members[a] for a in Window } = count { for (k, w) in schedule } and
-    count { for d, p, label, i where candidate(d, p, label, i) } = 64 * count {
+    count { for d, p, label, i where (d, p, label, i) in candidate } = 64 * count {
         for (k, w) in schedule
     } and
-    count { for k in Slot, w in Week, a in Window where inspection(k, w, a) } = count {
+    count { for k in Slot, w in Week, a in Window where (k, w, a) in inspection } = count {
         for (k, w) in schedule
     }
 }
 expect fields {
-    forall k in Slot, w, a, b where load(k, w, a, b) {
+    forall k in Slot, w, a, b where (k, w, a, b) in load {
         load[k, w].sent = a and
         load[k, w].stored = b
     }
 }
 expect reported {
     forall w in Week {
-        volume[w] = sum { sent for k in Slot, sent where load(k, w, sent, _) }
+        volume[w] = sum { sent for k in Slot, sent where (k, w, sent, _) in load }
     }
 }
 output totals {
@@ -260,6 +260,6 @@ output totals {
 output audit {
     billed: freight,
     linkedRows: sum { members[a] for a in Window },
-    candidates: count { for d, p, label, i where candidate(d, p, label, i) },
+    candidates: count { for d, p, label, i where (d, p, label, i) in candidate },
     inspected: count { for (k, w) in schedule where (k, w, _) in inspection }
 }

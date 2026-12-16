@@ -1296,9 +1296,9 @@ test "equalities define unless something else binds the variable" {
         \\
     , renderSource(
         \\define t { (1, 2) }
-        \\define defined(x: i64, y: i64) { t(x, _) and y = x + 1 }
-        \\define tested(x: i64, y: i64) { t(x, y) and y = x + 1 }
-        \\define self(x: i64) { t(x, _) and x = x * 1 }
+        \\define defined(x: i64, y: i64) { (x, _) in t and y = x + 1 }
+        \\define tested(x: i64, y: i64) { (x, y) in t and y = x + 1 }
+        \\define self(x: i64) { (x, _) in t and x = x * 1 }
     ));
 }
 
@@ -1339,12 +1339,12 @@ test "an objective is its value, a term" {
         \\use std::{sum};
         \\define price { (1, 2.0); (2, 3.0) }
         \\define ok { true }
-        \\choose buy(k: i64) -> (x: integer) { price(k, _) }
-        \\define spend -> (t: f64) { t = sum { c * x for k, c, x where price(k, c) and buy(k, x) } }
-        \\minimize direct { sum { x for k, x where buy(k, x) } }
-        \\minimize scaled { 2.0 * sum { x for k, x where buy(k, x) } + 1.0 }
-        \\define first -> (value: f64) { price(1, value) }
-        \\define zero -> (value: f64) { ok(true) and value = 0.0 }
+        \\choose buy(k: i64) -> (x: integer) { (k, _) in price }
+        \\define spend -> (t: f64) { t = sum { c * x for k, c, x where (k, c) in price and (k, x) in buy } }
+        \\minimize direct { sum { x for k, x where (k, x) in buy } }
+        \\minimize scaled { 2.0 * sum { x for k, x where (k, x) in buy } + 1.0 }
+        \\define first -> (value: f64) { (1, value) in price }
+        \\define zero -> (value: f64) { true in ok and value = 0.0 }
         \\minimize mixed { spend[] + first[] }
         \\minimize constant { zero[] }
     ));
@@ -1368,8 +1368,8 @@ test "a reduce has a result per binding of its groups around it" {
         \\use std::{sum};
         \\define edge { (2, 1); (3, 3); (3, 4) }
         \\define node { 1; 2; 3; 4 }
-        \\define total(g: u32, t: u32) { node(g) and t = sum { y - 2 for k, y where edge(k, y) and edge(k, g) } }
-        \\define big(g: u32) { exists t { total(g, t) and t > 1 } }
+        \\define total(g: u32, t: u32) { g in node and t = sum { y - 2 for k, y where (k, y) in edge and (k, g) in edge } }
+        \\define big(g: u32) { exists t { (g, t) in total and t > 1 } }
     ));
 }
 
@@ -1393,9 +1393,9 @@ test "a defaulted read defines its value on both sides of its disjunction, so an
     , renderSource(
         \\define r(k: i64) -> (v: f64) { (1, 2.0) }
         \\define d { 1; 2 }
-        \\define equation(k: i64) { d(k) and r[k] orelse 0.0 = 2.0 }
-        \\define inequality(k: i64) { d(k) and r[k] orelse 0.0 <= 2.0 }
-        \\define either(k: i64, v: f64) { d(k) and (v = 1.0 or v = 2.0) and v = 2.0 }
+        \\define equation(k: i64) { k in d and r[k] orelse 0.0 = 2.0 }
+        \\define inequality(k: i64) { k in d and r[k] orelse 0.0 <= 2.0 }
+        \\define either(k: i64, v: f64) { k in d and (v = 1.0 or v = 2.0) and v = 2.0 }
     ));
 }
 
@@ -1414,7 +1414,7 @@ test "choose bodies keep bounds apart from the keys' domain" {
         \\
     , renderSource(
         \\define cap { (1, 3.0); (2, 0.0) }
-        \\choose x(k: i64) -> (v: integer) { exists c { cap(k, c) and v <= c and v >= 0.0 and c > 0.0 } }
+        \\choose x(k: i64) -> (v: integer) { exists c { (k, c) in cap and v <= c and v >= 0.0 and c > 0.0 } }
         \\choose fixed -> (v: continuous) { v = 3.0 }
     ));
 }
@@ -1424,12 +1424,12 @@ test "calls that bind no key select too, as in a definition" {
         \\define r2(k0: i64)
         \\  facts
         \\
-        \\define r3()
-        \\  body: r2(8)
+        \\define r3(value: bool)
+        \\  body: exists $if { (r2(8) and $if := true or not (r2(8)) and $if := false) and value := $if }
         \\
         \\choose q(x: i64) -> (v: integer)
-        \\  body: r3() and r2(x)
-        \\  domain: r3() and r2(x)
+        \\  body: exists $read { r3($read) and $read = true and r2(x) }
+        \\  domain: exists $read { r3($read) and $read = true and r2(x) }
         \\
         \\choose p(x: i64) -> (v: integer)
         \\  body: r2(x) and r2(8)
@@ -1437,9 +1437,9 @@ test "calls that bind no key select too, as in a definition" {
         \\
     , renderSource(
         \\define r2 { 9; 5 }
-        \\define r3() { r2(8) }
-        \\choose q(x: i64) -> (v: integer) { r3() and r2(x) }
-        \\choose p(x: i64) -> (v: integer) { r2(x) and r2(8) }
+        \\define r3 -> bool { 8 in r2 }
+        \\choose q(x: i64) -> (v: integer) { r3 and x in r2 }
+        \\choose p(x: i64) -> (v: integer) { x in r2 and 8 in r2 }
     ));
 }
 
@@ -1478,9 +1478,9 @@ test "calls, definitions, equalities and comparisons among data connect a call t
         \\define e { 1.0 }
         \\define t { 1; 2; 3 }
         \\define s { 3; 4 }
-        \\choose q1(x16: u32) -> (v0: continuous) { exists x14, x15, x18 { t3(x14, x15, x16) and r6(x18) and e(x18) and (x15 / x18) >= 0.0 } }
-        \\choose q(k: i64) -> (v: continuous) { exists y { t(k) and y = k + 1 and s(y) } }
-        \\choose p(k: i64) -> (v: continuous) { exists y { t(k) and s(y) and y - 1 = k } }
+        \\choose q1(x16: u32) -> (v0: continuous) { exists x14, x15, x18 { (x14, x15, x16) in t3 and x18 in r6 and x18 in e and (x15 / x18) >= 0.0 } }
+        \\choose q(k: i64) -> (v: continuous) { exists y { k in t and y = k + 1 and y in s } }
+        \\choose p(k: i64) -> (v: continuous) { exists y { k in t and y in s and y - 1 = k } }
     ));
 }
 
@@ -1511,10 +1511,10 @@ test "comparisons on data select a choose's keys" {
     , renderSource(
         \\define t { 8; 9 }
         \\define label { (8, "a") }
-        \\choose none(x: i64) -> (v: binary) { t(x) and x > 10 / 0 }
-        \\choose asserted(x: i64) -> (v: binary) { t(x) and 10 / 0 > 1 }
-        \\choose labelled(x: i64) -> (v: binary) { exists l { t(x) and label(x, l) and l = "a" } }
-        \\choose either(x: i64) -> (v: continuous) { t(x) and (x = 8 or x = 9) and v >= 1.0 }
+        \\choose none(x: i64) -> (v: binary) { x in t and x > 10 / 0 }
+        \\choose asserted(x: i64) -> (v: binary) { x in t and 10 / 0 > 1 }
+        \\choose labelled(x: i64) -> (v: binary) { exists l { x in t and (x, l) in label and l = "a" } }
+        \\choose either(x: i64) -> (v: continuous) { x in t and (x = 8 or x = 9) and v >= 1.0 }
     ));
 }
 
@@ -1538,7 +1538,7 @@ test "negation, forall and aggregates on data filter a choose's keys" {
         \\define t { 1; 2 }
         \\define bad { 2 }
         \\define w { (1, 5.0); (2, 6.0) }
-        \\choose x(k: i64) -> (v: continuous) { exists s { t(k) and not bad(k) and (forall j in t { j > 0 }) and s = sum { y for y where w(k, y) } and v <= s } }
+        \\choose x(k: i64) -> (v: continuous) { exists s { k in t and not k in bad and (forall j in t { j > 0 }) and s = sum { y for y where (k, y) in w } and v <= s } }
     ));
 }
 
@@ -1589,12 +1589,12 @@ test "a requirement's domain is the call of its stated instances; body data does
     , renderSource(
         \\define t { 8; 9 }
         \\define label { (8, "a") }
-        \\choose r(x: i64) -> (v: binary) { t(x) }
-        \\require headed { forall x where t(x) and x > 8 { exists l, v { label(x, l) and l = "a" and r(x, v) and v >= 1 } } }
-        \\require ranged { forall x in t { exists v { r(x, v) and v >= 1 } } }
-        \\require nested { forall x where t(x) { forall l where label(x, l) { exists v { r(x, v) and v >= 1 } } } }
-        \\require keysFromDecisions { forall x where r(x, _) { exists v { r(x, v) and v >= 1 } } }
-        \\require single { exists v { r(8, v) and v >= 1 } }
+        \\choose r(x: i64) -> (v: binary) { x in t }
+        \\require headed { forall x where x in t and x > 8 { exists l, v { (x, l) in label and l = "a" and (x, v) in r and v >= 1 } } }
+        \\require ranged { forall x in t { exists v { (x, v) in r and v >= 1 } } }
+        \\require nested { forall x where x in t { forall l where (x, l) in label { exists v { (x, v) in r and v >= 1 } } } }
+        \\require keysFromDecisions { forall x where (x, _) in r { exists v { (x, v) in r and v >= 1 } } }
+        \\require single { exists v { (8, v) in r and v >= 1 } }
     ));
 }
 
@@ -1638,6 +1638,9 @@ test "a cast to an entity is checked; its report holds the values reaching it th
         \\define Plant$as3($key: string)
         \\  body: exists $other { Plant($key, $other) }
         \\
+        \\define Plant$keys($key: string)
+        \\  body: exists $other { Plant($key, $other) }
+        \\
         \\define Plant$as0$missing($value: string)
         \\  body: exists id { site(id, "plant") and $value := id and not (Plant$as0($value)) }
         \\
@@ -1650,11 +1653,11 @@ test "a cast to an entity is checked; its report holds the values reaching it th
     , renderSource(
         \\entity Plant(id: string) { cap: f64 }
         \\define site(id: string) -> (kind: string) { ("a", "plant"); ("b", "store") }
-        \\define plants(p: Plant) { exists id { site(id, "plant") and p = id as Plant } }
-        \\define big(id: string) { site(id, "plant") and (id as Plant).cap > 6.0 }
-        \\define same(p: Plant) { Plant(p, _) and p = p as Plant }
-        \\choose x(p: Plant) -> (v: continuous) { Plant(p, _) }
-        \\require r { forall id where site(id, "plant") { x[id as Plant] <= 1.0 } }
+        \\define plants(p: Plant) { exists id { (id, "plant") in site and p = id as Plant } }
+        \\define big(id: string) { (id, "plant") in site and (id as Plant).cap > 6.0 }
+        \\define same(p: Plant) { (p, _) in Plant and p = p as Plant }
+        \\choose x(p: Plant) -> (v: continuous) { (p, _) in Plant }
+        \\require r { forall id where (id, "plant") in site { x[id as Plant] <= 1.0 } }
     ));
 }
 
@@ -1859,7 +1862,7 @@ test "a max or min bounding a requirement is one constraint per element; abs, ma
         \\require bottom { forall k in 1..3 { min { x[i] for i where i in item and i != k } >= peak[] } }
         \\require near { forall i in item { peak[] >= std::math::abs(x[i] - item[i]) } }
         \\require under { forall i in item { x[i] <= std::math::min(item[i], peak[]) } }
-        \\define data(m: f64) { m = max { w for i, w where item(i, w) } orelse 0.0 }
+        \\define data(m: f64) { m = max { w for i, w where (i, w) in item } orelse 0.0 }
     ));
 }
 
@@ -1920,8 +1923,8 @@ test "entity parameters get their keys from body bindings or data" {
         \\define big(p: Plant) { p.cap > 5.0 }
         \\define next(j: Op) -> (n: Op) { j in Op and n.plant = j.plant and n.step = j.step + 1 }
         \\define site(s: Plant) { "a"; "c" }
-        \\define named(p: Plant) { site(p) }
-        \\define total(p: Plant, t: f64) { p in Plant and t = std::sum { c for c where Plant(p, c) } }
+        \\define named(p: Plant) { p in site }
+        \\define total(p: Plant, t: f64) { p in Plant and t = std::sum { c for c where (p, c) in Plant } }
     ));
 }
 

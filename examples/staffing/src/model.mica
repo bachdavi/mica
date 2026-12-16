@@ -61,15 +61,15 @@ module domain {
     use source::{Task, Worker, eligible, precedes, unavailable};
 
     // Conjunction joins on shared variables; negation removes unavailable
-    // pairs. `eligible` has two values, so a call binds the cost.
+    // pairs. Match the full row of `eligible` to bind just the cost.
     define candidate(w: Worker, t: Task) -> (cost: f64) {
-        eligible(w, t, cost, _) and
-        not unavailable(w, t)
+        (w, t, cost, _) in eligible and
+        not (w, t) in unavailable
     }
 
-    // A call lists every column; `_` skips one.
+    // Match the preference flag and skip the cost with `_`.
     define preferredPair(w: Worker, t: Task) {
-        eligible(w, t, _, true)
+        (w, t, _, true) in eligible
     }
 
     // A keyed lookup: `policy["overtime_penalty"]`.
@@ -88,12 +88,12 @@ module domain {
 
     // Repeated definitions form a union. Positive recursion models reachability.
     define upstream(a: Task, b: Task) {
-        precedes(a, b)
+        (a, b) in precedes
     }
     define upstream(a: Task, c: Task) {
         exists b {
-            upstream(a, b) and
-            precedes(b, c)
+            (a, b) in upstream and
+            (b, c) in precedes
         }
     }
 
@@ -103,7 +103,7 @@ module domain {
     }
     define terminalTask(t: Task) {
         t in Task and forall other in Task {
-            not precedes(t, other)
+            not (t, other) in precedes
         }
     }
 }
@@ -207,7 +207,7 @@ module plan {
     // `where` states what the sum ranges: every preferred pair. One that is
     // no candidate has no decision, and counts 0.
     maximize preferredAssignments {
-        sum { assigned[w, t] orelse 0.0 for w, t where preferredPair(w, t) }
+        sum { assigned[w, t] orelse 0.0 for w, t where (w, t) in preferredPair }
     }
 
     output assignment {

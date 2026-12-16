@@ -225,7 +225,8 @@ pub fn findSelections(a: *Analyzer) Error!void {
         if (selection(a, id) != null or change_analysis.findDelta(a, id) != null or def.headless) continue;
         const body = a.ungrouped(def.body orelse continue);
         const args = try a.scratch.alloc(Ast.Node.Index, def.parameters.len);
-        const target = if (a.tree.fullCall(body)) |call| blk: {
+        const target = if (a.tree.fullMembership(body)) |call| blk: {
+            if (a.tree.nodeTag(call.name) != .relation_name) continue;
             if (args.len != call.arguments.len) continue;
             @memcpy(args, call.arguments);
             break :blk call.name;
@@ -331,7 +332,7 @@ pub fn weightSelection(a: *Analyzer, ref: Ref, locals: *std.ArrayList(Ref)) Erro
 ///
 /// `d.field orelse default` is the field where `d` has a row and `default`
 /// where it has none: `E(d, ..., result, ...) or (not E(d, _, ...) and
-/// result = default)`, as for a defaulted call argument.
+/// result = default)`.
 pub fn lowerField(a: *Analyzer, n: Ast.Node, default: ?Ast.Node.Index) Error!Ref {
     if (a.choices.declarations.items.len == 0 or default != null) return lookups.fieldValue(a, n, default);
     const mark = a.lowering.pending.items.len;

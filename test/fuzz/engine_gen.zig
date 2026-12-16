@@ -232,7 +232,7 @@ const Gen = struct {
             try head.writer.print("{s}c{d}: {t}", .{ if (c == 0) "" else if (keyed and c == 1) ") -> (" else ", ", c, ty });
             try args.writer.print("{s}c{d}", .{ if (c == 0) "" else ", ", c });
         }
-        const literal_reader = try g.print("{s}\ndefine {s}({s}) {{ raw_{s}({s}) }}", .{ raw.written(), name, head.written(), name, args.written() });
+        const literal_reader = try g.print("{s}\ndefine {s}({s}) {{ ({s}) in raw_{s} }}", .{ raw.written(), name, head.written(), args.written(), name });
         const csv_reader = try g.print("define {s}({s}) {{ @\"csv://{s}\"({s}) }}", .{ name, head.written(), name, args.written() });
         try g.decls.append(g.a, if (g.coin()) .{ .o = literal_reader, .v = csv_reader } else .{ .o = csv_reader, .v = literal_reader });
         try g.rels.append(g.a, .{ .name = name, .cols = cols, .rows = @floatFromInt(rows), .keyed = keyed });
@@ -311,7 +311,7 @@ const Body = struct {
     fn atom(b: *Body, rel: Rel, top: bool, force_reuse: bool) ![]const u8 {
         const g = b.g;
         var out: std.Io.Writer.Allocating = .init(g.a);
-        try out.writer.print("{s}(", .{rel.name});
+        try out.writer.writeByte('(');
         var binds_new = false;
         const start = b.vars.items.len;
         var complete = true;
@@ -339,7 +339,7 @@ const Body = struct {
             try out.writer.writeAll(v.name);
             binds_new = true;
         }
-        try out.writer.writeByte(')');
+        try out.writer.print(") in {s}", .{rel.name});
         if (complete) for (b.vars.items[start..]) |*v| {
             v.group_key = true;
         };
@@ -381,7 +381,7 @@ const Body = struct {
         };
     }
 
-    /// `t = kind { value for ... where r(...) [and q(...)] } [orelse default]`
+    /// `t = kind { value for ... where (...) in r [and (...) in q] } [orelse default]`
     /// binding `t`: anchored on a bound variable sometimes, and sometimes over
     /// a join of two calls. `min`, `max` and `avg` need a default.
     fn aggregate(b: *Body, top: bool) !?Item {
@@ -417,7 +417,7 @@ const Body = struct {
                 try inner.append(g.a, v);
                 try args.writer.writeAll(v.name);
             }
-            try atoms.append(g.a, try g.print("{s}({s})", .{ rel.name, args.written() }));
+            try atoms.append(g.a, try g.print("({s}) in {s}", .{ args.written(), rel.name }));
         }
         if (inner.items.len == 0) return null;
         var value: ?Var = null;
@@ -807,10 +807,10 @@ fn recursion(g: *Gen) !void {
         try base.writer.print("{s}{s}", .{ sep, if (c == i) "x" else if (c == j) "y" else "_" });
         try step.writer.print("{s}{s}", .{ sep, if (c == i) "y" else if (c == j) "z" else "_" });
     }
-    try g.decls.append(g.a, try g.same("define {s}(x: {t}, y: {t}) {{ {s}({s}) }}", .{ name, ty, ty, rel.name, base.written() }));
+    try g.decls.append(g.a, try g.same("define {s}(x: {t}, y: {t}) {{ ({s}) in {s} }}", .{ name, ty, ty, base.written(), rel.name }));
     try g.decls.append(g.a, .{
-        .o = try g.print("define {s}(x: {t}, z: {t}) {{ exists y {{ {s}(x, y) and {s}({s}) }} }}", .{ name, ty, ty, name, rel.name, step.written() }),
-        .v = try g.print("define {s}(x: {t}, z: {t}) {{ exists y {{ {s}({s}) and {s}(x, y) }} }}", .{ name, ty, ty, rel.name, step.written(), name }),
+        .o = try g.print("define {s}(x: {t}, z: {t}) {{ exists y {{ (x, y) in {s} and ({s}) in {s} }} }}", .{ name, ty, ty, name, step.written(), rel.name }),
+        .v = try g.print("define {s}(x: {t}, z: {t}) {{ exists y {{ ({s}) in {s} and (x, y) in {s} }} }}", .{ name, ty, ty, step.written(), rel.name, name }),
     });
     const cols = try g.a.alloc(Ty, 2);
     cols[0] = ty;
@@ -922,8 +922,8 @@ fn update(g: *Gen, rel: Rel) !void {
         for (olds[1..]) |o| try quantified.append(g.a, o.name);
         const names = try std.mem.join(g.a, ", ", quantified.items);
         body = .{
-            .o = try g.print("exists {s} {{ {s}({s}) and {s} }}", .{ names, rel.name, old.written(), body.o }),
-            .v = try g.print("exists {s} {{ {s} and {s}({s}) }}", .{ names, body.v, rel.name, old.written() }),
+            .o = try g.print("exists {s} {{ ({s}) in {s} and {s} }}", .{ names, old.written(), rel.name, body.o }),
+            .v = try g.print("exists {s} {{ {s} and ({s}) in {s} }}", .{ names, body.v, old.written(), rel.name }),
         };
     }
     try g.decls.append(g.a, .{
@@ -935,13 +935,13 @@ fn update(g: *Gen, rel: Rel) !void {
 /// A call of `rel` with `names[i]` at column `columns[i]` and `_` elsewhere.
 fn callAt(g: *Gen, rel: Rel, columns: []const usize, names: []const []const u8) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(g.a);
-    try out.writer.print("{s}(", .{rel.name});
+    try out.writer.writeByte('(');
     for (0..rel.cols.len) |c| {
         if (c != 0) try out.writer.writeAll(", ");
         const at = std.mem.indexOfScalar(usize, columns, c);
         try out.writer.writeAll(if (at) |i| names[i] else "_");
     }
-    try out.writer.writeByte(')');
+    try out.writer.print(") in {s}", .{rel.name});
     return out.written();
 }
 
@@ -1057,7 +1057,7 @@ fn comparison(g: *Gen, lhs: []const u8, op: []const u8, rhs: []const u8) !Item {
 /// a grouped sum over a join, a decision bounded by data; and
 /// decision-dependent defs with data coefficients. Their instances are
 /// selected by a table's rows (some columns keys), by the keys of a decision
-/// (`x(k, _)`; data the constraint reads may then lack a row, a false
+/// (`(k, _) in x`; data the constraint reads may then lack a row, a false
 /// instance), by `domain` under more tests (`selectingPart`), by a nested
 /// `forall`, or by a one-column relation.
 fn requirements(g: *Gen, key: Ty, decisions: usize, domain: []const u8) !void {
@@ -1067,7 +1067,7 @@ fn requirements(g: *Gen, key: Ty, decisions: usize, domain: []const u8) !void {
         const i = g.below(decisions);
         const x = try g.print("x{d}", .{i});
         const name = try g.print("req{d}", .{r});
-        const keys_of_x = try g.same("{s}(k, _)", .{x});
+        const keys_of_x = try g.same("(k, _) in {s}", .{x});
         const c = try g.print("{d}.5", .{g.below(20)});
         switch (g.below(10)) {
             // A data coefficient, a division by data, or a bound from data.
@@ -1079,19 +1079,19 @@ fn requirements(g: *Gen, key: Ty, decisions: usize, domain: []const u8) !void {
                     try comparison(g, if (g.coin()) "w * v" else "v / w", ops[g.below(ops.len)], c);
                 switch (g.below(3)) {
                     // The keys the table has.
-                    0 => try require(g, name, .{ .keys = &.{k}, .selecting = try g.same("{s}", .{try callAt(g, t.rel, &.{t.key}, &.{"k"})}) }, &.{ "v", "w" }, &.{ try g.same("{s}(k, v)", .{x}), row, test_ }),
+                    0 => try require(g, name, .{ .keys = &.{k}, .selecting = try g.same("{s}", .{try callAt(g, t.rel, &.{t.key}, &.{"k"})}) }, &.{ "v", "w" }, &.{ try g.same("(k, v) in {s}", .{x}), row, test_ }),
                     // The keys of the decision: the table's row is asserted.
-                    1 => try require(g, name, .{ .keys = &.{k}, .selecting = keys_of_x }, &.{ "v", "w" }, &.{ try g.same("{s}(k, v)", .{x}), row, test_ }),
+                    1 => try require(g, name, .{ .keys = &.{k}, .selecting = keys_of_x }, &.{ "v", "w" }, &.{ try g.same("(k, v) in {s}", .{x}), row, test_ }),
                     // The table's rows: the data value is a key too.
-                    else => try require(g, name, .{ .keys = &.{ k, .{ .name = "w", .ty = .f64 } }, .selecting = row }, &.{"v"}, &.{ try g.same("{s}(k, v)", .{x}), test_ }),
+                    else => try require(g, name, .{ .keys = &.{ k, .{ .name = "w", .ty = .f64 } }, .selecting = row }, &.{"v"}, &.{ try g.same("(k, v) in {s}", .{x}), test_ }),
                 }
             },
             // Two decisions of one key.
             2 => {
                 const y = try g.print("x{d}", .{g.below(decisions)});
                 try require(g, name, .{ .keys = &.{k}, .selecting = keys_of_x }, &.{ "a", "b" }, &.{
-                    try g.same("{s}(k, a)", .{x}),
-                    try g.same("{s}(k, b)", .{y}),
+                    try g.same("(k, a) in {s}", .{x}),
+                    try g.same("(k, b) in {s}", .{y}),
                     try comparison(g, try g.print("a - {d}.0 * b", .{g.below(4)}), ops[g.below(ops.len)], c),
                 });
             },
@@ -1103,7 +1103,7 @@ fn requirements(g: *Gen, key: Ty, decisions: usize, domain: []const u8) !void {
                     break :blk .{ .o = try g.print("(exists k {{ {s} }})", .{s.o}), .v = try g.print("(exists k {{ {s} }})", .{s.v}) };
                 } else null;
                 try require(g, name, .{ .selecting = antecedent }, &.{"t"}, &.{
-                    try g.same("t = avg {{ v for k, v where {s}(k, v) }} orelse -1.0", .{x}),
+                    try g.same("t = avg {{ v for k, v where (k, v) in {s} }} orelse -1.0", .{x}),
                     try comparison(g, "t", ops[g.below(2)], c),
                 });
             },
@@ -1111,14 +1111,14 @@ fn requirements(g: *Gen, key: Ty, decisions: usize, domain: []const u8) !void {
             4 => if (tableWith(g, key, null)) |t| {
                 const group: Var = .{ .name = "q", .ty = t.rel.cols[t.other] };
                 try require(g, name, .{ .keys = &.{group}, .selecting = try g.same("{s}", .{try callAt(g, t.rel, &.{t.other}, &.{"q"})}) }, &.{"t"}, &.{
-                    try g.same("t = sum {{ v for k, v where {s} and {s}(k, v) }}", .{ try callAt(g, t.rel, &.{ t.key, t.other }, &.{ "k", "q" }), x }),
+                    try g.same("t = sum {{ v for k, v where {s} and (k, v) in {s} }}", .{ try callAt(g, t.rel, &.{ t.key, t.other }, &.{ "k", "q" }), x }),
                     try comparison(g, "t", ops[g.below(2)], c),
                 });
             },
             // Keys selected as a rule's body would: the decision's own keys
             // under more tests.
             6 => try require(g, name, .{ .keys = &.{k}, .selecting = try selectingPart(g, k, domain) }, &.{"v"}, &.{
-                try g.same("{s}(k, v)", .{x}),
+                try g.same("(k, v) in {s}", .{x}),
                 try comparison(g, "v", ops[g.below(ops.len)], c),
             }),
             // A nested `forall`: for each key, the rows of a table it joins.
@@ -1130,7 +1130,7 @@ fn requirements(g: *Gen, key: Ty, decisions: usize, domain: []const u8) !void {
                     .inner_keys = &.{other},
                     .inner = try g.same("{s}", .{try callAt(g, t.rel, &.{ t.key, t.other }, &.{ "k", "o" })}),
                 }, &.{"v"}, &.{
-                    try g.same("{s}(k, v)", .{x}),
+                    try g.same("(k, v) in {s}", .{x}),
                     try comparison(g, "v", ops[g.below(2)], c),
                 });
             },
@@ -1141,8 +1141,8 @@ fn requirements(g: *Gen, key: Ty, decisions: usize, domain: []const u8) !void {
                 for (g.rels.items) |rel| if (rel.cols.len == 1 and rel.cols[0] == key and (unary == null or g.coin())) {
                     unary = rel;
                 };
-                if (unary) |rel| try require(g, name, .{ .keys = &.{k}, .selecting = try g.same("{s}(k)", .{rel.name}), .range = rel.name }, &.{"v"}, &.{
-                    try g.same("{s}(k, v)", .{x}),
+                if (unary) |rel| try require(g, name, .{ .keys = &.{k}, .selecting = try g.same("k in {s}", .{rel.name}), .range = rel.name }, &.{"v"}, &.{
+                    try g.same("(k, v) in {s}", .{x}),
                     try comparison(g, "v", ops[g.below(2)], c),
                 });
             },
@@ -1151,8 +1151,8 @@ fn requirements(g: *Gen, key: Ty, decisions: usize, domain: []const u8) !void {
                 const s = try g.relName("cost");
                 const call = try callAt(g, t.rel, &.{ t.key, t.other }, &.{ "k", "w" });
                 try g.decls.append(g.a, .{
-                    .o = try g.print("define {s} -> (t: f64) {{ t = sum {{ w * v + {s} for k, v, w where {s}(k, v) and {s} }} }}", .{ s, c, x, call }),
-                    .v = try g.print("define {s} -> (t: f64) {{ sum {{ {s} + v * w for w, v, k where {s} and {s}(k, v) }} = t }}", .{ s, c, call, x }),
+                    .o = try g.print("define {s} -> (t: f64) {{ t = sum {{ w * v + {s} for k, v, w where (k, v) in {s} and {s} }} }}", .{ s, c, x, call }),
+                    .v = try g.print("define {s} -> (t: f64) {{ sum {{ {s} + v * w for w, v, k where {s} and (k, v) in {s} }} = t }}", .{ s, c, call, x }),
                 });
                 try g.symbolic.append(g.a, s);
             },
@@ -1174,35 +1174,35 @@ fn model(g: *Gen) !void {
     const decisions = g.range(1, 3);
     for (0..decisions) |i| {
         const kind = ([_][]const u8{ "continuous", "integer", "binary" })[g.below(3)];
-        try g.decls.append(g.a, try g.same("choose x{d}(k: {t}) -> (v: {s}) {{ {s}(k{s}) and v >= 0.0 and v <= {d}.0 }}", .{ i, key, kind, rel.name, rest.written(), g.range(1, 9) }));
+        try g.decls.append(g.a, try g.same("choose x{d}(k: {t}) -> (v: {s}) {{ (k{s}) in {s} and v >= 0.0 and v <= {d}.0 }}", .{ i, key, kind, rest.written(), rel.name, g.range(1, 9) }));
         // Compare direct arithmetic with the same expression expanded
         // from a function in the aggregate's scope.
         const name = try g.relName("s");
         const scale = g.below(4);
         try g.decls.append(g.a, .{
-            .o = try g.print("define {s} -> (t: f64) {{ t = sum {{ {d}.5 * v for k, v where x{d}(k, v) }} }}", .{ name, scale, i }),
-            .v = try g.print("function scale{d}(v: f64) -> f64 {{ v * {d}.5 }}\ndefine {s} -> (t: f64) {{ sum {{ scale{d}(v) for v, k where x{d}(k, v) }} = t }}", .{ i, scale, name, i, i }),
+            .o = try g.print("define {s} -> (t: f64) {{ t = sum {{ {d}.5 * v for k, v where (k, v) in x{d} }} }}", .{ name, scale, i }),
+            .v = try g.print("function scale{d}(v: f64) -> f64 {{ v * {d}.5 }}\ndefine {s} -> (t: f64) {{ sum {{ scale{d}(v) for v, k where (k, v) in x{d} }} = t }}", .{ i, scale, name, i, i }),
         });
         try g.symbolic.append(g.a, name);
         // A lower bound for every key of the decision.
-        if (g.coin()) try require(g, try g.print("low{d}", .{i}), .{ .keys = &.{.{ .name = "k", .ty = key }}, .selecting = try g.same("x{d}(k, _)", .{i}) }, &.{"v"}, &.{
-            try g.same("x{d}(k, v)", .{i}),
+        if (g.coin()) try require(g, try g.print("low{d}", .{i}), .{ .keys = &.{.{ .name = "k", .ty = key }}, .selecting = try g.same("(k, _) in x{d}", .{i}) }, &.{"v"}, &.{
+            try g.same("(k, v) in x{d}", .{i}),
             try comparison(g, "v", ">=", "0.5"),
         });
     }
-    try requirements(g, key, decisions, try g.print("{s}(k{s})", .{ rel.name, rest.written() }));
+    try requirements(g, key, decisions, try g.print("(k{s}) in {s}", .{ rest.written(), rel.name }));
     const syms = g.symbolic.items;
     // Wrappers, unions tagged by data, and sums of aggregates.
     for (0..g.below(4)) |_| {
         const name = try g.relName("w");
         switch (g.below(3)) {
-            0 => try g.decls.append(g.a, try g.same("define {s} -> (t: f64) {{ {s}(t) }}", .{ name, syms[g.below(syms.len)] })),
+            0 => try g.decls.append(g.a, try g.same("define {s} -> (t: f64) {{ t in {s} }}", .{ name, syms[g.below(syms.len)] })),
             1 => {
                 const p = syms[g.below(syms.len)];
                 const q = syms[g.below(syms.len)];
                 try g.decls.append(g.a, .{
-                    .o = try g.print("define {s} -> (t: f64) {{ exists a, b {{ {s}(a) and {s}(b) and t = a + b }} }}", .{ name, p, q }),
-                    .v = try g.print("define {s} -> (t: f64) {{ exists b, a {{ t = b + a and {s}(b) and {s}(a) }} }}", .{ name, q, p }),
+                    .o = try g.print("define {s} -> (t: f64) {{ exists a, b {{ a in {s} and b in {s} and t = a + b }} }}", .{ name, p, q }),
+                    .v = try g.print("define {s} -> (t: f64) {{ exists b, a {{ t = b + a and b in {s} and a in {s} }} }}", .{ name, q, p }),
                 });
             },
             else => {
@@ -1212,7 +1212,7 @@ fn model(g: *Gen) !void {
                 var branches: std.ArrayList(Item) = .empty;
                 for (0..g.range(2, 4)) |i| {
                     const s = syms[g.below(syms.len)];
-                    try branches.append(g.a, .{ .o = try g.print("(n = \"l{d}\" and {s}(c))", .{ i, s }), .v = try g.print("({s}(c) and \"l{d}\" = n)", .{ s, i }) });
+                    try branches.append(g.a, .{ .o = try g.print("(n = \"l{d}\" and c in {s})", .{ i, s }), .v = try g.print("(c in {s} and \"l{d}\" = n)", .{ s, i }) });
                 }
                 var o: std.Io.Writer.Allocating = .init(g.a);
                 var v: std.Io.Writer.Allocating = .init(g.a);
@@ -1225,8 +1225,8 @@ fn model(g: *Gen) !void {
                     .v = try g.print("define {s}(n: string, c: f64) {{ {s} }}", .{ line, v.written() }),
                 });
                 try g.decls.append(g.a, .{
-                    .o = try g.print("define {s} -> (t: f64) {{ t = sum {{ c for n, c where {s}(n, c) }} }}", .{ name, line }),
-                    .v = try g.print("define {s} -> (t: f64) {{ sum {{ c for c, n where {s}(n, c) }} = t }}", .{ name, line }),
+                    .o = try g.print("define {s} -> (t: f64) {{ t = sum {{ c for n, c where (n, c) in {s} }} }}", .{ name, line }),
+                    .v = try g.print("define {s} -> (t: f64) {{ sum {{ c for c, n where (n, c) in {s} }} = t }}", .{ name, line }),
                 });
             },
         }
@@ -1236,7 +1236,7 @@ fn model(g: *Gen) !void {
         const s = g.symbolic.items[g.below(g.symbolic.items.len)];
         const limit = g.range(1, 50);
         try require(g, "cap", .{}, &.{"t"}, &.{
-            try g.same("{s}(t)", .{s}),
+            try g.same("t in {s}", .{s}),
             try comparison(g, "t", "<=", try g.print("{d}.0", .{limit})),
         });
     }

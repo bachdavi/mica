@@ -580,9 +580,9 @@ fn endToEnd(gpa: Allocator, a: Allocator, d: Draw, text: []const u8, source: ext
     }
     try w.writeAll(") }\ndefine n(k: u64) { k = std::count { for ");
     for (0..source.types.len) |i| try w.print("{s}v{d}", .{ if (i == 0) "" else ", ", i });
-    try w.writeAll(" where t(");
+    try w.writeAll(" where (");
     for (0..source.types.len) |i| try w.print("{s}v{d}", .{ if (i == 0) "" else ", ", i });
-    try w.writeAll(") } }\n");
+    try w.writeAll(") in t } }\n");
     const program = try a.dupeSentinel(u8, model.written(), 0);
 
     var tree = try Ast.parse(gpa, program);

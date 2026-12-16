@@ -142,10 +142,6 @@ pub const Node = struct {
         /// takes two (`argmin { item, cost for ... }`). main_token is `,`;
         /// node_and_node holds both.
         reducer_arguments,
-        /// `value orelse default`, an argument of a relation call: `default`
-        /// when the call has no row for its other arguments. main_token is
-        /// `orelse`; node_and_node holds value and default.
-        defaulted,
         /// `d.storage orelse 0.0`, `cost[k] orelse 0.0`: the field or read where
         /// its row exists, else the default. main_token is `orelse`;
         /// node_and_node holds the `field` or `read` node and the default.
@@ -215,7 +211,6 @@ pub const Error = struct {
         expected_token,
         expected_literal,
         expected_term,
-        expected_comparison,
         /// `p(x) and n.icu`: a term where a condition belongs.
         invalid_token,
         /// A definition with parameters whose body is literal rows.
@@ -225,6 +220,7 @@ pub const Error = struct {
         objective_head,
         /// `minimize cost { a + b for a, b where ... }`: an objective is a term.
         objective_formula,
+        empty_definition_head,
         /// `require name(...)` or `expect name(...)`: neither has a head.
         instances_head,
         /// `forall a, b in relation`: several variables need parentheses.
@@ -248,27 +244,15 @@ pub const Error = struct {
     };
 };
 
-// TODO (dba) Can be removed.
-pub const ParseOptions = struct {
-    /// Off only to migrate sources written before head types were required
-    /// (`mica fmt --add-types`); analysis then infers the missing types.
-    require_parameter_types: bool = true,
-};
-
 /// Like std.zig.Ast.parse, syntax errors are stored in the returned tree.
 /// Source must outlive the tree. Nodes are usable only when errors is empty.
 pub fn parse(gpa: std.mem.Allocator, source: [:0]const u8) std.mem.Allocator.Error!Ast {
-    return parseWithOptions(gpa, source, .{});
-}
-
-pub fn parseWithOptions(gpa: std.mem.Allocator, source: [:0]const u8, options: ParseOptions) std.mem.Allocator.Error!Ast {
     const status = progress.start("Parsing", 0);
     defer status.end();
     const block = profile.beginBlockWithBandwidth("ast.parse", source.len);
     defer profile.endBlock(block);
     var p = try Parse.init(gpa, source);
     defer p.deinit();
-    p.require_parameter_types = options.require_parameter_types;
     p.parseRoot() catch |err| switch (err) {
         error.ParseError => {},
         error.OutOfMemory => return error.OutOfMemory,
@@ -385,6 +369,17 @@ pub fn isPredicateTag(tag: Node.Tag) bool {
     };
 }
 
+/// The terms tested by `in`, or names introduced by a ranged quantifier.
+/// A single term borrows its slot in the AST just like a tuple borrows its span.
+pub fn fullMembership(tree: *const Ast, index: Node.Index) ?full.Call {
+    if (tree.fullQuantifier(index)) |q| return .{ .name = q.relation orelse return null, .arguments = q.variables };
+    if (tree.nodeTag(index) != .range_binding) return null;
+    const pair = &tree.nodes.items(.data)[index].node_and_node;
+    var lhs = &pair[0];
+    while (tree.nodeTag(lhs.*) == .grouped) lhs = &tree.nodes.items(.data)[lhs.*].node;
+    return .{ .name = pair[1], .arguments = tree.listItems(lhs.*) orelse lhs[0..1] };
+}
+
 pub fn fullCall(tree: *const Ast, index: Node.Index) ?full.Call {
     if (tree.nodeTag(index) != .call) return null;
     const data = tree.nodeData(index).call;
@@ -431,7 +426,7 @@ pub fn firstToken(tree: *const Ast, index: Node.Index) TokenIndex {
     while (true) {
         const n = tree.node(current);
         switch (n.tag) {
-            .add, .subtract, .multiply, .divide, .remainder, .range, .range_domain, .range_binding, .defaulted, .field_default, .reducer_arguments, .implies, .logical_or, .logical_and, .equal, .not_equal, .less, .less_equal, .greater, .greater_equal, .field, .cast => current = n.data.node_and_node[0],
+            .add, .subtract, .multiply, .divide, .remainder, .range, .range_domain, .range_binding, .field_default, .reducer_arguments, .implies, .logical_or, .logical_and, .equal, .not_equal, .less, .less_equal, .greater, .greater_equal, .field, .cast => current = n.data.node_and_node[0],
             else => return n.main_token,
         }
     }
@@ -449,7 +444,7 @@ pub fn lastToken(tree: *const Ast, index: Node.Index) TokenIndex {
             .block => current = n.data.block.body,
             .conditional => return n.data.conditional.end + offset,
             .identifier, .integer, .float, .string, .boolean => return n.main_token + offset,
-            .add, .subtract, .multiply, .divide, .remainder, .range, .range_domain, .range_binding, .defaulted, .field_default, .reducer_arguments, .implies, .logical_or, .logical_and, .equal, .not_equal, .less, .less_equal, .greater, .greater_equal, .field, .cast => current = n.data.node_and_node[1],
+            .add, .subtract, .multiply, .divide, .remainder, .range, .range_domain, .range_binding, .field_default, .reducer_arguments, .implies, .logical_or, .logical_and, .equal, .not_equal, .less, .less_equal, .greater, .greater_equal, .field, .cast => current = n.data.node_and_node[1],
             .logical_not, .is_true, .negate => current = n.data.node,
             .grouped => {
                 offset += 1;
@@ -551,6 +546,7 @@ pub fn tokensOnSameLine(tree: *const Ast, a: TokenIndex, b: TokenIndex) bool {
 pub fn renderError(tree: *const Ast, diagnostic: Error, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     switch (diagnostic.tag) {
         .invalid_token => return writer.writeAll("invalid token"),
+        .empty_definition_head => return writer.writeAll("a relation needs at least one column; for a condition write `define ready -> bool { ... }`"),
         .forall_domain => return writer.writeAll("a `forall` states its domain: forall x in relation { ... }, or forall x, y where formula { ... }"),
         .binder_term => return writer.writeAll("`forall`, `exists` and `for` declare variables: write names here, e.g. forall k in r { ... } or forall (a, b) in r { ... }; to test a term, write `k + 1 in r` as a formula, e.g. after `where`"),
         .reducer_default_inside => return writer.writeAll("a reducer's default follows its braces: `min { ... } orelse 0.0`"),
@@ -563,7 +559,7 @@ pub fn renderError(tree: *const Ast, diagnostic: Error, writer: *std.Io.Writer) 
         .empty_rows => return writer.writeAll("a definition without parameters lists literal rows and needs at least one; arity comes from the rows"),
         .missing_parameter_type => {
             const name = tree.tokenSlice(diagnostic.token - 1);
-            return writer.print("head parameter '{s}' needs a type, e.g. {s}: i64; `mica fmt --add-types` adds inferred ones", .{ name, name });
+            return writer.print("head parameter '{s}' needs a type, e.g. {s}: i64", .{ name, name });
         },
         .typed_external_column => return writer.writeAll("external columns take their types from the definition; remove the `: type`"),
         .reducer_for => {
@@ -577,13 +573,12 @@ pub fn renderError(tree: *const Ast, diagnostic: Error, writer: *std.Io.Writer) 
         .expected_token => tokenSymbol(diagnostic.expected_tag.?),
         .expected_literal => "literal",
         .expected_term => "identifier or literal",
-        .expected_comparison => "comparison operator",
-        .invalid_token, .file_module_qualified, .rows_need_headless, .objective_head, .objective_formula, .instances_head, .tuple_parentheses, .forall_domain, .binder_term, .reducer_default_inside, .reducer_for, .empty_rows, .missing_parameter_type, .typed_external_column, .default_parentheses => unreachable,
+        .empty_definition_head, .invalid_token, .file_module_qualified, .rows_need_headless, .objective_head, .objective_formula, .instances_head, .tuple_parentheses, .forall_domain, .binder_term, .reducer_default_inside, .reducer_for, .empty_rows, .missing_parameter_type, .typed_external_column, .default_parentheses => unreachable,
     };
     const found = tree.tokenTag(diagnostic.token);
     try writer.print("expected {s}, found {s}", .{ expected, tokenSymbol(found) });
     if (found == .paren_open and diagnostic.token > 0 and tree.tokenTag(diagnostic.token - 1) == .identifier)
-        try writer.print("; to read a value use brackets, e.g. `{s}[x]`; parentheses call a relation", .{tree.tokenSlice(diagnostic.token - 1)});
+        try writer.print("; to read a value use brackets, e.g. `{s}[x]`; parentheses call a function", .{tree.tokenSlice(diagnostic.token - 1)});
     // `define count(key: i64)`: a keyword where a name belongs.
     if (diagnostic.tag == .expected_token and diagnostic.expected_tag.? == .identifier and isKeyword(found))
         try writer.print("; {s} is a keyword and cannot be a name", .{tokenSymbol(found)});
@@ -660,7 +655,7 @@ fn tokenSymbol(tag: Token.Tag) []const u8 {
 }
 
 test "module declarations and qualified names retain exact source ranges" {
-    var tree = try Ast.parse(std.testing.allocator, "module app :: data { use std::math::{sqrt,exp}; define doc(x: i64) { x = 1 } } define out(x: i64) { app :: data :: doc(x) }");
+    var tree = try Ast.parse(std.testing.allocator, "module app :: data { use std::math::{sqrt,exp}; define doc(x: i64) { x = 1 } } define out(x: i64) { x in app :: data :: doc }");
     defer tree.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), tree.errors.items.len);
     const declarations = tree.rootDecls();
@@ -670,20 +665,20 @@ test "module declarations and qualified names retain exact source ranges" {
     try std.testing.expectEqualStrings("module app :: data { use std::math::{sqrt,exp}; define doc(x: i64) { x = 1 } }", tree.getNodeSource(declarations[0]));
     const children = tree.span(ns.declarations);
     try std.testing.expectEqualStrings("use std::math::{sqrt,exp};", tree.getNodeSource(children[0]));
-    const call = tree.fullCall(tree.fullDefinition(declarations[1]).?.body.?).?;
+    const call = tree.fullMembership(tree.fullDefinition(declarations[1]).?.body.?).?;
     try std.testing.expectEqualStrings("app :: data :: doc", tree.getNodeSource(call.name));
 }
 
 test "model declaration views preserve keys decisions and exact source ranges" {
     const source =
-        \\choose choice(w: i64, t: i64) -> (x: binary) { candidate(w, t) }
-        \\choose timing(t: i64) -> (start: continuous, end: continuous) { task(t) }
+        \\choose choice(w: i64, t: i64) -> (x: binary) { (w, t) in candidate }
+        \\choose timing(t: i64) -> (start: continuous, end: continuous) { t in task }
         \\choose scalar -> (x: integer);
-        \\require bound { exists x { scalar(x) and x >= 0 } }
+        \\require bound { exists x { x in scalar and x >= 0 } }
         \\minimize cost { scalar[] }
         \\maximize reward { scalar[] }
         \\define worker(w: i64) { @"duckdb://planning.workers"(w, _, 1) }
-        \\require ordered { forall t in task { exists s, e { timing(t, s, e) and e >= s } } }
+        \\require ordered { forall t in task { exists s, e { (t, s, e) in timing and e >= s } } }
     ;
     var tree = try Ast.parse(std.testing.allocator, source);
     defer tree.deinit(std.testing.allocator);
@@ -711,12 +706,12 @@ test "model declaration views preserve keys decisions and exact source ranges" {
     try std.testing.expectEqualStrings("1", tree.getNodeSource(arguments[2]));
     const ordered = tree.fullDefinition(declarations[7]).?;
     try std.testing.expectEqual(@as(usize, 0), ordered.parameters.len);
-    try std.testing.expectEqualStrings("forall t in task { exists s, e { timing(t, s, e) and e >= s } }", tree.getNodeSource(ordered.body.?));
+    try std.testing.expectEqualStrings("forall t in task { exists s, e { (t, s, e) in timing and e >= s } }", tree.getNodeSource(ordered.body.?));
 }
 
 test "views and exact source ranges" {
     const source = "// header\ndefine ns :: p(x: i64,y: i64) { (x=1 and y=2) or (x=3 and y=4) }\ndefine empty(x: i64) {}\n" ++
-        "define q(x: i64) { exists y {ns::p(x,y) and not x = 0} }\n" ++
+        "define q(x: i64) { exists y {(x,y) in ns::p and not x = 0} }\n" ++
         "define r(x: i64) { forall y in ns::p {x < y or x >= 2} }\n";
     var tree = try Ast.parse(std.testing.allocator, source);
     defer tree.deinit(std.testing.allocator);
@@ -735,11 +730,11 @@ test "views and exact source ranges" {
     const exists = tree.fullQuantifier(tree.fullDefinition(defs[2]).?.body.?).?;
     try std.testing.expectEqual(@as(usize, 1), exists.variables.len);
     try std.testing.expect(exists.relation == null);
-    try std.testing.expectEqualStrings("{ns::p(x,y) and not x = 0}", tree.getNodeSource(exists.body));
+    try std.testing.expectEqualStrings("{(x,y) in ns::p and not x = 0}", tree.getNodeSource(exists.body));
     const conjunction = tree.nodeData(exists.body).node;
     const call_index = tree.nodeData(conjunction).node_and_node[0];
-    const call = tree.fullCall(call_index).?;
-    try std.testing.expectEqualStrings("ns::p(x,y)", tree.getNodeSource(call_index));
+    const call = tree.fullMembership(call_index).?;
+    try std.testing.expectEqualStrings("(x,y) in ns::p", tree.getNodeSource(call_index));
     try std.testing.expectEqual(@as(usize, 2), call.arguments.len);
     try std.testing.expectEqualStrings("not x = 0", tree.getNodeSource(tree.nodeData(conjunction).node_and_node[1]));
     const forall = tree.fullQuantifier(tree.fullDefinition(defs[3]).?.body.?).?;

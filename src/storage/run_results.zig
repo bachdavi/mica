@@ -708,11 +708,11 @@ test "results round-trip the solver model and the solve, as fromRun gives them" 
         \\use std::{sum};
         \\define route { ("a", 1, 2.5); ("a", 2, 4.0); ("b", 1, 1.0) }
         \\define source { "a"; "b" }
-        \\choose ship(s: string, t: i64) -> (n: integer, on: binary) { route(s, t, _) and n >= 0 }
-        \\require cap { forall s in source { exists total { total = sum { n for t, n where ship(s, t, n, _) } and total <= 10 } } }
-        \\require link { forall s, t where route(s, t, _) { exists n, o { ship(s, t, n, o) and n <= 10.0 * o } } }
-        \\require batch { forall s, t where route(s, t, _) { exists n, o { ship(s, t, n, o) and (o <= 0 or (n >= 2 and n <= 4)) } } }
-        \\minimize cost { sum { p * n + o for s, t, p, n, o where route(s, t, p) and ship(s, t, n, o) } }
+        \\choose ship(s: string, t: i64) -> (n: integer, on: binary) { (s, t, _) in route and n >= 0 }
+        \\require cap { forall s in source { exists total { total = sum { n for t, n where (s, t, n, _) in ship } and total <= 10 } } }
+        \\require link { forall s, t where (s, t, _) in route { exists n, o { (s, t, n, o) in ship and n <= 10.0 * o } } }
+        \\require batch { forall s, t where (s, t, _) in route { exists n, o { (s, t, n, o) in ship and (o <= 0 or (n >= 2 and n <= 4)) } } }
+        \\minimize cost { sum { p * n + o for s, t, p, n, o where (s, t, p) in route and (s, t, n, o) in ship } }
     );
     defer tree.deinit(gpa);
     var air = try Air.analyze(gpa, &tree);

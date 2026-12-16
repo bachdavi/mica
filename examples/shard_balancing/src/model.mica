@@ -86,7 +86,7 @@ module plan {
     }
     // Replicas that leave the server they run on today.
     define moves -> f64 {
-        sum { 1.0 - place[s, v] for s, v where current(s, v) }
+        sum { 1.0 - place[s, v] for s, v where (s, v) in current }
     }
 
     require replicated {
@@ -125,7 +125,7 @@ module plan {
         for (s, v) in place where place[s, v] > 0.5 {
             s,
             v,
-            change: if current(s, v) {
+            change: if (s, v) in current {
                 "kept"
             } else {
                 "new"

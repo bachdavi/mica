@@ -85,22 +85,22 @@ fn run(comptime scenario: Scenario, comptime location: std.builtin.SourceLocatio
     const groups = variable_count / 10;
     const model = switch (scenario) {
         .simple => "define threshold(t: f64) { exists i { i in 0..10 and t = i as f64 } } " ++
-            "require bound { forall k, t where domain(k) and threshold(t) { exists v { x(k,v) and v>=t } } }",
-        .weighted => "use std::{sum}; define coefficient(k: i64,c: f64) { domain(k) and c = (k*2+1) as f64 } " ++
-            "require capacity { forall k where domain(k) { exists c,v { coefficient(k,c) and x(k,v) and c*v+2*v<=1000000 } } } " ++
-            "minimize cost { sum { c*v for k, c, v where coefficient(k,c) and x(k,v) } }",
-        .aggregate => "use std::{sum}; define member(k: i64,g: i64) { domain(k) and g=k/10 } " ++
-            "define total(g: i64,t: f64) { group(g) and t = sum { v for k, v where member(k,g) and x(k,v) } } " ++
-            "require coverage { forall g where group(g) { exists t { total(g,t) and t>=5 } } } " ++
-            "minimize cost { sum { v for g, v where total(g,v) } }",
+            "require bound { forall k, t where k in domain and t in threshold { exists v { (k,v) in x and v>=t } } }",
+        .weighted => "use std::{sum}; define coefficient(k: i64,c: f64) { k in domain and c = (k*2+1) as f64 } " ++
+            "require capacity { forall k where k in domain { exists c,v { (k,c) in coefficient and (k,v) in x and c*v+2*v<=1000000 } } } " ++
+            "minimize cost { sum { c*v for k, c, v where (k,c) in coefficient and (k,v) in x } }",
+        .aggregate => "use std::{sum}; define member(k: i64,g: i64) { k in domain and g=k/10 } " ++
+            "define total(g: i64,t: f64) { g in group and t = sum { v for k, v where (k,g) in member and (k,v) in x } } " ++
+            "require coverage { forall g where g in group { exists t { (g,t) in total and t>=5 } } } " ++
+            "minimize cost { sum { v for g, v where (g,v) in total } }",
         // Decision contributions over a many-to-many join: each variable
         // contributes once per distinct link.
-        .joined => "use std::{sum}; define member(k: i64,g: i64) { domain(k) and g=k/10 } define link(k: i64,j: i64) { domain(k) and j in 0..4 } " ++
-            "define total(g: i64,t: f64) { group(g) and t = sum { v for k, j, v where member(k,g) and link(k,j) and x(k,v) } } " ++
-            "require coverage { forall g where group(g) { exists t { total(g,t) and t>=5 } } } " ++
-            "minimize cost { sum { v for g, v where total(g,v) } }",
+        .joined => "use std::{sum}; define member(k: i64,g: i64) { k in domain and g=k/10 } define link(k: i64,j: i64) { k in domain and j in 0..4 } " ++
+            "define total(g: i64,t: f64) { g in group and t = sum { v for k, j, v where (k,g) in member and (k,j) in link and (k,v) in x } } " ++
+            "require coverage { forall g where g in group { exists t { (g,t) in total and t>=5 } } } " ++
+            "minimize cost { sum { v for g, v where (g,v) in total } }",
     };
-    const source = try std.fmt.allocPrintSentinel(gpa, "define domain(k: i64) {{ k in 0..{d} }} define group(g: i64) {{ g in 0..{d} }} choose x(k: i64) -> (value: integer) {{ domain(k) }} {s}", .{ variable_count, groups, model }, 0);
+    const source = try std.fmt.allocPrintSentinel(gpa, "define domain(k: i64) {{ k in 0..{d} }} define group(g: i64) {{ g in 0..{d} }} choose x(k: i64) -> (value: integer) {{ k in domain }} {s}", .{ variable_count, groups, model }, 0);
     defer gpa.free(source);
     const expected: usize = switch (scenario) {
         .simple => variable_count * 10,
@@ -161,10 +161,10 @@ test "benchmark: grounding sibling function aggregates" {
     defer bench.deinit();
     const source =
         \\define group(g: i64) { g in 0..100 }
-        \\define member(g: i64, i: i64) { group(g) and i in 0..12 }
-        \\choose x(g: i64, i: i64) -> (v: continuous) { member(g, i) }
+        \\define member(g: i64, i: i64) { g in group and i in 0..12 }
+        \\choose x(g: i64, i: i64) -> (v: continuous) { (g, i) in member }
         \\function part(g: i64, n: i64) -> f64 {
-        \\    std::sum { v for i, v where x(g, i, v) and i = n }
+        \\    std::sum { v for i, v where (g, i, v) in x and i = n }
         \\}
         \\function total(g: i64) -> f64 {
         \\    part(g, 0) + part(g, 1) + part(g, 2) + part(g, 3) +
@@ -207,10 +207,10 @@ test "benchmark: grounding sparse staffing candidates" {
     defer bench.deinit();
     const count = bench.parameter("candidates", 20, 1_000_000);
     const source = try std.fmt.allocPrintSentinel(a, "define worker(w: i64) {{ w in 0..{d} }} define task(t: i64) {{ t in 0..{d} }} " ++
-        "define eligible(w: i64,t: i64) {{ worker(w) and t=w }} " ++
+        "define eligible(w: i64,t: i64) {{ w in worker and t=w }} " ++
         "define unavailable(w: i64,t: i64) {{ w=0 and t=0 }} " ++
-        "define candidate(w: i64,t: i64) {{ worker(w) and task(t) and eligible(w,t) and not unavailable(w,t) }} " ++
-        "choose assigned(w: i64,t: i64) -> (v: binary) {{ candidate(w,t) }}", .{ count, count }, 0);
+        "define candidate(w: i64,t: i64) {{ w in worker and t in task and (w,t) in eligible and not (w,t) in unavailable }} " ++
+        "choose assigned(w: i64,t: i64) -> (v: binary) {{ (w,t) in candidate }}", .{ count, count }, 0);
     defer a.free(source);
     bench.report("workers={d}, tasks={d}, eligible pairs={d}", .{ count, count, count - 1 });
     const counts = try ground(&bench, source, 1);
@@ -233,7 +233,7 @@ test "benchmark: grounding a requirement whose domain is a join" {
     const source = try std.fmt.allocPrintSentinel(a, "define demand(k: i64,n: f64) {{ k in 0..{d} and n=1.0 }} " ++
         "define eligible(k: i64) {{ k in 0..{d} }} " ++
         "choose x(k: i64) -> (v: binary) {{ k in 0..{d} }} " ++
-        "require cover {{ forall k where demand(k,_) and eligible(k) {{ exists n,v {{ demand(k,n) and x(k,v) and v=n }} }} }}", .{ count, count / 2, count }, 0);
+        "require cover {{ forall k where (k,_) in demand and k in eligible {{ exists n,v {{ (k,n) in demand and (k,v) in x and v=n }} }} }}", .{ count, count / 2, count }, 0);
     defer a.free(source);
     bench.report("keys={d}, instances={d}", .{ count, count / 2 });
     const counts = try ground(&bench, source, 1);
@@ -253,11 +253,11 @@ test "benchmark: disjunctions ground to big-M rows" {
     // starts, two tightened alternatives), so every instance lowers.
     const jobs = bench.parameter("jobs", 20, 200_000);
     const source = try std.fmt.allocPrintSentinel(gpa, "define job(j: i64) {{ j in 0..{d} }} " ++
-        "define next(i: i64, j: i64) {{ job(i) and j = i + 1 and j < {d} }} " ++
-        "choose start(j: i64) -> (s: integer) {{ job(j) and s >= 0 and s <= {d} }} " ++
-        "require apart {{ forall i, j where next(i, j) {{ start[i] + 2 <= start[j] or start[j] + 3 <= start[i] }} }} " ++
+        "define next(i: i64, j: i64) {{ i in job and j = i + 1 and j < {d} }} " ++
+        "choose start(j: i64) -> (s: integer) {{ j in job and s >= 0 and s <= {d} }} " ++
+        "require apart {{ forall i, j where (i, j) in next {{ start[i] + 2 <= start[j] or start[j] + 3 <= start[i] }} }} " ++
         "require window {{ forall j in job {{ not (start[j] > 10 and start[j] < 20) }} }} " ++
-        "use std::{{sum}}; minimize total {{ sum {{ s for j, s where start(j, s) }} }}", .{ jobs, jobs, 3 * jobs }, 0);
+        "use std::{{sum}}; minimize total {{ sum {{ s for j, s where (j, s) in start }} }}", .{ jobs, jobs, 3 * jobs }, 0);
     defer gpa.free(source);
     bench.report("jobs={d}", .{jobs});
     const counts = try ground(&bench, source, 1);

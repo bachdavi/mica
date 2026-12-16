@@ -5,9 +5,9 @@ use window;
 
 // Sparse decisions: unavailable or unqualified assignments never exist.
 define candidate(nurse: Nurse, day: i64, shift: Shift) {
-    day(day) and
-    qualified(nurse, shift) and
-    not unavailable(nurse, day)
+    day in day and
+    (nurse, shift) in qualified and
+    not (nurse, day) in unavailable
 }
 // A shift other than the nurse's preferred one costs a point.
 define penalty(nurse in Nurse, shift in Shift) -> f64 {
@@ -18,12 +18,12 @@ define penalty(nurse in Nurse, shift in Shift) -> f64 {
     }
 }
 define nextDay(day: i64, next: i64) {
-    day(day) and
-    day(next) and
+    day in day and
+    next in day and
     next = day + 1
 }
 // All complete windows.
 define windowStart(first: i64) {
-    day(first) and
-    day(first + window - 1)
+    first in day and
+    first + window - 1 in day
 }

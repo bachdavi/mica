@@ -5,7 +5,7 @@
 // cost changes per unit the bound rises. A higher calorie floor costs
 // more; a higher sodium ceiling saves.
 output binding {
-    for nutrient, bound, price where (bound = "floor" and solution::floor::status(nutrient, "binding") and solution::floor::shadowPrice(nutrient, price)) or (bound = "ceiling" and solution::ceiling::status(nutrient, "binding") and solution::ceiling::shadowPrice(nutrient, price)) {
+    for nutrient, bound, price where (bound = "floor" and (nutrient, "binding") in solution::floor::status and (nutrient, price) in solution::floor::shadowPrice) or (bound = "ceiling" and (nutrient, "binding") in solution::ceiling::status and (nutrient, price) in solution::ceiling::shadowPrice) {
         nutrient,
         bound,
         price,
@@ -14,7 +14,7 @@ output binding {
 
 // How much cheaper a food left out must get before it enters the diet.
 output priceCut {
-    for food, cut where solution::amount::reducedCost(food, cut) and cut > 0.000001 {
+    for food, cut where (food, cut) in solution::amount::reducedCost and cut > 0.000001 {
         food,
         cut,
     }
@@ -22,7 +22,7 @@ output priceCut {
 
 // What each food adds to the cost.
 output spend {
-    for food, cost where solution::amount::contribution("cost", food, cost) and cost > 0.0 {
+    for food, cost where ("cost", food, cost) in solution::amount::contribution and cost > 0.0 {
         food,
         cost,
     }

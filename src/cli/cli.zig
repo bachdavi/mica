@@ -512,8 +512,8 @@ test "recursive scenario changes agree with fresh solves and reuse older version
     defer log.deinit();
     const model =
         \\define edge(a: i64, b: i64) { @"csv://edges"(a, b) }
-        \\define reach(a: i64, b: i64) { edge(a, b) or exists m { reach(a, m) and edge(m, b) } }
-        \\define eligible(i: i64) { reach(1, i) }
+        \\define reach(a: i64, b: i64) { (a, b) in edge or exists m { (a, m) in reach and (m, b) in edge } }
+        \\define eligible(i: i64) { (1, i) in reach }
         \\choose take(i in eligible) -> binary;
         \\maximize total { std::sum { take[i] for i in take } }
         \\
@@ -565,7 +565,7 @@ test "project snapshots reuse data, invalidate dependent definitions, and surviv
     });
     const source =
         \\define item(i: i64) { @"csv://items"(i) }
-        \\define eligible(i: i64) { item(i) and i > 1 }
+        \\define eligible(i: i64) { i in item and i > 1 }
         \\choose take(i in eligible) -> binary;
         \\maximize total { std::sum { take[i] for i in take } }
         \\
@@ -630,7 +630,7 @@ test "aggregate coverage checks data keys before solving, including decision bin
     ;
     inline for (.{
         "maximize profit { std::sum { price[i] * make[i] for i in make } }",
-        "maximize profit { std::sum { price[i] * x for i, x where make(i, x) } }",
+        "maximize profit { std::sum { price[i] * x for i, x where (i, x) in make } }",
         "define total -> f64 { std::sum { price[i] for i where i = 1 or i = 2 } }",
     }) |declaration| {
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.mica", .data = source ++ declaration });
@@ -737,8 +737,8 @@ test "a file's outputs print as JSON lines" {
         \\define label { (1, "a | b"); (2, "c, \"d\"") }
         \\choose x -> (v: continuous) { v >= 1.0 and v <= 4.0 }
         \\maximize high { x }
-        \\output named { for k, text where label(k, text) { k, text, value: x } }
-        \\output none { for k where label(k, _) and k > 2 { k } }
+        \\output named { for k, text where (k, text) in label { k, text, value: x } }
+        \\output none { for k where (k, _) in label and k > 2 { k } }
         \\
     });
     var log: std.Io.Writer.Allocating = .init(std.testing.allocator);

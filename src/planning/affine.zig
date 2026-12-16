@@ -603,7 +603,7 @@ fn testEvaluate(expr: Expr) anyerror!f64 {
 test "Plan owns typed affine recipes after source and AIR teardown" {
     const a = std.testing.allocator;
     var plan = blk: {
-        const source = try a.dupeSentinel(u8, "choose x -> (v: continuous); require bound { exists v { x(v) and (2.0*v+3.0)/2.0 <= 9.0 } }", 0);
+        const source = try a.dupeSentinel(u8, "choose x -> (v: continuous); require bound { exists v { v in x and (2.0*v+3.0)/2.0 <= 9.0 } }", 0);
         defer a.free(source);
         var tree = try Ast.parse(a, source);
         defer tree.deinit(a);

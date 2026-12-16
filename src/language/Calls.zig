@@ -184,7 +184,7 @@ test "readers, the read closure and components of a program" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var tree = try Ast.parse(a, "define e { (1, 2) } define p(x: i64, y: i64) { e(x, y) } define p(x: i64, z: i64) { exists y { p(x, y) and q(y, z) } } define q(x: i64, y: i64) { p(x, y) and not lone(x) } define lone { 7 }");
+    var tree = try Ast.parse(a, "define e { (1, 2) } define p(x: i64, y: i64) { (x, y) in e } define p(x: i64, z: i64) { exists y { (x, y) in p and (y, z) in q } } define q(x: i64, y: i64) { (x, y) in p and not x in lone } define lone { 7 }");
     var air = try Air.analyze(a, &tree);
     try std.testing.expectEqual(0, air.diagnostics.len);
     var out: std.Io.Writer.Allocating = .init(a);

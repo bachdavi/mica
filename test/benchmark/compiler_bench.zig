@@ -24,14 +24,14 @@ test "benchmark: compiler decision dependency chain" {
     const gpa = std.testing.allocator;
     var source: std.Io.Writer.Allocating = .init(gpa);
     defer source.deinit();
-    // Alternate calls and scalar reads. The last declaration in source
+    // Alternate membership and scalar reads. The last declaration in source
     // order supplies the only decision dependency.
     try source.writer.writeAll("minimize cost { r0[] }\n");
     for (0..256) |i| {
         if (i % 2 == 0)
             try source.writer.print("define r{d} -> f64 {{ r{d}[] + 1.0 }}\n", .{ i, i + 1 })
         else
-            try source.writer.print("define r{d} -> (v: f64) {{ r{d}(v) }}\n", .{ i, i + 1 });
+            try source.writer.print("define r{d} -> (v: f64) {{ v in r{d} }}\n", .{ i, i + 1 });
     }
     try source.writer.writeAll("choose r256 -> (v: continuous);");
     const text = try gpa.dupeSentinel(u8, source.written(), 0);
@@ -50,6 +50,36 @@ test "benchmark: compiler decision dependency chain" {
     const elapsed = bench.stop();
     bench.report("rounds={d}, links=256", .{rounds});
     bench.timing("analyze", elapsed);
+}
+
+test "benchmark: compiler nested Boolean guards" {
+    var bench = Bench.init(@src());
+    defer bench.deinit();
+    const gpa = std.testing.allocator;
+    var source: std.Io.Writer.Allocating = .init(gpa);
+    defer source.deinit();
+    try source.writer.writeAll("define item { 1; 2 } define ok(i in item) -> bool { ");
+    for (0..16) |_| try source.writer.writeAll("if (");
+    try source.writer.writeAll("i = 1");
+    for (0..16) |_| try source.writer.writeAll(") = false { true } else { false }");
+    try source.writer.writeAll(" }");
+    const text = try gpa.dupeSentinel(u8, source.written(), 0);
+    defer gpa.free(text);
+    var tree = try Ast.parse(gpa, text);
+    defer tree.deinit(gpa);
+    try std.testing.expectEqual(0, tree.errors.items.len);
+    const rounds: usize = if (test_options.benchmark) 1600 else 1;
+    var checksum: u64 = 0;
+    bench.start();
+    for (0..rounds) |_| {
+        var air = try Air.analyzeWithOptions(gpa, &tree, .{ .optimize = true });
+        defer air.deinit();
+        try std.testing.expectEqual(0, air.diagnostics.len);
+        checksum +%= try measure(.plan, text, &tree, &air, true);
+    }
+    const elapsed = bench.stop();
+    bench.report("rounds={d}, checksum={d}", .{ rounds, checksum });
+    bench.timing("analyze and plan", elapsed);
 }
 
 test "benchmark: compiler shared function calls" {
@@ -85,20 +115,20 @@ fn fixture(gpa: std.mem.Allocator, target_bytes: usize) ![:0]u8 {
             \\use std::{sum};
             \\define items(id: i64, cost: i64) { (id = 1 and cost =  10) or (id = 2 and cost =  20) or (id = 3 and cost =  20) }
             \\define blocked(id: i64) { id = 2 }
-            \\define eligible(id: i64, cost: i64) { items(id, cost) and not blocked(id) }
+            \\define eligible(id: i64, cost: i64) { (id, cost) in items and not id in blocked }
             \\function adjust(cost: i64) -> i64 { cost * 2 + 1 }
             \\define adjusted(id: i64, cost: i64) {
-            \\    exists raw { eligible(id, raw) and cost = adjust(raw) }
+            \\    exists raw { (id, raw) in eligible and cost = adjust(raw) }
             \\}
             \\define total(value: i64) {
-            \\    value = sum { cost for id, cost where adjusted(id, cost) }
+            \\    value = sum { cost for id, cost where (id, cost) in adjusted }
             \\}
             \\define worker(w: i64) { @"duckdb://workers"(w, _) }
-            \\choose assignment(w: i64) -> (selected: binary, hours: integer) { worker(w) }
+            \\choose assignment(w: i64) -> (selected: binary, hours: integer) { w in worker }
             \\choose budget -> (value: integer);
             \\require capacity { forall w where
-            \\    worker(w) { exists selected, hours, value {
-            \\        assignment(w, selected, hours) and budget(value) and hours <= value
+            \\    w in worker { exists selected, hours, value {
+            \\        (w, selected, hours) in assignment and value in budget and hours <= value
             \\    }
             \\} }
             \\minimize limit { budget[] }

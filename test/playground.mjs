@@ -18,6 +18,15 @@ test("Tree-sitter and the playground recognize the compiler's keywords", async (
     assert.equal(highlight(word), `<span class="${cls}">${word}</span>`);
   }
 });
+test("membership, reads and function calls in Boolean expressions", () => {
+  const html = highlight("define ok(i in data::item) -> bool { i in stock and positive(price[i]) }");
+  for (const name of ["item", "stock", "price"]) {
+    assert.ok(html.includes(`<span class="variable">${name}</span>`), html);
+  }
+  assert.match(html, /<span class="function_call">positive<\/span>/);
+  assert.match(html, /<span class="type">bool<\/span>/);
+});
+
 globalThis.fetch = async (url) => {
   assert.equal(url.href, new URL("mica.wasm", assets).href);
   return new Response(await readFile(url), { headers: { "Content-Type": "application/wasm" } });
@@ -59,6 +68,9 @@ for (const name of examples) {
     assert.equal(result.code, 0, result.stderr);
     const rows = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
     for (const row of rows) assert.ok(row.relation);
+    if (name === "functions_and_domains") {
+      assert.deepEqual(Object.fromEntries(rows.map(({ p, discounted }) => [p, discounted])), { tea: true, coffee: false });
+    }
     if (name === "first_model") {
       assert.deepEqual(rows, [0, 1, 2].map((k) => ({ relation: "amounts", k, value: 2 })));
     }

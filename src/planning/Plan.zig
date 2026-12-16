@@ -2873,9 +2873,9 @@ test "an aggregate comparison waits for the outer calls that bind its group" {
         \\define pair { (1, 1); (2, 2) }
         \\define result(g: i64) {
         \\    exists x, h, k {
-        \\        item(x) and
-        \\        std::max { i for i where pair(i, i) and item(g) } orelse 0 = x and
-        \\        h = g and pair(g, k) and pair(h, h)
+        \\        x in item and
+        \\        std::max { i for i where (i, i) in pair and g in item } orelse 0 = x and
+        \\        h = g and (g, k) in pair and (h, h) in pair
         \\    }
         \\}
     );
@@ -2887,11 +2887,11 @@ test "aggregates beside outer decision values group by data and explain misuse" 
     // A decision value bound outside the sum, and a second sum beside the first:
     // both group by data only and plan.
     for ([_][:0]const u8{
-        "use std::{sum}; define area(a: i64) { a in 0..3 } define tower(t: i64) { t in 0..3 } define covers(a: i64, t: i64) { area(a) and tower(t) and t >= a } " ++
-            "choose build(t: i64) -> (x: binary) { tower(t) } choose cover(a: i64) -> (y: binary) { area(a) } " ++
-            "require coverage { forall a where area(a) { exists y, s { cover(a, y) and s = sum { x for t, x where covers(a, t) and build(t, x) } and y <= s } } }",
-        "use std::{sum}; define item(i: i64) { i in 0..3 } choose x(i: i64) -> (v: continuous) { item(i) } choose y(i: i64) -> (v: continuous) { item(i) } " ++
-            "minimize total { sum { v for i, v where x(i, v) } + sum { v for i, v where y(i, v) } }",
+        "use std::{sum}; define area(a: i64) { a in 0..3 } define tower(t: i64) { t in 0..3 } define covers(a: i64, t: i64) { a in area and t in tower and t >= a } " ++
+            "choose build(t: i64) -> (x: binary) { t in tower } choose cover(a: i64) -> (y: binary) { a in area } " ++
+            "require coverage { forall a where a in area { exists y, s { (a, y) in cover and s = sum { x for t, x where (a, t) in covers and (t, x) in build } and y <= s } } }",
+        "use std::{sum}; define item(i: i64) { i in 0..3 } choose x(i: i64) -> (v: continuous) { i in item } choose y(i: i64) -> (v: continuous) { i in item } " ++
+            "minimize total { sum { v for i, v where (i, v) in x } + sum { v for i, v where (i, v) in y } }",
     }) |source| {
         var plan = try fromSource(gpa, source);
         defer plan.deinit();
@@ -2899,8 +2899,8 @@ test "aggregates beside outer decision values group by data and explain misuse" 
     }
     // A contribution that uses the outer decision value cannot be grouped.
     const source: [:0]const u8 = "use std::{sum}; define area(a: i64) { a in 0..3 } define tower(t: i64) { t in 0..3 } " ++
-        "choose build(t: i64) -> (x: binary) { tower(t) } choose cover(a: i64) -> (y: binary) { area(a) } " ++
-        "require coverage { forall a where area(a) { exists y, s { cover(a, y) and s = sum { x + y for t, x where tower(t) and build(t, x) } and y <= s } } }";
+        "choose build(t: i64) -> (x: binary) { t in tower } choose cover(a: i64) -> (y: binary) { a in area } " ++
+        "require coverage { forall a where a in area { exists y, s { (a, y) in cover and s = sum { x + y for t, x where t in tower and (t, x) in build } and y <= s } } }";
     var tree = try Ast.parse(gpa, source);
     defer tree.deinit(gpa);
     var air = try Air.analyze(gpa, &tree);
@@ -2973,8 +2973,8 @@ test "staffing model plans domains decisions guards and objective roots" {
 }
 
 test "constant false requirements retain rows and symbolic arithmetic builds nodes" {
-    var plan = try fromSource(std.testing.allocator, "choose x -> (value: continuous); require impossible { exists v { x(v) and 1=2 } } " ++
-        "require positive { exists v { x(v) and v>=0.0 } } " ++
+    var plan = try fromSource(std.testing.allocator, "choose x -> (value: continuous); require impossible { exists v { v in x and 1=2 } } " ++
+        "require positive { exists v { v in x and v>=0.0 } } " ++
         "minimize cost { 3.0*x[]+2.0 }");
     defer plan.deinit();
     const false_root = plan.graph.get(plan.rules[1].root);
@@ -2992,7 +2992,7 @@ test "constant false requirements retain rows and symbolic arithmetic builds nod
 }
 
 test "symbolic recursion is rejected instead of building an infinite expression graph" {
-    var tree = try Ast.parse(std.testing.allocator, "choose x -> (value: integer); define r(v: f64) { x(v) } define r(v: f64) { r(v) } require limit { exists v { r(v) and v <= 1.0 } }");
+    var tree = try Ast.parse(std.testing.allocator, "choose x -> (value: integer); define r(v: f64) { v in x } define r(v: f64) { v in r } require limit { exists v { v in r and v <= 1.0 } }");
     defer tree.deinit(std.testing.allocator);
     var air = try Air.analyze(std.testing.allocator, &tree);
     defer air.deinit();
@@ -3004,7 +3004,7 @@ test "a requirement's forall binding decision values of a definition is rejected
     const gpa = std.testing.allocator;
     const source: [:0]const u8 = "choose x(i: i64) -> (v: continuous) { i in 0..2 } " ++
         "define u(i: i64) -> (a: f64, b: f64) { i in 0..2 and a = x[i] and b = 2.0 * x[i] } " ++
-        "require r { forall i, a, b where u(i, a, b) { a + b <= 1.0 } }";
+        "require r { forall i, a, b where (i, a, b) in u { a + b <= 1.0 } }";
     var tree = try Ast.parse(gpa, source);
     defer tree.deinit(gpa);
     var air = try Air.analyze(gpa, &tree);
@@ -3021,17 +3021,17 @@ test "relation facts come from the lowered rules: a definition does not guard" {
     var plan = try fromSource(std.testing.allocator,
         \\use std::{sum};
         \\define item { 1; 2 }
-        \\choose x(k: i64) -> (v: continuous) { item(k) and v >= 1.0 }
-        \\choose y(k: i64) -> (v: continuous) { item(k) and v >= 2.0 }
+        \\choose x(k: i64) -> (v: continuous) { k in item and v >= 1.0 }
+        \\choose y(k: i64) -> (v: continuous) { k in item and v >= 2.0 }
         \\define both -> (t: f64) {
         \\    exists a, b {
-        \\        a = sum { v for k, v where x(k, v) } and
-        \\        b = sum { v for k, v where y(k, v) } and
+        \\        a = sum { v for k, v where (k, v) in x } and
+        \\        b = sum { v for k, v where (k, v) in y } and
         \\        t = a + b
         \\    }
         \\}
-        \\define doubled(k: i64, t: f64) { exists v { x(k, v) and t = 2.0 * v } }
-        \\minimize total { both[] + sum { u for k, u where doubled(k, u) } }
+        \\define doubled(k: i64, t: f64) { exists v { (k, v) in x and t = 2.0 * v } }
+        \\minimize total { both[] + sum { u for k, u where (k, u) in doubled } }
     );
     defer plan.deinit();
     var checked: usize = 0;
@@ -3049,8 +3049,8 @@ test "model plan owns external names and symbolic metadata after AIR teardown" {
     const Case = struct {
         fn run(gpa: Allocator) !void {
             var plan = try fromSource(gpa, "define source(k: string) { @\"duckdb://planning.workers\"(k, _) } " ++
-                "choose pick(k: string) -> (value: binary) { source(k) } " ++
-                "require selected { forall k where source(k) { exists v { pick(k,v) and v=1 } } }");
+                "choose pick(k: string) -> (value: binary) { k in source } " ++
+                "require selected { forall k where k in source { exists v { (k,v) in pick and v=1 } } }");
             defer plan.deinit();
             const rendered = try plan.renderAlloc(gpa);
             defer gpa.free(rendered);
@@ -3168,7 +3168,7 @@ test "resolves join keys, projects quantified variables, and orders dependencies
         \\    write @0 <- %11
         \\
     , renderSource(
-        \\define result(x: string,z: string) { exists y {z != "none" and edge(x,y) and edge(y,z)} }
+        \\define result(x: string,z: string) { exists y {z != "none" and (x,y) in edge and (y,z) in edge} }
         \\define edge(a: string,b: string) { (a = "a" and b = "b") or (a = "b" and b = "c") }
     ));
 }
@@ -3194,7 +3194,7 @@ test "delays disjunction until branch-specific free bindings are available" {
         \\    write @0 <- %10
         \\
     , renderSource(
-        \\define p(x: i64,y: i64) { (x = 1 or y = 2) and domain(x) and domain(y) }
+        \\define p(x: i64,y: i64) { (x = 1 or y = 2) and x in domain and y in domain }
         \\define domain(x: i64) { x = 1 or x =  2 or x =  3 }
     ));
 }
@@ -3234,7 +3234,7 @@ test "scan binds output positions and enforces repeated variables" {
         \\    write @0 <- %5
         \\
     , renderSource(
-        \\define p(x: i64) { pair(x,x,"s") }
+        \\define p(x: i64) { (x,x,"s") in pair }
         \\define pair(a: i64,b: i64,c: string) { a = 1 and b = 1 and c = "s" }
     ));
 }
@@ -3242,12 +3242,12 @@ test "scan binds output positions and enforces repeated variables" {
 test "literals, aliases, repeated scan variables, constants and sibling scopes" {
     for ([_][:0]const u8{
         "",
-        "define p(x: i64) {} define q(x: i64) { x = 1 and p(x) }",
+        "define p(x: i64) {} define q(x: i64) { x = 1 and x in p }",
         "define p(x: i64) { exists y,z {x = y and y = z and z = 1} }",
         "define p(x: i64) { x = 1 or x = 2 }",
         "define p(x: i64) { exists y {y = 1} and exists y {y = \"sibling\"} and x = 1 }",
-        "define p(x: i64) { pair(x,x,\"s\") } define pair(a: i64,b: i64,c: string) { a = 1 and b = 1 and c = \"s\" }",
-        "define p(x: i64) { x = 1 and pair(1,1,\"s\") } define pair(a: i64,b: i64,c: string) { a = 1 and b = 1 and c = \"s\" }",
+        "define p(x: i64) { (x,x,\"s\") in pair } define pair(a: i64,b: i64,c: string) { a = 1 and b = 1 and c = \"s\" }",
+        "define p(x: i64) { x = 1 and (1,1,\"s\") in pair } define pair(a: i64,b: i64,c: string) { a = 1 and b = 1 and c = \"s\" }",
         "define p(x: i64,y: i64) { x > 0 and y < 2 and y <= x and x >= y and x != 3 and x = 1 and y = 1 }",
         "define p(x: i64,y: string) { (x = 1 and y = \"a\") or (x = 2 and y = \"b\") } define p(x: i64,y: string) { x = 3 and y = \"c\" }",
     }) |source| {
@@ -3281,15 +3281,15 @@ test "negation and universal quantification use correlated anti joins" {
         \\
     , renderSource(
         \\define domain(x: i64) { x = 1 or x =  2 }
-        \\define p(x: i64) { not x = 2 and domain(x) and forall y in domain {x <= y} }
+        \\define p(x: i64) { not x = 2 and x in domain and forall y in domain {x <= y} }
     ));
 }
 
 test "recursive SCCs and semi-naive variants" {
     var plan = try fromSource(std.testing.allocator,
-        \\define out(x: i64,z: i64) { reachable(x,z) and not x = z }
-        \\define reachable(x: i64,y: i64) { edge(x,y) }
-        \\define reachable(x: i64,z: i64) { exists y {reachable(x,y) and reachable(y,z)} }
+        \\define out(x: i64,z: i64) { (x,z) in reachable and not x = z }
+        \\define reachable(x: i64,y: i64) { (x,y) in edge }
+        \\define reachable(x: i64,z: i64) { exists y {(x,y) in reachable and (y,z) in reachable} }
         \\define edge(x: i64,y: i64) { (x = 1 and y = 2) or (x = 2 and y = 3) }
     );
     defer plan.deinit();
@@ -3303,7 +3303,7 @@ test "recursive SCCs and semi-naive variants" {
 
     var mutual = try fromSource(
         std.testing.allocator,
-        "define a(x: i64) { b(x) } define b(x: i64) { a(x) } define b(x: i64) { x = 1 } define c(x: i64) { b(x) }",
+        "define a(x: i64) { x in b } define b(x: i64) { x in a } define b(x: i64) { x = 1 } define c(x: i64) { x in b }",
     );
     defer mutual.deinit();
     try std.testing.expectEqualSlices(RelationId, &.{ 0, 1 }, mutual.stages[0].relations);
@@ -3312,9 +3312,9 @@ test "recursive SCCs and semi-naive variants" {
 
 test "uses full rounds for recursive universal conditions and nested negation" {
     for ([_][:0]const u8{
-        "define domain(x: i64) { x = 1 } define p(x: i64) { x = 1 } define p(x: i64) { domain(x) and forall y in domain { p(y) } }",
-        "define p(x: i64) { x = 1 } define p(x: i64) { x = 1 and not not p(x) }",
-        "define domain(x: i64) { x = 1 } define p(x: i64) { x = 1 } define p(x: i64) { domain(x) and not exists y { domain(y) and not p(y) } }",
+        "define domain(x: i64) { x = 1 } define p(x: i64) { x = 1 } define p(x: i64) { x in domain and forall y in domain { y in p } }",
+        "define p(x: i64) { x = 1 } define p(x: i64) { x = 1 and not not x in p }",
+        "define domain(x: i64) { x = 1 } define p(x: i64) { x = 1 } define p(x: i64) { x in domain and not exists y { y in domain and not y in p } }",
     }) |source| {
         var plan = try fromSource(std.testing.allocator, source);
         defer plan.deinit();
@@ -3331,7 +3331,7 @@ test "uses full rounds for recursive universal conditions and nested negation" {
 fn allocationCheck(gpa: Allocator) !void {
     var plan = try fromSource(
         gpa,
-        "define p(x: string) { x = \"a\" } define p(x: string) { exists y { p(y) and x = y } } define q(x: string) { p(x) and not x = \"b\" }",
+        "define p(x: string) { x = \"a\" } define p(x: string) { exists y { y in p and x = y } } define q(x: string) { x in p and not x = \"b\" }",
     );
     defer plan.deinit();
     const text = try plan.renderAlloc(gpa);
@@ -3384,7 +3384,7 @@ test "an anchored reduce waits for a group that only candidates bind" {
         \\define a { 1; 2 }
         \\define b { 2; 4 }
         \\define e { (1, 2); (2, 3) }
-        \\define p(x: i64) { exists y, t { t = sum { v for v where e(y, v) } and ((a(x) and t > 0) or b(x)) and y = x } }
+        \\define p(x: i64) { exists y, t { t = sum { v for v where (y, v) in e } and ((x in a and t > 0) or x in b) and y = x } }
     ));
 }
 
@@ -3421,14 +3421,14 @@ test "sibling aggregates over the same rows share one Reduce" {
         \\use std::{sum, count};
         \\define p(g: string,id: i64,v: i64) { (g = "a" and id = 1 and v = 10) or (g = "a" and id = 2 and v = 10) }
         \\define group { "a"; "b" }
-        \\define out(g: string,s: i64,n: u64) { (group(g) and s = sum { v for id, v where p(g,id,v) } and n = count { for id, v where p(g,id,v) } and s > 0) }
+        \\define out(g: string,s: i64,n: u64) { (g in group and s = sum { v for id, v where (g,id,v) in p } and n = count { for id, v where (g,id,v) in p } and s > 0) }
     ));
 }
 
 test "allocation failure cleanup and failed AIR rejection" {
     var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
     try std.testing.checkAllAllocationFailures(backing.allocator(), allocationCheck, .{});
-    var tree = try Ast.parse(std.testing.allocator, "define p(x: i64) { missing(x) }");
+    var tree = try Ast.parse(std.testing.allocator, "define p(x: i64) { x in missing }");
     defer tree.deinit(std.testing.allocator);
     var air = try Air.analyze(std.testing.allocator, &tree);
     defer air.deinit();
@@ -3460,7 +3460,7 @@ test "join, projection and negation" {
         \\
     , renderSource(
         \\define edge(x: i64,y: i64) { (x = 1 and y = 2) or (x = 2 and y = 3) }
-        \\define out(x: i64,z: i64) { exists y {edge(x,y) and edge(y,z) and not x = z} }
+        \\define out(x: i64,z: i64) { exists y {(x,y) in edge and (y,z) in edge and not x = z} }
     ));
 }
 
@@ -3493,9 +3493,9 @@ test "recursive scheduling" {
         \\
     , renderSource(
         \\define p(x: i64) { x = 1 }
-        \\define p(x: i64) { p(x) }
+        \\define p(x: i64) { x in p }
         \\define q(x: i64) { x = 1 }
-        \\define q(x: i64) { x = 1 and not not q(x) }
+        \\define q(x: i64) { x = 1 and not not x in q }
     ));
 }
 
@@ -3524,7 +3524,7 @@ test "scalar binding, union and empty relation" {
     , renderSource(
         \\define empty(x: string) {}
         \\define p(x: string) { x = "a\n" or x = "b\"" }
-        \\define out(x: string) { p(x) and not empty(x) }
+        \\define out(x: string) { x in p and not x in empty }
     ));
 }
 
@@ -3551,7 +3551,7 @@ test "a correlated aggregate is computed once per group, not once per row of its
     , renderSource(
         \\use std::sum;
         \\define item(o: i64, flag: string, q: i64) { (1, "a", 2); (2, "a", 3); (3, "b", 4) }
-        \\define perItem(o: i64, flag: string, q: i64, total: i64) { item(o, flag, q) and total = sum { q2 for o2, q2 where item(o2, flag, q2) } }
+        \\define perItem(o: i64, flag: string, q: i64, total: i64) { (o, flag, q) in item and total = sum { q2 for o2, q2 where (o2, flag, q2) in item } }
     ));
 }
 
@@ -3587,7 +3587,7 @@ test "variables nothing reads any more are dropped before an aggregate" {
         \\use std::sum;
         \\define item(o: i64) -> (flag: string, q: i64) { (1, "a", 2); (2, "a", 3); (3, "b", 4) }
         \\define flag(f: string) { f = "a" or f = "b" }
-        \\define total(f: string, t: i64) { exists o, q { item(o, f, q) and flag(f) and t = sum { q2 for o2, q2 where item(o2, f, q2) } } }
+        \\define total(f: string, t: i64) { exists o, q { (o, f, q) in item and f in flag and t = sum { q2 for o2, q2 where (o2, f, q2) in item } } }
     ));
 }
 
@@ -3599,7 +3599,7 @@ test "a declared key spares an aggregate's projection its deduplication" {
         const source = try std.fmt.allocPrintSentinel(std.testing.allocator,
             \\define item(i: i64{s}g: i64, a: i64, b: i64) {{ (1, 0, 5, 1); (2, 0, 5, 2); (3, 1, 7, 3) }}
             \\define group(g: i64) {{ g in 0..2 }}
-            \\define total(g: i64, t: i64) {{ group(g) and t = std::sum {{ a for i, a where item(i, g, a, _) }} }}
+            \\define total(g: i64, t: i64) {{ g in group and t = std::sum {{ a for i, a where (i, g, a, _) in item }} }}
         , .{case.separator}, 0);
         defer std.testing.allocator.free(source);
         var plan = try fromSource(std.testing.allocator, source);
@@ -3623,8 +3623,8 @@ test "an aggregate's contributions are distinct when its input repeats no row an
     var plan = try fromSource(std.testing.allocator,
         \\define item(i: i64, g: i64, a: i64) { i in 0..10 and g = i / 5 and a = i / 3 }
         \\define group(g: i64) { g in 0..2 }
-        \\define total(g: i64, t: i64) { group(g) and t = std::sum { a for i, a where item(i, g, a) } }
-        \\define values(g: i64, t: i64) { group(g) and t = std::sum { a for a where item(_, g, a) } }
+        \\define total(g: i64, t: i64) { g in group and t = std::sum { a for i, a where (i, g, a) in item } }
+        \\define values(g: i64, t: i64) { g in group and t = std::sum { a for a where (_, g, a) in item } }
     );
     defer plan.deinit();
     var reduces: usize = 0;

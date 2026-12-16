@@ -86,24 +86,33 @@ Use the same few forms throughout:
 
 | Need | Write |
 |---|---|
-| Bind names | `forall m in machine`, `exists m { recipe(p, m, _) }`, `for p, m where recipe(p, m, _)` |
-| Mix explicit and inferred names | `exists p in demand, m { recipe(p, m, _) }` binds `m` in the body. `forall` needs its names bound by `in` or `where`. |
-| Match a row (formula) | `recipe(p, m, rate)`; `(p, m) in recipe` for keys alone |
-| Compute a value (term) | `recipe[p, m] * make[p, m]`; read a scalar by name |
+| Bind names | `forall m in machine`, `exists m { (p, m, _) in recipe }`, `for p, m where (p, m, _) in recipe` |
+| Mix explicit and inferred names | `exists p in demand, m { (p, m, _) in recipe }` binds `m` in the body. `forall` needs its names bound by `in` or `where`. |
+| Match a row | `(p, m, rate) in recipe`; `(p, m) in recipe` for keys alone |
+| Compute a value | `recipe[p, m] * make[p, m]`; read a scalar by name |
 | Derive a set | `define busy(m: string) { machine[m] > 30.0 }` |
 | Derive a keyed value | `define hours(m in machine) -> f64 { machine[m] }` or `-> (h: f64) { h = machine[m] }` |
-| Share within a block | `let rate = recipe[p, m];`, `let ok = eligible(j, m);`, `let live = { i for i in item where stock[i] > 0 };` |
+| Share within a block | `let rate = recipe[p, m];`, `let ok = (j, m) in eligible;`, `let live = { i for i in item where stock[i] > 0 };` |
 
-Use terms for arithmetic, objectives and output fields; formulas for
-`where`, `if`, rules and constraints. A `bool` term works as a condition.
-Use `if test { true } else { false }` for the reverse. A module `let` is a
+Use Boolean expressions directly in conditions, return values, function
+arguments and output fields. Supply the domain for both true and false
+results: `define available(i in item) -> bool { i in stock }`. Keep
+decision-dependent tests as constraints until solved. When `flag[i]` is
+missing, `flag[i] = true` is false and `not flag[i]` is true. Group a
+test inside a comparison: `b = (i in stock)`. A module `let` is a
 constant. Local bindings apply where used. Do not shadow outer names.
+Keep signature types explicit. Each use of an unannotated `let` literal
+takes its type from context. Use `let x: Machine = "test";` to read `x.hours`
+directly when `Machine` has a string key.
 
 ### Choose a relation or a function
 
 - Use `define` for rows you need to enumerate or look up. Every definition
   must bind its own columns. `define cost(i in item) -> f64 { double(price[i]) }`
   gives `cost[i]` for each item.
+- In expressions, reserve parentheses after a name for functions. Match
+  relations with `in`, giving either all keys or all columns. Use `_` for
+  each ignored column. Name a condition with `define ready -> bool { _ in item }`.
 - Use `function double(x: f64) -> f64 { 2 * x }` for a computation whose
   caller supplies the inputs. A function returns at most one scalar. Bind
   it with `y = double(x)`. Even a function reading a finite table cannot
@@ -120,7 +129,7 @@ constant. Local bindings apply where used. Do not shadow outer names.
    in `choose`. With typed keys, a missing bound row can drop the decision.
    With exact keys it fails coverage. To retain every item without requiring
    a cap, use `choose qty(i in item) -> (v: integer) { v >= 0 and v <= cap[i] orelse unbounded }`.
-2. **Assignment:** `choose assigned(j in Job) -> (m: Machine) { eligible(j, m) }`.
+2. **Assignment:** `choose assigned(j in Job) -> (m: Machine) { (j, m) in eligible }`.
    Use `-> Machine;` if all machines qualify. An empty candidate set makes
    an exact job infeasible; a typed `j: Job` would omit it. Multiple entity
    results select a tuple jointly. Filter a sum with `assigned[j] = m`
@@ -166,7 +175,7 @@ use solution;
 
 output made { for (p, m) in make where make[p, m] > 0.0 { p, m, units: make[p, m] } }
 output hours { h: totalHours }
-output tight { for m where solution::plan::capacity::status(m, "binding") { m } }
+output tight { for m where (m, "binding") in solution::plan::capacity::status { m } }
 ```
 
 2. Run `mica fmt` on the files you changed, then `mica build` until ready.
@@ -202,7 +211,7 @@ mica query                                 # status, objective, counts, next ste
 mica query --list [plan:: solution::]      # every relation: typed columns, rows, meaning, why empty
 mica query --describe solution::plan::capacity::status
 mica query plan::make solution::plan::capacity::status  # whole relations (model:: optional)
-mica query --expr 'output result { for p, m, u where model::plan::make(p, m, u) and u > 0.0 { p, m, u } }'
+mica query --expr 'output result { for p, m, u where (p, m, u) in model::plan::make and u > 0.0 { p, m, u } }'
 mica query --file report.mica --jsonl     # one or more outputs from a file
 ```
 
@@ -214,13 +223,13 @@ The relations you need most (`--list` has all, with columns):
 
 | Relation | Use |
 |---|---|
-| `solution::status`, `objective`, `metric(name, value)` | outcome, objective value, bound, gap, solve time |
-| `solution::<requirement>::status(keys..., s)` | `"binding"`, `"slack"`, `"violated"` per instance |
+| `solution::status`, `objective`, `(name, value) in metric` | outcome, objective value, bound, gap, solve time |
+| `(keys..., s) in solution::<requirement>::status` | `"binding"`, `"slack"`, `"violated"` per instance |
 | `solution::<requirement>::slack` / `comparison` | how far from the limit; activity and bounds per comparison |
-| `solution::<decision>::contribution(objective, keys..., v)` | objective coefficient × value per decision |
+| `(objective, keys..., v) in solution::<decision>::contribution` | objective coefficient × value per decision |
 | `solution::<requirement>::shadowPrice`, `<decision>::reducedCost` | LP sensitivity (optimal LPs only, not MIPs) |
-| `solution::checks(name, failures)`, `invalidDecision` | the saved assignment re-checked against the model |
-| `solution::diagnosis(line, text)` | why an infeasible run is infeasible, with sources and next steps |
+| `(name, failures) in solution::checks`, `invalidDecision` | the saved assignment re-checked against the model |
+| `(line, text) in solution::diagnosis` | why an infeasible run is infeasible, with sources and next steps |
 | `solution::<requirement>::inConflict`, `solution::certificate` | the conflicting instances and the LP proof |
 | `solution::iis` | a minimal conflicting set; computed on request, up to 10 s |
 | `solution::disconnected`, `constant`, `emptyRequirement` | structural smells: decisions the objective cannot depend on, rows without decisions |
@@ -232,7 +241,7 @@ snapshot, and works on infeasible runs.
 
 ```mica
 // Recipes that cannot produce one unit within their machine's hours.
-output result { for p, m, rate, hours where model::source::recipe(p, m, rate) and model::source::machine(m, hours) and rate > hours { p, m, rate, hours } }
+output result { for p, m, rate, hours where (p, m, rate) in model::source::recipe and (m, hours) in model::source::machine and rate > hours { p, m, rate, hours } }
 ```
 
 ## Diagnose and explain

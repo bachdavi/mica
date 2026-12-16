@@ -465,7 +465,7 @@ pub fn resolveTermNames(a: *Analyzer, declarations: []const Declaration) Error!v
             term[d.conditional.yes] = true;
             term[d.conditional.no] = true;
         },
-        .add, .subtract, .multiply, .divide, .remainder, .equal, .not_equal, .less, .less_equal, .greater, .greater_equal, .defaulted, .reducer_arguments, .field_default => {
+        .add, .subtract, .multiply, .divide, .remainder, .equal, .not_equal, .less, .less_equal, .greater, .greater_equal, .reducer_arguments, .field_default => {
             term[d.node_and_node[0]] = true;
             term[d.node_and_node[1]] = true;
         },
@@ -501,12 +501,10 @@ pub fn resolveTermNames(a: *Analyzer, declarations: []const Declaration) Error!v
                 .call, .read => {
                     const app = data[index].call;
                     const name = try resolveName(a, app.name);
-                    if (tags[index] == .call and isFunction(a, name)) {
-                        a.names.tags[index] = .read;
-                        for (a.tree.span(app.arguments)) |arg| {
-                            if (tags[arg] == .defaulted) a.names.tags[arg] = .field_default;
-                        }
-                    }
+                    if (tags[index] == .call and isFunction(a, name)) a.names.tags[index] = .read;
+                },
+                .range_binding, .forall, .exists => if (a.tree.fullMembership(index)) |match| {
+                    if (tags[match.name] == .relation_name) _ = try resolveName(a, match.name);
                 },
                 .reducer => a.names.aggregate_kinds[index] = try aggregateKind(a, index),
                 .identifier => if (term[index] and data[index] == .none) {
@@ -880,7 +878,7 @@ pub fn referencedValue(a: *Analyzer, index: Ast.Node.Index) Error!RelationId {
     if (a.builder.relations.items[id].metadata.role == .module_constant)
         return a.fail(.invalid_declaration, a.tree.nodeMainToken(index), "'{s}' is a constant, not a relation", .{name});
     if (kind == .requirement or kind == .minimize or kind == .maximize)
-        return a.fail(.invalid_declaration, a.tree.nodeMainToken(index), "'{s}' is a requirement or objective, not a callable relation", .{name});
+        return a.fail(.invalid_declaration, a.tree.nodeMainToken(index), "'{s}' is a requirement or objective, not a relation", .{name});
     // A query may read the saved model's outputs, which are final.
     if (isOutput(a, id) and !(inQuery(a, a.tree.nodeMainToken(index)) and !isQueryOutput(a, id))) return outputCalled(a, index, name);
     // A changed relation's own definitions read it unchanged: the change

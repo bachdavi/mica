@@ -19,13 +19,11 @@ pub const Facts = struct {
     }
 };
 
-/// The variable an argument or operand names, if it is one: `x`, `(x)`,
-/// or the `x` of `x else 0.0`.
+/// The variable an argument or operand names, if it is one: `x` or `(x)`.
 pub fn variableName(a: *const Analyzer, index: Ast.Node.Index) ?[]const u8 {
     const node = a.ungrouped(index);
     return switch (a.tree.nodeTag(node)) {
         .identifier => a.tree.tokenSlice(a.tree.nodeMainToken(node)),
-        .defaulted => variableName(a, a.tree.nodeData(node).node_and_node[0]),
         else => null,
     };
 }
@@ -50,7 +48,6 @@ const SymbolicBody = struct {
 pub fn variableOf(a: *const Analyzer, index: Ast.Node.Index) Ast.Node.Index {
     const node = a.ungrouped(index);
     return switch (a.names.tags[node]) {
-        .defaulted => variableOf(a, a.tree.nodeData(node).node_and_node[0]),
         .typed_binding => a.tree.nodeData(node).binding.name,
         .key_binding => variableOf(a, a.tree.nodeData(node).node),
         else => a.names.variables[node],
@@ -115,7 +112,7 @@ pub fn markSymbolicHeads(a: *Analyzer) Error!void {
             const callee = access.callee;
             const reader: u32 = @intCast(bodies.items.len);
             if (readers[callee].getLastOrNull() != reader) try readers[callee].append(a.scratch, reader);
-            if (a.names.tags[site] != .call) continue;
+            if (Names.isRead(a, site)) continue;
             const width = heads[callee].len;
             const arguments = access.arguments;
             if (arguments.len == width) {
@@ -234,8 +231,7 @@ pub fn readsDecisionValues(a: *const Analyzer, index: Ast.Node.Index) bool {
 pub fn resolvedAccess(a: *const Analyzer, node: Ast.Node.Index) ?SymbolicBody.Call {
     const call = switch (a.names.tags[node]) {
         .read => Names.readOf(a, node).?,
-        .call => a.tree.fullCall(node).?,
-        else => return null,
+        else => a.tree.fullMembership(node) orelse return null,
     };
     const name = a.names.resolved_names[call.name] orelse return null;
     const id = a.names.relations.get(name) orelse return null;
@@ -246,7 +242,7 @@ pub fn resolvedAccess(a: *const Analyzer, node: Ast.Node.Index) ?SymbolicBody.Ca
 fn readsDecisionAt(a: *const Analyzer, node: Ast.Node.Index) bool {
     const call = resolvedAccess(a, node) orelse return false;
     const marks = a.provisional.heads[call.callee];
-    if (a.names.tags[node] != .call) return std.mem.indexOfScalar(bool, marks, true) != null;
+    if (Names.isRead(a, node)) return std.mem.indexOfScalar(bool, marks, true) != null;
     if (call.arguments.len != marks.len) return false;
     for (call.arguments, marks) |arg, mark| {
         if (!mark) continue;

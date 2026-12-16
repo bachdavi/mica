@@ -7,11 +7,11 @@ Use `mica docs --full` for the language reference and worked examples.
 | Form | Meaning | Use it in |
 |---|---|---|
 | `recipe` | Domain of product-machine keys | `in` |
-| `(p, m) in recipe` | Binder naming an existing pair | `for`, `forall`, `exists`, exact heads |
+| `(p, m) in recipe` | Match a key pair | Binders, rules, filters, Boolean values |
 | `recipe[p, m]` | Term: hours per unit | Arithmetic, comparisons, objectives, outputs |
-| `recipe(p, m, r)` | Formula matching all columns | Rules, `where`, `if`, checks |
+| `(p, m, r) in recipe` | Match a full row | Binders, rules, filters, Boolean values |
 | `std::math::ceil(recipe[p, m])` | Function call returning a value | Anywhere a term fits |
-| `recipe[p, m] > 0` | Formula comparing terms | Rules, `where`, `if`, checks |
+| `recipe[p, m] > 0` | Boolean comparison | Conditions, arguments, results, output fields |
 
 ## A complete model
 
@@ -56,7 +56,7 @@ module plan {
 | Declaration | Body |
 |---|---|
 | `define item { 1; 2; 3 }` | Literal rows; `0..3` gives 0, 1, 2 |
-| `define live(i: i64) { item(i) and stock[i] > 0 }` | Formula selecting a set |
+| `define live(i: i64) { i in item and stock[i] > 0 }` | Formula selecting a set |
 | `define cost(i: i64) -> f64 { price[i] * 2 }` | Term computing a value |
 | `function double(x: f64) -> f64 { 2 * x }` | Caller supplies inputs: `double(price[i])`. Every `define` must bind its own columns. |
 | `define cost(i in item) -> (v: f64) { v = price[i] * 2 }` | Formula binding a named value for every item |
@@ -77,9 +77,10 @@ module plan {
   bind `i`. `i in item` supplies the keys and requires one result per
   item, with no extras. Use all typed keys or all `in` bindings.
   Plain sets have no bracket lookup.
-- `r(a, b, v)` matches the row; `r(a, _, _)` ignores the last two
-  arguments. `(a, b) in r` uses keys only for a keyed relation,
-  all columns for a set. `r[a, b].cost` selects a named result.
+- Match either every key or every column. For `r` with two keys and one
+  value, `(a, b) in r` matches keys, `(a, b, v) in r` matches a row,
+  and `(a, _, _) in r` ignores the last two columns. A set needs all columns.
+  `r[a, b].cost` selects a named result. Use `define ready -> bool { _ in item }` as `ready`.
   Read a scalar (`define fee -> f64 { 2 }`) by name.
 - `entity Plant(id: string) { capacity: f64 }` declares a key type.
   `define Plant { ("A", 40.0) }` supplies rows. `p: Plant` only specifies
@@ -91,20 +92,26 @@ module plan {
 
 - `for`, `exists`, `forall`: use `i in item`, `(p, m) in recipe`,
   `p in product, m in machine` (all pairs), optionally `where formula`,
-  or `p, m, r where recipe(p, m, r)`. Bind names only; membership in a
+  or `p, m, r where (p, m, r) in recipe`. Bind names only; membership in a
   formula accepts terms like `i + 1 in item`. Never shadow outer variables.
 - `exists` can bind some or all names from its body:
-  `exists p in product, m { recipe(p, m, _) }`. `forall` needs `in` or
+  `exists p in product, m { (p, m, _) in recipe }`. `forall` needs `in` or
   `where`. On an empty domain `exists` is false, `forall` true.
   A missing read in the body can falsify `forall`; in the filter it
   excludes the binding.
 - `and` joins, `or` unions, `not` tests absence, `a implies b` means
-  `not a or b`. Bind names positively outside `not`. A `bool` term can
-  be a condition; turn a formula into a value with `if test { true } else { false }`.
+  `not a or b`. Bind names positively outside `not`. Conditions also yield
+  Boolean values: `function positive(x: i64) -> bool { x > 0 }`,
+  `define available(i in item) -> bool { i in stock }`. A missing read
+  stays missing; `flag[i] = true` yields `false` if the read is missing.
+- Each use of `let n = 2;` can take a different numeric type that represents
+  `2` exactly. An annotation fixes one type for all uses:
+  `let x: Machine = "test";` lets you read `x.hours` directly.
 - Module `let scale: f64 = 2;` is constant. In a block, put local bindings
   before the final term, formula or fields. `let r = route[w, s];` names
   a record; `let (cost, cap) = route[w, s];` unpacks it. Reads apply only
-  where used. `let ok = eligible(j, m);` names a formula over enclosing names.
+  where used. `let ok = (j, m) in eligible;` can filter rows or supply a
+  Boolean value for bound inputs. Group nested tests: `b = (i in stock)`.
 - `let live = { i for i in item where stock[i] > 0 };` builds a domain
   for `i in live`. Projection drops missing values and collapses equal rows.
   Keep identifiers to preserve distinct rows. Inner locals can also serve
@@ -123,7 +130,7 @@ module plan {
 
 Import per file (`use std::{sum, count};`) or qualify (`std::sum`).
 One contribution per distinct `for` binding; outer variables are groups.
-Bind groups outside the sum with a full domain, not a projection like `r(_, g)`.
+Bind groups outside the sum with a full domain, not a projection like `(_, g) in r`.
 
 | Expression | Meaning |
 |---|---|
@@ -156,7 +163,7 @@ choose shipment(w: string, s: string) -> (pallets: integer) {
   every item and skips only the missing upper bound.
   Shared limits belong in `require`.
 - `choose assigned(j in Job) -> Machine;` selects one per job.
-  `-> (m: Machine) { eligible(j, m) }` restricts candidates. No candidate
+  `-> (m: Machine) { (j, m) in eligible }` restricts candidates. No candidate
   means infeasible for `j in Job`, omitted for `j: Job`. Multiple entity
   results are selected together. Use `assigned[j].rate` or filter a sum
   with `assigned[j] = m`.
@@ -172,7 +179,7 @@ choose shipment(w: string, s: string) -> (pallets: integer) {
 - No objective means feasibility; select one of several with `.objective`.
   After solving, definitions used only for reporting can filter and multiply
   solved values. Import `use solution;` for diagnostics in a model.
-- Recurse with positive calls over finite data. For cuts between solves,
+- Recurse with positive membership over finite data. For cuts between solves,
   read `solution::<decision>::value` in a definition used by a requirement.
   See *Lazy requirements* in `mica docs --full`.
 
@@ -235,7 +242,7 @@ mica query plan::make solution::diagnosis # print whole relations by name
 mica query solution::diagnosis  # why an infeasible run is infeasible, next steps
 mica query solution::iis        # minimal conflicting set (on request; stops after 10 s)
 mica query --baseline <run> solution::domainChange  # instances added/removed since <run>
-mica query --expr 'output result { for p, m, u where model::plan::make(p, m, u) and u > 0.0 { p, m, u } }'
+mica query --expr 'output result { for p, m, u where (p, m, u) in model::plan::make and u > 0.0 { p, m, u } }'
 mica fmt [--check]              # the project's model and its file modules
 mica fmt a.mica b.mica          # these files; --stdin formats stdin to stdout
 ```

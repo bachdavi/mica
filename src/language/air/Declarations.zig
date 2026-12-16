@@ -12,7 +12,12 @@ heads: std.ArrayList(Head) = .empty,
 constants: std.AutoHashMapUnmanaged(Air.RelationId, Constant) = .empty,
 range_domains: std.AutoHashMapUnmanaged(Ast.Node.Index, Air.RelationId) = .empty,
 
-const Constant = struct { entry: Names.Declaration, evaluating: bool = false, value: ?Air.Value = null };
+const Constant = struct {
+    entry: Names.Declaration,
+    evaluating: bool = false,
+    value: ?Air.Value = null,
+    literal: bool = false,
+};
 const Head = struct {
     parameters: []const Ast.Node.Index = &.{},
     /// A source `define` outside the prelude requires an explicit arrow for reads.

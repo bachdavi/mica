@@ -52,154 +52,6 @@ pub fn checkColumnOrder(a: *Analyzer, table: []const u8, source_columns: []const
     }
 }
 
-/// How `lowerRelationCall` reads a defaulted argument (`v else d`):
-/// `.value` passes `v`; `.witness` passes a fresh variable, for the
-/// test whether the call has a row for its other arguments.
-const CallMode = enum { value, witness };
-
-/// The call `call` (of a relation, not a builtin) at `token`. Arguments
-/// that are neither variables nor constants (and `_`) become temporaries
-/// quantified around the call.
-pub fn lowerRelationCall(a: *Analyzer, token: Ast.TokenIndex, call: Ast.full.Call, negative: bool, mode: CallMode) Error!Ref {
-    const id = try Names.referencedRelation(a, call.name);
-    const cols = a.inference.columns.items[id];
-    const arguments = try alignArguments(a, id, call.arguments, token);
-    try a.checkArity(cols.len, arguments.len, token);
-    const args = try a.gpa.alloc(Ref, cols.len);
-    var computed: std.ArrayList(Ref) = .empty;
-    var temporaries: std.ArrayList(Ref) = .empty;
-    var column: usize = 0;
-    while (column < cols.len) : (column += 1) {
-        const argument = arguments[column];
-        const col = cols[column];
-        const ref = &args[column];
-        if (entity_analysis.compositeOf(a, argument)) |_| {
-            // One argument, a key of an entity with a composite key,
-            // fills its columns.
-            const key = try entity_analysis.lowerComposite(a, argument);
-            for (key.parts, cols[column..][0..key.parts.len], args[column..][0..key.parts.len]) |part, ty, *dest| {
-                try Types.unify(a, ty, a.inference.inst_types.items[part].?, a.tree.firstToken(argument));
-                dest.* = part;
-            }
-            column += key.parts.len - 1;
-            continue;
-        }
-        var arg = argument;
-        if (a.tree.nodeTag(arg) == .defaulted) {
-            const else_token = a.tree.nodeMainToken(arg);
-            if (mode == .witness) {
-                ref.* = try a.emit(else_token, .{ .variable = "_" }, col);
-                try temporaries.append(a.gpa, ref.*);
-                continue;
-            }
-            arg = a.tree.nodeData(arg).node_and_node[0];
-            if (a.tree.nodeTag(arg) != .identifier or Lowering.isAnything(a, arg))
-                return a.fail(.invalid_literal, else_token, "`orelse` gives a variable a value when the call has no row; write a variable before it, e.g. `cost(l, c orelse 0.0)`", .{});
-        }
-        if (try Lowering.anonymous(a, arg, col)) |fresh| {
-            ref.* = fresh;
-            try temporaries.append(a.gpa, fresh);
-            continue;
-        }
-        ref.* = try Lowering.lowerTerm(a, arg);
-        try entity_analysis.unifyColumn(a, id, column, a.inference.inst_types.items[ref.*].?, a.tree.nodeMainToken(arg));
-        if (!safety.isVariable(a, ref.*) and a.builder.instructions.items[ref.*].data != .constant) {
-            const expression = ref.*;
-            ref.* = try a.emit(token, .{ .variable = "$arithmetic" }, col);
-            try temporaries.append(a.gpa, ref.*);
-            try computed.append(a.scratch, try a.emit(token, .{ .equal = .{ .lhs = ref.*, .rhs = expression } }, null));
-        }
-    }
-    var result = try choice_analysis.rowCall(a, id, args, negative, token);
-    for (computed.items) |comparison_ref|
-        result = try a.emit(token, .{ .logical_and = .{ .lhs = result, .rhs = comparison_ref } }, null);
-    return if (temporaries.items.len == 0) result else a.emit(token, .{ .exists = .{ .variables = temporaries.items, .body = result } }, null);
-}
-
-/// The argument of each column of `id` for the arguments `nodes` of a
-/// call: a key of an entity with a composite key stands at the first of
-/// its columns (the others repeat it), and `_` can match a whole key
-/// when there are fewer arguments than columns. A
-/// key must stand where the relation holds keys of its entity. In
-/// `scratch`; `nodes` itself when every argument is one column.
-fn alignArguments(a: *Analyzer, id: RelationId, nodes: []const Ast.Node.Index, token: Ast.TokenIndex) Error![]const Ast.Node.Index {
-    const width = a.inference.columns.items[id].len;
-    var composite = false;
-    for (nodes) |node| composite = composite or entity_analysis.compositeOf(a, node) != null;
-    const groups = entity_analysis.groupsOf(a, id);
-    if (!composite and (groups.len == 0 or nodes.len == width)) return nodes;
-    var used: usize = 0;
-    for (nodes) |node| {
-        used += if (entity_analysis.compositeOf(a, node)) |entity| a.entities.types.items[entity].width else 1;
-    }
-    if (used > width) return a.fail(.arity_mismatch, token, "'{s}' has {d} columns; these arguments fill {d}", .{ a.builder.relations.items[id].name, width, used });
-    var missing = width - used;
-    var aligned: std.ArrayList(Ast.Node.Index) = .empty;
-    for (nodes) |node| {
-        const column = aligned.items.len;
-        if (entity_analysis.compositeOf(a, node)) |entity| {
-            const group = for (groups) |g| {
-                if (g.column == column) break g;
-            } else null;
-            if (group == null or group.?.entity != entity) {
-                const failure = a.fail(.type_mismatch, a.tree.firstToken(node), "this argument is a key of {s}, but column {d} of '{s}' does not hold keys of {s}", .{ a.entities.types.items[entity].name, column + 1, a.builder.relations.items[id].name, a.entities.types.items[entity].name });
-                if (group) |g| if (failure == error.AnalysisFailed) {
-                    a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "It holds keys of {s}.", .{a.entities.types.items[g.entity].name});
-                };
-                return failure;
-            }
-            try aligned.appendNTimes(a.scratch, node, a.entities.types.items[entity].width);
-            continue;
-        }
-        const group_width: usize = for (groups) |g| {
-            if (g.column == column) break a.entities.types.items[g.entity].width;
-        } else 1;
-        if (Lowering.isAnything(a, node) and group_width > 1 and missing >= group_width - 1) {
-            try aligned.appendNTimes(a.scratch, node, group_width);
-            missing -= group_width - 1;
-            continue;
-        }
-        try aligned.append(a.scratch, node);
-    }
-    if (aligned.items.len != width) {
-        const failure = a.fail(.arity_mismatch, token, "'{s}' has {d} columns; these arguments fill {d}", .{ a.builder.relations.items[id].name, width, aligned.items.len });
-        if (failure == error.AnalysisFailed) {
-            const e = a.entities.types.items[groups[0].entity];
-            a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "A key of {s} fills {d} columns. A variable holds one when its head states it (`x: {s}`) or `in` ranges it over keys of {s} (`exists x in {s}`, `forall (x, y) in {s}`).", .{ e.name, e.width, e.name, e.name, e.name, a.builder.relations.items[id].name });
-        }
-        return failure;
-    }
-    return aligned.items;
-}
-
-/// A call with defaulted arguments, `r(k, v else d)`, is
-/// `r(k, v) or (not r(k, _) and v = d)`: the call's values where it has a
-/// row for `k`, else the defaults. As for a reducer's `orelse`, the core
-/// and the planner see only constructs they already have; the other
-/// arguments must be bound around the call, as under `not`.
-pub fn lowerDefaultedCall(a: *Analyzer, token: Ast.TokenIndex, call: Ast.full.Call, negative: bool) Error!Ref {
-    // The ordinary arguments are repeated under negation in the witness.
-    const old = a.lowering.bounds_forbidden;
-    a.lowering.bounds_forbidden = true;
-    defer a.lowering.bounds_forbidden = old;
-    const some = try lowerRelationCall(a, token, call, negative, .value);
-    const witness = try lowerRelationCall(a, token, call, !negative, .witness);
-    a.lowering.bounds_forbidden = old;
-    var empty = try a.emit(token, .{ .logical_not = witness }, null);
-    for (call.arguments) |arg| {
-        if (a.tree.nodeTag(arg) != .defaulted) continue;
-        const pair = a.tree.nodeData(arg).node_and_node;
-        const else_token = a.tree.nodeMainToken(arg);
-        const value = try Lowering.lowerTerm(a, pair[0]);
-        const base = Lowering.enterPending(a);
-        defer a.lowering.pending_base = base;
-        const mark = a.lowering.pending_base;
-        const default = try Lowering.lowerTerm(a, pair[1]);
-        empty = try Lowering.guardedValue(a, else_token, empty, value, default, mark);
-    }
-    return a.emit(token, .{ .logical_or = .{ .lhs = some, .rhs = empty } }, null);
-}
-
 /// The key columns a read `name[...]` supplies: a decision's keys, a
 /// relation's declared inputs, or none for a relation of one column (a
 /// scalar). Null where nothing says which columns are keys. Allocated
@@ -307,13 +159,13 @@ fn failRead(a: *Analyzer, id: RelationId, token: Ast.TokenIndex, width: usize) E
             return failure;
         }
         if (keys == count)
-            return a.fail(.invalid_declaration, token, "every column of '{s}' is a key, so it has no value to read; test membership with `{s}(...)`", .{ name, name });
+            return a.fail(.invalid_declaration, token, "every column of '{s}' is a key, so it has no value to read; test membership with `(...) in {s}`", .{ name, name });
         if (declared.decision)
             return a.fail(.arity_mismatch, token, "'{s}' has {d} key column{s}, but {d} {s} given in the brackets; the columns after its keys are decisions, which select no row", .{ name, keys, keys_plural, width, if (width == 1) "is" else "are" });
         if (width < count)
             return a.fail(.arity_mismatch, token, "'{s}' takes exactly {d} key column{s}, but {d} were given; select a result with `.field`", .{ name, keys, keys_plural, width });
     }
-    return a.fail(.arity_mismatch, token, "'{s}' has {d} column{s}, and {d} {s} given in the brackets, which leaves no value to read; test membership with `{s}(...)`", .{ name, count, if (count == 1) "" else "s", width, if (width == 1) "is" else "are", name });
+    return a.fail(.arity_mismatch, token, "'{s}' has {d} column{s}, and {d} {s} given in the brackets, which leaves no value to read; test membership with `(...) in {s}`", .{ name, count, if (count == 1) "" else "s", width, if (width == 1) "is" else "are", name });
 }
 
 /// The column names of `id`, comma separated, in `scratch`, as the
@@ -350,7 +202,9 @@ pub fn lowerRead(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.Index) 
         if (a.names.relations.get(name)) |id| if (a.decls.constants.contains(id)) {
             if (read.arguments.len != 0 or default != null) return a.fail(.invalid_declaration, a.tree.nodeMainToken(index), "a constant has no keys or default", .{});
             const value = try a.constantValue(id);
-            return a.emit(a.tree.nodeMainToken(index), .{ .constant = value }, a.inference.columns.items[id][0]);
+            const ty = a.inference.columns.items[id][0];
+            if (a.decls.constants.get(id).?.literal) return Lowering.useLiteral(a, a.tree.nodeMainToken(index), value, ty);
+            return a.emit(a.tree.nodeMainToken(index), .{ .constant = value }, ty);
         };
         if (a.lowering.evaluating_constant) return a.fail(.invalid_declaration, a.tree.nodeMainToken(index), "a module let may only reference constants", .{});
     }
@@ -411,11 +265,11 @@ pub fn readProjection(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.In
             return a.fail(.arity_mismatch, token, "'{s}' has {d} key column{s}: read its value with `{s}[...]`; a name alone reads a relation without keys", .{ name, keys.len, if (keys.len == 1) "" else "s", text });
     }
     for (read.arguments) |node| if (a.tree.nodeTag(node) == .identifier and std.mem.eql(u8, a.tree.tokenSlice(a.tree.nodeMainToken(node)), "_"))
-        return a.fail(.unbound_variable, a.tree.nodeMainToken(node), "'_' (any value) cannot select the row of a read, which has at most one value; call '{s}' to take any row, e.g. `{s}(..., _, ...)`", .{ name, name });
+        return a.fail(.unbound_variable, a.tree.nodeMainToken(node), "'_' (any value) cannot select the row of a read, which has at most one value; match a row of '{s}', e.g. `(..., _, ...) in {s}`", .{ name, name });
     const width = readWidth(a, read);
     const declared = try declaredKeys(a, id);
     if (declared == null and width < columns.len and a.decls.isUserDefinition(describedBy(a, id)))
-        return a.fail(.invalid_declaration, token, "'{s}' is a set; use a relational call or declare its value with `->`", .{name});
+        return a.fail(.invalid_declaration, token, "'{s}' is a set; match a row with `in` or declare its value with `->`", .{name});
     const keys = (try readColumns(a, id, width)) orelse return failRead(a, id, token, width);
     // Generated solution tables carry their key width at the read site.
     if (declared == null and a.builder.relations.items[id].kind == .relation) {
@@ -461,7 +315,7 @@ pub fn readProjection(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.In
         break :grouped list;
     } else try a.scratch.dupe(usize, &.{column: {
         if (columns.len - keys.len != 1) {
-            return a.fail(.invalid_declaration, token, "'{s}' has several value columns ({s}), and brackets read one value; bind them with a call, `{s}({s})`", .{ name, try valueColumnNames(a, id, keys), a.tree.tokenSlice(token), try callColumnNames(a, id) });
+            return a.fail(.invalid_declaration, token, "'{s}' has several value columns ({s}), and brackets read one value; bind them with `({s}) in {s}`", .{ name, try valueColumnNames(a, id, keys), try callColumnNames(a, id), a.tree.tokenSlice(token) });
         }
         for (0..columns.len) |c| if (std.mem.indexOfScalar(u32, keys, @intCast(c)) == null) break :column c;
         unreachable;

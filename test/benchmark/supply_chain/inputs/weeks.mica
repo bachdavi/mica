@@ -5,8 +5,8 @@ define dates(text: string) -> (note: string, holiday: string) {
 }
 entity Week(n: i64) { label: string }
 define Week(n, label) {
-    dates(label, _, _) and
-    n = std::count { for s where dates(s, _, _) and parseDate(s) < parseDate(label) } as i64 as Week
+    (label, _, _) in dates and
+    n = std::count { for s where (s, _, _) in dates and parseDate(s) < parseDate(label) } as i64 as Week
 }
 define ceiling(w: Week) -> (units: f64) {
     exists s {
@@ -24,7 +24,7 @@ define annotated(s: string, note: string) {
 }
 expect calendarRows {
     std::count { for w in Week } = 8 and
-    std::count { for s, note where annotated(s, note) } = 1 and
-    annotated("2030-1-7", "") and
+    std::count { for s, note where (s, note) in annotated } = 1 and
+    ("2030-1-7", "") in annotated and
     std::count { for w in Week where w in ceiling } = 4
 }

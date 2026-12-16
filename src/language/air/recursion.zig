@@ -55,7 +55,7 @@ pub fn checkRecursion(a: *Analyzer) Error!void {
 /// A computed column may stay open when the rounds themselves are
 /// counted: the relation calls only itself, once per recursive rule, and
 /// every recursive rule moves one fenced column by a positive constant in
-/// one direction (`h = h0 + 1 and steps(h)`). No chain of rounds is then
+/// one direction (`h = h0 + 1 and h in steps`). No chain of rounds is then
 /// longer than that column's fence, so the values computed along the
 /// chains (`c = c0 + w`) are finitely many.
 /// `components` names each relation's strongly connected component.
@@ -195,7 +195,7 @@ fn checkValueInvention(a: *Analyzer, components: []const RelationId) Error!void 
         if (members == 1 and linear[id] and (up[id] | down[id]) != 0) continue;
         const name = a.builder.instructions.items[invented].data.arg;
         const failure = a.failAt(.unsafe_variable, a.builder.instructions.items[invented].location, "recursive '{s}' computes '{s}' from its own rows, so each round can make a new value and the recursion need not end", .{ a.builder.relations.items[id].name, name });
-        if (failure == error.AnalysisFailed) a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "Hold it to a relation or range outside the recursion: `define steps {{ 0..100 }}` and `steps({s})` in this rule. A computed value may stay open only when every recursive rule of '{s}' calls it once and steps one such column by a positive constant (`h = h0 + 1 and steps(h)`).", .{ name, a.builder.relations.items[id].name });
+        if (failure == error.AnalysisFailed) a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "Hold it to a relation or range outside the recursion: `define steps {{ 0..100 }}` and `{s} in steps` in this rule. A computed value may stay open only when every recursive rule of '{s}' calls it once and steps one such column by a positive constant (`h = h0 + 1 and h in steps`).", .{ name, a.builder.relations.items[id].name });
         return failure;
     }
 }

@@ -59,31 +59,31 @@ module tsp {
     }
     // The cities on the cycle of `i`, itself included.
     define linked(i: City, j: City) {
-        next(i, j)
+        (i, j) in next
     }
     define linked(i: City, j: City) {
         exists k {
-            linked(i, k) and
-            next(k, j)
+            (i, k) in linked and
+            (k, j) in next
         }
     }
     // A cycle is named by its least city.
     define tour(i: City) -> (t: City) {
-        linked(i, t) and
+        (i, t) in linked and
         not exists j {
-            linked(i, j) and
+            (i, j) in linked and
             j < t
         }
     }
     // The arcs that leave cycle `t`: from a city on it to one that is not.
     define leaves(t: City, i: City, j: City) {
-        tour(i, t) and
+        (i, t) in tour and
         (i, j) in dist and
-        not tour(j, t)
+        not (j, t) in tour
     }
     // The cycles that miss a city: none once the solution is one tour.
     define subtour(t: City) {
-        leaves(t, _, _)
+        (t, _, _) in leaves
     }
 
     // Lazy: `subtour` reads the solution, which depends on this requirement.
@@ -91,13 +91,13 @@ module tsp {
     // earlier one adds its row to that instance.
     require connected {
         forall t in subtour {
-            sum { go[i, j] for i, j where leaves(t, i, j) } >= 1
+            sum { go[i, j] for i, j where (t, i, j) in leaves } >= 1
         }
     }
 
     // The fixed point, checked after the last solve.
     expect oneTour {
-        not subtour(_)
+        not _ in subtour
     }
 
     output route {
@@ -110,7 +110,7 @@ module tsp {
     // Every row the lazy requirement added, with the arcs that leave its
     // cycle in the final tour.
     output cuts {
-        for t, index, leaving where solution::tsp::connected::comparison(t, index, leaving, "lower", _) {
+        for t, index, leaving where (t, index, leaving, "lower", _) in solution::tsp::connected::comparison {
             t,
             index,
             leaving,

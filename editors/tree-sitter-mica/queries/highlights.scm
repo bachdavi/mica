@@ -76,10 +76,14 @@
     (identifier) @function.call .))
 
 
-; `cost[w, s]`: a read names its relation like a call.
+; Highlight the same relation in `cost[w, s]`, `(w, s, v) in cost`
+; and `for (w, s) in cost`. Only parentheses apply a function.
 (read
   name: (relation_name
-    (identifier) @function.call .))
+    (identifier) @variable .))
+
+(membership "in" (relation_name (identifier) @variable .))
+(domain_binding "in" (relation_name (identifier) @variable .))
 
 
 ; `sum { ... }`, `std::sum { ... }`: the aggregate's own name,

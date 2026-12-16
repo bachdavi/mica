@@ -215,7 +215,7 @@ test "a model compiles with the file modules it uses, or reports where it fails"
             .{ "src/data.mica", "define cost -> (c: f64) { c = 2.0 }\n" },
         },
         &.{.{ "model.mica", "define p(x: i64) { x = \n" }},
-        &.{.{ "model.mica", "define p(x: i64) { q(x) }\n" }},
+        &.{.{ "model.mica", "define p(x: i64) { x in q }\n" }},
         &.{.{ "model.mica", "use missing::thing;\n" }},
     };
     for (cases) |files| {
@@ -231,10 +231,10 @@ test "a model compiles with the file modules it uses, or reports where it fails"
         \\2 | 
         \\  | ^
         \\---
-        \\model.mica:1:20: error: unknown relation 'q'
+        \\model.mica:1:25: error: unknown relation 'q'
         \\  |
-        \\1 | define p(x: i64) { q(x) }
-        \\  |                    ^
+        \\1 | define p(x: i64) { x in q }
+        \\  |                         ^
         \\---
         \\model.mica:1:5: error: `use` names 'missing::thing', which does not exist
         \\  |

@@ -98,7 +98,7 @@ pub fn run(scratch: Allocator, owned: Allocator, air: *const Air) Allocator.Erro
             result.diagnostic = .{
                 .tag = .invalid_declaration,
                 .location = inst.location,
-                .message = "an if condition must depend only on data before solving",
+                .message = "an `if` condition or computed Boolean must depend only on data before solving; use a `require` condition to constrain decisions",
             };
             return result;
         }
@@ -382,7 +382,7 @@ const Analysis = struct {
         }
         for (r.undomained) |g| {
             const variable = an.variableName(g);
-            reportTag(found, .invalid_aggregate, location, try std.fmt.allocPrint(owned, "'{s}' takes its values from a call that leaves a key column open (`_` or a variable it hides), so {s} has groups only for the values the data happens to have; range '{s}' over its domain: an entity (`{s} in Entity`), a relation's keys (`{s} in relation`), or a call of every column", .{ variable, kind, variable, variable, variable }));
+            reportTag(found, .invalid_aggregate, location, try std.fmt.allocPrint(owned, "'{s}' takes its values from a match that leaves a key column open (`_` or a variable it hides), so {s} has groups only for the values the data happens to have; range '{s}' over its domain: an entity (`{s} in Entity`), a relation's keys (`{s} in relation`), or a match on every column", .{ variable, kind, variable, variable, variable }));
         }
     }
 

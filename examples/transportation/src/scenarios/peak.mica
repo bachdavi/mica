@@ -12,14 +12,14 @@ module peak {
     update Store(s, d) {
         s = 101 and
         exists old {
-            Store(s, old) and
+            (s, old) in Store and
             d = old + 10.0
         }
     }
     update Warehouse(w, supply) {
         w = 2 and
         exists old {
-            Warehouse(w, old) and
+            (w, old) in Warehouse and
             supply = old + 15.0
         }
     }

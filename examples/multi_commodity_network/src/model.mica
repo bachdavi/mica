@@ -65,16 +65,16 @@ module source {
     }
 
     define arc(origin: City, destination: City) {
-        shipping(origin, destination, _, _)
+        (origin, destination, _, _) in shipping
     }
 
     // Union the source domains, analogous to the tutorial's outer joins.
     // Including supply/demand also preserves obligations for isolated nodes.
     define nodeProduct(node: City, product: Product) {
-        shipping(node, _, product, _) or
-        shipping(_, node, product, _) or
+        (node, _, product, _) in shipping or
+        (_, node, product, _) in shipping or
         (node, product) in supply or
-        demand(node, product, _)
+        (node, product, _) in demand
     }
 }
 
@@ -100,11 +100,11 @@ module plan {
     // become zero: Wellington has no outflow, tauranga/kiwifruit no inflow,
     // and nodes absent from the supply or demand tables still balance.
     define inflow(node: City, product: Product) -> (total: f64) {
-        nodeProduct(node, product) and
+        (node, product) in nodeProduct and
         total = sum { flow[origin, node, product] for origin }
     }
     define outflow(node: City, product: Product) -> (total: f64) {
-        nodeProduct(node, product) and
+        (node, product) in nodeProduct and
         total = sum { flow[node, destination, product] for destination }
     }
     // A node that produces nothing has no decision, and one without demand
@@ -124,7 +124,7 @@ module plan {
         }
     }
     define supplyCost -> f64 {
-        sum { c * production[n, p] for n, p, c where supply(n, p, _, c) }
+        sum { c * production[n, p] for n, p, c where (n, p, _, c) in supply }
     }
     minimize totalCost {
         shippingCost + supplyCost

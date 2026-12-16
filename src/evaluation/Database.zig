@@ -108,7 +108,7 @@ pub fn externalSource(state: *const Database, op: Plan.OpId) ?Relation.DiskSourc
 
 test "owns empty typed slots with Plan IDs; evaluator supplies rows" {
     const gpa = std.testing.allocator;
-    var tree = try Ast.parse(gpa, "define facts { 2; 1 } define copy(x: i64) { facts(x) } define facts { 3 }");
+    var tree = try Ast.parse(gpa, "define facts { 2; 1 } define copy(x: i64) { x in facts } define facts { 3 }");
     defer tree.deinit(gpa);
     var air = try Air.analyze(gpa, &tree);
     defer air.deinit();

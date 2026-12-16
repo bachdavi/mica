@@ -141,7 +141,7 @@ pub const Bindings = struct {
         };
         const failure = a.failAt(.unsafe_variable, inst.location, "variable '{s}' has no finite range in this branch", .{name});
         if (failure == error.AnalysisFailed and inst.data == .arg)
-            a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "Bind '{s}' to a finite domain, e.g. `r({s})` in the body or `{s} in domain` in a keyed head. If the caller supplies it, declare a `function` returning one value.", .{ name, name, name });
+            a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = try std.fmt.allocPrint(a.gpa, "Bind '{s}' to a finite domain, e.g. `{s} in r` in the body or `{s} in domain` in a keyed head. If the caller supplies it, declare a `function` returning one value.", .{ name, name, name });
         return failure;
     }
 

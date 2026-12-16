@@ -11,7 +11,7 @@ function      = "function", relation-name, "(", [typed-parameters], ")", "->",
                 | "(", typed-parameters, ")", "{", {local}, implication, "}" ) ;
                 (* Analysis requires exactly one result parameter. *)
 constant      = "let", relation-name, [":", qualified-name], "=", term, ";" ;
-local         = "let", (identifier, [":", qualified-name] | "(", variables, [","], ")"), "=", (term | implication | domain), ";" ;
+local         = "let", (identifier, [":", qualified-name] | "(", variables, [","], ")"), "=", (term | domain), ";" ;
 comprehension = "{", {local}, term, {",", term}, "for", binder, "}" ;
 module     = "module", qualified-name, "{", { declaration }, "}"
               | "module", identifier, ";" ;
@@ -26,7 +26,7 @@ use-tree      = qualified-name,
                    group brings in each tree under the path before it:
                    use std::sum; use std::{count, math::sqrt as root}; *)
 definition    = "define", relation-name,
-                ( "(", [ parameters ], ")", "{", [ rows | {local}, implication ], "}"
+                ( "(", parameters, ")", "{", [ rows | {local}, implication ], "}"
                 | [ "(", (parameters | head-domain), ")" ], "->",
                   ( qualified-name, "{", ( tuple-rows | {local}, term ), "}"
                   | "(", typed-parameters, ")", "{", [ rows | {local}, implication ], "}" )
@@ -54,7 +54,7 @@ constraint-kind = "require" | "expect" ;
 entity        = "entity", qualified-name,
                 "(", typed-parameters, ")", (";" | "{", [typed-parameters], {assertion}, "}") ;
 assertion     = "expect", relation-name, "{", [ {local}, implication ], "}" ;
-tuple-rows = "(", literal, ",", [ literal, { ",", literal }, [ "," ] ], ")",
+tuple-rows = "(", row-value, ",", [ row-value, { ",", row-value }, [ "," ] ], ")",
              { ";", row }, [ ";" ] ;
                 (* an expectation of every row, its fields in scope: forall keys in
                    the entity { exists other fields { entity(fields) and
@@ -79,21 +79,17 @@ relation-name = qualified-name ;
 predicate     = conjunction, { "or", conjunction } ;
 conjunction   = negation, { "and", negation } ;
 negation      = "not", negation | predicate-atom ;
-predicate-atom = term, [ comparison-op, term ] | call | external | membership
-              | existential | universal | "(", implication, ")" ;
+predicate-atom = arithmetic, [ comparison-op, arithmetic ] | external | membership
+              | existential | universal ;
                 (* A term alone must be bool and means `term = true`. *)
 comparison-op = "=" | "!=" | "<" | "<=" | ">" | ">=" ;
-call          = relation-name, "(", [ argument, { ",", argument }, [ "," ] ], ")" ;
-argument      = wildcard | identifier, "orelse", default-value | term ;
-                (* Directly in a relation call, v orelse d binds v. To pass a scalar
-                   with a default use fee[] orelse d or (fee orelse d). *)
 wildcard      = "_" ;
 external      = "@", string, "(", [ column, { ",", column }, [ "," ] ], ")" ;
 column        = wildcard | term ;
-membership    = ( term | tuple ), "in", domain ;
+membership    = ( arithmetic | tuple ), "in", domain ;
 tuple         = "(", term, ",", term, { ",", term }, [","], ")" ;
-                (* binds like a comparison: `k + 1 in r` tests the term, as
-                   `r(k + 1)` does; `(a, 1) in r` a tuple of terms. *)
+                (* `k + 1 in r` tests a term; `(a, 1) in r` a tuple of terms.
+                   A keyed relation accepts its keys or all its columns. *)
 existential   = "exists", ( domain-binding, {",", domain-binding}, [",", variables] | variables ),
                 [ "where", implication ],
                 quantifier-body ;
@@ -118,7 +114,8 @@ binder        = ranged | variables, [ "where", implication ] ;
 domain        = relation-name | literal, "..", literal | comprehension ;
 quantifier-body = "{", {local}, implication, "}" ;
 
-term          = { scalar-primary, ("+" | "-" | "*" | "/" | "%") }, default-value ;
+term          = implication ;
+arithmetic    = { scalar-primary, ("+" | "-" | "*" | "/" | "%") }, default-value ;
 default-value = scalar-primary | defaulted ;
 defaulted     = "-", defaulted
               | ( identifier | read | aggregate | base, { field | "as", qualified-name }, field ),
@@ -159,7 +156,8 @@ aggregate     = qualified-name, "{", [ {local}, term, [ ",", term ] ], "for", bi
                    argmax, quantile { value, p for ... } and
                    stringAgg { value, separator for ... } take two. *)
 rows          = row, { ";", row }, [ ";" ] ;
-row           = literal | "(", literal, { ",", literal }, [ "," ], ")"
+row-value     = literal, [ "as", qualified-name ] ;
+row           = row-value | "(", row-value, { ",", row-value }, [ "," ], ")"
               | literal, "..", literal ;
 literal       = [ "-" ], (integer | float) | string | "true" | "false" ;
 unsigned-literal = integer | float | string | "true" | "false" ;
@@ -190,9 +188,9 @@ keyword       = "define" | "function" | "choose" | "require" | "expect" | "minim
      string bool binary integer continuous, and std, as names. Every other
      identifier is a name wherever it stands.
      '_' is lexed as an identifier but denotes a wildcard when used as a whole
-     relation argument; as a whole external column, an unread column. Each occurrence is a fresh variable
-     existentially quantified around its own call: not p(x, _) means
-     not exists y { p(x, y) }. Analysis rejects '_' as a head parameter,
+     membership term; as a whole external column, an unread column. Each occurrence is a fresh variable
+     existentially quantified around its own test: not (x, _) in p means
+     not exists y { (x, y) in p }. Analysis rejects '_' as a head parameter,
      quantified variable, or scalar in comparisons and arithmetic.
    - Space, tab, CR, LF and // comments through CR/LF/EOF separate tokens.
      An optional UTF-8 BOM is skipped only at byte zero. No block comments.
@@ -211,11 +209,12 @@ keyword       = "define" | "function" | "choose" | "require" | "expect" | "minim
      right).
      Arithmetic and and/or associate left. Comparisons do not chain.
      Group arithmetic after a default: `(r[k] orelse a) * b` or `r[k] orelse (a * b)`.
-   - A relation call matches a row. A function call takes bound inputs and
+   - Membership matches rows. A function call takes bound inputs and
      returns at most one scalar. Like a read (`r[k]`), it can occur in
      arithmetic, comparisons and nested arguments. A bool term can stand
-     alone as a condition.
-   - A body is a predicate or literal rows (`define`, insert, remove and
+     alone as a condition. Comparisons, membership, logical expressions and
+     quantifiers produce Boolean values for bound inputs.
+   - A body is an expression or literal rows (`define`, insert, remove and
      update only). Example: define edge(a: i64, b: i64) { (1, 2); (2, 3) }
      A single row needs no ';': define one(a: i64, b: i64) { (1, 2) }. A
      headless body lists at least one row; its rows give the arity.
@@ -224,7 +223,7 @@ keyword       = "define" | "function" | "choose" | "require" | "expect" | "minim
      keys only.
      A declaration type is an identifier syntactically; analysis
      recognizes binary/integer/continuous and enforces decision-type consistency.
-     A `define` without columns keeps its parentheses: define ready() { ... }.
+     A named condition is a Boolean scalar: define ready -> bool { ... }.
      A head column computed from decisions is an f64.
    - `insert r`, `remove r` and `update r` change the relation r (resolved
      like a call) to (r* \ remove \ updated keys) ∪ update ∪ insert, where
@@ -241,7 +240,7 @@ keyword       = "define" | "function" | "choose" | "require" | "expect" | "minim
      a definition with `->`, an entity, or a relation without keys
      (`total[]`, written `total`). A bare name of a relation with keys is an
      error; an entity's name is no value. Brackets read one value column: a
-     relation with several uses a field (`route[w,s].cost`) or a call (`route(w, s, cost, cap)`).
+     relation with several uses a field (`route[w,s].cost`) or membership (`(w, s, cost, cap) in route`).
      `.name` after a read reads the field of the entity the value is a key
      of (`owner[k].region`). `r[k] orelse d` is d where r has no row. A `std`
      function's parentheses hold its inputs: `std::math::sqrt(x)`.
@@ -253,7 +252,7 @@ keyword       = "define" | "function" | "choose" | "require" | "expect" | "minim
    - A variable cannot shadow one of an enclosing scope, nor a nested
      module a top-level one. A variable may take the name of a
      relation: in its scope the name is the variable, and the relation is
-     reached as `r[]` or `r(x)`; outside it a bare name reads the relation.
+     reached as `r[]` or `x in r`; outside it a bare name reads the relation.
      Only a declared scalar can be read without keys. Its empty key
      allows at most one row. Ordinary unary relations are sets.
      `use`, of std too, serves its own file.

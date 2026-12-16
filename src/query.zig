@@ -1026,7 +1026,7 @@ const Keyed = struct {
             } else if (std.mem.indexOfScalar(usize, hidden, r) == null) try selected.append(a, r);
             // One argument per view column, by position: `param`, `_`
             // for columns this relation does not read, or `true` to
-            // keep the rows of a relation without columns.
+            // test whether a scalar flag holds.
             const Pair = struct { param: []const u8, type: types.Type };
             const arguments = try a.alloc(?Pair, names.items.len);
             @memset(arguments, null);
@@ -1034,14 +1034,13 @@ const Keyed = struct {
             if (leading) |l| arguments[0] = .{ .param = try self.unique(l.param), .type = l.type };
             for (self.key_names, self.keys, 0..) |key, ty, k| arguments[@intFromBool(leading != null) + k] = .{ .param = key, .type = ty };
             for (selected.items) |i| arguments[values + i] = .{ .param = try self.unique(params[i]), .type = value_types[i] };
-            try w.print("define {s}(", .{relation.name});
-            var first = true;
+            try w.print("define {s}", .{relation.name});
+            var empty = true;
             for (arguments) |argument| if (argument) |pair| {
-                try w.print("{s}{s}: {t}", .{ if (first) "" else ", ", pair.param, pair.type });
-                first = false;
+                try w.print("{s}{s}: {t}", .{ if (empty) "(" else ", ", pair.param, pair.type });
+                empty = false;
             };
-            const empty = first;
-            try w.print(") {{ @\"run://{s}\"(", .{name});
+            try w.print("{s} {{ @\"run://{s}\"(", .{ if (empty) " -> bool" else ")", name });
             const flag = values + if (relations.len == 1) 0 else r;
             for (arguments, 0..) |argument, i| {
                 if (i != 0) try w.writeAll(", ");
@@ -1498,16 +1497,12 @@ const Session = struct {
         for (picked, 0..) |index, i| {
             const relation = relations[index];
             try w.print("output r{d} {{ for ", .{i});
-            if (relation.columns.len == 0) {
-                try w.print("present where {s}() and present = true {{ present }} }}\n", .{relation.entry.name});
-                continue;
-            }
             // Untyped: an output takes its column types from its body,
             // entity types included.
             for (relation.types, 0..) |_, k| try w.print("{s}c{d}", .{ if (k == 0) "" else ", ", k });
-            try w.print(" where {s}(", .{relation.entry.name});
+            try w.writeAll(" where (");
             for (relation.columns, 0..) |_, k| try w.print("{s}c{d}", .{ if (k == 0) "" else ", ", k });
-            try w.writeAll(") { ");
+            try w.print(") in {s} {{ ", .{relation.entry.name});
             for (relation.columns, 0..) |_, k| try w.print("c{d}, ", .{k});
             try w.writeAll("} }\n");
         }
@@ -1518,7 +1513,7 @@ const Session = struct {
         for (outputs, picked) |*output, index| {
             const relation = relations[index];
             output.title = relation.entry.name;
-            if (relation.columns.len != 0) output.columns = relation.columns;
+            output.columns = relation.columns;
         }
         return .{ .analyzed = analyzed, .outputs = outputs };
     }

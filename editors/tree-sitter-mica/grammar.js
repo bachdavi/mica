@@ -2,8 +2,8 @@
  * Tree-sitter grammar for Mica, used for syntax highlighting (Zine, Neovim).
  *
  * It follows src/language/mica.ebnf and Parse.zig but is deliberately more
- * permissive: terms and predicates share one expression rule, and Air.zig's
- * semantic checks are not repeated here. A file that Parse.zig accepts must
+ * permissive: Air.zig's semantic checks are not repeated here.
+ * A file that Parse.zig accepts must
  * parse here without errors.
  */
 
@@ -89,9 +89,13 @@ module.exports = grammar({
 
     definition: ($) =>
       seq(
-        field('kind', choice('define', 'function', 'require', 'expect', 'minimize', 'maximize', 'insert', 'remove', 'update')),
-        field('name', $.relation_name),
-        optional(field('parameters', choice($.parameters, $.head_domain))),
+        choice(
+          seq(field('kind', 'function'), field('name', $.relation_name),
+            field('parameters', choice($.parameters, alias($.empty_parameters, $.parameters)))),
+          seq(field('kind', choice('define', 'require', 'expect', 'minimize', 'maximize', 'insert', 'remove', 'update')),
+            field('name', $.relation_name),
+            optional(field('parameters', choice($.parameters, $.head_domain)))),
+        ),
         optional(seq('->', field('result', choice($.type, $.parameters)))),
         choice($.rows, field('body', $.body)),
       ),
@@ -117,7 +121,8 @@ module.exports = grammar({
 
     head_domain: ($) => seq('(', commaSep1($.domain_binding), optional(','), ')'),
 
-    parameters: ($) => seq('(', optional(commaSep1($.parameter)), ')'),
+    empty_parameters: () => seq('(', ')'),
+    parameters: ($) => seq('(', commaSep1($.parameter), ')'),
 
     parameter: ($) =>
       seq(
@@ -134,9 +139,12 @@ module.exports = grammar({
 
     row: ($) =>
       choice(
-        seq('(', commaSep1($._literal), ')'),
-        seq($._literal, optional(seq('..', $._literal))),
+        seq('(', commaSep1($._row_value), ')'),
+        $._row_value,
+        $.range,
       ),
+
+    _row_value: ($) => seq($._literal, optional(seq('as', $.type))),
 
     body: ($) => seq('{', repeat($.local), optional($._expression), '}'),
 
@@ -213,11 +221,7 @@ module.exports = grammar({
 
     read_keys: ($) => seq('[', optional(commaSep1($._expression)), ']'),
 
-    call_arguments: ($) => seq('(', optional(commaSep1(choice($._expression, $.default_argument))), ')'),
-
-
-    // `cost(l, c orelse 0.0)`: the call's value, or the default without a row.
-    default_argument: ($) => prec.right(PREC.postfix + 1, seq(field('value', $.identifier), 'orelse', field('default', $._expression))),
+    call_arguments: ($) => seq('(', optional(commaSep1($._expression)), ')'),
 
     arguments: ($) => seq('(', optional(commaSep1($._expression)), ')'),
 
@@ -256,7 +260,7 @@ module.exports = grammar({
     exists: ($) => seq('exists', $._binder, $.quantifier_body),
 
     // `forall j in Job { ... }`, `forall (p, m) in recipe where p != m { ... }`
-    // or `forall m, h where machine(m, h) { ... }`.
+    // or `forall m, h where (m, h) in machine { ... }`.
     forall: ($) => seq('forall', $._binder, $.quantifier_body),
 
     // `(p, m)`: the variables a binder's `in` binds to a relation's keys or
@@ -268,7 +272,7 @@ module.exports = grammar({
 
     quantifier_body: ($) => seq('{', repeat($.local), $._expression, '}'),
 
-    // `k + 1 in r`, `(a, 1) in r`: terms, as a call's arguments.
+    // `k + 1 in r`, `(a, 1) in r`: match keys or a full row.
     membership: ($) => prec.left(PREC.compare, seq(choice($._expression, $.term_tuple), 'in', $._domain)),
 
     _domain: ($) => choice($.relation_name, $.range, $.comprehension),

@@ -73,11 +73,12 @@ export function highlight(source) {
         else if (before?.text === "->" || before?.text === "as" ||
                  (before?.text === ":" && code[i - 2]?.cls === "variable_parameter") ||
                  (before?.text === "::" && code[i - 2]?.cls === "type")) t.cls = "type";
-        else if (domain) t.cls = null;
+        else if (domain) t.cls = after?.text === "::" ? null : "variable";
         else if (before?.text === "." && before.kind === "operator") t.cls = "property";
-        else if (after?.text === "(" || after?.text === "[") t.cls = "function_call";
+        else if (after?.text === "(") t.cls = "function_call";
+        else if (after?.text === "[") t.cls = "variable";
         else if (after?.text === "{") t.cls = headers.at(-1) === depth ? null : "function_builtin";
-        else if (before?.text === "::" && after?.text !== "::") t.cls = "function_call";
+        else if (before?.text === "::" && after?.text !== "::") t.cls = "variable";
         break;
       }
     }

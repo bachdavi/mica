@@ -3,7 +3,7 @@
 use std::sum;
 
 output intake {
-    for nutrient, min, max where model::Nutrient(nutrient, min, max) {
+    for nutrient, min, max where (nutrient, min, max) in model::Nutrient {
         nutrient,
         min,
         total: sum { model::amount[f] * model::contains[f, nutrient] for f },

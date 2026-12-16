@@ -610,9 +610,9 @@ test "integer and aggregate casts bind entity keys" {
     const got = try runForTest(
         \\define raw(a: i64, v: i64) { (2, 3); (1, 7) }
         \\entity Q(n: i64) { v: i64 }
-        \\define Q(n, v) { raw(n as i64, v) }
+        \\define Q(n, v) { (n as i64, v) in raw }
         \\entity P(n: i64) { v: i64 }
-        \\define P(n, v) { exists a { raw(a, v) and n = std::count { for b where raw(b, _) and b < a } as i64 as P } }
+        \\define P(n, v) { exists a { (a, v) in raw and n = std::count { for b where (b, _) in raw and b < a } as i64 as P } }
         \\output o { for p in P, q in Q where p.v = q.v { p, q, v: p.v } }
     , .{});
     defer std.testing.allocator.free(got);
@@ -681,7 +681,7 @@ test "solved fields after composite keys and inferred aggregate binders" {
         \\    k in S and t = 1 and a <= 10.0 and b <= 20.0 and c <= 30.0
         \\}
         \\define first -> f64 { std::sum { st[k, 1].a for k } }
-        \\maximize z { std::sum { a + b + c for k in S, a, b, c where st(k, 1, a, b, c) } }
+        \\maximize z { std::sum { a + b + c for k in S, a, b, c where (k, 1, a, b, c) in st } }
         \\output o { for k in S { via: first, a: st[k, 1].a, b: st[k, 1].b, c: st[k, 1].c } }
     , .{});
     defer std.testing.allocator.free(got);
@@ -701,8 +701,8 @@ test "implicit entity heads check scalar bindings in calls and equalities" {
         \\define B { "b1" }
         \\define text(k: string) -> (v: string) { ("x", "b1"); ("y", ""); ("z", "nope") }
         \\define byEq(k: string) -> (b: B) { b.id = text[k].v }
-        \\define byCall(k: string) -> (b: B) { text(k, b.id) }
-        \\output o { eq: std::count { for k, b where byEq(k, b) }, call: std::count { for k, b where byCall(k, b) } }
+        \\define byCall(k: string) -> (b: B) { (k, b.id) in text }
+        \\output o { eq: std::count { for k, b where (k, b) in byEq }, call: std::count { for k, b where (k, b) in byCall } }
     , .{});
     defer std.testing.allocator.free(got);
     try snaptest.snap(@src(),
@@ -736,7 +736,7 @@ test "repeated partial applications share a value only inside their own guard" {
 test "literal function inputs bind aggregate groups, including empty groups" {
     const got = try runForTest(
         \\define sale { (1, 3); (1, 5); (2, 7) }
-        \\function revenue(i: i64) -> i64 { std::sum { n for n where sale(i, n) } }
+        \\function revenue(i: i64) -> i64 { std::sum { n for n where (i, n) in sale } }
         \\output o { first: revenue(1), missing: revenue(3) }
     , .{});
     defer std.testing.allocator.free(got);
@@ -756,7 +756,7 @@ test "aggregate values read decision variables through nested functions" {
         \\define item { 1; 2 }
         \\choose take(i in item) -> binary;
         \\function twice(x: f64) -> f64 { 2.0 * x }
-        \\maximize total { std::sum { twice(twice(v)) for i, v where take(i, v) } }
+        \\maximize total { std::sum { twice(twice(v)) for i, v where (i, v) in take } }
         \\output result { value: solution::objective }
     , .{});
     defer std.testing.allocator.free(got);
@@ -778,7 +778,7 @@ test "functions over finite data, nested calls, Boolean guards and affine argume
         \\    function unused(x: i64) -> i64 { x + 1 }
         \\}
         \\use prices::lookup as price;
-        \\function large(i: i64) -> bool { if price(i) > 5 { true } else { false } }
+        \\function large(i: i64) -> bool { price(i) > 5 }
         \\function twice(v: f64) -> f64 { v * 2.0 }
         \\choose x -> binary;
         \\maximize total { twice(x) }
@@ -793,6 +793,34 @@ test "functions over finite data, nested calls, Boolean guards and affine argume
         \\--+---+----------+------
         \\2 | 3 | 7        | 2
         \\(1 row)
+        \\
+    ).diff(testOutput(got));
+}
+
+test "Boolean values in outputs, arguments, lookups and local bindings" {
+    const got = try runForTest(
+        \\define item { 1; 2; 3 }
+        \\define flag(i: i64) -> bool { (1, true); (2, false) }
+        \\define score(b: bool) -> i64 { (true, 1); (false, 0) }
+        \\function flip(b: bool) -> bool { not b }
+        \\define ready -> bool { forall i in item { i > 0 } }
+        \\choose x -> binary;
+        \\maximize total { x }
+        \\output o { for i in item {
+        \\    let ok: bool = flag[i] = true;
+        \\    i, ok, disabled: flag[i] = false, off: not flag[i],
+        \\    missing: flip(i in flag), points: score[ok and ready], on: x >= 1.0
+        \\} }
+    , .{});
+    defer std.testing.allocator.free(got);
+    try snaptest.snap(@src(),
+        \\o:
+        \\i | ok    | disabled | off   | missing | points | on
+        \\--+-------+----------+-------+---------+--------+-----
+        \\1 | true  | false    | false | false   | 1      | true
+        \\2 | false | true     | true  | false   | 0      | true
+        \\3 | false | false    | true  | true    | 0      | true
+        \\(3 rows)
         \\
     ).diff(testOutput(got));
 }

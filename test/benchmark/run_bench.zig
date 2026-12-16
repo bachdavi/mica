@@ -35,18 +35,18 @@ const model_source =
     \\define warehouse(w: i64) -> (supply: f64) { @"duckdb://warehouse"(w, supply) }
     \\define store(s: i64) -> (demand: f64) { @"duckdb://store"(s, demand) }
     \\define route(w: i64, s: i64, cost: f64) { @"duckdb://route"(w, s, cost) }
-    \\choose shipment(w: i64, s: i64) -> (n: continuous) { exists cost { route(w, s, cost) and n >= 0.0 } }
+    \\choose shipment(w: i64, s: i64) -> (n: continuous) { exists cost { (w, s, cost) in route and n >= 0.0 } }
     \\define sent(w: i64, total: f64) {
-    \\    (exists supply { warehouse(w, supply) }) and
-    \\    total = sum { n for s, n where shipment(w, s, n) }
+    \\    (exists supply { (w, supply) in warehouse }) and
+    \\    total = sum { n for s, n where (w, s, n) in shipment }
     \\}
     \\define received(s: i64, total: f64) {
-    \\    (exists demand { store(s, demand) }) and
-    \\    total = sum { n for w, n where shipment(w, s, n) }
+    \\    (exists demand { (s, demand) in store }) and
+    \\    total = sum { n for w, n where (w, s, n) in shipment }
     \\}
-    \\require supplyLimit { forall w where warehouse(w, _) { exists supply, total { warehouse(w, supply) and sent(w, total) and total <= supply } } }
-    \\require demandMet { forall s where store(s, _) { exists demand, total { store(s, demand) and received(s, total) and total >= demand } } }
-    \\minimize cost { sum { cost * n for w, s, cost, n where route(w, s, cost) and shipment(w, s, n) } }
+    \\require supplyLimit { forall w where (w, _) in warehouse { exists supply, total { (w, supply) in warehouse and (w, total) in sent and total <= supply } } }
+    \\require demandMet { forall s where (s, _) in store { exists demand, total { (s, demand) in store and (s, total) in received and total >= demand } } }
+    \\minimize cost { sum { cost * n for w, s, cost, n where (w, s, cost) in route and (w, s, n) in shipment } }
 ;
 
 /// An in-memory DuckDB with the input tables, the model compiled against it,
@@ -289,7 +289,7 @@ test "benchmark: query over a saved run" {
     }
     // Joins the saved assignment with an input table and aggregates it, so
     // the query reads the saved snapshot.
-    const text = "use std::{sum}; output result { total: sum { n for w, s, cost, n where model::route(w, s, cost) and model::shipment(w, s, n) } }";
+    const text = "use std::{sum}; output result { total: sum { n for w, s, cost, n where (w, s, cost) in model::route and (w, s, n) in model::shipment } }";
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(gpa);
@@ -323,7 +323,7 @@ test "benchmark: saved query with equated lookup keys" {
     // stores × shipments. Count each (warehouse, store) exactly once.
     const text =
         \\define delivered(w: i64, s: i64) -> (v: f64) {
-        \\    exists k { model::shipment(w, s, v) and k = s and model::store(k, _) }
+        \\    exists k { (w, s, v) in model::shipment and k = s and (k, _) in model::store }
         \\}
         \\output result { total: std::sum { delivered[w, s] for w, s } }
     ;
@@ -375,7 +375,7 @@ test "benchmark: status query over a saved run" {
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
     bench.start();
-    const ok = try query.run(gpa, std.testing.io, .{ .results = workload.database_path }, .{ .model = model_source, .query = "output result { for status where solution::status(status) { status } }", .format = .csv }, &out.writer, &err.writer);
+    const ok = try query.run(gpa, std.testing.io, .{ .results = workload.database_path }, .{ .model = model_source, .query = "output result { for status where status in solution::status { status } }", .format = .csv }, &out.writer, &err.writer);
     const elapsed = bench.stop();
     try std.testing.expectEqualStrings("", err.written());
     try std.testing.expect(ok);

@@ -35,17 +35,17 @@ test "benchmark: one round of a lazy requirement" {
         \\use solution;
         \\use std::sum;
         \\define node {{ 0..{d} }}
-        \\define arc(i: i64, j: i64) {{ node(i) and node(j) and i != j and j - i <= 3 and i - j <= 3 }}
-        \\choose go(i: i64, j: i64) -> (taken: binary) {{ arc(i, j) }}
+        \\define arc(i: i64, j: i64) {{ i in node and j in node and i != j and j - i <= 3 and i - j <= 3 }}
+        \\choose go(i: i64, j: i64) -> (taken: binary) {{ (i, j) in arc }}
         \\require leave {{ forall i in node {{ sum {{ go[i, j] for j }} = 1 }} }}
         \\minimize length {{ sum {{ go[i, j] for i, j }} }}
         \\define next(i: i64, j: i64) {{ solution::go::value[i, j] > 0.5 }}
-        \\define linked(i: i64, j: i64) {{ next(i, j) }}
-        \\define linked(i: i64, j: i64) {{ exists k {{ linked(i, k) and next(k, j) }} }}
-        \\define tour(i: i64) -> (t: i64) {{ linked(i, t) and not exists j {{ linked(i, j) and j < t }} }}
-        \\define leaves(t: i64, i: i64, j: i64) {{ tour(i, t) and arc(i, j) and not tour(j, t) }}
-        \\define subtour(t: i64) {{ leaves(t, _, _) }}
-        \\require connected {{ forall t in subtour {{ sum {{ go[i, j] for i, j where leaves(t, i, j) }} >= 1 }} }}
+        \\define linked(i: i64, j: i64) {{ (i, j) in next }}
+        \\define linked(i: i64, j: i64) {{ exists k {{ (i, k) in linked and (k, j) in next }} }}
+        \\define tour(i: i64) -> (t: i64) {{ (i, t) in linked and not exists j {{ (i, j) in linked and j < t }} }}
+        \\define leaves(t: i64, i: i64, j: i64) {{ (i, t) in tour and (i, j) in arc and not (j, t) in tour }}
+        \\define subtour(t: i64) {{ (t, _, _) in leaves }}
+        \\require connected {{ forall t in subtour {{ sum {{ go[i, j] for i, j where (t, i, j) in leaves }} >= 1 }} }}
     , .{nodes}, 0);
     defer gpa.free(source);
     var tree = try Ast.parse(gpa, source);

@@ -82,7 +82,7 @@ pub fn finishTypes(a: *Analyzer) Error!void {
         const cell = a.inference.info(missing.ty).*;
         if (!inferred(cell)) return a.fail(.syntax_error, missing.token, "head parameter '{s}' needs an explicit type; its type cannot be inferred", .{name});
         const ty = if (cell.entity != no_entity) a.entities.types.items[cell.entity].name else @tagName(try resolvedType(a, missing.ty, a.locations[missing.token]));
-        return a.fail(.syntax_error, missing.token, "head parameter '{s}' needs a type; write `{s}: {s}` or run `mica fmt --add-types`", .{ name, name, ty });
+        return a.fail(.syntax_error, missing.token, "head parameter '{s}' needs a type; write `{s}: {s}`", .{ name, name, ty });
     }
     try resolveTypes(a);
 }

@@ -2848,8 +2848,8 @@ test "a distinct projection of rows stored in its order removes their repeats" {
     var tree = try Ast.parse(gpa,
         \\use std::count;
         \\define offer(g: string, s: i64) { ("a", 1); ("a", 2); ("a", 3); ("b", 1) }
-        \\define grp(g: string) { exists s { offer(g, s) } }
-        \\define n(g: string) -> (k: u64) { grp(g) and k = count { for s where offer(g, s) } }
+        \\define grp(g: string) { exists s { (g, s) in offer } }
+        \\define n(g: string) -> (k: u64) { g in grp and k = count { for s where (g, s) in offer } }
     );
     defer tree.deinit(gpa);
     var air = try Air.analyzeWithOptions(gpa, &tree, .{ .optimize = true });
@@ -2909,14 +2909,14 @@ test "joins of relations stored in key order leapfrog; others hash" {
         \\define price(i: i64) -> (cents: i64) { (2, 99); (3, 250); (5, 10) }
         \\define named(name: string, i: i64) { ("a", 1); ("b", 3) }
         \\define lot(i: i64, bin: string) -> (grade: i64) { (3, "y", 1); (3, "z", 2); (4, "z", 3) }
-        \\define two(i: i64, w: i64, b: string, a: i64) { item(i, w) and stock(i, b, a) }
-        \\define three(i: i64, w: i64, a: i64, c: i64) { exists b { item(i, w) and stock(i, b, a) and price(i, c) } }
-        \\define pair(i: i64, b: string, a: i64, g: i64) { stock(i, b, a) and lot(i, b, g) }
-        \\define unordered(n: string, w: i64) { exists i { named(n, i) and item(i, w) } }
-        \\define constant(i: i64, c: i64) { item(i, 30) and price(i, c) }
-        \\define filtered(i: i64, w: i64, a: i64) { exists b { item(i, w) and stock(i, b, a) and a > 5 } }
-        \\define streams(i: i64, w: i64, c: i64) { item(i, w) and w > 10 and price(i, c) and c > 10 }
-        \\define sparse(i: i64, a: i64, c: i64) { exists b { stock(i, b, a) and a >= 7 and price(i, c) } }
+        \\define two(i: i64, w: i64, b: string, a: i64) { (i, w) in item and (i, b, a) in stock }
+        \\define three(i: i64, w: i64, a: i64, c: i64) { exists b { (i, w) in item and (i, b, a) in stock and (i, c) in price } }
+        \\define pair(i: i64, b: string, a: i64, g: i64) { (i, b, a) in stock and (i, b, g) in lot }
+        \\define unordered(n: string, w: i64) { exists i { (n, i) in named and (i, w) in item } }
+        \\define constant(i: i64, c: i64) { (i, 30) in item and (i, c) in price }
+        \\define filtered(i: i64, w: i64, a: i64) { exists b { (i, w) in item and (i, b, a) in stock and a > 5 } }
+        \\define streams(i: i64, w: i64, c: i64) { (i, w) in item and w > 10 and (i, c) in price and c > 10 }
+        \\define sparse(i: i64, a: i64, c: i64) { exists b { (i, b, a) in stock and a >= 7 and (i, c) in price } }
     ;
     try expectJoins(source, "two", snaptest.snap(@src(),
         \\optimized:

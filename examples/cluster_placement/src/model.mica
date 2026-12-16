@@ -52,7 +52,7 @@ module fit {
     expect placeable {
         forall j in Job {
             exists m {
-                eligible(j, m)
+                (j, m) in eligible
             }
         }
     }
@@ -63,7 +63,7 @@ module plan {
     use fit::eligible;
 
     choose assign(j: Job, m: Machine) -> binary {
-        eligible(j, m)
+        (j, m) in eligible
     }
     choose rent(m in Machine) -> binary;
 
@@ -85,11 +85,11 @@ module plan {
     }
 
     // Only a rented machine offers its resources. `used` has several
-    // values, so a call binds them; `m.cpu` is the machine's field.
+    // values, so match its full row; `m.cpu` is the machine's field.
     require fits {
         forall m in Machine {
             exists cpu, memory, gpus, disk {
-                used(m, cpu, memory, gpus, disk) and
+                (m, cpu, memory, gpus, disk) in used and
                 cpu <= m.cpu * rent[m] and
                 memory <= m.memory * rent[m] and
                 gpus <= m.gpus * rent[m] and
@@ -114,7 +114,7 @@ module report {
     }
 
     output load {
-        for machine, cpu, memory, gpus, disk where rent[machine] > 0.5 and used(machine, cpu, memory, gpus, disk) {
+        for machine, cpu, memory, gpus, disk where rent[machine] > 0.5 and (machine, cpu, memory, gpus, disk) in used {
             machine,
             cpu,
             memory,

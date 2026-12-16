@@ -8,21 +8,25 @@ constrain a quantity and report the quantity the solver chose.
 ## The building blocks
 
 Consider a table of prices, one per item. A **binding** assigns values to
-names, for example `i = 2`. Four building blocks let you describe which
+names, for example `i = 2`. Three building blocks let you describe which
 bindings to consider and what to compute for each one.
 
 | Building block | Example | Where it goes |
 |---|---|---|
 | **Domain**: a finite set of rows | `item`, `0..3`, `{ i for i in item where price[i] > 5 }` | After `in` |
 | **Binder**: introduces local names | `i in item where price[i] > 5` | After `for`, `exists` or `forall` |
-| **Term**: yields a value when defined | `price[i] * 2` | In arithmetic, call arguments, comparisons, value definitions, objectives and output columns |
-| **Formula**: a condition on bindings | `price[i] > 5 and i in item` | In rules, `where`, `if`, quantifiers, requirements and expectations |
+| **Expression**: computes a value or tests a condition | `price[i] * 2`, `price[i] > 5 and i in item` | In definitions, function arguments, filters, constraints and output fields |
 
-`price(i, v)` is a **relation call**: a formula matching a whole row. `price[i]`
+We call an expression used for its value a **term** and one used as a
+condition a **formula**. The same expression can do both.
+
+`(i, v) in price` is **membership**: a formula matching a whole row. `price[i]`
 is a **read**: a term giving the value for a key. `i in price` uses only
 the keys. The same `in` introduces a name in `forall i in price { ... }`
 and tests an existing expression in `i + 1 in price`. A **function call**
 such as `std::math::round(price[i])` computes a value from its arguments.
+Only functions take parentheses in expressions. Name a condition with
+`define ready -> bool { 1 in item }` and use it as `ready`.
 
 Declarations put those pieces together:
 
@@ -82,8 +86,9 @@ define item { 1; 2; 3 }
 define price(i: i64) -> (cost: i64) { (1, 5); (2, 8) }
 define expensive(i: i64) { i in item and price[i] > 5 }
 define doubled(i: i64) -> i64 { price[i] * 2 }
-define premium(i: i64) -> (v: i64) { price(i, v) and v > 5 }
-expect check { expensive(2) and doubled[1] = 10 and not expensive(3) }
+define premium(i: i64) -> (v: i64) { (i, v) in price and v > 5 }
+define ready -> bool { _ in expensive }
+expect check { ready and 2 in expensive and doubled[1] = 10 and not 3 in expensive }
 ```
 
 Rows have the same number and types of columns. Without a head, columns
@@ -99,10 +104,10 @@ use the relation:
 
 | Head | Body besides literal rows | How to use it |
 |---|---|---|
-| `define expensive(i: i64)` | Formula selecting rows | `expensive(i)` or `i in expensive` |
-| `define ready()` | Formula with no exported columns | `ready()` holds or it doesn't |
+| `define expensive(i: i64)` | Formula selecting rows | `i in expensive` |
+| `define ready -> bool` | Boolean expression | `ready` or `ready[]` |
 | `define doubled(i: i64) -> i64` | Term computing one result | `doubled[i]` |
-| `define price(i: i64) -> (cost: i64)` | Formula binding the named result | `price[i]` or `price(i, cost)` |
+| `define price(i: i64) -> (cost: i64)` | Formula binding the named result | `price[i]` or `(i, cost) in price` |
 | `define fee -> f64` | Term with no keys | `fee` or `fee[]` |
 
 `->` promises **at most one** result row per distinct combination of
@@ -136,10 +141,10 @@ output charges {
 
 `let` gives a name to a value. In `charge` it names both results at once;
 in `charges` it names the record. `route[w, s].cost` selects just the cost.
-A call `route(w, s, cost, capacity)` matches all four columns. Use
+The test `(w, s, cost, capacity) in route` matches all four columns. Use
 `(w, s) in route` for the keys alone. To match any route from `w`, write
-`route(w, _, _, _)`. Each `_` ignores one argument independently and is
-local to that call. It is not a term or a name you can bind.
+`(w, _, _, _) in route`. Each `_` ignores one argument independently and is
+local to that test. It is not a term or a name you can bind.
 
 ### Exact key domains
 
@@ -175,9 +180,9 @@ bounds, `choose selected(p in product) -> binary;` suffices.
 ## Domains and binders
 
 A domain can be a relation, a range, or a comprehension that builds a
-set of rows. A relation supplies all columns of a set, but only the keys
-of a keyed definition, decision or entity. To bind the values too,
-use a call in `where`.
+set of rows. A set supplies all its columns. A keyed definition, decision or entity
+supplies either its keys or a full row, depending on the number of names.
+For example, `(i, v) in price` binds both the key and the price.
 
 | Binder | Meaning |
 |---|---|
@@ -185,7 +190,7 @@ use a call in `where`.
 | `(w, s) in route` | Each existing pair |
 | `w in warehouse, s in store` | Every combination |
 | `i in item where price[i] > 5` | Items passing a filter |
-| `i, v where price(i, v) and v > 5` | Bind both columns and filter |
+| `i, v where (i, v) in price and v > 5` | Bind both columns and filter |
 | `i` | Infer values from the surrounding construct where allowed |
 
 Binders declare **names**, never expressions. An exact head uses only
@@ -205,12 +210,12 @@ whole body. A `for` in an aggregate or comprehension also scopes over
 the terms and local bindings *before* it. Nested scopes can use outer
 names but cannot redeclare them. Sibling scopes can reuse names.
 
-Every variable you enumerate needs a finite source. A positive relation call,
-membership, a read or equality to a known value can provide one.
-`i > 0`, `not closed(i)` and `price[i] orelse 0` cannot: each could hold
+Every variable you enumerate needs a finite source. Positive membership,
+a read or equality to a known value can provide one.
+`i > 0`, `not i in closed` and `price[i] orelse 0` cannot: each could hold
 or produce a value for arbitrarily many keys.
 
-## Terms and formulas
+## Expressions
 
 ### Building terms
 
@@ -234,7 +239,7 @@ define premium(p: Product) { p.price >= 10.0 }
 
 // The caller supplies p. Only premium products get a discount.
 function discount(p: Product) -> (v: f64) {
-    premium(p) and v = 2.0
+    p in premium and v = 2.0
 }
 function net(price: f64, saving: f64) -> f64 {
     std::math::max(0.0, price - saving)
@@ -242,7 +247,7 @@ function net(price: f64, saving: f64) -> f64 {
 
 // The domain supplies every product, including those without a discount.
 define offer(p in Product) -> f64 { net(p.price, discount(p) orelse 0.0) }
-output offers { for p in offer { p, original: p.price, final: offer[p] } }
+output offers { for p in offer { p, original: p.price, final: offer[p], discounted: p in premium } }
 ```
 
 `net` returns the value of its body. `discount` names its result so it
@@ -277,21 +282,21 @@ define eligible {
     (3, 102)
 }
 define available(w: i64, task: i64) {
-    worker(w) and eligible(w, task)
+    w in worker and (w, task) in eligible
 }
 define eligibleWorker(w: i64) {
-    exists task { eligible(w, task) }
+    exists task { (w, task) in eligible }
 }
-define idle(w: i64) { worker(w) and not eligible(w, _) }
+define idle(w: i64) { w in worker and not (w, _) in eligible }
 ```
 
 - `and` joins on shared variables. Independent variables form a Cartesian
   product. Conditions can be reordered: `=` states equality, not assignment.
 - `or` takes the union of matches. `a implies b` means `not a or b`.
-- `not` tests absence. Bind its free variables outside it. `not eligible(w, _)`
-  means there is no task for `w`, because the wildcard belongs to the call.
+- `not` tests absence. Bind its free variables outside it. `not (w, _) in eligible`
+  means there is no task for `w`, because the wildcard belongs to the membership test.
 - `exists` looks for at least one match, hiding its local variables.
-  Mix ranged and inferred bindings: `exists w in worker, t { eligible(w, t) }`.
+  Mix ranged and inferred bindings: `exists w in worker, t { (w, t) in eligible }`.
   Tuple membership accepts wildcards: `(w, _) in eligible`.
   `forall` checks every binding. On an empty domain `exists` is false
   and `forall` true.
@@ -307,31 +312,37 @@ p.active` selects products whose `active` field is true. A missing read
 doesn't satisfy the condition, so `not active[i]` includes missing rows
 while `active[i] = false` requires an explicit `false`.
 
+Comparisons, membership, quantifiers and logical expressions also produce
+Boolean values. For each input binding the result is `true` if the condition
+matches and `false` otherwise. A plain read still returns no value if missing.
+
 ```mica
 define item { 1; 2; 3 }
 define active(i: i64) -> bool { (1, true); (2, false) }
 define selected(i: i64) { i in item and active[i] }          // 1
 define excluded(i: i64) { i in item and not active[i] }      // 2, 3
 define disabled(i: i64) { i in item and active[i] = false }  // 2
-define enabled(i in item) -> bool { if active[i] { true } else { false } }
+define enabled(i in item) -> bool { active[i] = true }
+function positive(x: i64) -> bool { x > 0 }
+output flags { for i in item { i, enabled: enabled[i], selected: i in selected, valid: positive(i) } }
 ```
 
-Comparisons and logical operators are conditions, not values. Use
-`if price[p] > 100.0 { true } else { false }` to produce a `bool`.
+`i in selected` can enumerate `i` in a rule. To compute a Boolean for
+each item, supply the domain separately, as in `enabled` above. Group
+nested comparisons: `b = (i in selected)`. Before solving, only data can
+produce a Boolean value. Write conditions on decisions directly in
+`require`, or name them there with `let`. Outputs can test solved values.
 
 ### Defaults for missing rows
 
-A read joins the comparison or call that uses it. `price[i] > 5` means
-`exists v { price(i, v) and v > 5 }`. Without a row, that comparison
+A read joins the comparison or membership test that uses it. `price[i] > 5` means
+`exists v { (i, v) in price and v > 5 }`. Without a row, that comparison
 fails and its negation holds. `price[i] <= 5` still needs a row.
 
 Use `fee orelse 0.0` for a scalar or `cost[k] orelse 0.0` for a keyed read.
 Group arithmetic after `orelse`: `(cost[k] orelse 2) * 3` triples either
 value; `cost[k] orelse (2 * 3)` uses 6 only for missing rows. The ungrouped
-`cost[k] orelse 2 * 3` is an error. Directly in a relation call, `v orelse d` binds
-`v` as described below. To pass a defaulted scalar value there, write
-`(fee orelse 0.0)` or `fee[] orelse 0.0`. In a function call,
-`f(fee orelse 0.0)` already passes the defaulted value.
+`cost[k] orelse 2 * 3` is an error. In `f(fee orelse 0.0)` the function receives the defaulted value.
 
 The default applies only where the row is absent. A missing argument
 also makes a read absent: `num[raw[k]] orelse 1.0` covers either missing
@@ -342,24 +353,17 @@ only to empty groups. An error computing the original value is still an
 error. A separate `define` has its own domain and checks, even if a branch
 reads only some of its rows.
 
-`and` keeps only keys that every call has a row for. A call argument written
-`v orelse d` takes the call's value where the call has a row for its other
-arguments, and `d` where it has none, so the key is kept:
+To keep every site even when a cost is missing, bind the site first and
+supply a default for its keyed read:
 
 ```mica
 define site { "a"; "b"; "c" }
-// (site, cost); "b" has no row
-define fixedRaw {
-    ("a", 10.0);
-    ("c", 3.0)
-}
-define fixed(s: string, c: f64) { site(s) and fixedRaw(s, c orelse 0.0) }
+define fixedRaw(s: string) -> f64 { ("a", 10.0); ("c", 3.0) }
+define fixed(s in site) -> f64 { fixedRaw[s] orelse 0.0 }
 ```
 
-`fixed` has a row for each site, 0 for `b`. The call means
-`fixedRaw(s, c) or (not fixedRaw(s, _) and c = 0.0)`: its other arguments
-must be bound around it, as under `not`, and the value before `orelse` is a
-variable. Several arguments may have defaults; they apply together.
+For an unkeyed set of pairs, use `(s, c) in costs or (not (s, _) in costs and c = 0.0)`
+with `s` bound outside the disjunction.
 
 ## Naming things with `let`
 
@@ -367,8 +371,53 @@ variable. Several arguments may have defaults; they apply together.
 scalar constant built from literals, arithmetic, scalar casts and other
 constants. Inside a block it can also bind data or decision expressions.
 Bindings end in `;` and cannot shadow an enclosing variable. The final
-expression or formula has no semicolon. A binding fixes its type: `let n = 2;`
-is `i64`; use `let n: f64 = 2;` or `n as f64` for real arithmetic.
+expression has no semicolon. When `let` names a literal without a type,
+each use takes its type from context, just as if you wrote the literal
+there. This works at module scope and inside a block. An annotation fixes
+the type for every use. Computed expressions have one type: a module
+constant is evaluated at declaration, while a local expression can take
+its type from its uses.
+
+```mica
+let size = 2;
+define countItems -> u32 { size }
+define price -> f64 { size * 1.5 }
+function twice(n: u8) -> u8 { n + n }
+expect check {
+    let n = 2;
+    twice(n) = 4 and n * price = 6 and countItems = size
+}
+```
+
+```mica
+entity Machine(id: u32);
+define Machine { 1; 2 }
+function capacity(m: Machine) -> f64 { if m = 1 { 10 } else { 20 } }
+define half -> f64 {
+    let first = 1;
+    let scale = 1 / 2;
+    capacity(first) * scale
+}
+expect check { half = 5 }
+```
+
+Here `first` is a `Machine` key and `scale` uses `f64` division. Without
+a context that selects a type, an integer literal defaults to `i64`.
+
+An entity annotation gives a literal its key type immediately, so you can
+read fields without a cast. In a literal row, `"test"` and `"test" as Machine`
+both work when the column is declared `Machine`:
+
+```mica
+entity Machine(id: string) { hours: f64 }
+define Machine { ("test", 8); ("idle", 0) }
+define active(m: Machine, hours: f64) { ("test" as Machine, 8) }
+define shift -> f64 {
+    let x: Machine = "test";
+    x.hours
+}
+expect check { shift = 8 and ("test", 8) in active }
+```
 
 Put local bindings at the start of a rule, decision, objective, requirement,
 expectation, quantifier body or `if` branch, or before the terms of an
@@ -390,7 +439,7 @@ define price(i in item) -> i64 {
 Item 1 needs only `regular[1]`, and item 2 needs only `special[2]`.
 `sale orelse normal` would also work here: the default attaches to the
 lookup named by `sale`. To require a row regardless of which branch uses
-its value, put the relation call in the surrounding condition.
+its value, put the membership test in the surrounding condition.
 
 A computed local can also take a default: `let x = price[i] * 2; x orelse 0`.
 Chain conditions with `if a { 1 } else if b { 2 } else { 3 }`.
@@ -406,25 +455,25 @@ output quote { cost: offer[1].cost, qty: offer[1].qty }
 
 ### Local formulas
 
-A formula names a condition, not a Boolean value. Use the name without
-parentheses. Its variables must be in scope at the `let`. The formula can
+Use the name without parentheses. Its variables must be in scope at the
+`let`. When used as a condition, the expression can
 bind those variables to rows when used, just as it would inline.
 
 ```mica
 define edge { (1, 2); (2, 3); (4, 5) }
 define twoSteps(x: i64, z: i64) {
     exists y {
-        let first = edge(x, y);
-        let second = edge(y, z);
+        let first = (x, y) in edge;
+        let second = (y, z) in edge;
         first and second
     }
 }
-expect connected { twoSteps(1, 3) and not twoSteps(1, 5) }
+expect connected { (1, 3) in twoSteps and not (1, 5) in twoSteps }
 ```
 
 Both formulas use the same `y`. A variable quantified *inside* a formula
 is private to it. To pass different arguments at each use, use `define`.
-To produce a Boolean value, write `if first { true } else { false }`.
+With `x` and `y` bound, `first` also works as a Boolean value.
 
 ### Local domains
 
@@ -440,7 +489,7 @@ equal rows appear only once. Use `in` for binding or membership:
 `p in available` or `(p, n) in rows`. You can put the comprehension
 directly after `in`. You can also name a range (`let days = 1..8;`)
 or a relation's domain (`let products = Product;`). A bare scalar still
-names its value. Domains and formulas take a single untyped name.
+names its value. Domains take a single untyped name.
 
 ```mica
 define price(p: i64) -> i64 { (1, 5); (2, 5); (3, 2) }
@@ -526,20 +575,20 @@ define price {
     (3, 8)
 }
 define total(t: i64) {
-    t = sum { cost for item, cost where price(item, cost) }
+    t = sum { cost for item, cost where (item, cost) in price }
 }
 define itemCount(n: u64) {
-    n = count { for item where price(item, _) }
+    n = count { for item where (item, _) in price }
 }
 ```
 
 The total is 18: items 1 and 2 cost the same, but they are different
 assignments of `item, cost`. To add each distinct cost once, leave the item
-out: `sum { cost for cost where price(_, cost) }` is 13.
+out: `sum { cost for cost where (_, cost) in price }` is 13.
 
 When reading a decision, keep its keys visible as constants, outer names
 or `for` variables. Use `sum { usage[i] for i }` or
-`sum { x for i, x where usage(i, x) }`. Hiding `i` in `usage(_, x)`
+`sum { x for i, x where (i, x) in usage }`. Hiding `i` in `(_, x) in usage`
 would leave an unknown value to distinguish contributions.
 
 ### Groups and nested aggregates
@@ -560,10 +609,10 @@ define tag {
 }
 define tags(g: string) { g = "a" or g = "b" or g = "c" }
 define cheapest(g: string, c: i64) {
-    tags(g) and c = min { cost for item, cost where tag(item, g) and price(item, cost) } orelse 0
+    g in tags and c = min { cost for item, cost where (item, g) in tag and (item, cost) in price } orelse 0
 }
 define total(g: string, t: i64) {
-    tags(g) and t = sum { cost for item, cost where tag(item, g) and price(item, cost) }
+    g in tags and t = sum { cost for item, cost where (item, g) in tag and (item, cost) in price }
 }
 ```
 
@@ -573,13 +622,13 @@ the inner default covers a missing capacity and the outer one an empty
 group. An error such as division by zero
 still fails the run.
 
-With the data above, `tag(_, g) and t = sum { ... }` is an error:
-`tag(_, g)` gives `g` only the tags some row happens to have, so a tag
+With the data above, `(_, g) in tag and t = sum { ... }` is an error:
+`(_, g) in tag` gives `g` only the tags some row happens to have, so a tag
 without items would have no total rather than 0, and a filter added to the
 sum later would leave stale groups behind. Name the domain instead
-(`tags(g)`). A relation that marks its keys
+(`g in tags`). A relation that marks its keys
 (`define tag(item: i64) -> (g: string)`) can be ranged by them with the other
-columns open: `tag(item, _)` is no projection.
+columns open: `(item, _) in tag` is no projection.
 
 Aggregates can appear in `if`, `where`, quantified formulas and other
 aggregates. Each inner aggregate sees the outer binding:
@@ -679,9 +728,9 @@ module shop {
   aggregate binder can also infer a composite key from a keyed read
   in its value, as in `sum { cost[j] for j }`. Otherwise a variable is one value, and passing it where a
   key belongs is an arity error.
-- A key passes whole: `start[j]`, `next(j, n)`, `j in next`; `_` stands for
+- A key passes whole: `start[j]`, `(j, n) in next`, `j in next`; `_` stands for
   a whole key where the arguments are fewer than the columns, as in
-  `next(j, _)`. A key of another entity in its place is a type error.
+  `(j, _) in next`. A key of another entity in its place is a type error.
 - `j.order` and `j.step` are its parts, read without a join; `j.hours`
   reads its row; `j.order.due` chains.
 - `j = k` compares every part, `j != k` holds when one differs, and `<`,
@@ -733,8 +782,8 @@ define route {
     (1, 102);
     (2, 101)
 }
-choose used(w: i64,s: i64) -> (selected: binary) { route(w,s) }
-choose shipment(w: i64,s: i64) -> (pallets: integer) { route(w,s) and pallets >= 0 }
+choose used(w: i64,s: i64) -> (selected: binary) { (w,s) in route }
+choose shipment(w: i64,s: i64) -> (pallets: integer) { (w,s) in route and pallets >= 0 }
 choose makespan -> (time: continuous) { time >= 0.0 }
 ```
 
@@ -753,7 +802,7 @@ ordinal. A declaration can have several decision columns:
 
 ```mica
 define worker { 1; 2 }
-choose staffing(w: i64) -> (overtime: integer, enabled: binary) { worker(w) and overtime >= 0 }
+choose staffing(w: i64) -> (overtime: integer, enabled: binary) { w in worker and overtime >= 0 }
 ```
 
 ### Variable bounds
@@ -805,7 +854,7 @@ item 2 conflicting bounds.
 
 `choose assigned(j in Job) -> Machine;` chooses exactly one machine per job.
 Name the result to restrict the candidates with data, for example
-`choose assigned(j in Job) -> (m: Machine) { eligible(j, m) }`.
+`choose assigned(j in Job) -> (m: Machine) { (j, m) in eligible }`.
 
 ```mica
 entity Job(id: string) { hours: f64 }
@@ -822,7 +871,7 @@ output plan { for j in Job { j, machine: assigned[j] } }
 ```
 
 Jobs B and C fill M1 and A goes to M2, for a cost of 140.
-`assigned(j, m)` tests the same selection as `assigned[j] = m`.
+`(j, m) in assigned` tests the same selection as `assigned[j] = m`.
 The solver uses one binary per admissible tuple. A sum filtered by that
 selection weights the contribution by its binary; an inadmissible pair
 contributes nothing. A selected `f64` field such as `assigned[j].rate`
@@ -834,7 +883,7 @@ With `j in Job`, a job with no candidates makes the model infeasible.
 With `j: Job`, only jobs with candidates have a row. A keyless choice
 selects one tuple overall. Entity keys can be composite. Multiple entity
 results, as in `choose schedule(j in Job) -> (m: Machine, d: Day) {
-available(m, d) }`, select one admissible pair together. Read its fields
+(m, d) in available }`, select one admissible pair together. Read its fields
 as `schedule[j].m` and `schedule[j].d`. Keep numeric decisions in a
 separate declaration. Candidate membership must be known before solving.
 
@@ -884,7 +933,7 @@ require capacity {
     }
 }
 require meetDemand {
-    forall p, need where demand(p, need) and need > 0.0 {
+    forall p, need where (p, need) in demand and need > 0.0 {
         sum { make[p, m] for m } >= need
     }
 }
@@ -950,7 +999,7 @@ define machine(m: string) -> (hours: f64) { ("A", 40.0); ("B", 20.0) }
 define rate(p: string) -> (r: f64) { ("widget", 2.0); ("refund", -1.0) }
 
 expect positiveCapacity { forall m in machine { machine[m] > 0.0 } }
-expect knownRate { forall p, r where rate(p, r) and p != "refund" { r >= 0.0 } }
+expect knownRate { forall p, r where (p, r) in rate and p != "refund" { r >= 0.0 } }
 expect anyMachine { exists m { m in machine } }
 ```
 
@@ -991,15 +1040,15 @@ use solution;
 use std::sum;
 
 define item(k: i64) -> (value: f64, weight: f64) { (1, 4.0, 2.0); (2, 3.0, 2.0); (3, 5.0, 3.0) }
-choose take(k: i64) -> (x: binary) { item(k, _, _) }
-define weight -> (w: f64) { w = sum { x * wt for k, x, wt where take(k, x) and item(k, _, wt) } }
+choose take(k: i64) -> (x: binary) { (k, _, _) in item }
+define weight -> (w: f64) { w = sum { x * wt for k, x, wt where (k, x) in take and (k, _, wt) in item } }
 require limit { weight <= 5.0 }
-maximize value { sum { x * v for k, x, v where take(k, x) and item(k, v, _) } }
+maximize value { sum { x * v for k, x, v where (k, x) in take and (k, v, _) in item } }
 
-expect solved { solution::status("optimal") }
-expect worthIt { exists v { solution::objective(v) and v >= 8.0 } }
+expect solved { "optimal" in solution::status }
+expect worthIt { exists v { v in solution::objective and v >= 8.0 } }
 expect light { weight <= 5.0 }
-expect takenAreLight { forall k where take[k] > 0.5 { exists w { item(k, _, w) and w <= 3.0 } } }
+expect takenAreLight { forall k where take[k] > 0.5 { exists w { (k, _, w) in item and w <= 3.0 } } }
 ```
 
 `mica build` analyzes them with the outputs, before anything is solved, and
@@ -1029,15 +1078,15 @@ selected keys and objectives as scalars. Import `solution` for run results.
 use std::sum;
 
 define item { (1, 2.0); (2, 3.0); (3, 4.0) }
-choose take(k: i64) -> (x: binary) { item(k, _) }
-define weight -> (w: f64) { w = sum { x for k, x where take(k, x) } }
-require limit { exists w { weight(w) and w <= 2.0 } }
-maximize value { sum { c * x for k, c, x where item(k, c) and take(k, x) } }
+choose take(k: i64) -> (x: binary) { (k, _) in item }
+define weight -> (w: f64) { w = sum { x for k, x where (k, x) in take } }
+require limit { exists w { w in weight and w <= 2.0 } }
+maximize value { sum { c * x for k, c, x where (k, c) in item and (k, x) in take } }
 
 module report {
     use solution;
     use super::{item, take, value, weight};
-    output taken { for k, c where take(k, 1.0) and item(k, c) { k, earned: c } }
+    output taken { for k, c where (k, 1.0) in take and (k, c) in item { k, earned: c } }
     output totals { weight, value }
     output status { s: solution::status }
 }
@@ -1161,7 +1210,7 @@ solving, definitions can compare solved values like any other data.
 
 ### Recursive definitions
 
-Start with known rows, then add rows using a positive call to the same
+Start with known rows, then add rows using positive membership in the same
 relation. Repeat until no new row appears. Here `reachable` starts with
 the two edges and adds `(1, 3)`:
 
@@ -1171,23 +1220,23 @@ define edge {
     (1, 2);
     (2, 3)
 }
-define reachable(a: i64,b: i64) { edge(a,b) }
+define reachable(a: i64,b: i64) { (a,b) in edge }
 define reachable(a: i64,b: i64) {
-    exists c { reachable(a,c) and edge(c,b) }
+    exists c { (a,c) in reachable and (c,b) in edge }
 }
 ```
 
-Use a call, not a bracket read, for the recursive step. Reads, negation
+Use membership, not a bracket read, for the recursive step. Reads, negation
 and aggregates need a completed relation. Don't recurse through unknown
 decisions. If a step creates new values, restrict the computed column to
 a relation or range outside the recursion. For example,
 with `define day { 0..10 }` and `define n { 0 }`,
-`define n(i: i64) { exists j { n(j) and i = j + 1 and day(i) } }` counts to 9,
-and without `day(i)` it is an error. A comparison such as `i < 10` is not
+`define n(i: i64) { exists j { j in n and i = j + 1 and i in day } }` counts to 9,
+and without `i in day` it is an error. A comparison such as `i < 10` is not
 enough. A computed column may stay open when the rounds are counted: the
-relation calls only itself, once per recursive rule, and every recursive rule
+relation matches itself once per recursive rule, with no mutual recursion, and each rule
 steps one held column by a positive constant in one direction. So
-`dist(m, h0, c0) and edge(m, n, w) and h = h0 + 1 and hop(h) and c = c0 + w`
+`(m, h0, c0) in dist and (m, n, w) in edge and h = h0 + 1 and h in hop and c = c0 + w`
 sums weights along paths bounded by the `hop` domain.
 
 ### Lazy requirements
@@ -1228,26 +1277,26 @@ module tsp {
 
     // The arcs of the latest solution: no rows before the first solve.
     define next(i: City, j: City) { solution::tsp::go::value[i, j] > 0.5 }
-    define linked(i: City, j: City) { next(i, j) }
-    define linked(i: City, j: City) { exists k { linked(i, k) and next(k, j) } }
+    define linked(i: City, j: City) { (i, j) in next }
+    define linked(i: City, j: City) { exists k { (i, k) in linked and (k, j) in next } }
     // A cycle is named by its least city.
     define tour(i: City) -> (t: City) {
-        linked(i, t) and not exists j { linked(i, j) and j < t }
+        (i, t) in linked and not exists j { (i, j) in linked and j < t }
     }
     // The arcs that leave cycle `t`: from a city on it to one that is not.
     define leaves(t: City, i: City, j: City) {
-        tour(i, t) and (i, j) in dist and not tour(j, t)
+        (i, t) in tour and (i, j) in dist and not (j, t) in tour
     }
     // The cycles that miss a city: none once the solution is one tour.
-    define subtour(t: City) { leaves(t, _, _) }
+    define subtour(t: City) { (t, _, _) in leaves }
 
     require connected {
         forall t in subtour {
-            sum { go[i, j] for i, j where leaves(t, i, j) } >= 1
+            sum { go[i, j] for i, j where (t, i, j) in leaves } >= 1
         }
     }
 
-    expect oneTour { not subtour(_) }
+    expect oneTour { not _ in subtour }
     output route { for (i, j) in go where go[i, j] > 0.5 { i, j } }
 }
 ```
@@ -1293,10 +1342,10 @@ each round. Other result relations are available only after solving.
   Every other word is a name, wherever it stands.
 - A variable (head parameter, decision column, `forall`/`exists`/`for`
   variable) may have the name of a relation. Within its scope the name means
-  the variable, and a call such as `day(x)` still names the relation.
+  the variable, and membership such as `x in day` still names the relation.
   So `define day(day: i64) { day in 0..7 }`, `for week in week` and
   `count = count { ... }` are valid. A bare name can read a scalar
-  declared with `->`; a unary set still needs a call or `in`.
+  declared with `->`; a unary set still needs `in`.
 - By convention entities are UpperCamelCase (`Plant`), relations declared
   with `define`, `choose`, `require`, `expect`, `minimize`, `maximize`, and `output`
   are lowerCamelCase (`meetDemand`), as are standard library functions
@@ -1309,8 +1358,9 @@ each round. Other result relations are available only after solving.
   values are `true` and `false`.
 - Scalar types are `u8`, `u32`, `u64`, `u128`, `i32`, `i64`, `f32`, `f64`,
   `string`, and `bool`. Types are inferred from literals, external references,
-  builtins, and decision declarations. Head parameters must state their type,
-  except when an entity or change target supplies the types. Binder
+  builtins, and decision declarations. Function inputs require types.
+  Definition heads require types or `in` domains unless an entity or
+  change target supplies the types. Binder
   variables and output columns have inferred types.
 - Arithmetic uses `+`, `-`, `*`, `/`, `%` and parentheses. Multiplication,
   division and remainder bind more tightly than addition/subtraction. Integer
@@ -1334,11 +1384,11 @@ to the `f64` that decisions are (see *Decisions*):
 
 ```mica
 define capacity { ("north", 40); ("south", 25) }
-choose ship(p: string) -> (amount: continuous) { capacity(p, _) and amount >= 0 }
+choose ship(p: string) -> (amount: continuous) { (p, _) in capacity and amount >= 0 }
 require limit {
-    forall p, c where capacity(p, c) { ship[p] <= c as f64 }
+    forall p, c where (p, c) in capacity { ship[p] <= c as f64 }
 }
-maximize shipped { std::sum { ship[p] for p where capacity(p, _) } }
+maximize shipped { std::sum { ship[p] for p where (p, _) in capacity } }
 ```
 
 A cast binds before arithmetic: `c as f64 * x[p]` converts only `c`,
@@ -1395,8 +1445,8 @@ and a requirement whose body needs it is not satisfied.
 ```mica
 define cap { (1, 8.0); (2, 0.0) }
 define load { (1, 4.0); (2, 3.0) }
-define ratio(i: i64, r: f64) { exists l, c { load(i, l) and cap(i, c) and r = l / c } }   // only i = 1
-define safe(i: i64, r: f64) { exists l, c { load(i, l) and cap(i, c) and c != 0.0 and r = l / c } }
+define ratio(i: i64, r: f64) { exists l, c { (i, l) in load and (i, c) in cap and r = l / c } }   // only i = 1
+define safe(i: i64, r: f64) { exists l, c { (i, l) in load and (i, c) in cap and c != 0.0 and r = l / c } }
 ```
 
 `mica build run` reports an error at each operation that had no result for
@@ -1406,9 +1456,9 @@ printed, without those rows, and the command fails. A condition in the same
 conjunction guards an operation wherever it is written: `safe` causes no
 error. A condition that reads the value (or
 a value computed from it) does not guard it, even where it fails only because
-the value is missing: `r = l / c and (big(r) or small(r))` is an error for `c = 0.0`.
-Where only such a condition supplies what the operation reads, its calls
-still limit the rows: in `((a(x) and z > 1) or b(x)) and z = 6 / x` the
+the value is missing: `r = l / c and (r in big or r in small)` is an error for `c = 0.0`.
+Where only such a condition supplies what the operation reads, its membership tests
+still limit the rows: in `((x in a and z > 1) or x in b) and z = 6 / x` the
 division is computed for the `x` of `a` and `b`, and is an error if one is 0.
 Both branches of `or` and every witness of `exists` are evaluated, so
 `c = 0.0 or l / c > 1.0` is an error.
@@ -1459,7 +1509,7 @@ define depot {
 use std::math::{sin, cos, asin, sqrt, pi};
 // Great-circle distance in km of points in degrees (Earth radius 6371 km).
 define greatCircle(la: f64, oa: f64, lb: f64, ob: f64, km: f64) {
-    depot(_, la, oa) and depot(_, lb, ob) and
+    (_, la, oa) in depot and (_, lb, ob) in depot and
     exists h {
         h = sin((lb - la) * pi() / 360.0) * sin((lb - la) * pi() / 360.0) +
             cos(la * pi() / 180.0) * cos(lb * pi() / 180.0) *
@@ -1469,8 +1519,8 @@ define greatCircle(la: f64, oa: f64, lb: f64, ob: f64, km: f64) {
 }
 define roadKm(a: string, b: string, km: f64) {
     exists la, oa, lb, ob, direct {
-        depot(a, la, oa) and depot(b, lb, ob) and a != b and
-        greatCircle(la, oa, lb, ob, direct) and km = 1.3 * direct
+        (a, la, oa) in depot and (b, lb, ob) in depot and a != b and
+        (la, oa, lb, ob, direct) in greatCircle and km = 1.3 * direct
     }
 }
 ```
@@ -1520,30 +1570,31 @@ define quote {
 }
 define lane { "north"; "south" }
 define summary(l: string, best: string, typical: f64, carriers: string) {
-    lane(l) and
-    best = argmin { c, cost for c, cost where quote(l, c, cost) } orelse "" and
-    typical = median { cost for c, cost where quote(l, c, cost) } orelse 0.0 and
-    carriers = stringAgg { c, ", " for c where quote(l, c, _) } orelse ""
+    l in lane and
+    best = argmin { c, cost for c, cost where (l, c, cost) in quote } orelse "" and
+    typical = median { cost for c, cost where (l, c, cost) in quote } orelse 0.0 and
+    carriers = stringAgg { c, ", " for c where (l, c, _) in quote } orelse ""
 }
 ```
 
 `best` is `cheap` for `north`, and `fast` for `south`, where `fast` and
 `slow` tie and `fast` is the lesser. A rank needs no aggregate of its own:
-`r = count { for o where lane(o) and o < l } + 1` numbers lanes in order, and
-`min { o for o where lane(o) and o > l } orelse ""` is the next one.
+`r = count { for o where o in lane and o < l } + 1` numbers lanes in order, and
+`min { o for o where o in lane and o > l } orelse ""` is the next one.
 
 ### `std::string`
 
-These are two-input predicates, not calls with an output argument:
+These functions take two inputs and return a `bool`. Use them as conditions
+or values, for example `let urgent = std::string::contains(label, "rush");`.
 
-| Relation | Meaning |
+| Function | Meaning |
 |---|---|
 | `contains(text, fragment)` | Text contains fragment |
 | `startsWith(text, prefix)` | Text starts with prefix |
 | `endsWith(text, suffix)` | Text ends with suffix |
 | `like(text, pattern)` | SQL LIKE matching (`%` any sequence, `_` one character) |
 
-These functions return a value. Lengths and positions count
+The following functions work with strings. Lengths and positions count
 characters (Unicode code points) from 0:
 
 | Function | Meaning |
@@ -1567,7 +1618,7 @@ define label {
     (2, "South depot")
 }
 define northern(id: i64) {
-    exists text { label(id,text) and std::string::startsWith(text,"North") }
+    exists text { (id, text) in label and std::string::startsWith(text,"North") }
 }
 // (row, raw code, raw quantity)
 define raw {
@@ -1576,7 +1627,7 @@ define raw {
 }
 define cleaned(row: i64, region: string, quantity: i64) {
     exists code, text, trimmed {
-        raw(row, code, text) and trimmed = trim(code) and
+        (row, code, text) in raw and trimmed = trim(code) and
         exists low { low = lower(trimmed) and region = splitPart(low, "-", 1) } and
         quantity = text as i64
     }
@@ -1596,7 +1647,7 @@ Day numbers add and compare as integers (`d + 7`, `d1 - d0`, `d < cutoff`).
 | `parseDate(text)` | `YYYY-MM-DD` (month and day may omit leading zeros), optionally followed by a space or `T` and `HH:MM:SS` with optional fractional seconds and `Z`. Keeps the written date. |
 | `formatDate(d)` | The date as `YYYY-MM-DD` |
 | `makeDate(year, month, day)` | The date of a year, month and day |
-| `year(d)`, `month(d)`, `day(d)` | Calendar parts |
+| `year(d)`, `month(d)`, `d in day` | Calendar parts |
 | `weekday(d)` | ISO weekday: 1 for Monday to 7 for Sunday |
 | `dayOfYear(d)` | 1 to 366 |
 | `isoWeek(d)`, `isoYear(d)` | ISO 8601 week (1 to 53) and the year it belongs to |
@@ -1610,7 +1661,7 @@ define orderDate {
 }
 define weekly(order: i64, week: i64, weekend: bool) {
     exists text, d, w {
-        orderDate(order, text) and d = parseDate(text) and
+        (order, text) in orderDate and d = parseDate(text) and
         week = isoWeek(d) and w = weekday(d) and
         ((w >= 6 and weekend = true) or (w < 6 and weekend = false))
     }
@@ -1627,7 +1678,7 @@ module plan {
     use source::item;
     use std::math::{floor, sqrt};
     define rounded(k: i64, n: f64) {
-        item(k) and exists r { r = sqrt(k) and n = floor(r) }
+        k in item and exists r { r = sqrt(k) and n = floor(r) }
     }
 }
 ```
@@ -1639,8 +1690,8 @@ one prefix, nested if needed (`use std::{count, sum, math::floor};`). A
 path may end in a module, whose members are then named through it
 (`use std::math;` reads `math::sqrt`); a path of one segment brings in a
 top-level declaration (`use window;`). `mica fmt` sorts the names in
-braces and drops braces around a single path. Qualified calls such as
-`source::item(k)` or `r = std::math::sqrt(k)` work without `use`.
+braces and drops braces around a single path. Qualified names such as
+`k in source::item` or `r = std::math::sqrt(k)` work without `use`.
 
 In a model, import run results explicitly: `use solution;` makes
 `solution::status` available, while `use solution::status;` imports `status`.
@@ -1962,7 +2013,7 @@ mica query                             # overview: status, objective, counts, ne
 mica query --list [prefix...]          # every relation: typed columns, row count, meaning
 mica query --describe amount           # one relation: meaning, rows, definition, first rows
 mica query amount solution::diagnosis  # print whole relations by name
-mica query --expr 'output result { for k, v where model::amount(k, v) and v > 2.0 { k, v } }'
+mica query --expr 'output result { for k, v where (k, v) in model::amount and v > 2.0 { k, v } }'
 mica query --run <run-id> --jsonl --file report.mica
 ```
 
@@ -1974,10 +2025,10 @@ use std::sum;
 
 define made(p: string, units: f64) {
     p in model::source::demand and
-    units = sum { u for m, u where model::plan::make(p, m, u) }
+    units = sum { u for m, u where (p, m, u) in model::plan::make }
 }
-output large { for p, units where made(p, units) and units > 10.0 { p, units } }
-output binding { for m where solution::plan::capacity::status(m, "binding") { m } }
+output large { for p, units where (p, units) in made and units > 10.0 { p, units } }
+output binding { for m where (m, "binding") in solution::plan::capacity::status { m } }
 output hours { h: model::plan::totalHours }
 ```
 
@@ -1991,31 +2042,31 @@ parameters.
 
 | Relation | Meaning |
 |---|---|
-| `solution::status(status)` | Solver status, e.g. `"optimal"`, `"infeasible"`. |
-| `solution::objective(value)` | Saved value of the selected objective; no row if none. |
-| `solution::round(round)` | Number of solves of the run: 1, or more when lazy requirements added instances between them. |
-| `solution::metric(name, value)` | Recorded solver metrics: `best_bound`, `mip_gap`, `solve_seconds`, `grounding_seconds` (wall time to ground the model, summed over the solves of lazy requirements), `simplex_iterations`, `ipm_iterations`, `crossover_iterations`, `pdlp_iterations`, `mip_nodes`; the final check `verification_violations` (rows, bounds and integrality violated beyond the assignment-check tolerances) and, for LPs, `verification_dual_violations` (only those available). |
-| `solution::<requirement>::status(keys..., status)` | `"violated"`, `"binding"`, or `"slack"` per instance, with the assignment-check tolerances (absolute 1e-6, relative 1e-9); violated wins over binding. |
-| `solution::<requirement>::slack(keys..., slack)` | Tightest normalized slack over the instance's comparisons; negative when violated, about 0 for satisfied equalities. |
-| `solution::<requirement>::comparison(keys..., index, activity, bound, limit)` | Each grounded comparison of the instance (`index` from 0): its activity and one row per finite bound (`bound` is `"lower"` or `"upper"`), in normalized units. |
-| `solution::<requirement>::shadowPrice(keys..., price)` | LP dual of the instance's comparison, for instances with exactly one comparison. |
-| `solution::<requirement>::term(keys..., index, kind, decision, decisionKeys, column, coefficient)` | The terms of each grounded comparison (`index` as in `comparison`): `coefficient` times the decision column `column` of the instance of `decision` whose keys are written in `decisionKeys` (e.g. `"A", 3`). `kind` is `"decision"`, or `"indicator"` for the binary that switches an alternative of an `or`, `implies` or `not` on; an indicator carries the requirement's own name and keys. Needs no solution. |
-| `solution::<requirement>::limit(keys..., index, bound, limit)` | The finite bounds of each grounded comparison as the solver has them, one row per bound (`"lower"` or `"upper"`). Needs no solution. |
-| `solution::<decision>::value(keys..., columns...)` | Saved value of each decision column, as `model::<decision>`; the name a model reads between solves (*Lazy requirements*). |
-| `solution::<decision>::bound(keys..., column, bound, limit)` | The finite bounds of each decision column in the solver model, one row per bound. |
-| `solution::<decision>::reducedCost(keys..., columns...)` | LP reduced cost of each decision column. |
-| `solution::<decision>::contribution(objective, keys..., columns...)` | Objective coefficient times saved value of each decision column, per objective name. |
-| `solution::<requirement>::inConflict(keys...)` | Instance takes part in the diagnosed conflict. |
-| `solution::certificate(name, keys, bound, limit, multiplier)` | The LP infeasibility proof: each comparison bound with its weight; the weighted sum of these comparisons is a contradiction. |
-| `solution::diagnosis(line, text)` | The infeasibility diagnosis as text: the derivation or certificate, source excerpts, and next steps. |
-| `solution::iis(kind, name, keys, bound)` | A minimal conflicting set of the LP relaxation: requirement comparison bounds and decision bounds (`kind` is `"requirement"` or `"decision"`). Computed only when queried; the reduction stops after 10 s with a note. |
-| `solution::checks(name, failures)` | Assignment checks of a run with a saved assignment, the same checks that verify every solve: `decisions` (bounds, integrality), `requirements` (violated instances), `objective` (recomputed value differs from the saved one). |
-| `solution::invalidDecision(name, keys, column, value, problem)` | Decision values outside their bounds or not integral (`problem` is `"bounds"` or `"integrality"`; integrality within 1e-5). |
-| `solution::disconnected(name, keys, column)` | Decision columns the solve cannot depend on: no constraint path to the selected objective (so also every column in no comparison and no objective), or, for feasibility models, in no comparison (computed when queried). |
-| `solution::constant(name, keys, satisfied)` | Grounded comparisons without decisions, and whether they hold. |
-| `solution::emptyRequirement(name, keys)` | Requirement instances without comparisons. |
-| `solution::source(name, kind, line, text)` | First source line of every declaration in the saved model. |
-| `solution::domainChange(change, kind, name, keys, column)` | With `--baseline <run>`: decision columns, requirement instances, and objectives `"added"` or `"removed"` since that run, matched by kind, name, typed keys, and decision column (0 for requirements and objectives). |
+| `status in solution::status` | Solver status, e.g. `"optimal"`, `"infeasible"`. |
+| `value in solution::objective` | Saved value of the selected objective; no row if none. |
+| `round in solution::round` | Number of solves of the run: 1, or more when lazy requirements added instances between them. |
+| `(name, value) in solution::metric` | Recorded solver metrics: `best_bound`, `mip_gap`, `solve_seconds`, `grounding_seconds` (wall time to ground the model, summed over the solves of lazy requirements), `simplex_iterations`, `ipm_iterations`, `crossover_iterations`, `pdlp_iterations`, `mip_nodes`; the final check `verification_violations` (rows, bounds and integrality violated beyond the assignment-check tolerances) and, for LPs, `verification_dual_violations` (only those available). |
+| `(keys..., status) in solution::<requirement>::status` | `"violated"`, `"binding"`, or `"slack"` per instance, with the assignment-check tolerances (absolute 1e-6, relative 1e-9); violated wins over binding. |
+| `(keys..., slack) in solution::<requirement>::slack` | Tightest normalized slack over the instance's comparisons; negative when violated, about 0 for satisfied equalities. |
+| `(keys..., index, activity, bound, limit) in solution::<requirement>::comparison` | Each grounded comparison of the instance (`index` from 0): its activity and one row per finite bound (`bound` is `"lower"` or `"upper"`), in normalized units. |
+| `(keys..., price) in solution::<requirement>::shadowPrice` | LP dual of the instance's comparison, for instances with exactly one comparison. |
+| `(keys..., index, kind, decision, decisionKeys, column, coefficient) in solution::<requirement>::term` | The terms of each grounded comparison (`index` as in `comparison`): `coefficient` times the decision column `column` of the instance of `decision` whose keys are written in `decisionKeys` (e.g. `"A", 3`). `kind` is `"decision"`, or `"indicator"` for the binary that switches an alternative of an `or`, `implies` or `not` on; an indicator carries the requirement's own name and keys. Needs no solution. |
+| `(keys..., index, bound, limit) in solution::<requirement>::limit` | The finite bounds of each grounded comparison as the solver has them, one row per bound (`"lower"` or `"upper"`). Needs no solution. |
+| `(keys..., columns...) in solution::<decision>::value` | Saved value of each decision column, as `model::<decision>`; the name a model reads between solves (*Lazy requirements*). |
+| `(keys..., column, bound, limit) in solution::<decision>::bound` | The finite bounds of each decision column in the solver model, one row per bound. |
+| `(keys..., columns...) in solution::<decision>::reducedCost` | LP reduced cost of each decision column. |
+| `(objective, keys..., columns...) in solution::<decision>::contribution` | Objective coefficient times saved value of each decision column, per objective name. |
+| `keys... in solution::<requirement>::inConflict` | Instance takes part in the diagnosed conflict. For a requirement without keys, read `solution::<requirement>::inConflict` as a Boolean scalar. |
+| `(name, keys, bound, limit, multiplier) in solution::certificate` | The LP infeasibility proof: each comparison bound with its weight; the weighted sum of these comparisons is a contradiction. |
+| `(line, text) in solution::diagnosis` | The infeasibility diagnosis as text: the derivation or certificate, source excerpts, and next steps. |
+| `(kind, name, keys, bound) in solution::iis` | A minimal conflicting set of the LP relaxation: requirement comparison bounds and decision bounds (`kind` is `"requirement"` or `"decision"`). Computed only when queried; the reduction stops after 10 s with a note. |
+| `(name, failures) in solution::checks` | Assignment checks of a run with a saved assignment, the same checks that verify every solve: `decisions` (bounds, integrality), `requirements` (violated instances), `objective` (recomputed value differs from the saved one). |
+| `(name, keys, column, value, problem) in solution::invalidDecision` | Decision values outside their bounds or not integral (`problem` is `"bounds"` or `"integrality"`; integrality within 1e-5). |
+| `(name, keys, column) in solution::disconnected` | Decision columns the solve cannot depend on: no constraint path to the selected objective (so also every column in no comparison and no objective), or, for feasibility models, in no comparison (computed when queried). |
+| `(name, keys, satisfied) in solution::constant` | Grounded comparisons without decisions, and whether they hold. |
+| `(name, keys) in solution::emptyRequirement` | Requirement instances without comparisons. |
+| `(name, kind, line, text) in solution::source` | First source line of every declaration in the saved model. |
+| `(change, kind, name, keys, column) in solution::domainChange` | With `--baseline <run>`: decision columns, requirement instances, and objectives `"added"` or `"removed"` since that run, matched by kind, name, typed keys, and decision column (0 for requirements and objectives). |
 
 #### Checking input data
 
@@ -2033,15 +2084,15 @@ problems while a conflict diagnosis reports one.
 use std::{min, sum};
 
 // Recipes that cannot produce even one unit on their machine.
-output tooSlow { for product, machine, rate, hours where model::source::recipe(product, machine, rate) and model::source::machine(machine, hours) and rate > hours { product, machine, rate, hours } }
+output tooSlow { for product, machine, rate, hours where (product, machine, rate) in model::source::recipe and (machine, hours) in model::source::machine and rate > hours { product, machine, rate, hours } }
 // Demand that no recipe can serve.
-output noRecipe { for product, units where model::source::demand(product, units) and not model::source::recipe(product, _, _) { product, units } }
+output noRecipe { for product, units where (product, units) in model::source::demand and not (product, _, _) in model::source::recipe { product, units } }
 // Hours needed at each product's fastest rate versus hours available.
-define fastest(p: string, rate: f64) { p in model::source::demand and rate = min { r for m, r where model::source::recipe(p, m, r) } orelse 0.0 }
-define needed(p: string, hours: f64) { exists units, rate { model::source::demand(p, units) and fastest(p, rate) and hours = units * rate } }
+define fastest(p: string, rate: f64) { p in model::source::demand and rate = min { r for m, r where (p, m, r) in model::source::recipe } orelse 0.0 }
+define needed(p: string, hours: f64) { exists units, rate { (p, units) in model::source::demand and (p, rate) in fastest and hours = units * rate } }
 output totals {
-    needed: sum { h for p, h where needed(p, h) },
-    available: sum { h for m, h where model::source::machine(m, h) }
+    needed: sum { h for p, h where (p, h) in needed },
+    available: sum { h for m, h where (m, h) in model::source::machine }
 }
 ```
 
@@ -2056,15 +2107,15 @@ queries use the complete model in the quick reference.
 
 | Question | Expression |
 |---|---|
-| Nonzero decisions | `output result { for k, value where model::amount(k, value) and value > 0.0 { k, value } }` |
-| Instance counts of one requirement by status | `output result { for status where status = "violated" or status = "binding" or status = "slack" { status, n: std::count { for k where solution::plan::capacity::status(k, status) } } }` |
-| Violated instances of one requirement | `output result { for k, slack where solution::plan::capacity::status(k, "violated") and solution::plan::capacity::slack(k, slack) { k, slack } }` |
-| Binding instances of one requirement | `output result { for k where solution::plan::capacity::status(k, "binding") { k } }` |
-| Per-comparison activity and bounds | `output result { for k, i, activity, bound, limit where solution::plan::capacity::comparison(k, i, activity, bound, limit) { k, i, activity, bound, limit } }` |
-| Objective contributions | `output result { for k, c where solution::amount::contribution("total", k, c) { k, c } }` |
-| LP shadow prices / reduced costs | `output result { for k, p where solution::plan::capacity::shadowPrice(k, p) { k, p } }`, `solution::plan::make::reducedCost(p, m, r)` |
+| Nonzero decisions | `output result { for k, value where (k, value) in model::amount and value > 0.0 { k, value } }` |
+| Instance counts of one requirement by status | `output result { for status where status = "violated" or status = "binding" or status = "slack" { status, n: std::count { for k where (k, status) in solution::plan::capacity::status } } }` |
+| Violated instances of one requirement | `output result { for k, slack where (k, "violated") in solution::plan::capacity::status and (k, slack) in solution::plan::capacity::slack { k, slack } }` |
+| Binding instances of one requirement | `output result { for k where (k, "binding") in solution::plan::capacity::status { k } }` |
+| Per-comparison activity and bounds | `output result { for k, i, activity, bound, limit where (k, i, activity, bound, limit) in solution::plan::capacity::comparison { k, i, activity, bound, limit } }` |
+| Objective contributions | `output result { for k, c where ("total", k, c) in solution::amount::contribution { k, c } }` |
+| LP shadow prices / reduced costs | `output result { for k, p where (k, p) in solution::plan::capacity::shadowPrice { k, p } }`, `(p, m, r) in solution::plan::make::reducedCost` |
 
-`_` is handy for unused columns: `solution::plan::capacity::comparison(k, _, activity, _, _)`.
+`_` is handy for unused columns: `(k, _, activity, _, _) in solution::plan::capacity::comparison`.
 Counts across all requirements (violated, binding, slack) are in the overview
 `mica query` prints and in `solution::checks`.
 Status and slack relations have no rows without a saved assignment; LP
@@ -2083,7 +2134,7 @@ with a profile, and compare with the original run.
 // src/what_if.mica: at most 9 widgets on machine A (the quick reference's model).
 module what_if {
     use plan::make;
-    require fewerWidgetsOnA { exists u { make("widget", "A", u) and u <= 9.0 } }
+    require fewerWidgetsOnA { exists u { ("widget", "A", u) in make and u <= 9.0 } }
 }
 ```
 
@@ -2106,7 +2157,7 @@ mica query --run <original-run-id> model::plan::totalHours
 #### Changing relations
 
 `insert`, `remove` and `update` take their types and keys from the target.
-Write literal rows or list **all columns in order** as in a call, without
+Write literal rows or list **all columns in order** as in a full row, without
 `->`. A formula body can use local bindings, membership and field reads:
 
 ```mica
@@ -2119,7 +2170,7 @@ update route(w, s, _, cap) {
     (w, s) in route and w = "A" and cap = old + 2.0
 }
 insert route { ("A", "Y", 4.0, 8.0) }
-expect changed { route("A", "X", 2.0, 12.0) and not route("B", _, _, _) and ("A", "Y") in route }
+expect changed { ("A", "X", 2.0, 12.0) in route and not ("B", _, _, _) in route and ("A", "Y") in route }
 ```
 
 The `_` arguments in `remove` match any values. In `update`, `_` keeps
@@ -2135,7 +2186,7 @@ module what_if {
     remove machine(m, _) { m = "B" }
     remove recipe(_, m, _) { m = "B" }
     update demand(p, q) { p = "gizmo" and q = 1.0 }
-    update demand(p, q) { exists old { demand(p, old) and old > 5.0 and q = 1.1 * old } }
+    update demand(p, q) { exists old { (p, old) in demand and old > 5.0 and q = 1.1 * old } }
 }
 ```
 
@@ -2155,15 +2206,15 @@ module what_if {
   may be relative to the current rows (`old` above). It may read any other
   relation, aggregates included, and sees other changed relations with their
   changes, but not what is computed from the relation it changes, nor
-  decisions. Nothing can call a change.
-- The name is resolved like a call: a qualified name or one brought in by `use`.
+  decisions. Read the changed relation by its own name.
+- Name the target with a qualified path or a name brought in by `use`.
   Columns and types come from that relation: heads need no types, and `_` in
   a `remove` or `update` head matches any value.
 - A change applies after the relation's fixed point: its own rules read it
   unchanged, every other declaration reads it changed. So changing a derived
   relation changes what reads it, but not how it is computed: removing
-  `reach(1, 3)` from a transitive closure keeps `reach(1, 4)`, and inserting
-  `reach(9, 1)` does not add `reach(9, 2)`. To have a change flow through a
+  `(1, 3) in reach` from a transitive closure keeps `(1, 4) in reach`, and inserting
+  `(9, 1) in reach` does not add `(9, 2) in reach`. To have a change flow through a
   computation, change the relation it is computed from (`edge`). A change to
   a recursive relation gets a warning saying so.
 - Decisions, requirements, objectives and outputs cannot change.
@@ -2276,7 +2327,7 @@ minimize hoursWithShortfall { hours + 1000.0 * shortfall }
 ```
 
 The softened model replaces the objective `totalHours`, because an objective
-cannot be called; `hours` computes the same sum as a relation. The weight (here
+cannot be read in the model; `hours` computes the same sum as a scalar. The weight (here
 1000 per unit) says how much worse a unit of unmet demand is than an hour of
 machine time; soften several requirements with different weights to
 rank what may give. `mica query model::plan::unmet` then shows how far

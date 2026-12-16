@@ -6,6 +6,7 @@
 .number, .constant, .boolean { color: #8250a3; }
 .function { color: #0b5cad; }
 .function_call { color: #0b5cad; }
+.variable { color: #075985; }
 .function_builtin { color: #6639a6; }
 .type { color: #075985; }
 .property, .variable_parameter { color: #953800; }

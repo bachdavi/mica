@@ -599,8 +599,8 @@ pub const Options = struct {
     /// (`Air.after_solve`). They are analyzed with the outputs, over the
     /// run's decision values; the model's other expectations are skipped.
     after_solve: []const []const u8 = &.{},
-    /// Require every `define` head parameter to state its type, except in an
-    /// entity's definitions; off while `mica fmt --add-types` adds them.
+    /// Only the differential generator infers types for template parameters
+    /// before emitting a fully typed program.
     require_types: bool = true,
     /// Run every optimization pass: AIR rewrites (`optimize.zig`), plan
     /// rewrites, and evaluator strategies (join ordering, leapfrog joins,
@@ -997,7 +997,7 @@ test "definition index preserves interleaved heads and follows reachability comp
         \\define item(x: i64) { x = 1 }
         \\define unused(x: i64) { x = 2 }
         \\define item(y: i64) { y = 3 }
-        \\define picked(x: i64) { item(x) }
+        \\define picked(x: i64) { x in item }
     );
     defer air.deinit();
     try std.testing.expectEqual(0, air.diagnostics.len);
@@ -1018,14 +1018,14 @@ test "observable relations include the dependencies of disconnected decisions" {
         \\use std::{sum};
         \\define node { 0..4 }
         \\define edge { (0, 1); (1, 2) }
-        \\define reach(x: i64, y: i64) { edge(x, y) or exists z { reach(x, z) and edge(z, y) } }
-        \\define dead(x: i64) { node(x) and x > 1 }
-        \\define deader(x: i64) { dead(x) }
-        \\define safe(x: i64) { forall y in node { y >= 0 } and node(x) }
-        \\choose pick(x: i64) -> (v: binary) { node(x) }
-        \\choose unused(x: i64) -> (v: binary) { dead(x) }
-        \\require covered { forall x where reach(0, x) { exists v { pick(x, v) and v >= 1 } } }
-        \\minimize cost { sum { v for x, v where safe(x) and pick(x, v) } }
+        \\define reach(x: i64, y: i64) { (x, y) in edge or exists z { (x, z) in reach and (z, y) in edge } }
+        \\define dead(x: i64) { x in node and x > 1 }
+        \\define deader(x: i64) { x in dead }
+        \\define safe(x: i64) { forall y in node { y >= 0 } and x in node }
+        \\choose pick(x: i64) -> (v: binary) { x in node }
+        \\choose unused(x: i64) -> (v: binary) { x in dead }
+        \\require covered { forall x where (0, x) in reach { exists v { (x, v) in pick and v >= 1 } } }
+        \\minimize cost { sum { v for x, v where x in safe and (x, v) in pick } }
     ;
     var tree = try Ast.parse(gpa, source);
     defer tree.deinit(gpa);
@@ -1055,7 +1055,7 @@ test "observable relations include the dependencies of disconnected decisions" {
 
 test "headless literal rows infer arity and extend relations" {
     const gpa = std.testing.allocator;
-    var tree = try Ast.parse(gpa, "define prices { (1, 5.0); (2, 7.5) } define price(i: i64, c: f64) { prices(i, c) } define price { (3, 8.0) } define week { 0..7 }");
+    var tree = try Ast.parse(gpa, "define prices { (1, 5.0); (2, 7.5) } define price(i: i64, c: f64) { (i, c) in prices } define price { (3, 8.0) } define week { 0..7 }");
     defer tree.deinit(gpa);
     var air = try analyze(gpa, &tree);
     defer air.deinit();
@@ -1120,7 +1120,7 @@ test "entity choices lower to candidate bits, a selected view and exactly one pe
         \\define Machine { "A"; "B" }
         \\define jobs { 1; 2 }
         \\choose assigned(j in jobs) -> (m: Machine) { m != "B" }
-        \\require first { assigned(1, "A") }
+        \\require first { (1, "A") in assigned }
     ;
     try snaptest.snapOwned(@src(),
         \\relation @0 Machine(string)
@@ -1186,10 +1186,10 @@ test "entity choices lower to candidate bits, a selected view and exactly one pe
         \\  yield %36
         \\# End Relation AIR: assigned$one
         \\# Begin Relation AIR: first:
-        \\  %37: i64 = constant(1) // 5:26
-        \\  %38: string = constant("A") // 5:29
-        \\  %39: f64 = constant(1) // 5:17
-        \\  %40: formula = call(@3, %37, %38, %39) // 5:17
+        \\  %37: i64 = constant(1) // 5:18
+        \\  %38: string = constant("A") // 5:21
+        \\  %39: f64 = constant(1) // 5:29
+        \\  %40: formula = call(@3, %37, %38, %39) // 5:29
         \\  yield %40
         \\# End Relation AIR: first
         \\
@@ -1219,10 +1219,10 @@ test "entity choices diagnose the original name, type and candidate predicate" {
 test "HiGHS eligibility rejects nonlinear AIR before planning" {
     const sources = [_][:0]const u8{
         "choose x -> (v: continuous); minimize cost { x[]*x[] }",
-        "choose x -> (v: continuous); define square -> (t: f64) { exists v { x(v) and t=v*v } } minimize cost { square[] }",
-        "choose x -> (v: continuous); require bound { exists v { x(v) and 1.0/v>=2.0 } }",
-        "choose x -> (v: continuous); require bound { exists v { x(v) and v>2.0 } }",
-        "choose x -> (v: continuous); require bound { exists v { x(v) and not (v<=1.0) } }",
+        "choose x -> (v: continuous); define square -> (t: f64) { exists v { v in x and t=v*v } } minimize cost { square[] }",
+        "choose x -> (v: continuous); require bound { exists v { v in x and 1.0/v>=2.0 } }",
+        "choose x -> (v: continuous); require bound { exists v { v in x and v>2.0 } }",
+        "choose x -> (v: continuous); require bound { exists v { v in x and not (v<=1.0) } }",
         "choose x -> (v: continuous); choose b -> (u: binary); require bound { b[] >= 1 implies x[] != 2.0 }",
         "choose n -> (v: integer); choose x -> (v: continuous); require bound { total[] > 1 } define total -> f64 { n[] + part[] } define part -> f64 { x[] }",
     };
@@ -1239,7 +1239,7 @@ test "HiGHS eligibility rejects nonlinear AIR before planning" {
 
 test "disjunctions, negations and strict comparisons of integer decisions are eligible" {
     const sources = [_][:0]const u8{
-        "choose x -> (v: continuous); require bound { exists v { x(v) and (v<=1.0 or v>=2.0) } }",
+        "choose x -> (v: continuous); require bound { exists v { v in x and (v<=1.0 or v>=2.0) } }",
         "choose n -> (v: integer); require bound { not (n[] <= 1 and n[] >= -1) }",
         "choose n -> (v: integer); require bound { n[] != 3 and not (n[] > 7) }",
         "choose x -> (v: continuous); choose b -> (u: binary); require link { b[] >= 1 implies x[] <= 5.0 }",
@@ -1258,7 +1258,7 @@ test "remainder takes integers only" {
     const sources = [_][:0]const u8{
         "define p(x: i64, z: i64) { x in 0..3 and z = x % 2 }",
         "define p(x: f64, z: f64) { x = 1.5 and z = x % 2.0 }",
-        "choose x -> (v: integer); require even { exists v { x(v) and v % 2.0 = 0.0 } }",
+        "choose x -> (v: integer); require even { exists v { v in x and v % 2.0 = 0.0 } }",
     };
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
@@ -1274,17 +1274,17 @@ test "remainder takes integers only" {
         \\  |
         \\1 | define p(x: f64, z: f64) { x = 1.5 and z = x % 2.0 }
         \\  |                                              ^
-        \\model.mica:1:64: error: '%' takes integer operands, found f64
+        \\model.mica:1:66: error: '%' takes integer operands, found f64
         \\  |
-        \\1 | choose x -> (v: integer); require even { exists v { x(v) and v % 2.0 = 0.0 } }
-        \\  |                                                                ^
+        \\1 | choose x -> (v: integer); require even { exists v { v in x and v % 2.0 = 0.0 } }
+        \\  |                                                                  ^
         \\
     ).diff(out.written());
 }
 
 test "HiGHS eligibility preserves concrete products and affine MILP" {
-    const source = "define data(k: i64,c: i64) { k in 0..3 and c=k*k } choose x(k: i64) -> (v: integer) { exists c { data(k,c) } } " ++
-        "require bound { forall k where data(k,_) { exists c,r,v { data(k,c) and r = c as f64 and x(k,v) and r*v+2>=0 } } }";
+    const source = "define data(k: i64,c: i64) { k in 0..3 and c=k*k } choose x(k: i64) -> (v: integer) { exists c { (k,c) in data } } " ++
+        "require bound { forall k where (k,_) in data { exists c,r,v { (k,c) in data and r = c as f64 and (k,v) in x and r*v+2>=0 } } }";
     var tree = try Ast.parse(std.testing.allocator, source);
     defer tree.deinit(std.testing.allocator);
     var air = try analyze(std.testing.allocator, &tree);
@@ -1296,7 +1296,7 @@ test "reducer membership diagnostic explains filter and supported rewrite" {
     const source =
         \\use std::{sum};
         \\choose chosen(k: i64) -> (selected: binary) { k in 0..3 }
-        \\minimize count { sum { 1 for k, selected where chosen(k, selected) and selected = 1 } }
+        \\minimize count { sum { 1 for k, selected where (k, selected) in chosen and selected = 1 } }
     ;
     var air = try analyzeSource(std.testing.allocator, source);
     defer air.deinit();
@@ -1307,26 +1307,26 @@ test "reducer membership diagnostic explains filter and supported rewrite" {
     try snaptest.snap(@src(),
         \\model.mica:3:18: error: the filter of this sum decides which contributions it has, so it must be data (known before solving), but it is decision-dependent
         \\  |
-        \\3 | minimize count { sum { 1 for k, selected where chosen(k, selected) and selected = 1 } }
+        \\3 | minimize count { sum { 1 for k, selected where (k, selected) in chosen and selected = 1 } }
         \\  |                  ^~~
-        \\model.mica:3:81: note: this condition is decision-dependent
+        \\model.mica:3:85: note: this condition is decision-dependent
         \\  |
-        \\3 | minimize count { sum { 1 for k, selected where chosen(k, selected) and selected = 1 } }
-        \\  |                                                                                 ^
+        \\3 | minimize count { sum { 1 for k, selected where (k, selected) in chosen and selected = 1 } }
+        \\  |                                                                                     ^
         \\help: Keep an aggregate's range and filter data. To count selected items, sum a binary decision over a fixed range instead of filtering on selected = 1; for a weighted total, sum data_weight * selected. State conditions on decision values in a `require`.
         \\
     ).diff(out.written());
 
     var fixed = try analyzeSource(std.testing.allocator, "use std::{sum}; choose chosen(k: i64) -> (selected: binary) { k in 0..3 } " ++
-        "minimize count { sum { selected for k, selected where chosen(k, selected) } }");
+        "minimize count { sum { selected for k, selected where (k, selected) in chosen } }");
     defer fixed.deinit();
     try std.testing.expectEqual(@as(usize, 0), fixed.diagnostics.len);
 }
 
 test "reducer membership diagnostic identifies a filtered helper relation" {
     var air = try analyzeSource(std.testing.allocator, "use std::{sum}; choose chosen(k: i64) -> (selected: binary) { k in 0..3 } " ++
-        "define picked(k: i64) { exists selected { chosen(k, selected) and selected = 1 } } " ++
-        "minimize count { sum { 1 for k where picked(k) } }");
+        "define picked(k: i64) { exists selected { (k, selected) in chosen and selected = 1 } } " ++
+        "minimize count { sum { 1 for k where k in picked } }");
     defer air.deinit();
     try std.testing.expectEqual(@as(usize, 1), air.diagnostics.len);
     try std.testing.expectEqual(@as(usize, 2), air.diagnostics[0].notes.len);
@@ -1453,14 +1453,14 @@ test "`as` converts between scalar types and keeps the type of entity keys" {
         \\8: ok
         \\
     , outcomesFor(&.{
-        "define r(x: f64) { x = 1 as f64 } define s(y: u8) { exists x { r(x) and y = (x * 2.0) as u8 } }",
+        "define r(x: f64) { x = 1 as f64 } define s(y: u8) { exists x { x in r and y = (x * 2.0) as u8 } }",
         "define r(x: i64) { x = true as i64 }",
         "define r(x: u64) { x = \"1\" as u64 }",
         "define r(x: i64) { x = 1.0 as f64 }",
         "define r(x: string) { x = 1 as string }",
         "entity Month(m: u64); define Month(m) { m in 1..12 } define r(x: Month) { exists i { i in 1..3 and x = i as Month } }",
         "entity Month(m: u64); define Month(m) { m in 1..12 } define r(x: Month) { exists i { i in 1..3 and x = i as u64 as Month } }",
-        "entity Month(m: u64); define Month(m) { m in 1..12 } define r(m: Month, f: f64) { Month(m) and f = m as f64 }",
+        "entity Month(m: u64); define Month(m) { m in 1..12 } define r(m: Month, f: f64) { m in Month and f = m as f64 }",
     }));
 }
 
@@ -1519,16 +1519,16 @@ test "forward references, recursive union, types and owned rendering" {
         \\# Begin Relation AIR: reachable:
         \\  %0: string = arg("x") // 1:18
         \\  %1: string = arg("z") // 1:28
-        \\  %2: formula = call(@1, %0, %1) // 1:41
+        \\  %2: formula = call(@1, %0, %1) // 1:50
         \\  yield %2
         \\# End Relation AIR: reachable
         \\# Begin Relation AIR: reachable:
         \\  %3: string = arg("x") // 2:18
         \\  %4: string = arg("z") // 2:28
         \\  %5: string = variable("y") // 2:48
-        \\  %6: formula = call(@0, %3, %5) // 2:51
-        \\  %7: formula = call(@1, %5, %4) // 2:70
-        \\  %8: formula = logical_and(%6, %7) // 2:66
+        \\  %6: formula = call(@0, %3, %5) // 2:60
+        \\  %7: formula = call(@1, %5, %4) // 2:83
+        \\  %8: formula = logical_and(%6, %7) // 2:70
         \\  %9: formula = exists(%5; %8) // 2:41
         \\  yield %9
         \\# End Relation AIR: reachable
@@ -1550,20 +1550,20 @@ test "forward references, recursive union, types and owned rendering" {
         \\# End Relation AIR: edge
         \\# Begin Relation AIR: out:
         \\  %23: string = arg("x") // 4:12
-        \\  %24: string = constant("a") // 4:35
-        \\  %25: formula = call(@0, %24, %23) // 4:25
-        \\  %26: string = constant("a") // 4:54
-        \\  %27: formula = equal(%23, %26) // 4:52
-        \\  %28: formula = logical_not(%27) // 4:46
-        \\  %29: formula = logical_and(%25, %28) // 4:42
+        \\  %24: string = constant("a") // 4:26
+        \\  %25: formula = call(@0, %24, %23) // 4:36
+        \\  %26: string = constant("a") // 4:58
+        \\  %27: formula = equal(%23, %26) // 4:56
+        \\  %28: formula = logical_not(%27) // 4:50
+        \\  %29: formula = logical_and(%25, %28) // 4:46
         \\  yield %29
         \\# End Relation AIR: out
         \\
     , renderSource(
-        \\define reachable(x: string,z: string) { edge(x,z) }
-        \\define reachable(x: string,z: string) { exists y {reachable(x,y) and edge(y,z)} }
+        \\define reachable(x: string,z: string) { (x,z) in edge }
+        \\define reachable(x: string,z: string) { exists y {(x,y) in reachable and (y,z) in edge} }
         \\define edge(x: string,y: string) { (x = "a" and y = "b") or (x = "b" and y = "c") }
-        \\define out(x: string) { reachable("a",x) and not x = "a" }
+        \\define out(x: string) { ("a",x) in reachable and not x = "a" }
     ));
 }
 
@@ -1596,7 +1596,7 @@ test "annotated parameters fix column types" {
         "define p(x: u64) { x = 1 }",
         "define p(x: f64) { x = 1 }",
         "define p(x: i64, y: string) { x = 1 and y = \"a\" }",
-        "define p(x: bool) { x = true } expect r { forall x where p(x) { x = true } }",
+        "define p(x: bool) { x = true } expect r { forall x where x in p { x = true } }",
     }) |source| {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
@@ -1621,17 +1621,24 @@ test "annotated parameters fix column types" {
 test "semantic diagnostics" {
     const Case = struct { source: [:0]const u8, tag: Diagnostic.Tag };
     for ([_]Case{
-        .{ .source = "define p(x: i64) { missing(x) }", .tag = .unknown_relation },
+        .{ .source = "define p(x: i64) { x in missing }", .tag = .unknown_relation },
+        .{ .source = "define p { 1 } expect test { p(1) }", .tag = .invalid_declaration },
+        .{ .source = "define p(i: i64) -> (v: i64, w: i64) { (1, 2, 3) } expect test { (1, 2) in p }", .tag = .arity_mismatch },
+        .{ .source = "function f(i: i64) -> i64 { i } expect test { 1 in f }", .tag = .invalid_declaration },
         .{ .source = "define p(x: i64) { x = y }", .tag = .unbound_variable },
         .{ .source = "define p(x: i64,x: i64) { x = 1 and x = 2 }", .tag = .duplicate_variable },
         .{ .source = "define p(x: i64) { exists y,y {x = y and y = 1} }", .tag = .duplicate_variable },
         .{ .source = "define p(x: i64) { x = 1 } define p(x: i64,y: i64) { x = 1 and y = 2 }", .tag = .arity_mismatch },
         .{ .source = "define p(x: i64,y: i64) { x = 1 and y < 2 }", .tag = .unsafe_variable },
-        .{ .source = "define p(x: i64) { x = 1 } define q(x: i64) { p(x,2) }", .tag = .arity_mismatch },
+        .{ .source = "define p(x: i64) { x = 1 } define q(x: i64) { (x,2) in p }", .tag = .arity_mismatch },
         .{ .source = "define p(x: i64,y: i64) { x = 1 and y = 2 } define q(x: i64) { x = 1 and forall y in p {x = y} }", .tag = .arity_mismatch },
         .{ .source = "define p(x: i64) { x = 1 or x = \"a\" }", .tag = .type_mismatch },
+        .{ .source = "let n = 256; define x -> u8 { n }", .tag = .type_mismatch },
+        .{ .source = "let n = 9007199254740993; define x -> f64 { n }", .tag = .type_mismatch },
+        .{ .source = "let n: i64 = 2; define x -> f64 { n }", .tag = .type_mismatch },
+        .{ .source = "entity M(id: string); entity N(id: string); define x(m: M) { \"a\" as N }", .tag = .type_mismatch },
         .{ .source = "define p(x: i64) { x in 0..2 } define p(x: i64) { x = 2.0 }", .tag = .type_mismatch },
-        .{ .source = "define p(x: i64) { x = 1 } define q(x: i64) { p(\"a\") and x = 1 }", .tag = .type_mismatch },
+        .{ .source = "define p(x: i64) { x = 1 } define q(x: i64) { \"a\" in p and x = 1 }", .tag = .type_mismatch },
         .{ .source = "define p(x: bool) { x = true and true < false }", .tag = .type_mismatch },
         .{ .source = "define p(x: i64) { x < 3 }", .tag = .unsafe_variable },
         .{ .source = "define p(x: i64) { not x = 1 }", .tag = .unsafe_variable },
@@ -1640,47 +1647,47 @@ test "semantic diagnostics" {
         .{ .source = "define p(x: i64) { exists y {y = 1} and x = y }", .tag = .unbound_variable },
         .{ .source = "define p(x: i64) { exists x {x = 1} }", .tag = .duplicate_variable },
         .{ .source = "define p(x: i64) { x = 1 and exists y { y = 1 and exists y { y = 2 } } }", .tag = .duplicate_variable },
-        .{ .source = "use std::{count}; define q(x: i64) { x = 1 } define p(x: i64, n: u64) { q(x) and n = count { for x where q(x) } }", .tag = .duplicate_variable },
+        .{ .source = "use std::{count}; define q(x: i64) { x = 1 } define p(x: i64, n: u64) { x in q and n = count { for x where x in q } }", .tag = .duplicate_variable },
         .{ .source = "choose v -> (x: continuous) { exists x { x = 1.0 } }", .tag = .duplicate_variable },
         .{ .source = "define domain(x: i64) { x = 1 } define p(x: i64) { forall y in domain {x = y} }", .tag = .unsafe_variable },
         .{ .source = "module data { define item { 1 } } module plan { define data::item { 4 } }", .tag = .name },
         .{ .source = "module plan { module data { define item { 4 } } } module data { define item { 1 } }", .tag = .name },
-        .{ .source = "use std::{count}; define q(x: i64) { x = 1 } define p(n: i64) { n = count { for x where q(x) } }", .tag = .type_mismatch },
-        .{ .source = "use std::{count}; define q(x: i64) { x = 1 } define p(n: i64) { n = count { for x where q(x) } + 1 }", .tag = .type_mismatch },
+        .{ .source = "use std::{count}; define q(x: i64) { x = 1 } define p(n: i64) { n = count { for x where x in q } }", .tag = .type_mismatch },
+        .{ .source = "use std::{count}; define q(x: i64) { x = 1 } define p(n: i64) { n = count { for x where x in q } + 1 }", .tag = .type_mismatch },
         // A recursive rule that computes a head column from its own rows.
-        .{ .source = "define n(i: i64) { i = 0 } define n(i: i64) { exists j { n(j) and i = j + 1 } }", .tag = .unsafe_variable },
+        .{ .source = "define n(i: i64) { i = 0 } define n(i: i64) { exists j { j in n and i = j + 1 } }", .tag = .unsafe_variable },
         // An expectation has no head; `implies` is `not a or b`, which binds nothing.
-        .{ .source = "define d { 1; 2 } expect c(k: i64) { d(k) and k > 0 }", .tag = .syntax_error },
-        .{ .source = "define d { 1; 2 } define p(k: i64) { d(k) implies k > 0 }", .tag = .unsafe_variable },
+        .{ .source = "define d { 1; 2 } expect c(k: i64) { k in d and k > 0 }", .tag = .syntax_error },
+        .{ .source = "define d { 1; 2 } define p(k: i64) { k in d implies k > 0 }", .tag = .unsafe_variable },
         // An expectation's instances are enumerated: a filter or antecedent that
         // only compares gives them no finite range.
-        .{ .source = "define d { 1; 2 } expect c { forall k where k > 5 { d(k) } }", .tag = .unsafe_variable },
-        .{ .source = "define d { 1; 2 } expect c { forall k, j where d(k) { d(j) } }", .tag = .unsafe_variable },
+        .{ .source = "define d { 1; 2 } expect c { forall k where k > 5 { k in d } }", .tag = .unsafe_variable },
+        .{ .source = "define d { 1; 2 } expect c { forall k, j where k in d { j in d } }", .tag = .unsafe_variable },
         .{ .source = "define d { 1; 2 } expect c {}", .tag = .invalid_declaration },
         // A `forall` filter binds the variables it declares, no others.
-        .{ .source = "define m { (1, 2.0) } expect c { forall k where m(k, h) { h > 0.0 } }", .tag = .unbound_variable },
+        .{ .source = "define m { (1, 2.0) } expect c { forall k where (k, h) in m { h > 0.0 } }", .tag = .unbound_variable },
         // A comparison leaves the other direction open.
-        .{ .source = "define n(i: i64) { i = 0 } define n(i: i64) { exists j { n(j) and i = j - 1 and i < 5 } }", .tag = .unsafe_variable },
+        .{ .source = "define n(i: i64) { i = 0 } define n(i: i64) { exists j { j in n and i = j - 1 and i < 5 } }", .tag = .unsafe_variable },
         // A fence on one branch of an `or` only.
-        .{ .source = "define day { 0..4 } define n(i: i64) { i = 0 } define n(i: i64) { exists j { n(j) and i = j + 1 and (day(i) or i > 0) } }", .tag = .unsafe_variable },
+        .{ .source = "define day { 0..4 } define n(i: i64) { i = 0 } define n(i: i64) { exists j { j in n and i = j + 1 and (i in day or i > 0) } }", .tag = .unsafe_variable },
         // An open column whose step column another rule moves back.
-        .{ .source = "define e { (1, 2, 0.5) } define step { 0..9 } define d(n: i64, h: i64, c: f64) { n = 1 and h = 0 and c = 0.0 } define d(n: i64, h: i64, c: f64) { exists m, h0, c0, w { d(m, h0, c0) and e(m, n, w) and h = h0 + 1 and step(h) and c = c0 + w } } define d(n: i64, h: i64, c: f64) { exists h0 { d(n, h0, c) and h = h0 - 1 and step(h) } }", .tag = .unsafe_variable },
+        .{ .source = "define e { (1, 2, 0.5) } define step { 0..9 } define d(n: i64, h: i64, c: f64) { n = 1 and h = 0 and c = 0.0 } define d(n: i64, h: i64, c: f64) { exists m, h0, c0, w { (m, h0, c0) in d and (m, n, w) in e and h = h0 + 1 and h in step and c = c0 + w } } define d(n: i64, h: i64, c: f64) { exists h0 { (n, h0, c) in d and h = h0 - 1 and h in step } }", .tag = .unsafe_variable },
         // An open column with no step column.
-        .{ .source = "define e { (1, 2, 0.5) } define d(n: i64, c: f64) { n = 1 and c = 0.0 } define d(n: i64, c: f64) { exists m, c0, w { d(m, c0) and e(m, n, w) and c = c0 + w } }", .tag = .unsafe_variable },
-        .{ .source = "define a(i: i64) { i = 0 } define a(i: i64) { exists j { b(j) and i = j * 2 } } define b(i: i64) { a(i) }", .tag = .unsafe_variable },
-        .{ .source = "define s(t: string) { t = \"a\" } define s(t: string) { exists u { s(u) and t = std::string::concat(u, \"a\") } }", .tag = .unsafe_variable },
+        .{ .source = "define e { (1, 2, 0.5) } define d(n: i64, c: f64) { n = 1 and c = 0.0 } define d(n: i64, c: f64) { exists m, c0, w { (m, c0) in d and (m, n, w) in e and c = c0 + w } }", .tag = .unsafe_variable },
+        .{ .source = "define a(i: i64) { i = 0 } define a(i: i64) { exists j { j in b and i = j * 2 } } define b(i: i64) { i in a }", .tag = .unsafe_variable },
+        .{ .source = "define s(t: string) { t = \"a\" } define s(t: string) { exists u { u in s and t = std::string::concat(u, \"a\") } }", .tag = .unsafe_variable },
         // A reducer that hides a key of the decision value it adds up.
-        .{ .source = "use std::{sum}; define k { 1; 2 } choose u(i: i64) -> (x: continuous) { k(i) } minimize tot { sum { x for x where u(_, x) } }", .tag = .invalid_aggregate },
-        .{ .source = "use std::{sum}; define k { 1; 2 } define pair { (1, 7) } choose u(i: i64) -> (x: continuous) { k(i) } minimize tot { sum { x for p, x where exists i { pair(i, p) and u(i, x) } } }", .tag = .invalid_aggregate },
+        .{ .source = "use std::{sum}; define k { 1; 2 } choose u(i: i64) -> (x: continuous) { i in k } minimize tot { sum { x for x where (_, x) in u } }", .tag = .invalid_aggregate },
+        .{ .source = "use std::{sum}; define k { 1; 2 } define pair { (1, 7) } choose u(i: i64) -> (x: continuous) { i in k } minimize tot { sum { x for p, x where exists i { (i, p) in pair and (i, x) in u } } }", .tag = .invalid_aggregate },
         .{ .source = "define p(x: i64) { x }", .tag = .type_mismatch },
         .{ .source = "define p(x: i64) { x + 1 }", .tag = .type_mismatch },
         .{ .source = "expect e { not 1 }", .tag = .type_mismatch },
         .{ .source = "define price(i: i64) -> i64 { (1, 5) } define f -> i64 { let unused: bool = price[1]; 7 }", .tag = .type_mismatch },
         // A headless table's integers are integers, whatever reads them.
-        .{ .source = "define w { (1, 5) } define p(x: f64) { w(_, x) }", .tag = .type_mismatch },
-        .{ .source = "define w { (1, 5.0) } define p(x: i64) { w(_, x) }", .tag = .type_mismatch },
-        .{ .source = "define p(x: i64) { x = 1 and not p(x) }", .tag = .recursion },
-        .{ .source = "define p(x: i64) { x = 1 and not q(x) } define q(x: i64) { p(x) }", .tag = .recursion },
+        .{ .source = "define w { (1, 5) } define p(x: f64) { (_, x) in w }", .tag = .type_mismatch },
+        .{ .source = "define w { (1, 5.0) } define p(x: i64) { (_, x) in w }", .tag = .type_mismatch },
+        .{ .source = "define p(x: i64) { x = 1 and not x in p }", .tag = .recursion },
+        .{ .source = "define p(x: i64) { x = 1 and not x in q } define q(x: i64) { x in p }", .tag = .recursion },
         .{ .source = "define p(x: i64) { x = 1 and forall y in p {y = x} }", .tag = .recursion },
         .{ .source = "define p(x: i64) { x = 340282366920938463463374607431768211456 }", .tag = .invalid_literal },
         .{ .source = "define p(x: i64) { x = -9223372036854775809 }", .tag = .invalid_literal },
@@ -1703,36 +1710,36 @@ test "finite ranges are order independent and respect boolean scopes" {
         "",
         "define p(x: i64) { x = 1 or x = 2 }",
         "define p(x: i64) { exists y,z {x = y and y = z and z = 1} }",
-        "define domain(x: i64) { x = 1 } define p(x: i64) { not x = 2 and domain(x) }",
-        "define domain(x: i64) { x = 1 } define p(x: i64) { (not x = 2 or x = 3) and domain(x) }",
-        "define domain(x: i64) { x = 1 } define p(x: i64) { x = 1 and not exists y {domain(y) and x = y} }",
+        "define domain(x: i64) { x = 1 } define p(x: i64) { not x = 2 and x in domain }",
+        "define domain(x: i64) { x = 1 } define p(x: i64) { (not x = 2 or x = 3) and x in domain }",
+        "define domain(x: i64) { x = 1 } define p(x: i64) { x = 1 and not exists y {y in domain and x = y} }",
         "define domain(x: i64) { x = 1 } define p(x: i64) { x = 1 and forall y in domain {y = x} }",
-        "define p(x: i64) {} define q(x: i64) { p(x) and x = 1 }",
-        "define p(x: i64) { x = 1 } define p(x: i64) { not not p(x) and x = 1 }",
+        "define p(x: i64) {} define q(x: i64) { x in p and x = 1 }",
+        "define p(x: i64) { x = 1 } define p(x: i64) { not not x in p and x = 1 }",
         "define p(x: i64) { exists y {y = 1} and exists y {y = \"sibling\"} and x = 1 }",
-        "module ns { define p(x: i64) { x = 1 } } define q(x: i64) { ns::p(x) }",
+        "module ns { define p(x: i64) { x = 1 } } define q(x: i64) { x in ns::p }",
         // Recursion that computes values within a bound, or only selects.
         // Checks: a closed formula, `forall` over rows and over an entity's
         // keys, a head with `implies`, and both nested.
-        "define m { (1, 2.0) } expect c { exists k { m(k, _) } }",
-        "define m { (1, 2.0) } expect c { forall k, h where m(k, h) { h > 0.0 } }",
-        "define m { (1, 2.0) } expect c { forall k, h where m(k, h) { h > 0.0 } }",
-        "entity E(id: i64) { w: f64 } define E { (1, 2.0) } define m { (1, 2.0) } expect c { forall e in E { e.w > 0.0 implies forall k, h where m(k, h) { h >= e.w } } }",
-        "entity E(id: i64) { w: f64 } define E { (1, 2.0) } define p() { forall e in E { e.w > 0.0 } }",
-        "define m { (1, 2.0) } define p() { forall k, h where m(k, h) { h > 0.0 } }",
+        "define m { (1, 2.0) } expect c { exists k { (k, _) in m } }",
+        "define m { (1, 2.0) } expect c { forall k, h where (k, h) in m { h > 0.0 } }",
+        "define m { (1, 2.0) } expect c { forall k, h where (k, h) in m { h > 0.0 } }",
+        "entity E(id: i64) { w: f64 } define E { (1, 2.0) } define m { (1, 2.0) } expect c { forall e in E { e.w > 0.0 implies forall k, h where (k, h) in m { h >= e.w } } }",
+        "entity E(id: i64) { w: f64 } define E { (1, 2.0) } define p -> bool { forall e in E { e.w > 0.0 } }",
+        "define m { (1, 2.0) } define p -> bool { forall k, h where (k, h) in m { h > 0.0 } }",
         // Each conjunct of an expectation has its own instances.
-        "define m { (1, 2.0) } expect c { forall k, h where m(k, h) { h > 0.0 } and (m(1, _) implies m(1, 2.0)) and exists k { m(k, _) } }",
+        "define m { (1, 2.0) } expect c { forall k, h where (k, h) in m { h > 0.0 } and ((1, _) in m implies (1, 2.0) in m) and exists k { (k, _) in m } }",
         // `in` an entity ranges over its keys, in every position.
         "use std::{count}; entity E(id: i64) { w: f64 } define E { (1, 2.0) } define p(n: u64) { n = count { for e where e in E } and exists e2 in E { e2.w > 0.0 } }",
         // An open computed column beside a fenced step column.
-        "define e { (1, 2, 0.5) } define step { 0..9 } define d(n: i64, h: i64, c: f64) { n = 1 and h = 0 and c = 0.0 } define d(n: i64, h: i64, c: f64) { exists m, h0, c0, w { d(m, h0, c0) and e(m, n, w) and h = h0 + 1 and step(h) and c = c0 + w } }",
-        "define day { 0..9 } define n(i: i64) { i = 0 } define n(i: i64) { exists j { n(j) and ((i = j + 1 and day(i)) or (i = j + 2 and day(i))) } }",
-        "define day { 0..4 } define n(i: i64) { i = 0 } define n(i: i64) { exists j { n(j) and i = j + 1 and day(i) } }",
-        "define e { (1, 2) } define r(a: i64, b: i64) { e(a, b) } define r(a: i64, b: i64) { exists c { r(a, c) and e(c, b) and b != a + 1 } }",
-        "define m(i: i64) { i = 3 } define m(i: i64) { exists j, k { m(j) and m(k) and i = std::math::min(j, k) } }",
+        "define e { (1, 2, 0.5) } define step { 0..9 } define d(n: i64, h: i64, c: f64) { n = 1 and h = 0 and c = 0.0 } define d(n: i64, h: i64, c: f64) { exists m, h0, c0, w { (m, h0, c0) in d and (m, n, w) in e and h = h0 + 1 and h in step and c = c0 + w } }",
+        "define day { 0..9 } define n(i: i64) { i = 0 } define n(i: i64) { exists j { j in n and ((i = j + 1 and i in day) or (i = j + 2 and i in day)) } }",
+        "define day { 0..4 } define n(i: i64) { i = 0 } define n(i: i64) { exists j { j in n and i = j + 1 and i in day } }",
+        "define e { (1, 2) } define r(a: i64, b: i64) { (a, b) in e } define r(a: i64, b: i64) { exists c { (a, c) in r and (c, b) in e and b != a + 1 } }",
+        "define m(i: i64) { i = 3 } define m(i: i64) { exists j, k { j in m and k in m and i = std::math::min(j, k) } }",
         // The width of a headless table's numbers is inferred; their kind is not.
-        "define w { (1, 5); (2, 6.5) } define p(x: f32) { w(_, x) } define q(k: u8) { w(k, _) }",
-        "use std::{sum}; define k { 1; 2 } choose u(i: i64) -> (x: continuous) { k(i) } define per(i: i64, t: f64) { k(i) and t = sum { x for x where u(i, x) } }",
+        "define w { (1, 5); (2, 6.5) } define p(x: f32) { (_, x) in w } define q(k: u8) { (k, _) in w }",
+        "use std::{sum}; define k { 1; 2 } choose u(i: i64) -> (x: continuous) { i in k } define per(i: i64, t: f64) { i in k and t = sum { x for x where (i, x) in u } }",
     }) |source| {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
@@ -1796,10 +1803,10 @@ test "allocation failure cleanup" {
         "function addOne(x: i64) -> i64 { x+1 } define out(x: i64,y: i64) { x in 0..3 and y=addOne(x) }",
     });
     try std.testing.checkAllAllocationFailures(backing.allocator(), allocationCheck, .{
-        "define p(x: string) { x = \"a\" } define q(x: string) { p(x) and exists y {y = x or y = \"b\"} }",
+        "define p(x: string) { x = \"a\" } define q(x: string) { x in p and exists y {y = x or y = \"b\"} }",
     });
     try std.testing.checkAllAllocationFailures(backing.allocator(), allocationCheck, .{
-        "define p(x: i64) { x = 1 and not p(x) }",
+        "define p(x: i64) { x = 1 and not x in p }",
     });
     try std.testing.checkAllAllocationFailures(backing.allocator(), allocationCheck, .{"define p(x: i64) {"});
 }
@@ -1832,7 +1839,7 @@ test "module and use diagnostics" {
         \\9: name: 1:101: `use` brings 'f' into scope twice
         \\10: unknown_relation: 1:64: unknown relation 'sqrt'
         \\11: unknown_relation: 1:11: `use` names 'std::mode', which does not exist
-        \\12: unknown_relation: 1:64: unknown relation 'p'
+        \\12: unknown_relation: 1:69: unknown relation 'p'
         \\
     , diagnosticsFor(&.{
         "module std {}",
@@ -1846,7 +1853,7 @@ test "module and use diagnostics" {
         "module a { define f(x: i64) { x = 1 } } module b { define f(x: i64) { x = 1 } } use a::{f}; use b::{f};",
         "module app { use std::math::{sqrt}; } define out(n: f64) { n = sqrt(1.0) }",
         "use std::{mode};",
-        "module app { define p(x: i64) { x = 1 } } define out(x: i64) { p(x) }",
+        "module app { define p(x: i64) { x = 1 } } define out(x: i64) { x in p }",
     }));
 }
 
@@ -1959,17 +1966,17 @@ test "a variable shadows a relation of its name, as in Rel; variables never shad
         \\# Begin Relation AIR: tally:
         \\  %48: i64 = arg("k") // 8:14
         \\  %49: u64 = arg("count") // 8:22
-        \\  %50: formula = call(@0, %48) // 8:36
-        \\  %51: u64 = variable("@count") // 8:55
-        \\  %52: i64 = variable("d") // 8:67
-        \\  %53: formula = call(@0, %52) // 8:75
-        \\  %54: formula = less_equal(%52, %48) // 8:88
-        \\  %55: formula = logical_and(%53, %54) // 8:82
-        \\  %56: formula = reduce(groups=%48; input=%55; @count -> %51) // 8:55
-        \\  %57: formula = equal(%49, %51) // 8:53
-        \\  %58: formula = logical_and(%56, %57) // 8:55
-        \\  %59: formula = exists(%51; %58) // 8:55
-        \\  %60: formula = logical_and(%50, %59) // 8:43
+        \\  %50: formula = call(@0, %48) // 8:41
+        \\  %51: u64 = variable("@count") // 8:57
+        \\  %52: i64 = variable("d") // 8:69
+        \\  %53: formula = call(@0, %52) // 8:82
+        \\  %54: formula = less_equal(%52, %48) // 8:92
+        \\  %55: formula = logical_and(%53, %54) // 8:86
+        \\  %56: formula = reduce(groups=%48; input=%55; @count -> %51) // 8:57
+        \\  %57: formula = equal(%49, %51) // 8:55
+        \\  %58: formula = logical_and(%56, %57) // 8:57
+        \\  %59: formula = exists(%51; %58) // 8:57
+        \\  %60: formula = logical_and(%50, %59) // 8:45
         \\  yield %60
         \\# End Relation AIR: tally
         \\
@@ -1981,7 +1988,7 @@ test "a variable shadows a relation of its name, as in Rel; variables never shad
         \\define fee -> (f: f64) { f = 1.5 }
         \\define costs(fee: f64, total: f64) { fee = 2.0 and total = fee + sum { 1.0 for d in day } }
         \\define charged(t: f64) { t = fee + 1.0 }
-        \\define tally(k: i64, count: u64) { day(k) and count = count { for d where day(d) and d <= k } }
+        \\define tally(k: i64, count: u64) { k in day and count = count { for d where d in day and d <= k } }
     ));
     try snaptest.snapOwned(@src(),
         \\1: duplicate_variable: 1:47: variable 'day' is already declared in an enclosing scope, and a variable cannot shadow another; rename this one
@@ -1993,7 +2000,7 @@ test "a variable shadows a relation of its name, as in Rel; variables never shad
 
 test "functional lookups require declared dependencies" {
     try snaptest.snapOwned(@src(),
-        \\1: invalid_declaration: 1:52: 'routes' is a set; use a relational call or declare its value with `->`
+        \\1: invalid_declaration: 1:52: 'routes' is a set; match a row with `in` or declare its value with `->`
         \\
     , diagnosticsFor(&.{"define routes { (1, 2, 1.0) } define cost -> f64 { routes[1, 2] }"}));
 }
@@ -2004,15 +2011,15 @@ test "constant dependencies, lexical scope and conditional guards" {
         \\2: invalid_declaration: 1:29: a module let may only reference constants
         \\3: type_mismatch: 1:10: incompatible scalar types: f64 and i64; convert integer data with `as f64` (`n as f64`)
         \\4: duplicate_variable: 1:34: local 'n' cannot shadow another binding
-        \\5: invalid_declaration: 1:55: an if condition must depend only on data before solving
+        \\5: invalid_declaration: 1:55: an `if` condition or computed Boolean must depend only on data before solving; use a `require` condition to constrain decisions
         \\6: type_mismatch: 1:19: incompatible scalar types: numeric and string
         \\7: arity_mismatch: 1:73: 'pair' takes exactly 1 key column, but 2 were given; select a result with `.field`
-        \\8: invalid_declaration: 1:68: an if condition must depend only on data before solving
+        \\8: invalid_declaration: 1:68: an `if` condition or computed Boolean must depend only on data before solving; use a `require` condition to constrain decisions
         \\
     , diagnosticsFor(&.{
         "let a = b + 1; let b = a;",
         "define values { 1 } let n = values;",
-        "define x -> f64 { let n = 2; n }",
+        "define x -> f64 { let n: i64 = 2; n }",
         "define x -> i64 { let n = 2; let n = 3; n }",
         "choose x -> binary; define y -> i64 { let choice = x; if choice = 1 { 2 } else { 3 } } minimize cost { y as f64 }",
         "define y -> i64 { if 1 = 1 { 2 } else { \"bad\" } }",
@@ -2099,10 +2106,10 @@ test "use follows Rust: paths, groups, nested groups, renames and modules" {
     defer out.deinit();
     const sources = [_][]const u8{
         "use std::sum;\ndefine r { 1.0; 4.0 }\ndefine t(x: f64) { x = sum { v for v in r } }\n",
-        "use std::{count, math::{sqrt as root}};\ndefine r { 1.0; 4.0 }\ndefine t(x: f64, y: f64) { r(x) and y = root(x) }\ndefine n(c: u64) { c = count { for v in r } }\n",
+        "use std::{count, math::{sqrt as root}};\ndefine r { 1.0; 4.0 }\ndefine t(x: f64, y: f64) { x in r and y = root(x) }\ndefine n(c: u64) { c = count { for v in r } }\n",
         "use std::sum as total;\ndefine r { 1.0; 4.0 }\ndefine t(x: f64) { x = total { v for v in r } }\n",
-        "module data { define r { 1.0; 4.0 } }\nmodule plan { use std::math; define t(x: f64, y: f64) { data::r(x) and y = math::floor(x) } }\n",
-        "module data { define r { 1.0 } define s { 2.0 } }\nmodule plan { use data::{r, s as other}; define t(x: f64) { r(x) or other(x) } }\n",
+        "module data { define r { 1.0; 4.0 } }\nmodule plan { use std::math; define t(x: f64, y: f64) { x in data::r and y = math::floor(x) } }\n",
+        "module data { define r { 1.0 } define s { 2.0 } }\nmodule plan { use data::{r, s as other}; define t(x: f64) { x in r or x in other } }\n",
         "module data { define r { 1.0 } }\nuse data;\n",
         "use std::{sum, math::sum};\n",
         "use std::{sum as std};\n",
@@ -2145,9 +2152,9 @@ test "files are modules: every file names every declaration, and owns its module
     const data: SourceSet.File = .{ .path = "src/data.mica", .text = "define item { 1; 2 }\n", .module = "data" };
     const cases = [_][]const SourceSet.File{
         // By a `use` and qualified; files may read each other.
-        &.{ .{ .path = "src/model.mica", .text = "module data;\nmodule plan {\n    use data::item;\n    define both(k: i64) { item(k) and data::item(k) }\n}\n" }, .{ .path = data.path, .text = "define item { 1; 2 }\ndefine back(k: i64) { plan::both(k) }\n", .module = "data" } },
+        &.{ .{ .path = "src/model.mica", .text = "module data;\nmodule plan {\n    use data::item;\n    define both(k: i64) { k in item and k in data::item }\n}\n" }, .{ .path = data.path, .text = "define item { 1; 2 }\ndefine back(k: i64) { k in plan::both }\n", .module = "data" } },
         // A nested file brings in the declarations around it.
-        &.{ model, .{ .path = data.path, .text = "module inputs;\ndefine item { 1 }\n", .module = "data" }, .{ .path = "src/data/inputs.mica", .text = "use super::item;\nuse top;\ndefine x(k: i64) { item(k) or top(k) }\n", .module = "data::inputs" } },
+        &.{ model, .{ .path = data.path, .text = "module inputs;\ndefine item { 1 }\n", .module = "data" }, .{ .path = "src/data/inputs.mica", .text = "use super::item;\nuse top;\ndefine x(k: i64) { k in item or k in top }\n", .module = "data::inputs" } },
         // A module, and a qualified head into it, belong to one file.
         &.{ .{ .path = "src/model.mica", .text = "module data;\nmodule data { define extra { 3 } }\n" }, data },
         &.{ model, data, .{ .path = "src/what_if.mica", .text = "define data::item { 3 }\n" } },
@@ -2175,21 +2182,21 @@ test "files are modules: every file names every declaration, and owns its module
 
 test "a module sees its declarations and its file's `use`; a path starts at `super`, the module, or the root" {
     const model: SourceSet.File = .{ .path = "src/model.mica", .text = "module data;\ndefine top { 5 }\n" };
-    const data: SourceSet.File = .{ .path = "src/data.mica", .text = "module inputs;\nentity Site(name: string);\ndefine item { 1 }\ndefine z(k: i64) { inputs::x(k) }\n", .module = "data" };
+    const data: SourceSet.File = .{ .path = "src/data.mica", .text = "module inputs;\nentity Site(name: string);\ndefine item { 1 }\ndefine z(k: i64) { k in inputs::x }\n", .module = "data" };
     const cases = [_][]const SourceSet.File{
         // `super::` steps out one module per segment, a child module is in
         // scope by name, and other paths start at the root.
-        &.{ model, data, .{ .path = "src/data/inputs.mica", .text = "define x(k: i64) { super::item(k) or data::item(k) or super::super::top(k) }\n", .module = "data::inputs" } },
+        &.{ model, data, .{ .path = "src/data/inputs.mica", .text = "define x(k: i64) { k in super::item or k in data::item or k in super::super::top }\n", .module = "data::inputs" } },
         // The modules around are not searched, for relations and entities.
-        &.{ model, data, .{ .path = "src/data/inputs.mica", .text = "define x(k: i64) { top(k) }\n", .module = "data::inputs" } },
+        &.{ model, data, .{ .path = "src/data/inputs.mica", .text = "define x(k: i64) { k in top }\n", .module = "data::inputs" } },
         &.{ model, data, .{ .path = "src/data/inputs.mica", .text = "define x(k: i64) { k = top }\n", .module = "data::inputs" } },
         &.{ model, data, .{ .path = "src/data/inputs.mica", .text = "define x(k: i64) { k = 1 }\ndefine y(s: Site) { s = \"a\" }\n", .module = "data::inputs" } },
         // Nor are those of a file's inline modules; its `use` serves them.
-        &.{.{ .path = "src/model.mica", .text = "define top { 5 }\nmodule plan { define t(k: i64) { top(k) } }\n" }},
-        &.{.{ .path = "src/model.mica", .text = "define top { 5 }\nuse top;\nmodule plan { define t(k: i64) { top(k) } }\n" }},
+        &.{.{ .path = "src/model.mica", .text = "define top { 5 }\nmodule plan { define t(k: i64) { k in top } }\n" }},
+        &.{.{ .path = "src/model.mica", .text = "define top { 5 }\nuse top;\nmodule plan { define t(k: i64) { k in top } }\n" }},
         &.{.{ .path = "src/model.mica", .text = "use std::sum;\nmodule plan { define r { 1.0; 2.0 } define t(x: f64) { x = sum { v for v in r } } }\n" }},
         // `super` leads nowhere past the root, and is no name.
-        &.{.{ .path = "src/model.mica", .text = "define top { 5 }\ndefine t(k: i64) { super::top(k) }\n" }},
+        &.{.{ .path = "src/model.mica", .text = "define top { 5 }\ndefine t(k: i64) { k in super::top }\n" }},
         &.{.{ .path = "src/model.mica", .text = "module super { define a { 1 } }\n" }},
         &.{.{ .path = "src/model.mica", .text = "module plan { use std::sum as super; }\n" }},
     };
@@ -2216,7 +2223,7 @@ test "a module sees its declarations and its file's `use`; a path starts at `sup
 }
 
 test "insert and remove change relations of other files" {
-    const data: SourceSet.File = .{ .path = "src/data.mica", .module = "data", .text = "define lease { (\"a\", 1.0); (\"b\", 2.0) }\ndefine doubled(d: string, c: f64) { exists x { lease(d, x) and c = 2.0 * x } }\ndefine edge { (1, 2) }\ndefine reach(a: i64, b: i64) { edge(a, b) or exists m { reach(a, m) and edge(m, b) } }\nchoose buy(d: string) -> (x: continuous) { lease(d, _) }\nrequire some { exists x { buy(\"a\", x) and x >= 1.0 } }\n" };
+    const data: SourceSet.File = .{ .path = "src/data.mica", .module = "data", .text = "define lease { (\"a\", 1.0); (\"b\", 2.0) }\ndefine doubled(d: string, c: f64) { exists x { (d, x) in lease and c = 2.0 * x } }\ndefine edge { (1, 2) }\ndefine reach(a: i64, b: i64) { (a, b) in edge or exists m { (a, m) in reach and (m, b) in edge } }\nchoose buy(d: string) -> (x: continuous) { (d, _) in lease }\nrequire some { exists x { (\"a\", x) in buy and x >= 1.0 } }\n" };
     const model: SourceSet.File = .{ .path = "src/model.mica", .text = "module data;\n" };
     const cases = [_][]const SourceSet.File{
         // Rows, a filter with `_`, untyped heads typed by the target, an
@@ -2233,8 +2240,8 @@ test "insert and remove change relations of other files" {
         &.{ model, data, .{ .path = "src/what_if.mica", .text = "remove data::some() { 1 = 1 }\n" } },
         // A change reads the relation it changes unchanged, but not what is
         // computed from it.
-        &.{ model, data, .{ .path = "src/what_if.mica", .text = "remove data::lease(d, _) { exists c { data::doubled(d, c) and c > 3.0 } }\n" } },
-        &.{ model, data, .{ .path = "src/what_if.mica", .text = "insert data::reach(a, b) { data::reach(b, a) }\n" } },
+        &.{ model, data, .{ .path = "src/what_if.mica", .text = "remove data::lease(d, _) { exists c { (d, c) in data::doubled and c > 3.0 } }\n" } },
+        &.{ model, data, .{ .path = "src/what_if.mica", .text = "insert data::reach(a, b) { (b, a) in data::reach }\n" } },
     };
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
@@ -2259,9 +2266,9 @@ test "keys, entities, and updates: diagnostics" {
         // Every head that marks keys marks the same ones.
         "define r(a: i64) -> (b: f64) { (1, 2.0) } define r(a: i64) -> (b: f64) { (2, 3.0) }",
         // Literals take an entity's type; its own definitions state its key's scalar type.
-        "entity E(id: string); define fine(e: E) { E(e) and e = \"a\" }",
-        "entity E(id: string); define E(id: string) { id = \"a\" } define ok(e: E) { E(e) }",
-        "entity E(id: string) { cost: f64 } define E { (\"a\", 1.0) } update E(e, c) { e = \"a\" and exists old { E(e, old) and c = 2.0 * old } }",
+        "entity E(id: string); define fine(e: E) { e in E and e = \"a\" }",
+        "entity E(id: string); define E(id: string) { id = \"a\" } define ok(e: E) { e in E }",
+        "entity E(id: string) { cost: f64 } define E { (\"a\", 1.0) } update E(e, c) { e = \"a\" and exists old { (e, old) in E and c = 2.0 * old } }",
         // The key field of a one-column key is of its stated scalar type, as a composite key's are.
         "entity D(m: u64) { q: f64 } entity F(id: string, m: u64); define ok(f: F, d: D, n: u64) { f in F and d in D and f.m = d.m and n = d.m }",
     }) |source| {
@@ -2273,9 +2280,9 @@ test "keys, entities, and updates: diagnostics" {
         \\1: invalid_declaration: 1:61: 'r' has other key columns in another definition
         \\2: change: 1:39: 'r' has no key; update replaces rows by key
         \\3: entity: 1:24: duplicate field 'id' in entity 'E'
-        \\4: syntax_error: 1:29: head parameter 'cost' needs a type, e.g. cost: i64; `mica fmt --add-types` adds inferred ones
-        \\5: type_mismatch: 1:87: incompatible types: E and F
-        \\6: type_mismatch: 1:95: incompatible types: string and E
+        \\4: syntax_error: 1:29: head parameter 'cost' needs a type, e.g. cost: i64
+        \\5: type_mismatch: 1:89: incompatible types: E and F
+        \\6: type_mismatch: 1:96: incompatible types: string and E
         \\7: invalid_declaration: 1:41: conflicting keys for 'r'
         \\8: invalid_declaration: 1:41: conflicting keys for 'r'
         \\
@@ -2286,8 +2293,8 @@ test "keys, entities, and updates: diagnostics" {
         // Entities: one typed key field; a nominal key type.
         "entity E(id: string) { id: string }",
         "entity E(id: string) { cost }",
-        "entity E(id: string); entity F(id: string); define same(e: E) { exists f { F(f) and e = f } }",
-        "entity E(id: string); define plain(s: string) { s = \"a\" } define mixed(e: E) { E(e) and plain(e) }",
+        "entity E(id: string); entity F(id: string); define same(e: E) { exists f { f in F and e = f } }",
+        "entity E(id: string); define plain(s: string) { s = \"a\" } define mixed(e: E) { e in E and e in plain }",
         // A scalar and a keyed head disagree in either declaration order.
         "define r -> (a: i64, b: i64) { (1, 2) } define r(a: i64) -> (b: i64) { (2, 3) }",
         "define r(a: i64) -> (b: i64) { (1, 2) } define r -> (a: i64, b: i64) { (2, 3) }",
@@ -2297,35 +2304,35 @@ test "keys, entities, and updates: diagnostics" {
 test "field access and casts: diagnostics" {
     for ([_][:0]const u8{
         // The value's entity type picks the entity.
-        "entity E(id: string) { cost: f64 } define big(e: E) { E(e, _) and e.cost > 1.0 }",
-        "entity E(id: string) { cost: f64 } define costs(c: f64) { exists e { E(e, _) and c = e.cost } }",
+        "entity E(id: string) { cost: f64 } define big(e: E) { (e, _) in E and e.cost > 1.0 }",
+        "entity E(id: string) { cost: f64 } define costs(c: f64) { exists e { (e, _) in E and c = e.cost } }",
         // A head's entity types hold before its body is lowered, so a call
         // to a relation declared later types the variables it binds.
-        "use std::{sum}; entity E(id: string) { cost: f64 } entity F(id: string) { cost: f64 } define total -> (t: f64) { t = sum { e.cost for e where pick(e) } } define pick(e: E) { E(e, _) }",
+        "use std::{sum}; entity E(id: string) { cost: f64 } entity F(id: string) { cost: f64 } define total -> (t: f64) { t = sum { e.cost for e where e in pick } } define pick(e: E) { (e, _) in E }",
         // `as` converts between an entity's keys and their scalar type.
-        "entity E(id: string); define raw(s: string) { s = \"a\" } define keys(e: E) { exists s { raw(s) and e = s as E } }",
-        "entity E(id: string); define ids(s: string) { exists e { E(e) and s = e as string } }",
+        "entity E(id: string); define raw(s: string) { s = \"a\" } define keys(e: E) { exists s { s in raw and e = s as E } }",
+        "entity E(id: string); define ids(s: string) { exists e { e in E and s = e as string } }",
     }) |source| {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
         try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
     }
     try snaptest.snapOwned(@src(),
-        \\1: entity: 1:78: 'E' has no field 'price'; its fields are cost
+        \\1: entity: 1:82: 'E' has no field 'price'; its fields are cost
         \\2: entity: 1:48: a dot reads a field of an entity's key, but this value is a string; state its entity type, or convert it with `as`
-        \\3: entity: 1:202: 'z' is not known to be a key of an entity at this dot; state its entity, e.g. `z: E` in its head or `z in E` before the dot
+        \\3: entity: 1:210: 'z' is not known to be a key of an entity at this dot; state its entity, e.g. `z: E` in its head or `z in E` before the dot
         \\4: type_mismatch: 1:64: incompatible scalar types: string and i64
-        \\5: type_mismatch: 1:88: `as` does not turn a key of E into a key of F; convert through its scalar type: `x as string as F`
-        \\6: entity: 1:205: 'n' is not known to be a key of an entity at this dot: the read `x[n, s]` gives a value and binds none of its keys; bind 'n' before the dot, e.g. with `n in N` or `x(n, s, _)`
+        \\5: type_mismatch: 1:90: `as` does not turn a key of E into a key of F; convert through its scalar type: `x as string as F`
+        \\6: entity: 1:209: 'n' is not known to be a key of an entity at this dot: the read `x[n, s]` gives a value and binds none of its keys; bind 'n' before the dot, e.g. with `n in N` or `(n, s, _) in x`
         \\
     , diagnosticsFor(&.{
-        "entity E(id: string) { cost: f64 } define r(e: E, c: f64) { E(e, _) and c = e.price }",
+        "entity E(id: string) { cost: f64 } define r(e: E, c: f64) { (e, _) in E and c = e.price }",
         "define r(s: string, c: f64) { s = \"a\" and c = s.cost }",
-        "entity E(id: string) { cost: f64 } entity F(id: string) { cost: f64 } define r(c: f64) { exists x { E(x, _) and c = x.cost } or exists y { F(y, _) and c = y.cost } } define s(c: f64) { exists z { c = z.cost and E(z, _) } }",
+        "entity E(id: string) { cost: f64 } entity F(id: string) { cost: f64 } define r(c: f64) { exists x { (x, _) in E and c = x.cost } or exists y { (y, _) in F and c = y.cost } } define s(c: f64) { exists z { c = z.cost and (z, _) in E } }",
         "entity E(id: string); define r(n: i64, e: E) { n = 1 and e = n as E }",
-        "entity E(id: string); entity F(id: string); define r(f: F) { exists e { E(e) and f = e as F } }",
+        "entity E(id: string); entity F(id: string); define r(f: F) { exists e { e in E and f = e as F } }",
         // A read binds none of its keys: the dot names the variable and a call that binds it.
-        "use std::sum; entity N(id: string) { avoid: string } define shift(s: string) { s = \"a\" } choose x(n: N, s: string) -> (on: binary) { shift(s) } minimize c { sum { x[n, s] for n, s where shift(s) and s = n.avoid } }",
+        "use std::sum; entity N(id: string) { avoid: string } define shift(s: string) { s = \"a\" } choose x(n: N, s: string) -> (on: binary) { s in shift } minimize c { sum { x[n, s] for n, s where s in shift and s = n.avoid } }",
     }));
 }
 
@@ -2340,11 +2347,11 @@ test "a type names an entity of another module by its path" {
     }
     try snaptest.snapOwned(@src(),
         \\1: invalid_declaration: 1:67: 'data::D' names no entity; a path in a type names an entity of another module, e.g. `data::Customer`
-        \\2: type_mismatch: 1:112: incompatible types: string and data::C
+        \\2: type_mismatch: 1:115: incompatible types: string and data::C
         \\
     , diagnosticsFor(&.{
         "module data { entity C(n: string); define C { \"a\" } } define p(c: data::D) { c = \"a\" }",
-        "module data { entity C(n: string); define C { \"a\" } } define p(c: string) { c = \"a\" } define q(c: data::C) { p(c) }",
+        "module data { entity C(n: string); define C { \"a\" } } define p(c: string) { c = \"a\" } define q(c: data::C) { c in p }",
     }));
 }
 
@@ -2363,7 +2370,7 @@ test "a dot reads only fields an entity declares: diagnostics" {
         \\1: entity: 1:117: 'E' has no field 'load' (it has no fields besides its key), and a dot reads only fields; read the relation 'load' with brackets, `load[...]`
         \\2: entity: 1:114: 'E' has no field 'x' (its fields are cap), and a dot reads only fields; read the relation 'x' with brackets, `x[...]`
         \\3: entity: 1:135: 'E' has no field 'route' (it has no fields besides its key), and a dot reads only fields; read the relation 'route' with brackets, `route[...]`
-        \\4: entity: 1:93: 'E' has no field 'big' (it has no fields besides its key), and a dot reads only fields; test the relation 'big' with `big(...)`
+        \\4: entity: 1:93: 'E' has no field 'big' (it has no fields besides its key), and a dot reads only fields; test the relation 'big' with `(...) in big`
         \\
     , diagnosticsFor(&.{
         "entity E(id: string); define load(e: E) -> (l: f64) { e in E and l = 1.0 } define r(e: E, l: f64) { e in E and l = e.load }",
@@ -2377,9 +2384,9 @@ test "composite keys: diagnostics" {
     const op = "entity O(id: string); entity Op(order: O, step: i64) { hours: f64 } ";
     for ([_][:0]const u8{
         // A key passes whole, `in` declares one, and its parts destructure.
-        op ++ "define next(j: Op) -> (n: Op) { j in Op and n = (j.order, j.step + 1) as Op } define last(j: Op) { j in Op and not next(j, _) }",
+        op ++ "define next(j: Op) -> (n: Op) { j in Op and n = (j.order, j.step + 1) as Op } define last(j: Op) { j in Op and not (j, _) in next }",
         op ++ "define steps(o: O, s: i64) { (o, s) in Op } define long(j: Op) { exists k in Op { k = j and k.hours > 1.0 } }",
-        op ++ "define pair(i: Op, k: Op) { i in Op and k in Op and i < k } define firsts(i: Op) { i in Op and not exists k in Op { pair(k, i) } }",
+        op ++ "define pair(i: Op, k: Op) { i in Op and k in Op and i < k } define firsts(i: Op) { i in Op and not exists k in Op { (k, i) in pair } }",
     }) |source| {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
@@ -2389,8 +2396,8 @@ test "composite keys: diagnostics" {
     try snaptest.snapOwned(@src(),
         \\1: type_mismatch: 1:111: 'j' is a key of Op, which has 2 key columns, so it is not one value here; pass it whole to a relation, compare it, or read a field, e.g. `j.order`
         \\2: type_mismatch: 1:101: a key of Op is 2 values and compares only with another key of Op; compare a field, e.g. `x.order`
-        \\3: type_mismatch: 1:158: this argument is a key of P, but column 1 of 'r' does not hold keys of P
-        \\4: arity_mismatch: 1:119: 'r' has 2 columns; these arguments fill 1
+        \\3: type_mismatch: 1:156: this is a key of P, but 'r' holds keys of Op here
+        \\4: type_mismatch: 1:119: 'r' holds keys of Op here, which are 2 values: bind a variable of Op (`x in r`), or one variable per column
         \\5: type_mismatch: 1:103: a key of Op is 2 values; build it from its key values, e.g. `(order, step) as Op`
         \\6: type_mismatch: 1:95: a key of Op is 2 values; build it from its key values, e.g. `(order, step) as Op`
         \\7: invalid_declaration: 1:82: unknown type 'Op'; expected u8, u32, u64, u128, i32, i64, f32, f64, string, or bool
@@ -2399,8 +2406,8 @@ test "composite keys: diagnostics" {
     , diagnosticsFor(&.{
         op ++ "define r(j: Op, v: i64) { j in Op and v = j + 1 }",
         op ++ "define r(j: Op) { j in Op and j = \"a\" }",
-        op ++ "entity P(order: O, step: i64); define r(j: Op) { j in Op } define s(p: P) { p in P and r(p) }",
-        op ++ "define r(j: Op) { j in Op } define s(x: string) { r(x) }",
+        op ++ "entity P(order: O, step: i64); define r(j: Op) { j in Op } define s(p: P) { p in P and p in r }",
+        op ++ "define r(j: Op) { j in Op } define s(x: string) { x in r }",
         op ++ "define r(j: Op) { j = (\"a\", 1, 2) as Op }",
         op ++ "define r(j: Op) { j = \"a\" as Op }",
         op ++ "entity V(op: Op);",
@@ -2420,11 +2427,11 @@ test "composite keys: a scalar argument names the key column it fills" {
     defer out.deinit();
     for ([_][:0]const u8{
         // Key columns swapped in a read, a call, and a read of the entity.
-        fm ++ "minimize cost { sum { c * production[m, f] for m, f, c where FM(f, m, c) } }",
-        fm ++ "define p(f: FM, y: f64) { FM(f, _) and y = 1.0 } expect e { forall m, f, y where FM(f, m, _) and p(m, f, y) { y > 0.0 } }",
-        fm ++ "expect e { forall m, f where FM(f, m, _) { FM[m, f] > 0.0 } }",
+        fm ++ "minimize cost { sum { c * production[m, f] for m, f, c where (f, m, c) in FM } }",
+        fm ++ "define p(f: FM, y: f64) { (f, _) in FM and y = 1.0 } expect e { forall m, f, y where (f, m, _) in FM and (m, f, y) in p { y > 0.0 } }",
+        fm ++ "expect e { forall m, f where (f, m, _) in FM { FM[m, f] > 0.0 } }",
         // One key column where the key takes two.
-        fm ++ "minimize cost { sum { c * production[f] for m, f, c where FM(f, m, c) } }",
+        fm ++ "minimize cost { sum { c * production[f] for m, f, c where (f, m, c) in FM } }",
     }, 1..) |source, i| {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
@@ -2446,9 +2453,9 @@ test "composite keys: a scalar argument names the key column it fills" {
 
 test "requirements constrain decisions, expectations read data or the solution" {
     for ([_][:0]const u8{
-        "define d { 1; 2 } choose x(k: i64) -> (v: continuous) { d(k) } require r { forall k where d(k) { exists v { x(k, v) and v >= 1.0 } } }",
+        "define d { 1; 2 } choose x(k: i64) -> (v: continuous) { k in d } require r { forall k where k in d { exists v { (k, v) in x and v >= 1.0 } } }",
         "define d { 1; 2 } expect c { forall k in d { k > 0 } }",
-        "define d { 1; 2 } choose x(k: i64) -> (v: continuous) { d(k) } expect c { forall k in d { exists v { x(k, v) and v >= 1.0 } } }",
+        "define d { 1; 2 } choose x(k: i64) -> (v: continuous) { k in d } expect c { forall k in d { exists v { (k, v) in x and v >= 1.0 } } }",
     }) |source| {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
@@ -2458,7 +2465,7 @@ test "requirements constrain decisions, expectations read data or the solution" 
         \\1: stage: 1:19: requirement 'r' reads no decision, so the solver has nothing to choose: it is data, and holds or not before solving
         \\
     , diagnosticsFor(&.{
-        "define d { 1; 2 } require r { forall k where d(k) { k > 0 } }",
+        "define d { 1; 2 } require r { forall k where k in d { k > 0 } }",
     }));
 }
 
@@ -2466,17 +2473,17 @@ test "expectations that read a decision or the solution hold after solving" {
     const gpa = std.testing.allocator;
     var air = try analyzeSource(gpa,
         \\define d { 1; 2 }
-        \\choose x(k: i64) -> (v: continuous) { d(k) }
-        \\define total -> (t: f64) { t = std::sum { v for k, v where x(k, v) } }
+        \\choose x(k: i64) -> (v: continuous) { k in d }
+        \\define total -> (t: f64) { t = std::sum { v for k, v where (k, v) in x } }
         \\require r { forall k in d { x[k] >= 1.0 } }
         \\expect data { forall k in d { k > 0 } }
         \\expect values { forall k in d { x[k] * x[k] <= 4.0 } }
-        \\expect keys { forall k where x(k, _) { k > 1 } }
+        \\expect keys { forall k where (k, _) in x { k > 1 } }
         \\expect selected { forall k where x[k] > 1.5 { k = 2 } }
         \\expect derived { total[] <= 3.0 }
         \\expect parts { forall k in d { k > 0 } and forall k in d { x[k] < 5.0 } }
         \\use solution;
-        \\expect solved { solution::status("optimal") }
+        \\expect solved { "optimal" in solution::status }
         \\module report {
         \\    use solution::objective;
         \\    expect worth { objective >= 1.0 }
@@ -2522,7 +2529,7 @@ test "`solution` is reserved for the run's results" {
         "module data { define k(x: i64) { x = 1 } } use data as solution;",
         "module plan { use solution; module solution { define mine(x: i64) { x = 1 } } }",
         // Only the top-level name is reserved.
-        "module plan { module solution { define mine(x: i64) { x = 1 } } define r(x: i64) { solution::mine(x) } }",
+        "module plan { module solution { define mine(x: i64) { x = 1 } } define r(x: i64) { x in solution::mine } }",
         "define r(solution: i64) { solution = 1 }",
     }));
 }
@@ -2561,12 +2568,12 @@ test "a model reads the run's results through `use solution`" {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for ([_][:0]const u8{
-        "expect solved { solution::status(\"optimal\") }",
+        "expect solved { \"optimal\" in solution::status }",
         "module data { use solution; } expect solved { solution::status = \"optimal\" }",
-        "module data { use solution; define s(t: string) { solution::status(t) } } define state(s: string) { solution::status(s) }",
+        "module data { use solution; define s(t: string) { t in solution::status } } define state(s: string) { s in solution::status }",
         // Between solves a model reads a few results only.
-        "use solution; choose x -> (v: continuous); require r { x >= 1.0 } define tight(s: string) { solution::r::status(s) }",
-        "use solution::metric; define nodes(n: f64) { metric(\"mip_nodes\", n) }",
+        "use solution; choose x -> (v: continuous); require r { x >= 1.0 } define tight(s: string) { s in solution::r::status }",
+        "use solution::metric; define nodes(n: f64) { (\"mip_nodes\", n) in metric }",
     }) |source| {
         var air = try analyzeSource(gpa, source);
         defer air.deinit();
@@ -2575,15 +2582,15 @@ test "a model reads the run's results through `use solution`" {
         try out.writer.print("\n  help: {s}\n", .{air.diagnostics[0].help.?});
     }
     try snaptest.snap(@src(),
-        \\1:17: unknown relation 'solution::status'
+        \\1:30: unknown relation 'solution::status'
         \\  help: The run's results are no part of the model; add `use solution;` to this file.
         \\1:47: unknown relation 'solution::status'
         \\  help: The run's results are no part of the model; add `use solution;` to this file.
-        \\1:101: unknown relation 'solution::status'
+        \\1:108: unknown relation 'solution::status'
         \\  help: The run's results are no part of the model; add `use solution;` to this file.
-        \\1:93: unknown relation 'solution::r::status'
+        \\1:98: unknown relation 'solution::r::status'
         \\  help: Between solves a `define` or a `require` reads `solution::<decision>::value`, `solution::round`, `solution::objective` and `solution::status`; the run's other results exist after the last solve, where an `output` or an `expect` reads them.
-        \\1:46: unknown relation 'metric'
+        \\1:66: unknown relation 'metric'
         \\  help: Between solves a `define` or a `require` reads `solution::<decision>::value`, `solution::round`, `solution::objective` and `solution::status`; the run's other results exist after the last solve, where an `output` or an `expect` reads them.
         \\
     ).diff(out.written());
@@ -2595,13 +2602,13 @@ test "defs and requirements read the run's results between solves" {
         \\use solution;
         \\use solution::round;
         \\define d { 1; 2 }
-        \\choose x(k: i64) -> (v: continuous) { d(k) and v >= 0.0 and v <= 9.0 }
+        \\choose x(k: i64) -> (v: continuous) { k in d and v >= 0.0 and v <= 9.0 }
         \\define high(k: i64) { solution::x::value[k] > 1.5 }
-        \\define later(k: i64) { high(k) and round > 1 }
-        \\define state(s: string) { solution::status(s) and solution::objective > 0.0 }
+        \\define later(k: i64) { k in high and round > 1 }
+        \\define state(s: string) { s in solution::status and solution::objective > 0.0 }
         \\require floor { forall k in d { x[k] >= 1.0 } }
         \\require cap { forall k in later { x[k] <= 1.0 } }
-        \\expect low { not high(_) }
+        \\expect low { not _ in high }
         \\expect data { forall k in d { k > 0 } }
         \\minimize total { std::sum { x[k] for k } }
     );
@@ -2633,21 +2640,21 @@ test "defs and requirements read the run's results between solves" {
 
 test "decisions, objectives and changes do not read the run's results" {
     try snaptest.snapOwned(@src(),
-        \\1: stage: 1:168: the keys of a decision are known before the first solve, but this reads 'high', which is computed from the run's results
-        \\2: stage: 1:80: the keys of a decision are known before the first solve, but this reads 'solution::round', a result of the run
+        \\1: stage: 1:175: the keys of a decision are known before the first solve, but this reads 'high', which is computed from the run's results
+        \\2: stage: 1:82: the keys of a decision are known before the first solve, but this reads 'solution::round', a result of the run
         \\3: stage: 1:125: an objective is stated before the first solve, but this reads 'last', which is computed from the run's results
-        \\4: stage: 1:92: a change applies before the first solve, but this reads 'solution::x::value', a result of the run
+        \\4: stage: 1:104: a change applies before the first solve, but this reads 'solution::x::value', a result of the run
         \\5: ok
         \\
     , outcomesFor(&.{
         // Through a definition.
-        "use solution; define d { 1; 2 } choose x(k: i64) -> (v: continuous) { d(k) } define high(k: i64) { solution::x::value[k] > 1.5 } choose y(k: i64) -> (v: continuous) { high(k) }",
+        "use solution; define d { 1; 2 } choose x(k: i64) -> (v: continuous) { k in d } define high(k: i64) { solution::x::value[k] > 1.5 } choose y(k: i64) -> (v: continuous) { k in high }",
         // Directly.
-        "use solution; define d { 1; 2 } choose x(k: i64) -> (v: continuous) { d(k) and solution::round > 1 }",
+        "use solution; define d { 1; 2 } choose x(k: i64) -> (v: continuous) { k in d and solution::round > 1 }",
         "use solution; choose x -> (v: continuous) { v >= 0.0 } define last -> (o: f64) { o = solution::objective } minimize t { x + last }",
-        "use solution; define d { 1; 2 } choose x(k: i64) -> (v: continuous) { d(k) } insert d(k) { solution::x::value(k, _) }",
+        "use solution; define d { 1; 2 } choose x(k: i64) -> (v: continuous) { k in d } insert d(k) { (k, _) in solution::x::value }",
         // A requirement's body reads them as data, like its selecting part.
-        "use solution; define d { 1; 2 } choose x(k: i64) -> (v: continuous) { d(k) } require r { forall k in d { x[k] >= solution::x::value[k] orelse 0.0 } }",
+        "use solution; define d { 1; 2 } choose x(k: i64) -> (v: continuous) { k in d } require r { forall k in d { x[k] >= solution::x::value[k] orelse 0.0 } }",
     }));
 }
 
@@ -2657,10 +2664,10 @@ test "a change applies after the fixed point of the relation it changes" {
     // inserted (9, 1) does not extend to (9, 2).
     var air = try analyzeSource(std.testing.allocator,
         \\define edge { (1, 2); (2, 3); (3, 4) }
-        \\define reach(a: i64, b: i64) { edge(a, b) or exists m { reach(a, m) and edge(m, b) } }
+        \\define reach(a: i64, b: i64) { (a, b) in edge or exists m { (a, m) in reach and (m, b) in edge } }
         \\remove reach(a, b) { a = 1 and b = 3 }
         \\insert reach { (9, 1) }
-        \\define twice(a: i64, b: i64) { exists m { reach(a, m) and reach(m, b) } }
+        \\define twice(a: i64, b: i64) { exists m { (a, m) in reach and (m, b) in reach } }
     );
     defer air.deinit();
     try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
@@ -2691,22 +2698,22 @@ test "a change applies after the fixed point of the relation it changes" {
         \\# Begin Relation AIR: reach$base:
         \\  %12: i64 = arg("a") // 2:14
         \\  %13: i64 = arg("b") // 2:22
-        \\  %14: formula = call(@0, %12, %13) // 2:32
-        \\  %15: i64 = variable("m") // 2:53
-        \\  %16: formula = call(@5, %12, %15) // 2:57
-        \\  %17: formula = call(@0, %15, %13) // 2:73
-        \\  %18: formula = logical_and(%16, %17) // 2:69
-        \\  %19: formula = exists(%15; %18) // 2:46
-        \\  %20: formula = logical_or(%14, %19) // 2:43
+        \\  %14: formula = call(@0, %12, %13) // 2:42
+        \\  %15: i64 = variable("m") // 2:57
+        \\  %16: formula = call(@5, %12, %15) // 2:71
+        \\  %17: formula = call(@0, %15, %13) // 2:91
+        \\  %18: formula = logical_and(%16, %17) // 2:77
+        \\  %19: formula = exists(%15; %18) // 2:50
+        \\  %20: formula = logical_or(%14, %19) // 2:47
         \\  yield %20
         \\# End Relation AIR: reach$base
         \\# Begin Relation AIR: twice:
         \\  %21: i64 = arg("a") // 5:14
         \\  %22: i64 = arg("b") // 5:22
         \\  %23: i64 = variable("m") // 5:39
-        \\  %24: formula = call(@1, %21, %23) // 5:43
-        \\  %25: formula = call(@1, %23, %22) // 5:59
-        \\  %26: formula = logical_and(%24, %25) // 5:55
+        \\  %24: formula = call(@1, %21, %23) // 5:53
+        \\  %25: formula = call(@1, %23, %22) // 5:73
+        \\  %26: formula = logical_and(%24, %25) // 5:59
         \\  %27: formula = exists(%23; %26) // 5:32
         \\  yield %27
         \\# End Relation AIR: twice
@@ -2749,7 +2756,7 @@ test "a change applies after the fixed point of the relation it changes" {
 test "module analysis allocation failure cleanup" {
     const Check = struct {
         fn run(gpa: Allocator) !void {
-            var air = try analyzeSource(gpa, "use std::{sum}; module app {define p(x: i64) { x = 1 or x =  2 } define total(s: i64) { s = sum { x for x where p(x) } } } use app::{total}; define out(s: i64) { total(s) }");
+            var air = try analyzeSource(gpa, "use std::{sum}; module app {define p(x: i64) { x = 1 or x =  2 } define total(s: i64) { s = sum { x for x where x in p } } } use app::{total}; define out(s: i64) { s in total }");
             defer air.deinit();
             try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
         }
@@ -2770,10 +2777,10 @@ test "aggregate and expanded AIR own their data after scratch and source teardow
                     \\    function adjust(x: i64) -> i64 { x + 1 }
                     \\    define total(value: i64) {
                     \\        value = sum { adjusted for id, cost, adjusted where
-                    \\            pricedItem(id, cost) and adjusted = adjust(cost) }
+                    \\            (id, cost) in pricedItem and adjusted = adjust(cost) }
                     \\    }
                     \\}
-                    \\define out(value: i64) { app::total(value) }
+                    \\define out(value: i64) { value in app::total }
                 , 0);
                 defer gpa.free(source);
                 break :blk try analyzeSource(gpa, source);
@@ -2841,16 +2848,16 @@ test "an objective has no head, and its value is one number" {
         \\4: unbound_variable: 1:46: variable 'v' is not declared; use a head parameter or quantifier
         \\5: syntax_error: 1:48: an objective is one term, without `for` or `where`: add up values over rows in a sum, e.g. minimize cost { fixed + sum { price[k] * buy[k] for k in item } }, and define a relation for anything else
         \\6: type_mismatch: 1:47: incompatible scalar types: f64 and string
-        \\7: invalid_declaration: 1:75: 'cost' is a requirement or objective, not a callable relation
+        \\7: invalid_declaration: 1:80: 'cost' is a requirement or objective, not a relation
         \\
     , diagnosticsFor(&.{
-        "choose x -> (v: continuous); minimize cost(t: f64) { x(t) }",
+        "choose x -> (v: continuous); minimize cost(t: f64) { t in x }",
         "choose x -> (v: continuous); minimize cost { }",
         "choose x -> (v: continuous); minimize cost { v for v }",
         "choose x -> (v: continuous); minimize cost { v }",
-        "choose x -> (v: continuous); minimize cost { v where x(v) }",
+        "choose x -> (v: continuous); minimize cost { v where v in x }",
         "define name -> string { \"a\" } minimize cost { name[] }",
-        "choose x -> (v: continuous); minimize cost { x[] } define twice(t: f64) { cost(t) }",
+        "choose x -> (v: continuous); minimize cost { x[] } define twice(t: f64) { t in cost }",
     }));
 }
 
@@ -2860,38 +2867,38 @@ test "a group defined from the reducer's own result is not bound outside it" {
         \\2: invalid_aggregate: 1:113: sum reads 'g', but nothing outside it binds 'g'; range 'g' over its domain outside the aggregate, e.g. a head parameter `g in Entity` or `forall g in relation`
         \\
     , diagnosticsFor(&.{
-        "use std::{sum}; define r { (5, 2); (3, 2) } define out(g: i64, t: i64) { t = sum { x for x where r(g, x) } and g = t + 1 }",
-        "use std::{sum}; define r { (5, 2); (3, 2) } define out(g: i64, t: i64) { exists u { g = u and u = t + 1 and t = sum { x for x where r(g, x) } } }",
+        "use std::{sum}; define r { (5, 2); (3, 2) } define out(g: i64, t: i64) { t = sum { x for x where (g, x) in r } and g = t + 1 }",
+        "use std::{sum}; define r { (5, 2); (3, 2) } define out(g: i64, t: i64) { exists u { g = u and u = t + 1 and t = sum { x for x where (g, x) in r } } }",
     }));
 }
 
 test "comprehensions must range their own variables before membership" {
     try snaptest.snapOwned(@src(),
-        \\1: unbound_variable: 1:31: nothing ranges 'p': give it a domain (`for p in relation`) or a formula (`for p where ...`), or read a relation with it in the value
-        \\2: unbound_variable: 1:35: nothing ranges 'p': give it a domain (`for p in relation`) or a formula (`for p where ...`), or read a relation with it in the value
-        \\3: unsafe_variable: 1:86: variable 'p' has no finite range in this branch
-        \\4: unsafe_variable: 1:31: variable 'p' has no finite range in this branch
+        \\1: unbound_variable: 1:37: nothing ranges 'p': give it a domain (`for p in relation`) or a formula (`for p where ...`), or read a relation with it in the value
+        \\2: unbound_variable: 1:41: nothing ranges 'p': give it a domain (`for p in relation`) or a formula (`for p where ...`), or read a relation with it in the value
+        \\3: unsafe_variable: 1:92: variable 'p' has no finite range in this branch
+        \\4: unsafe_variable: 1:37: variable 'p' has no finite range in this branch
         \\
     , diagnosticsFor(&.{
-        "define x() { let xs = { p for p }; 1 in xs }",
-        "define x() { let xs = { p + 1 for p }; 1 in xs }",
-        "define price(p: i64) -> i64 { (1, 5) } define x() { let xs = { price[p] orelse 0 for p }; 1 in xs }",
-        "define x() { let xs = { p for p where true }; 1 in xs }",
+        "define x -> bool { let xs = { p for p }; 1 in xs }",
+        "define x -> bool { let xs = { p + 1 for p }; 1 in xs }",
+        "define price(p: i64) -> i64 { (1, 5) } define x -> bool { let xs = { price[p] orelse 0 for p }; 1 in xs }",
+        "define x -> bool { let xs = { p for p where true }; 1 in xs }",
     }));
 }
 
-test "local formula and domain names have no parameters or scalar results" {
+test "local Boolean types, scope and invalid local calls" {
     try snaptest.snapOwned(@src(),
-        \\1: type_mismatch: 1:31: 'ok' is a formula, not a value; use it as a condition
-        \\2: type_mismatch: 1:25: 'ok' is a formula; use its name without parentheses
-        \\3: type_mismatch: 1:28: 'days' is a local domain, not a callable relation; use `in`
-        \\4: unbound_variable: 1:22: variable 'm' is not declared; use a head parameter or quantifier
+        \\1: type_mismatch: 1:26: incompatible scalar types: bool and i64
+        \\2: type_mismatch: 1:31: 'ok' is a formula; use its name without parentheses
+        \\3: type_mismatch: 1:34: 'days' is a local domain, not a function; use `in`
+        \\4: unbound_variable: 1:28: variable 'm' is not declared; use a head parameter or quantifier
         \\
     , diagnosticsFor(&.{
-        "define x -> bool {let ok=1=2; ok}",
-        "define x() {let ok=1=2; ok()}",
-        "define x() {let days=1..4; days(1)}",
-        "define x() {let ok = m > 0; exists m in 1..3 {ok}}",
+        "define x -> bool {let ok:i64=1=2; ok}",
+        "define x -> bool {let ok=1=2; ok()}",
+        "define x -> bool {let days=1..4; days(1)}",
+        "define x -> bool {let ok = m > 0; exists m in 1..3 {ok}}",
     }));
 }
 
@@ -2903,17 +2910,17 @@ test "rejects invalid builtin aggregates" {
         \\4: type_mismatch: 1:42: incompatible scalar types: string and numeric
         \\5: duplicate_variable: 1:57: duplicate variable 'x'
         \\6: type_mismatch: 1:81: incompatible scalar types: string and integer
-        \\7: unbound_variable: 1:105: variable 'x' is not declared; use a head parameter or quantifier
+        \\7: unbound_variable: 1:107: variable 'x' is not declared; use a head parameter or quantifier
         \\8: uninferred_type: 1:56: cannot infer scalar type; add a type to the head, literal rows, or a constraining literal
         \\9: unsafe_variable: 1:28: variable 's' has no finite range in this branch
         \\10: arity_mismatch: 1:74: expected 1 columns, found 2
         \\11: type_mismatch: 1:59: 'r' is a domain; use it after `in`
         \\12: invalid_aggregate: 1:95: sum reads 'k', but nothing outside it binds 'k'; range 'k' over its domain outside the aggregate, e.g. a head parameter `k in Entity` or `forall k in relation`
-        \\13: invalid_aggregate: 1:107: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k in Entity`), a relation's keys (`k in relation`), or a call of every column
+        \\13: invalid_aggregate: 1:111: 'k' takes its values from a match that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k in Entity`), a relation's keys (`k in relation`), or a match on every column
         \\14: invalid_aggregate: 1:42: max of a group without contributions has no value: give it one with `orelse`
         \\15: invalid_aggregate: 1:74: sum of a group without contributions is 0, so it takes no `orelse`
-        \\16: recursion: 1:87: 'p' reads itself under a negation or aggregate: such a recursion has no well-defined result; break the cycle
-        \\17: recursion: 1:87: 'q' reads 'p' under a negation or aggregate, and 'p' depends on 'q' again: such a recursion has no well-defined result; break the cycle
+        \\16: recursion: 1:92: 'p' reads itself under a negation or aggregate: such a recursion has no well-defined result; break the cycle
+        \\17: recursion: 1:92: 'q' reads 'p' under a negation or aggregate, and 'p' depends on 'q' again: such a recursion has no well-defined result; break the cycle
         \\18: invalid_aggregate: 1:45: argmin takes two arguments: argmin { result, criterion for x where ... }
         \\19: invalid_aggregate: 1:55: median takes one value before `for`
         \\20: invalid_aggregate: 1:61: the second argument of quantile must be a constant: quantile { value, p for x where ... }, p a constant between 0 and 1
@@ -2929,17 +2936,17 @@ test "rejects invalid builtin aggregates" {
         "use std::{sum}; define out(s: i64) { s = sum { \"text\" for x where x in 1..3 } }",
         "use std::{sum}; define out(s: i64) { s = sum { x for x, x where x in 1..3 } }",
         "use std::{max}; define out(s: i64) { s = max { x for x where x in 1..3 } orelse \"none\" }",
-        "use std::{sum}; define p(x: i64) { x = 1 } define out(s: i64) { (s = sum { x for x where p(x) } and s > x) }",
+        "use std::{sum}; define p(x: i64) { x = 1 } define out(s: i64) { (s = sum { x for x where x in p } and s > x) }",
         "use std::{count}; define out(s: u64) { s = count { for x where x = x } }",
         "use std::{sum}; define out(s: i64) { not s = sum { x for x where x in 1..3 } }",
         "define f -> i64 { let r = { x for x in 1..3 }; std::sum { a for (a,b) in r } }",
         "define f -> i64 { let r = { x for x in 1..3 }; std::sum { r for a in 1..3 } }",
-        "use std::{sum}; define e(k: i64, v: i64) { k = 1 and v = 2 } define out(k: i64, s: i64) { s = sum { v for v where e(k, v) } }",
-        "use std::{sum}; define e(k: i64, v: i64) { k = 1 and v = 2 } define out(k: i64, s: i64) { e(k, _) and s = sum { v for v where e(k, v) } }",
+        "use std::{sum}; define e(k: i64, v: i64) { k = 1 and v = 2 } define out(k: i64, s: i64) { s = sum { v for v where (k, v) in e } }",
+        "use std::{sum}; define e(k: i64, v: i64) { k = 1 and v = 2 } define out(k: i64, s: i64) { (k, _) in e and s = sum { v for v where (k, v) in e } }",
         "use std::{max}; define out(s: i64) { s = max { x for x where x in 1..3 } }",
         "use std::{sum}; define out(s: i64) { s = sum { x for x where x in 1..3 } orelse 0 }",
-        "use std::{sum}; define p(x: i64) { x = 1 } define p(s: i64) { s = sum { x for x where p(x) } }",
-        "use std::{sum}; define p(x: i64) { x = 1 } define q(s: i64) { s = sum { x for x where p(x) } } define p(x: i64) { q(x) }",
+        "use std::{sum}; define p(x: i64) { x = 1 } define p(s: i64) { s = sum { x for x where x in p } }",
+        "use std::{sum}; define p(x: i64) { x = 1 } define q(s: i64) { s = sum { x for x where x in p } } define p(x: i64) { x in q }",
         "use std::{argmin}; define out(s: i64) { s = argmin { x for x where x in 1..3 } orelse 0 }",
         "use std::{median}; define out(s: f64) { s = median { x, 2 for x where x in 1..3 } orelse 0.0 }",
         "use std::{quantile}; define out(s: f64) { s = quantile { x, x for x where x in 1..3 } orelse 0.0 }",
@@ -2965,7 +2972,7 @@ test "arithmetic rejects nonnumeric mixed and unbound operands" {
         "define out(x: i64) { exists i { i in 0..2 and x=1.0+i } }",
         "define out(x: i64) { exists y {x=y+1} }",
         "define out(x: i64) { x+1=2 }",
-        "define p(x: i64) { x = 1 } define out(x: i64) { p(x+1) }",
+        "define p(x: i64) { x = 1 } define out(x: i64) { x+1 in p }",
         "use std::{sum}; define out(s: i64) { s = sum { s + 1 for x where x in 1..3 } }",
     }) |source| {
         var air = try analyzeSource(std.testing.allocator, source);
@@ -3038,7 +3045,7 @@ test "functions take values, relations must enumerate their own inputs" {
         f ++ "define r(v: i64) { sq(2, v) }",
         f ++ "define r(v: i64) { v in sq }",
         f ++ "define sq { (1, 1) }",
-        "define r(i: i64) -> i64 { (1, 2) } define s -> i64 { r(1) }",
+        "define r(i: i64) -> i64 { (1, 2) } define s -> i64 { 1 in r }",
         "define r -> f64 { std::math::sqrt[4.0] }",
         "define r(x: f64) { std::math::sqrt(4.0, x) }",
         "function bad(x: i64) -> (a: i64, b: i64) { a=x and b=x }",
@@ -3055,10 +3062,10 @@ test "functions take values, relations must enumerate their own inputs" {
 
 test "unbound relation heads are invalid even with bound callers" {
     for ([_][:0]const u8{
-        "define addOne(x: i64,y: i64) { y=x+1 } define out(x: i64,y: i64) { addOne(x,y) }",
-        "define addOne(x: i64,y: i64) { y=x+1 } define out(x: i64) { addOne(x,2) }",
+        "define addOne(x: i64,y: i64) { y=x+1 } define out(x: i64,y: i64) { (x,y) in addOne }",
+        "define addOne(x: i64,y: i64) { y=x+1 } define out(x: i64) { (x,2) in addOne }",
         "define positive(x: i64) { x>0 } define out(x: i64) { forall y in positive { x=y } }",
-        "define nextValue(x: i64,y: i64) { y=x+1 } define nextValue(x: i64,y: i64) { nextValue(x,y) } define out(y: i64) { nextValue(1,y) }",
+        "define nextValue(x: i64,y: i64) { y=x+1 } define nextValue(x: i64,y: i64) { (x,y) in nextValue } define out(y: i64) { (1,y) in nextValue }",
     }) |source| {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
@@ -3075,8 +3082,8 @@ test "range allocation failure cleanup" {
 
 test "integer literals infer exact real values in decision arithmetic" {
     for ([_][:0]const u8{
-        "choose x -> (v: integer); require bound { exists v { x(v) and v/2>=1 } }",
-        "choose x -> (v: binary); require bound { exists v { x(v) and v>=-1 } }",
+        "choose x -> (v: integer); require bound { exists v { v in x and v/2>=1 } }",
+        "choose x -> (v: binary); require bound { exists v { v in x and v>=-1 } }",
         "define p(x: f64) { x=9007199254740994+0.0 }",
         "define p(x: f64) { x=-9223372036854775808+0.0 }",
         "define p(x: f64) { x=9223372036854775808+0.0 }",
@@ -3120,14 +3127,14 @@ test "model declarations and external columns retain their meaning in AIR" {
         \\# Begin Relation AIR: assigned:
         \\  %3: string = arg("w") // 3:17
         \\  %4: f64 = arg("selected") // 3:32
-        \\  %5: formula = call(@0, %3) // 3:52
+        \\  %5: formula = call(@0, %3) // 3:57
         \\  yield %5
         \\# End Relation AIR: assigned
         \\# Begin Relation AIR: schedule:
         \\  %6: string = arg("w") // 4:17
         \\  %7: f64 = arg("start") // 4:32
         \\  %8: f64 = arg("end") // 4:51
-        \\  %9: formula = call(@0, %6) // 4:70
+        \\  %9: formula = call(@0, %6) // 4:75
         \\  yield %9
         \\# End Relation AIR: schedule
         \\# Begin Relation AIR: limit:
@@ -3137,20 +3144,20 @@ test "model declarations and external columns retain their meaning in AIR" {
         \\# End Relation AIR: limit
         \\# Begin Relation AIR: capacity$domain:
         \\  %12: string = arg("w") // 6:27
-        \\  %13: formula = call(@0, %12) // 7:5
+        \\  %13: formula = call(@0, %12) // 7:10
         \\  yield %13
         \\# End Relation AIR: capacity$domain
         \\# Begin Relation AIR: capacity:
         \\  %14: string = arg("w") // 6:27
         \\  %15: formula = call(@5, %14) // 6:1
-        \\  %16: f64 = variable("selected") // 7:24
-        \\  %17: f64 = variable("value") // 7:34
-        \\  %18: formula = call(@1, %14, %16) // 8:9
-        \\  %19: formula = call(@3, %17) // 8:35
-        \\  %20: formula = logical_and(%18, %19) // 8:31
-        \\  %21: formula = less_equal(%16, %17) // 8:61
-        \\  %22: formula = logical_and(%20, %21) // 8:48
-        \\  %23: formula = exists(%16, %17; %22) // 7:17
+        \\  %16: f64 = variable("selected") // 7:26
+        \\  %17: f64 = variable("value") // 7:36
+        \\  %18: formula = call(@1, %14, %16) // 8:26
+        \\  %19: formula = call(@3, %17) // 8:48
+        \\  %20: formula = logical_and(%18, %19) // 8:35
+        \\  %21: formula = less_equal(%16, %17) // 8:67
+        \\  %22: formula = logical_and(%20, %21) // 8:54
+        \\  %23: formula = exists(%16, %17; %22) // 7:19
         \\  %24: formula = logical_and(%15, %23) // 6:1
         \\  yield %24
         \\# End Relation AIR: capacity
@@ -3158,7 +3165,7 @@ test "model declarations and external columns retain their meaning in AIR" {
         \\  %25: f64 = arg("value") // 11:1
         \\  %26: string = variable("w") // 11:36
         \\  %27: f64 = variable("selected") // 11:39
-        \\  %28: formula = call(@1, %26, %27) // 11:54
+        \\  %28: formula = call(@1, %26, %27) // 11:71
         \\  %29: formula = reduce(groups=; input=%28; @sum -> %25) // 11:17
         \\  yield %29
         \\# End Relation AIR: cost
@@ -3176,15 +3183,15 @@ test "model declarations and external columns retain their meaning in AIR" {
     , renderSource(
         \\use std::{sum};
         \\define worker(w: string) { @"duckdb://unattached.workers"(_, w) }
-        \\choose assigned(w: string) -> (selected: binary) { worker(w) }
-        \\choose schedule(w: string) -> (start: continuous, end: continuous) { worker(w) }
+        \\choose assigned(w: string) -> (selected: binary) { w in worker }
+        \\choose schedule(w: string) -> (start: continuous, end: continuous) { w in worker }
         \\choose limit -> (value: integer);
         \\require capacity { forall w where
-        \\    worker(w) { exists selected, value {
-        \\        assigned(w, selected) and limit(value) and selected <= value
+        \\    w in worker { exists selected, value {
+        \\        (w, selected) in assigned and value in limit and selected <= value
         \\    }
         \\} }
-        \\minimize cost { sum { selected for w, selected where assigned(w, selected) } }
+        \\minimize cost { sum { selected for w, selected where (w, selected) in assigned } }
         \\maximize budget { limit[] }
     ));
 }
@@ -3196,7 +3203,7 @@ test "declaration bounds must be conjunctive comparisons with data" {
         "choose x -> (v: continuous) { not v = 0 }",
         "choose x -> (v: continuous, w: continuous) { v <= w }",
         "choose x -> (v: continuous, w: continuous) { v <= w+1 }",
-        "define data { 1 } choose x -> (v: continuous) { data(v) }",
+        "define data { 1 } choose x -> (v: continuous) { v in data }",
     }) |source| {
         var air = try analyzeSource(std.testing.allocator, source);
         defer air.deinit();
@@ -3217,10 +3224,10 @@ test "model declaration diagnostics" {
         \\8: name: 1:28: duplicate declaration 'x'
         \\9: name: 1:26: duplicate declaration 'x'
         \\10: syntax_error: 1:35: literal rows belong in a definition, e.g. define prices(item: i64) -> (price: f64) { (1, 5.0); (2, 7.5) }
-        \\11: stage: 1:60: the keys of 'y' must be data (known before solving), but this reads 'x', a decision
-        \\12: stage: 1:90: the keys of 'y' must be data (known before solving), but this reads 'alias', which is decision-dependent
+        \\11: stage: 1:65: the keys of 'y' must be data (known before solving), but this reads 'x', a decision
+        \\12: stage: 1:97: the keys of 'y' must be data (known before solving), but this reads 'alias', which is decision-dependent
         \\13: type_mismatch: 1:17: incompatible scalar types: f64 and string
-        \\14: invalid_declaration: 1:34: 'r' is a requirement or objective, not a callable relation
+        \\14: invalid_declaration: 1:40: 'r' is a requirement or objective, not a relation
         \\15: syntax_error: 1:26: external columns take their types from the definition; remove the `: type`
         \\16: invalid_literal: 1:20: external table name must not be empty
         \\17: uninferred_type: 1:42: cannot infer the type of column 3 of 't'; bind it to a head parameter or compare it with a typed value
@@ -3237,10 +3244,10 @@ test "model declaration diagnostics" {
         "define x(a: i64) { a = 1 } choose x -> (a: binary);",
         "choose x -> (a: binary); choose x -> (b: binary);",
         "choose x(i: i64) -> (a: binary) { (1, 0) }",
-        "choose x -> (a: binary); choose y(i: f64) -> (b: binary) { x(i) }",
-        "choose x -> (a: binary); define alias(i: f64) { x(i) } choose y(i: f64) -> (b: binary) { alias(i) }",
+        "choose x -> (a: binary); choose y(i: f64) -> (b: binary) { i in x }",
+        "choose x -> (a: binary); define alias(i: f64) { i in x } choose y(i: f64) -> (b: binary) { i in alias }",
         "maximize cost { \"bad\" }",
-        "require r { 1 = 1 } define p() { r() }",
+        "require r { 1 = 1 } define p -> bool { r }",
         "define p(x: i64) { @\"t\"(x: i64) }",
         "define p(x: i64) { @\"\"(x) }",
         "define p(x: i64) { exists y { @\"t\"(x, _, y) } }",
@@ -3253,10 +3260,10 @@ test "a head column computed from decisions is an f64, in every definition of a 
     var writer: std.Io.Writer.Allocating = .init(gpa);
     defer writer.deinit();
     for ([_][:0]const u8{
-        "choose x(k: i64) -> (v: continuous) { k = 1 } define c(k: i64, s: f64) { exists v { x(k, v) and s = 2.0 * v } }",
-        "choose x -> (v: continuous); define c(s: f64) { x(s) } define c(s: f64) { s = 1.0 }",
-        "choose x(k: i64) -> (v: continuous) { k = 1 } define c(k: i64, s: i64) { exists v { x(k, v) and s = 2 * v } }",
-        "choose x -> (v: integer); define c(s: i64) { x(s) }",
+        "choose x(k: i64) -> (v: continuous) { k = 1 } define c(k: i64, s: f64) { exists v { (k, v) in x and s = 2.0 * v } }",
+        "choose x -> (v: continuous); define c(s: f64) { s in x } define c(s: f64) { s = 1.0 }",
+        "choose x(k: i64) -> (v: continuous) { k = 1 } define c(k: i64, s: i64) { exists v { (k, v) in x and s = 2 * v } }",
+        "choose x -> (v: integer); define c(s: i64) { s in x }",
     }, 1..) |source, i| {
         var air = try analyzeSource(gpa, source);
         defer air.deinit();
@@ -3270,8 +3277,8 @@ test "a head column computed from decisions is an f64, in every definition of a 
     try snaptest.snap(@src(),
         \\1:
         \\2:
-        \\3: type_mismatch: 1:99: incompatible scalar types: i64 and f64; a decision value is an f64, and so is a column computed from one: declare that column f64, and convert integer data with `as f64` (`n as f64`)
-        \\4: type_mismatch: 1:48: incompatible scalar types: f64 and i64; a decision value is an f64, and so is a column computed from one: declare that column f64, and convert integer data with `as f64` (`n as f64`)
+        \\3: type_mismatch: 1:103: incompatible scalar types: i64 and f64; a decision value is an f64, and so is a column computed from one: declare that column f64, and convert integer data with `as f64` (`n as f64`)
+        \\4: type_mismatch: 1:51: incompatible scalar types: f64 and i64; a decision value is an f64, and so is a column computed from one: declare that column f64, and convert integer data with `as f64` (`n as f64`)
         \\
     ).diff(writer.written());
 }
@@ -3283,9 +3290,9 @@ test "a definition of a decision value does not select rows" {
     var air = try analyzeSource(std.testing.allocator,
         \\use std::{sum};
         \\define item { 1; 2 }
-        \\choose x(k: i64) -> (v: continuous) { item(k) and v >= 1.0 }
-        \\define doubled(k: i64, t: f64) { exists v { x(k, v) and t = 2.0 * v } }
-        \\minimize total { sum { t for k, t where doubled(k, t) } }
+        \\choose x(k: i64) -> (v: continuous) { k in item and v >= 1.0 }
+        \\define doubled(k: i64, t: f64) { exists v { (k, v) in x and t = 2.0 * v } }
+        \\minimize total { sum { t for k, t where (k, t) in doubled } }
     );
     defer air.deinit();
     try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
@@ -3293,9 +3300,9 @@ test "a definition of a decision value does not select rows" {
     var tested = try analyzeSource(std.testing.allocator,
         \\use std::{sum};
         \\define item { 1; 2 }
-        \\choose x(k: i64) -> (v: continuous) { item(k) and v >= 1.0 }
-        \\define large(k: i64, t: f64) { x(k, t) and t >= 2.0 }
-        \\minimize total { sum { t for k, t where large(k, t) } }
+        \\choose x(k: i64) -> (v: continuous) { k in item and v >= 1.0 }
+        \\define large(k: i64, t: f64) { (k, t) in x and t >= 2.0 }
+        \\minimize total { sum { t for k, t where (k, t) in large } }
     );
     defer tested.deinit();
     try std.testing.expectEqual(@as(usize, 1), tested.diagnostics.len);
@@ -3305,27 +3312,27 @@ test "a definition of a decision value does not select rows" {
 test "a group ranges over a domain, not over a projection of data" {
     try snaptest.snapOwned(@src(),
         \\1: ok
-        \\2: invalid_aggregate: 1:99: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k in Entity`), a relation's keys (`k in relation`), or a call of every column
-        \\3: invalid_aggregate: 1:122: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k in Entity`), a relation's keys (`k in relation`), or a call of every column
+        \\2: invalid_aggregate: 1:103: 'k' takes its values from a match that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k in Entity`), a relation's keys (`k in relation`), or a match on every column
+        \\3: invalid_aggregate: 1:126: 'k' takes its values from a match that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k in Entity`), a relation's keys (`k in relation`), or a match on every column
         \\4: ok
         \\5: ok
-        \\6: invalid_aggregate: 1:145: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k in Entity`), a relation's keys (`k in relation`), or a call of every column
-        \\7: invalid_aggregate: 1:151: 'k' takes its values from a call that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k in Entity`), a relation's keys (`k in relation`), or a call of every column
+        \\6: invalid_aggregate: 1:149: 'k' takes its values from a match that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k in Entity`), a relation's keys (`k in relation`), or a match on every column
+        \\7: invalid_aggregate: 1:157: 'k' takes its values from a match that leaves a key column open (`_` or a variable it hides), so sum has groups only for the values the data happens to have; range 'k' over its domain: an entity (`k in Entity`), a relation's keys (`k in relation`), or a match on every column
         \\8: ok
         \\9: ok
         \\
     , outcomesFor(&.{
-        "use std::{sum}; define e { (1, 2); (1, 3); (2, 4) } define keys(k: i64) { k = 1 or k = 2 or k = 3 } define every(k: i64, s: i64) { keys(k) and s = sum { v for v where e(k, v) } }",
-        "use std::{sum}; define e { (1, 2); (1, 3); (2, 4) } define some(k: i64, s: i64) { e(k, _) and s = sum { v for v where e(k, v) } }",
-        "use std::{sum}; define e { (1, 2); (1, 3); (2, 4) } define some(k: i64, s: i64) { exists v { e(k, v) and v > 2 } and s = sum { v for v where e(k, v) } }",
-        "use std::{sum}; define e { (1, 2); (1, 3); (2, 4) } define p(k: i64) -> (v: i64) { (1, 2); (2, 3) } define keyed(k: i64, s: i64) { p(k, _) and s = sum { v for v where e(k, v) } }",
-        "use std::{sum}; define e { (1, 2); (1, 3); (2, 4) } define p(k: i64) -> (v: i64) { (1, 2); (2, 3) } define derived(j: i64, s: i64) { exists k { p(k, _) and j = k + 1 and s = sum { v for v where e(j, v) } } }",
-        "use std::{sum}; entity Item(id: i64); define Item { 1; 2 } define e(k: Item, v: i64) { (1, 2) } define typed(k: Item, s: i64) { e(k, _) and s = sum { v for v where e(k, v) } }",
-        "use std::{sum}; define e { (1, 2); (2, 3) } define keys { 1; 2 } choose x(k: i64) -> (v: continuous) { keys(k) } require r { forall k where e(k, _) { sum { x[j] for j where e(j, k) } <= 1.0 } }",
-        "use std::{sum}; define e { (1, 2); (2, 3) } define keys { 1; 2 } choose x(k: i64) -> (v: continuous) { keys(k) } require r { forall k in keys where e(k, _) { sum { x[j] for j where e(j, k) } <= 1.0 } }",
+        "use std::{sum}; define e { (1, 2); (1, 3); (2, 4) } define keys(k: i64) { k = 1 or k = 2 or k = 3 } define every(k: i64, s: i64) { k in keys and s = sum { v for v where (k, v) in e } }",
+        "use std::{sum}; define e { (1, 2); (1, 3); (2, 4) } define some(k: i64, s: i64) { (k, _) in e and s = sum { v for v where (k, v) in e } }",
+        "use std::{sum}; define e { (1, 2); (1, 3); (2, 4) } define some(k: i64, s: i64) { exists v { (k, v) in e and v > 2 } and s = sum { v for v where (k, v) in e } }",
+        "use std::{sum}; define e { (1, 2); (1, 3); (2, 4) } define p(k: i64) -> (v: i64) { (1, 2); (2, 3) } define keyed(k: i64, s: i64) { (k, _) in p and s = sum { v for v where (k, v) in e } }",
+        "use std::{sum}; define e { (1, 2); (1, 3); (2, 4) } define p(k: i64) -> (v: i64) { (1, 2); (2, 3) } define derived(j: i64, s: i64) { exists k { (k, _) in p and j = k + 1 and s = sum { v for v where (j, v) in e } } }",
+        "use std::{sum}; entity Item(id: i64); define Item { 1; 2 } define e(k: Item, v: i64) { (1, 2) } define typed(k: Item, s: i64) { (k, _) in e and s = sum { v for v where (k, v) in e } }",
+        "use std::{sum}; define e { (1, 2); (2, 3) } define keys { 1; 2 } choose x(k: i64) -> (v: continuous) { k in keys } require r { forall k where (k, _) in e { sum { x[j] for j where (j, k) in e } <= 1.0 } }",
+        "use std::{sum}; define e { (1, 2); (2, 3) } define keys { 1; 2 } choose x(k: i64) -> (v: continuous) { k in keys } require r { forall k in keys where (k, _) in e { sum { x[j] for j where (j, k) in e } <= 1.0 } }",
         // An expectation checked after solving keeps the domains of the
         // definitions it reaches (`optimize.retain`).
-        "use std::{sum}; entity Item(id: i64); define Item { 1; 2 } define e(k: Item, v: i64) { (1, 2) } define typed(k in Item) -> (s: i64) { s = sum { v for v where e(k, v) } } choose x(k: Item, s: i64) -> (on: binary) { typed(k, s) } expect known { forall (k, s) in x { typed(k, s) } }",
+        "use std::{sum}; entity Item(id: i64); define Item { 1; 2 } define e(k: Item, v: i64) { (1, 2) } define typed(k in Item) -> (s: i64) { s = sum { v for v where (k, v) in e } } choose x(k: Item, s: i64) -> (on: binary) { (k, s) in typed } expect known { forall (k, s) in x { (k, s) in typed } }",
     }));
 }
 
@@ -3333,10 +3340,10 @@ test "a decision-valued reducer variable must be used in the value" {
     // `v` depends on a decision: it identifies nothing, so rows of `x` that
     // differ only in `v` would merge unless the value reads it.
     for ([_]struct { source: [:0]const u8, ok: bool }{
-        .{ .source = "use std::{sum}; define item { 1; 2 } choose x(k: i64) -> (v: continuous) { item(k) } minimize t { sum { v for k, v where x(k, v) } }", .ok = true },
-        .{ .source = "use std::{count}; define item { 1; 2 } choose x(k: i64) -> (v: continuous) { item(k) } minimize t { count { for k where x(k, _) } as f64 }", .ok = true },
-        .{ .source = "use std::{count}; define item { 1; 2 } choose x(k: i64) -> (v: continuous) { item(k) } minimize t { count { for k, v where x(k, v) } as f64 }", .ok = false },
-        .{ .source = "use std::{sum}; define item { 1; 2 } choose x(k: i64) -> (v: continuous) { item(k) } minimize t { sum { k for k, v where x(k, v) } as f64 }", .ok = false },
+        .{ .source = "use std::{sum}; define item { 1; 2 } choose x(k: i64) -> (v: continuous) { k in item } minimize t { sum { v for k, v where (k, v) in x } }", .ok = true },
+        .{ .source = "use std::{count}; define item { 1; 2 } choose x(k: i64) -> (v: continuous) { k in item } minimize t { count { for k where (k, _) in x } as f64 }", .ok = true },
+        .{ .source = "use std::{count}; define item { 1; 2 } choose x(k: i64) -> (v: continuous) { k in item } minimize t { count { for k, v where (k, v) in x } as f64 }", .ok = false },
+        .{ .source = "use std::{sum}; define item { 1; 2 } choose x(k: i64) -> (v: continuous) { k in item } minimize t { sum { k for k, v where (k, v) in x } as f64 }", .ok = false },
     }) |case| {
         var air = try analyzeSource(std.testing.allocator, case.source);
         defer air.deinit();
@@ -3351,12 +3358,12 @@ test "columns that hold decision values are read off the syntax before lowering,
     var air = try analyzeSource(std.testing.allocator,
         \\use std::{sum};
         \\define k { 1; 2 }
-        \\require cap { forall i where k(i) { exists t, d { total(i, t) and t = sum { x for x where u(i, x) } and d = double(t) and d <= 8.0 } } }
-        \\define total(i: i64, t: f64) { exists s { alias(i, s) and t = 2.0 * s } }
-        \\define total(i: i64, t: f64) { k(i) and i > 5 and t = 0.0 }
-        \\define alias(i: i64, s: f64) { exists x { u(i, x) and s = x + 1.0 } }
+        \\require cap { forall i where i in k { exists t, d { (i, t) in total and t = sum { x for x where (i, x) in u } and d = double(t) and d <= 8.0 } } }
+        \\define total(i: i64, t: f64) { exists s { (i, s) in alias and t = 2.0 * s } }
+        \\define total(i: i64, t: f64) { i in k and i > 5 and t = 0.0 }
+        \\define alias(i: i64, s: f64) { exists x { (i, x) in u and s = x + 1.0 } }
         \\function double(a: f64) -> f64 { 2.0 * a }
-        \\choose u(i: i64) -> (x: continuous) { k(i) }
+        \\choose u(i: i64) -> (x: continuous) { i in k }
     );
     defer air.deinit();
     var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -3388,11 +3395,11 @@ test "the columns that depend on decisions are inferred" {
     var air = try analyzeSource(gpa,
         \\choose x(k: i64) -> (v: continuous) { k = 1 or k = 2 }
         \\define weight(k: i64, w: f64) { k = 1 and w = 2.0 }
-        \\define spend(k: i64, s: f64) { exists v, w { x(k, v) and weight(k, w) and s = w * v } }
+        \\define spend(k: i64, s: f64) { exists v, w { (k, v) in x and (k, w) in weight and s = w * v } }
         \\define spend(k: i64, s: f64) { k = 2 and s = 0.0 }
         \\function double(a: f64) -> f64 { 2.0 * a }
-        \\define doubled(k: i64, d: f64) { exists w { weight(k, w) and d = double(w) } }
-        \\require cap { forall k where x(k, _) { exists s, d { spend(k, s) and d = double(s) and d <= 1.0 } } }
+        \\define doubled(k: i64, d: f64) { exists w { (k, w) in weight and d = double(w) } }
+        \\require cap { forall k where (k, _) in x { exists s, d { (k, s) in spend and d = double(s) and d <= 1.0 } } }
         \\minimize constant { 1.0 }
     );
     defer air.deinit();
@@ -3419,7 +3426,7 @@ test "the columns that depend on decisions are inferred" {
 }
 
 test "outputs are sinks skipped before solving" {
-    var air = try analyzeSource(std.testing.allocator, "choose x -> (v: continuous) { v >= 0 } module report { output shown { for v where x(v) { v } } }");
+    var air = try analyzeSource(std.testing.allocator, "choose x -> (v: continuous) { v >= 0 } module report { output shown { for v where v in x { v } } }");
     defer air.deinit();
     try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
     try std.testing.expectEqual(@as(usize, 1), air.output_count);
@@ -3428,14 +3435,14 @@ test "outputs are sinks skipped before solving" {
         if (std.mem.eql(u8, relation.name, "report::shown")) break false;
     } else true);
     try snaptest.snapOwned(@src(),
-        \\1: stage: 1:87: 'shown' is an output: it is solved (evaluated after solving), so no declaration can read it; move the shared part into a definition
-        \\2: name: 1:68: duplicate declaration 'shown'
+        \\1: stage: 1:94: 'shown' is an output: it is solved (evaluated after solving), so no declaration can read it; move the shared part into a definition
+        \\2: name: 1:70: duplicate declaration 'shown'
         \\3: name: 1:32: duplicate declaration 'shown'
         \\4: name: 1:42: duplicate declaration 'shown'
         \\
     , diagnosticsFor(&.{
-        "define p(x: i64) { x = 1 } output shown { for x where p(x) { x } } define q(x: i64) { shown(x) }",
-        "define p(x: i64) { x = 1 } output shown { for x where p(x) { x } } define shown(x: i64) { p(x) }",
+        "define p(x: i64) { x = 1 } output shown { for x where x in p { x } } define q(x: i64) { x in shown }",
+        "define p(x: i64) { x = 1 } output shown { for x where x in p { x } } define shown(x: i64) { x in p }",
         "define shown(x: i64) { x = 1 } output shown { for x where x = 2 { x } }",
         "output shown { for x where x = 1 { x } } output shown { for x where x = 2 { x } }",
     }));
@@ -3449,13 +3456,13 @@ test "model compiler allocation failures and borrowed source teardown" {
                     \\module app {
                     \\    define source(id: string, name: string) { @"duckdb://not_attached"(id, _, name) }
                     \\    choose assigned(id: string) -> (selected: binary, amount: integer) {
-                    \\        exists name { source(id, name) }
+                    \\        exists name { (id, name) in source }
                     \\    }
                     \\    choose scalar -> (value: continuous);
                     \\    function offset(x: f64) -> f64 { x + 1 }
                     \\    require capacity { forall id where
-                    \\        source(id, _) { exists selected, amount, adjusted {
-                    \\            assigned(id, selected, amount) and adjusted = offset(amount) and adjusted >= selected
+                    \\        (id, _) in source { exists selected, amount, adjusted {
+                    \\            (id, selected, amount) in assigned and adjusted = offset(amount) and adjusted >= selected
                     \\        }
                     \\    } }
                     \\    minimize cost { scalar[] }
@@ -3520,16 +3527,26 @@ test "binding analysis crosses bitset words and preserves branch intersections" 
     }
 }
 
+test "a qualified Boolean scalar can be used through a local name" {
+    var air = try analyzeSource(std.testing.allocator,
+        \\module data { define item { 1 } define ready -> bool { _ in item } }
+        \\define waiting -> bool { let ok = data::ready; not ok }
+        \\expect check { data::ready and not waiting }
+    );
+    defer air.deinit();
+    try std.testing.expectEqual(0, air.diagnostics.len);
+}
+
 test "negative edges between components are legal but closing a cycle is not" {
     const gpa = std.testing.allocator;
     for ([_]bool{ false, true }) |cycle| {
         var source: std.Io.Writer.Allocating = .init(gpa);
         defer source.deinit();
-        try source.writer.writeAll("define p0(x: i64) { x=1 and not p1(x) } ");
+        try source.writer.writeAll("define p0(x: i64) { x=1 and not x in p1 } ");
         // A long positive SCC is legal when the negative edge only enters it.
         // Redirecting its final edge to p0 puts that negative edge inside an SCC.
-        for (1..1024) |i| try source.writer.print("define p{d}(x: i64) {{ p{d}(x) }} ", .{ i, i + 1 });
-        try source.writer.print("define p1024(x: i64) {{ p{d}(x) }}", .{@as(usize, if (cycle) 0 else 1)});
+        for (1..1024) |i| try source.writer.print("define p{d}(x: i64) {{ x in p{d} }} ", .{ i, i + 1 });
+        try source.writer.print("define p1024(x: i64) {{ x in p{d} }}", .{@as(usize, if (cycle) 0 else 1)});
         const text = try gpa.dupeSentinel(u8, source.written(), 0);
         defer gpa.free(text);
         var air = try analyzeSource(gpa, text);
@@ -3546,7 +3563,7 @@ test "negative edges between components are legal but closing a cycle is not" {
 
 test "use lookup finds the relations it names and retains local conflicts" {
     var air = try analyzeSource(std.testing.allocator, "module data { define item(x: i64) { x = 1 or x = 2 } } " ++
-        "use data::{item}; define result(x: i64) { item(x) and x > 1 }");
+        "use data::{item}; define result(x: i64) { x in item and x > 1 }");
     defer air.deinit();
     try std.testing.expectEqual(@as(usize, 0), air.diagnostics.len);
     var conflict = try analyzeSource(std.testing.allocator, "module data { define item(x: i64) { x = 1 } } use data::{item}; define item(x: i64) { x = 2 }");
@@ -3565,9 +3582,9 @@ test "a dot after a read, terms before `in`, a reducer's default: diagnostics" {
         \\3: entity: 1:225: 'E' has no field 'nope'; its fields are w
         \\4: syntax_error: 1:212: `forall`, `exists` and `for` declare variables: write names here, e.g. forall k in r { ... } or forall (a, b) in r { ... }; to test a term, write `k + 1 in r` as a formula, e.g. after `where`
         \\5: syntax_error: 1:251: `forall`, `exists` and `for` declare variables: write names here, e.g. forall k in r { ... } or forall (a, b) in r { ... }; to test a term, write `k + 1 in r` as a formula, e.g. after `where`
-        \\6: type_mismatch: 1:236: incompatible types: i64 and E
-        \\7: invalid_declaration: 1:256: 'one' is a relation, not a function; use `one[...]` to read a value
-        \\8: invalid_aggregate: 1:287: sum of a group without contributions is 0, so it takes no `orelse`
+        \\6: type_mismatch: 1:240: incompatible types: i64 and E
+        \\7: syntax_error: 1:270: a reducer's default follows its braces: `min { ... } orelse 0.0`
+        \\8: invalid_aggregate: 1:295: sum of a group without contributions is 0, so it takes no `orelse`
         \\
     , diagnosticsFor(&.{
         // A dot after a read reads a field of the entity its value is a key of.
@@ -3578,30 +3595,30 @@ test "a dot after a read, terms before `in`, a reducer's default: diagnostics" {
         prefix ++ "expect c { forall i + 1 in one { true } }",
         prefix ++ "use std::{sum}; define p(t: f64) { t = sum { 1.0 for (i, 1) in owner } }",
         // A term before `in` is typed as a call's argument is.
-        prefix ++ "define p(i: i64) { one(i, _) and i + 1 in E }",
+        prefix ++ "define p(i: i64) { (i, _) in one and i + 1 in E }",
         // One default, inside the braces or after them; a sum takes none.
-        prefix ++ "use std::{min}; define p(t: f64) { t = min { w for i, w where one(i, w) orelse 0.0 } orelse 0.0 }",
-        prefix ++ "use std::{sum}; define p(i: i64, t: f64) { one(i, _) and t = sum { w for w where one(i, w) } orelse 0.0 }",
+        prefix ++ "use std::{min}; define p(t: f64) { t = min { w for i, w where (i, w) in one orelse 0.0 } orelse 0.0 }",
+        prefix ++ "use std::{sum}; define p(i: i64, t: f64) { (i, _) in one and t = sum { w for w where (i, w) in one } orelse 0.0 }",
     }));
 }
 
 test "reads, key iteration and bounding reducers: diagnostics" {
     const prefix = "define item(i: i64) -> (w: f64, t: f64) { (1, 2.0, 3.0) } define pair { (1, 2) } define set(i: i64) { i = 1 } choose x(i: i64) -> (v: continuous) { i in item } choose peak -> (v: continuous); ";
     try snaptest.snapOwned(@src(),
-        \\1: arity_mismatch: 1:216: 'pair' has 2 columns, and 2 are given in the brackets, which leaves no value to read; test membership with `pair(...)`
-        \\2: arity_mismatch: 1:216: 'set' has 1 column, and 1 is given in the brackets, which leaves no value to read; test membership with `set(...)`
+        \\1: arity_mismatch: 1:216: 'pair' has 2 columns, and 2 are given in the brackets, which leaves no value to read; test membership with `(...) in pair`
+        \\2: arity_mismatch: 1:216: 'set' has 1 column, and 1 is given in the brackets, which leaves no value to read; test membership with `(...) in set`
         \\3: arity_mismatch: 1:216: 'x' has 1 key column, but 2 are given in the brackets; the columns after its keys are decisions, which select no row
         \\4: arity_mismatch: 1:216: 'item' has 1 key column, but 0 are given in the brackets; give every key
-        \\5: unbound_variable: 1:221: '_' (any value) cannot select the row of a read, which has at most one value; call 'pair' to take any row, e.g. `pair(..., _, ...)`
-        \\6: invalid_declaration: 1:216: 'item' has several value columns (w, t), and brackets read one value; bind them with a call, `item(i, w, t)`
+        \\5: unbound_variable: 1:221: '_' (any value) cannot select the row of a read, which has at most one value; match a row of 'pair', e.g. `(..., _, ...) in pair`
+        \\6: invalid_declaration: 1:216: 'item' has several value columns (w, t), and brackets read one value; bind them with `(i, w, t) in item`
         \\7: invalid_declaration: 1:217: 'std::string::contains' is a test, not a value: write it as a formula, std::string::contains(text, fragment)
         \\8: invalid_declaration: 1:244: 'std::math::sqrt' is a function and has a value for every input; `orelse` gives a default to a relation's missing row
         \\9: arity_mismatch: 1:216: 'std::math::sqrt' takes 1 input, found 2
-        \\10: arity_mismatch: 1:217: 'pair' has 2 columns and declares no keys, but 1 variable is bound with `in`; bind every column, declare keys with `->`, or use `where pair(...)`
+        \\10: arity_mismatch: 1:217: 'pair' has 2 columns and declares no keys, but 1 variable is bound with `in`; bind every column or declare keys with `->`
         \\11: arity_mismatch: 1:230: 'item' has 3 columns, 1 of them keys, but 2 variables are bound with `in`; bind its keys or every column
         \\12: syntax_error: 1:219: `in` binds one variable, or several in parentheses: forall (a, b) in relation { ... }; `forall a, b where ...` takes a filter
         \\13: syntax_error: 1:202: a requirement or expectation has no head: `forall` states its instances, e.g. require cap { forall m in machine { load[m] <= machine[m] } }, or forall m, h where machine(m, h) { ... }
-        \\14: stage: 1:259: 'v' holds a value of decision 'x', but the `for` variables of a max that bounds a requirement name its constraints, one per element, so they must be data
+        \\14: stage: 1:258: 'v' holds a value of decision 'x', but the `for` variables of a max that bounds a requirement name its constraints, one per element, so they must be data
         \\15: nonlinear: 1:231: a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element
         \\16: nonlinear: 1:236: a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element
         \\17: nonlinear: 1:214: the absolute value of a decision-dependent value is linear only as a lower bound's other side: write `x >= std::math::abs(...)`
@@ -3628,7 +3645,7 @@ test "reads, key iteration and bounding reducers: diagnostics" {
         prefix ++ "expect c { forall a, b in pair { a < b } }",
         prefix ++ "require r(i: i64) { x[i] >= 0.0 }",
         // A bounding reducer's elements are named by data.
-        prefix ++ "use std::{max}; require r { peak[] >= max { v for i, v where x(i, v) } }",
+        prefix ++ "use std::{max}; require r { peak[] >= max { v for i, v where (i, v) in x } }",
         // The other direction, an equation, and part of a constraint are not linear.
         prefix ++ "use std::{max}; require r { peak[] <= max { x[i] for i where i in item } orelse 0.0 }",
         prefix ++ "use std::{max}; require r { exists m { m = max { x[i] for i where i in item } orelse 0.0 and peak[] >= m } }",
@@ -3652,7 +3669,7 @@ test "a typed head parameter the body does not bind explains how to supply a ran
     try out.writer.print("\nhelp: {s}\n", .{air.diagnostics[0].help.?});
     try snaptest.snap(@src(),
         \\unsafe_variable: 1:53: variable 'j' has no finite range in this branch
-        \\help: Bind 'j' to a finite domain, e.g. `r(j)` in the body or `j in domain` in a keyed head. If the caller supplies it, declare a `function` returning one value.
+        \\help: Bind 'j' to a finite domain, e.g. `j in r` in the body or `j in domain` in a keyed head. If the caller supplies it, declare a `function` returning one value.
         \\
     ).diff(out.written());
 }

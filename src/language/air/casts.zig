@@ -49,6 +49,7 @@ pub fn declareCastSite(a: *Analyzer, node: Ast.Node.Index, type_node: Ast.Node.I
     const entity = entity_analysis.findEntity(a, entity_analysis.typeText(a, type_node)) orelse return;
     const e = a.entities.types.items[entity];
     const definition = a.tree.fullDefinition(holder.node).?;
+    if (definition.body) |body| if (a.tree.nodeTag(body) == .rows) return;
     if (a.names.relations.get(try Names.headName(a, definition.name))) |defined| if (defined == e.relation) return;
     const number = a.casts.sites.items.len;
     const ids = [2]RelationId{ @intCast(a.builder.relations.items.len), @intCast(a.builder.relations.items.len + 1) };

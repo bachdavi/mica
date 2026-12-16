@@ -73,9 +73,9 @@ module plan {
     // A courier job starts in one of its windows: an `exists` with one
     // witness per window, any of which may hold.
     require pickup {
-        forall j where window(j, _, _) {
+        forall j where (j, _, _) in window {
             exists opens, closes {
-                window(j, opens, closes) and
+                (j, opens, closes) in window and
                 start[j] >= opens and
                 start[j] <= closes
             }

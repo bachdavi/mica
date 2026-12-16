@@ -313,7 +313,7 @@ test "snapshots read DuckDB and CSV sources positionally, one entry per distinct
         \\define b(n: string) { @"duckdb://items"(n, _) }
         \\define c(n: string) { @"duckdb://items"(n, 2) }
         \\define d(s: string, q: f64) { @"csv://demand"(s, q) }
-        \\define e() { @"csv://demand"(_, _) }
+        \\define e -> bool { @"csv://demand"(_, _) }
     );
     defer tree.deinit(gpa);
     var air = try Air.analyzeWithCatalog(gpa, &tree, inputs.catalog());
@@ -390,8 +390,8 @@ test "an optimized plan still snapshots every source the unoptimized program rea
         \\define live(i: i64) { @"duckdb://items"(i, _) }
         \\define dead(n: string) { @"duckdb://other"(n) }
         \\define folded(i: i64) { @"duckdb://items"(i, _) and 1 > 2 }
-        \\choose pick(i: i64) -> (v: binary) { live(i) or folded(i) }
-        \\require used { forall i where pick(i, _) { exists v { pick(i, v) and v >= 1 } } }
+        \\choose pick(i: i64) -> (v: binary) { i in live or i in folded }
+        \\require used { forall i where (i, _) in pick { exists v { (i, v) in pick and v >= 1 } } }
     );
     defer tree.deinit(gpa);
     var optimized = try Air.analyzeWithOptions(gpa, &tree, .{ .catalog = inputs.catalog(), .optimize = true });

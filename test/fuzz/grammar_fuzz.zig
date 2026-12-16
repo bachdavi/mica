@@ -2,7 +2,7 @@
 //! oracle. Unlike the templates of `differential_fuzz.zig`, programs are
 //! composed recursively from the language's productions while tracking scope
 //! and types, so they are valid, typed and range-restricted by construction
-//! (every variable is bound by a positive call, a definition, or an aggregate
+//! (every variable is bound by positive membership, a definition, or an aggregate
 //! before any test reads it), which is the fragment the oracle verifies:
 //!
 //! - literal tables over every scalar type (`u8`, `u32`, `u64`, `u128`,
@@ -15,10 +15,10 @@
 //!   type's range, non-finite floats, integer remainders), conversions between every pair of
 //!   numeric types (out of range, inexact) and `std::math`; reducers with
 //!   and without groups (`sum` and `count`, and `min`, `max` and `avg` with
-//!   `else`) over each numeric type, identified by all or some of
+//!   `orelse`) over each numeric type, identified by all or some of
 //!   their variables; filters built from
-//!   comparisons, string tests, negated calls, `not`, `or`, nested `exists`
-//!   and `forall`; positive recursion (values only from calls, so it ends);
+//!   comparisons, string tests, membership, `not`, `or`, nested `exists`
+//!   and `forall`; positive recursion (values only from existing rows);
 //! - a model: `choose` declarations over generated domains with constant and
 //!   data-dependent bounds, symbolic definitions over them (aliases of
 //!   decision values, sums grouped by data keys, sums over earlier symbolic
@@ -28,7 +28,7 @@
 //!   `forall key in relation { }`, a head, `implies` and a nested `forall`,
 //!   or no chain at all (one instance, with or without an antecedent). The
 //!   selecting part is data like a rule's body (joins, comparisons, `not`,
-//!   `or`, aggregates, `exists`) or the keys of a decision (`q(k, _)`); the
+//!   `or`, aggregates, `exists`) or the keys of a decision (`(k, _) in q`); the
 //!   constraint is a pointwise row with data coefficients or a sum over
 //!   decisions and symbolic definitions, and may read more data, whose
 //!   missing rows make false instances.
@@ -149,7 +149,7 @@ const Node = union(enum) {
     forall_where: struct { vars: []const []const u8, filter: *const Node, body: *const Node },
     /// `a implies b`, at the top of a `forall`'s body.
     implies: [2]*const Node,
-    /// `result = @kind { value for vars where body } else default`; `value`
+    /// `result = kind { value for vars where body } orelse default`; `value`
     /// is null for `count`, `default` for `sum` and `count`. Reversed, the
     /// reducer is on the left of `=` and its body is reversed.
     reducer: struct { result: []const u8, kind: []const u8, value: ?[]const u8, vars: []const []const u8, body: *const Node, default: ?[]const u8 = null },
@@ -163,9 +163,14 @@ const Node = union(enum) {
                 try w.print("{s} {s} {s}", .{ c.lhs, c.op, c.rhs }),
             .conj => |items| {
                 assert(items.len > 0);
+                // The oracle needs computed group keys bound before their
+                // reducer. Keep those dependencies in generation order.
+                const reverse_order = reversed and for (items) |item| {
+                    if (item == .reducer) break false;
+                } else true;
                 for (0..items.len) |i| {
                     if (i != 0) try w.writeAll(" and ");
-                    const item = items[if (reversed) items.len - 1 - i else i];
+                    const item = items[if (reverse_order) items.len - 1 - i else i];
                     try item.render(w, reversed);
                 }
             },
@@ -412,7 +417,7 @@ const Generator = struct {
     /// ones (added to `scope`), or are constants or `_`.
     fn call(g: *Generator, scope: *Scope, r: Relation) !Node {
         var text: std.Io.Writer.Allocating = .init(g.a);
-        try text.writer.print("{s}(", .{r.name});
+        try text.writer.writeByte('(');
         for (r.columns, 0..) |ty, i| {
             if (i != 0) try text.writer.writeAll(", ");
             const roll = g.draw(100);
@@ -430,7 +435,7 @@ const Generator = struct {
                 try text.writer.writeAll(name);
             }
         }
-        try text.writer.writeByte(')');
+        try text.writer.print(") in {s}", .{r.name});
         return .{ .leaf = text.written() };
     }
 
@@ -453,8 +458,8 @@ const Generator = struct {
                     }
                     const args = try std.mem.join(g.a, ", ", names.items);
                     try items.append(g.a, .{ .disj = .{
-                        try g.node(.{ .leaf = try g.print("{s}({s})", .{ r.name, args }) }),
-                        try g.node(.{ .leaf = try g.print("{s}({s})", .{ o.name, args }) }),
+                        try g.node(.{ .leaf = try g.print("({s}) in {s}", .{ args, r.name }) }),
+                        try g.node(.{ .leaf = try g.print("({s}) in {s}", .{ args, o.name }) }),
                     } });
                     continue;
                 }
@@ -662,7 +667,7 @@ const Generator = struct {
                 if (!mode.negation) return null;
                 const r = g.pickRelation(mode, false) orelse return null;
                 var text: std.Io.Writer.Allocating = .init(g.a);
-                try text.writer.print("not {s}(", .{r.name});
+                try text.writer.writeAll("not (");
                 for (r.columns, 0..) |ty, i| {
                     if (i != 0) try text.writer.writeAll(", ");
                     const roll2 = g.draw(10);
@@ -672,7 +677,7 @@ const Generator = struct {
                     };
                     if (roll2 < 8) try text.writer.writeAll(try g.literal(ty, true)) else try text.writer.writeAll("_");
                 }
-                try text.writer.writeByte(')');
+                try text.writer.print(") in {s}", .{r.name});
                 return .{ .leaf = text.written() };
             },
             4 => {
@@ -777,7 +782,7 @@ const Generator = struct {
 
     /// A literal table. Rows of a type literals do not infer (such as
     /// `u8` or `f32`) are `define t<n> { rows }`, typed by
-    /// `define r<n>(c0: u8, ...) { t<n>(c0, ...) }`.
+    /// `define r<n>(c0: u8, ...) { (c0, ...) in t<n> }`.
     fn table(g: *Generator, out: Program) !void {
         const name = try g.relationName();
         const arity = 1 + g.draw(3);
@@ -811,7 +816,7 @@ const Generator = struct {
             const names = try g.a.alloc([]const u8, arity);
             for (names, 0..) |*n, i| n.* = try g.print("c{d}", .{i});
             const args = try std.mem.join(g.a, ", ", names);
-            const typing = try g.print("define {s}({s}) {{ t{s}({s}) }}", .{ name, try g.typedHead(names, columns), name[1..], args });
+            const typing = try g.print("define {s}({s}) {{ ({s}) in t{s} }}", .{ name, try g.typedHead(names, columns), args, name[1..] });
             try out.declaration(typing, typing);
         }
         try g.relations.append(g.a, .{ .name = name, .columns = columns, .keys = arity });
@@ -822,6 +827,10 @@ const Generator = struct {
         var scope: Scope = .empty;
         const body = try g.conjunction(&scope, .{ .depth = 2 });
         const chosen = try g.heads(scope.items, 3, &Ty.all);
+        if (chosen.len == 0) {
+            const full = try g.quantified(scope.items, &.{}, body);
+            return out.formula(try g.print("define {s} -> bool {{ ", .{try g.relationName()}), full, " }");
+        }
         try g.define(out, try g.relationName(), chosen, scope.items, body);
     }
 
@@ -943,7 +952,7 @@ const Generator = struct {
                 try args.append(g.a, value);
             } else try args.append(g.a, "_");
         }
-        return .{ .node = .{ .leaf = try g.print("{s}({s})", .{ q.name, try std.mem.join(g.a, ", ", args.items) }) }, .value = value };
+        return .{ .node = .{ .leaf = try g.print("({s}) in {s}", .{ try std.mem.join(g.a, ", ", args.items), q.name }) }, .value = value };
     }
 
     /// A `define` whose value column depends on decisions:
@@ -1022,7 +1031,7 @@ const Generator = struct {
         };
     }
 
-    /// `q(k, ..., _)`: the keys of decision relation `q`, no decision value
+    /// `(k, ..., _) in q`: the keys of decision relation `q`, no decision value
     /// read. Keys join `scope` or bind fresh variables.
     fn keysCall(g: *Generator, scope: *Scope, q: Relation) !Node {
         assert(q.decision and q.keys > 0);
@@ -1038,7 +1047,7 @@ const Generator = struct {
             args.appendAssumeCapacity(name);
         }
         for (q.keys..q.columns.len) |_| args.appendAssumeCapacity("_");
-        return .{ .leaf = try g.print("{s}({s})", .{ q.name, try std.mem.join(g.a, ", ", args.items) }) };
+        return .{ .leaf = try g.print("({s}) in {s}", .{ try std.mem.join(g.a, ", ", args.items), q.name }) };
     }
 
     fn namesOf(g: *Generator, vars: []const Var) ![]const []const u8 {
@@ -1385,11 +1394,11 @@ test "grammar dependency check compares generated and inferred decision dependen
     const source =
         \\use std::{sum};
         \\define r0 { 1; 2 }
-        \\define r1(x0: i64, x1: f64) { r0(x0) and x1 = 0.5 }
-        \\choose q0(x2: i64) -> (v0: continuous) { r0(x2) and v0 >= 0.0 }
-        \\define s0(x3: i64, x4: f64) { r0(x3) and x4 = sum { 2.0 * x5 for x5 where q0(x3, x5) } }
-        \\require c0 { forall x6 where s0(x6, _) { exists x7 { s0(x6, x7) and x7 <= 4.0 } } }
-        \\minimize o { sum { x9 for x8, x9 where s0(x8, x9) } }
+        \\define r1(x0: i64, x1: f64) { x0 in r0 and x1 = 0.5 }
+        \\choose q0(x2: i64) -> (v0: continuous) { x2 in r0 and v0 >= 0.0 }
+        \\define s0(x3: i64, x4: f64) { x3 in r0 and x4 = sum { 2.0 * x5 for x5 where (x3, x5) in q0 } }
+        \\require c0 { forall x6 where (x6, _) in s0 { exists x7 { (x6, x7) in s0 and x7 <= 4.0 } } }
+        \\minimize o { sum { x9 for x8, x9 where (x8, x9) in s0 } }
         \\
     ;
     try std.testing.expectEqual(null, try checkDependencies(a, source, &.{ .{ .name = "x4", .symbolic = true }, .{ .name = "x1", .symbolic = false } }));
@@ -1402,17 +1411,17 @@ test "grammar programs render a reversed variant" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const body: Node = .{ .conj = &.{
-        .{ .leaf = "r0(x0)" },
+        .{ .leaf = "x0 in r0" },
         .{ .cmp = .{ .lhs = "x0", .op = "<", .rhs = "3" } },
-        .{ .disj = .{ &.{ .leaf = "r1(x0)" }, &.{ .not = &.{ .leaf = "r2(x0)" } } } },
+        .{ .disj = .{ &.{ .leaf = "x0 in r1" }, &.{ .not = &.{ .leaf = "x0 in r2" } } } },
     } };
     var out: std.Io.Writer.Allocating = .init(arena.allocator());
     try body.render(&out.writer, false);
     try out.writer.writeByte('\n');
     try body.render(&out.writer, true);
     try snaptest.snap(@src(),
-        \\r0(x0) and x0 < 3 and (r1(x0) or not (r2(x0)))
-        \\(not (r2(x0)) or r1(x0)) and 3 > x0 and r0(x0)
+        \\x0 in r0 and x0 < 3 and (x0 in r1 or not (x0 in r2))
+        \\(not (x0 in r2) or x0 in r1) and 3 > x0 and x0 in r0
     ).diff(out.written());
 }
 

@@ -381,7 +381,7 @@ fn checkElementKeys(a: *Analyzer, e: Epigraph) Error!void {
     const last = a.tree.lastToken(r.body);
     const kind = @tagName(a.names.aggregate_kinds[e.reducer].?);
     for (symbolic_analysis.nodesBetween(a, first, last)) |index| {
-        if (a.names.tags[index] != .call) continue;
+        if (Names.isRead(a, index)) continue;
         const call = symbolic_analysis.resolvedAccess(a, index) orelse continue;
         const id = call.callee;
         const marks = a.provisional.columns(id);

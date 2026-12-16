@@ -37,7 +37,7 @@ module plan {
     use std::math::abs;
 
     choose assigned(nurse: Nurse, day: i64, shift: Shift) -> binary {
-        candidate(nurse, day, shift)
+        (nurse, day, shift) in candidate
     }
     choose deviation(nurse in Nurse) -> (points: integer) {
         // Nonnegativity is a solver variable bound, not a separate constraint.
@@ -83,7 +83,7 @@ module plan {
     // A night shift cannot be followed immediately by the next day's day
     // shift. An assignment that does not exist counts as 0.
     require restAfterNight {
-        forall nurse, day, next where nurse in Nurse and nextDay(day, next) {
+        forall nurse, day, next where nurse in Nurse and (day, next) in nextDay {
             (assigned[nurse, day, "night"] orelse 0.0) + (assigned[nurse, next, "day"] orelse 0.0) <= 1
         }
     }

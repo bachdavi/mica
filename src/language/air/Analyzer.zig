@@ -668,7 +668,15 @@ pub fn membership(a: *Analyzer, target: Ast.Node.Index, variables: []const Ref, 
         return projected;
     }
     const named = try Names.referencedRelation(a, node);
-    if (entity_analysis.entityOf(a, named)) |entity| {
+    const columns = a.inference.columns.items[named];
+    // If the entity has no fields, its full row is its key. Use the
+    // same key projection as every other entity domain.
+    const entity_id = entity_analysis.entityOf(a, named);
+    if (variables.len == columns.len and (entity_id == null or columns.len != a.entities.types.items[entity_id.?].width)) {
+        for (variables, 0..) |variable, column| try entity_analysis.unifyColumn(a, named, column, a.inference.inst_types.items[variable].?, token);
+        return choice_analysis.rowCall(a, named, try a.gpa.dupe(Ref, variables), negative, token);
+    }
+    if (entity_id) |entity| {
         const e = a.entities.types.items[entity];
         if (e.composite()) {
             // The key's columns, given by a variable of the entity or
@@ -688,16 +696,11 @@ pub fn membership(a: *Analyzer, target: Ast.Node.Index, variables: []const Ref, 
         try Types.unify(a, a.inference.inst_types.items[variables[0]].?, a.inference.columns.items[id][0], token);
         return a.deltaCall(id, variables, negative, token);
     }
-    const columns = a.inference.columns.items[named];
-    if (variables.len == columns.len) {
-        for (variables, columns) |variable, column| try Types.unify(a, a.inference.inst_types.items[variable].?, column, token);
-        return a.deltaCall(named, variables, negative, token);
-    }
     const keys = (try lookups.readKeys(a, named)) orelse &[_]u32{};
     if (keys.len != variables.len or keys.len == 0) {
         const name = a.builder.relations.items[named].name;
         const given = if (variables.len == 1) "variable is" else "variables are";
-        if (keys.len == 0) return a.fail(.arity_mismatch, token, "'{s}' has {d} columns and declares no keys, but {d} {s} bound with `in`; bind every column, declare keys with `->`, or use `where {s}(...)`", .{ name, columns.len, variables.len, given, name });
+        if (keys.len == 0) return a.fail(.arity_mismatch, token, "'{s}' has {d} columns and declares no keys, but {d} {s} bound with `in`; bind every column or declare keys with `->`", .{ name, columns.len, variables.len, given });
         return a.fail(.arity_mismatch, token, "'{s}' has {d} columns, {d} of them keys, but {d} {s} bound with `in`; bind its keys or every column", .{ name, columns.len, keys.len, variables.len, given });
     }
     const source = choice_analysis.selection(a, named) orelse named;
@@ -900,7 +903,7 @@ fn lowerBody(a: *Analyzer, def: Ast.full.Definition, token: Ast.TokenIndex, name
             try a.checkArity(params.len, items.len, a.tree.nodeMainToken(row));
             const values = try a.gpa.alloc(Ref, items.len);
             for (items, a.inference.columns.items[id], values) |item, ty, *value| {
-                value.* = try Lowering.lowerTerm(a, item);
+                value.* = try a.rowValue(item);
                 try Types.unify(a, ty, a.inference.inst_types.items[value.*].?, a.tree.nodeMainToken(item));
             }
             ref.* = try a.emit(a.tree.nodeMainToken(row), .{ .row = values }, null);
@@ -912,6 +915,26 @@ fn lowerBody(a: *Analyzer, def: Ast.full.Definition, token: Ast.TokenIndex, name
         try a.emit(token, if (def.kind == .choose_decl) .unit else .empty, null);
     const keys = if (def.domain_checks[0] != 0) a.builder.relations.items[named].key.declared() else &.{};
     try a.finishDefinition(params, keys, body);
+}
+
+/// Facts store constants. Entity keys are checked by the table's ordinary
+/// integrity check, so a cast here needs no runtime guard.
+fn rowValue(a: *Analyzer, item: Ast.Node.Index) Error!Ref {
+    if (a.tree.nodeTag(item) != .cast) return Lowering.lowerTerm(a, item);
+    const literal, const target = a.tree.nodeData(item).node_and_node;
+    const token = a.tree.nodeMainToken(item);
+    const ref = try Lowering.lowerTerm(a, literal);
+    if (entity_analysis.compositeType(a, target) != null)
+        return a.fail(.type_mismatch, token, "supply each part of a composite key in its own column", .{});
+    if (cast_analysis.scalarTarget(a, target)) |ty| {
+        const value = a.builder.instructions.items[ref].data.constant;
+        const converted = conversion.constant(.into(ty), value) orelse
+            return a.fail(.invalid_literal, token, "cannot convert this literal to {t} in a row", .{ty});
+        a.builder.instructions.items[ref].data.constant = converted;
+        a.inference.inst_types.items[ref] = try Types.newType(a);
+    }
+    try Types.annotate(a, a.inference.inst_types.items[ref].?, target, null);
+    return ref;
 }
 
 pub const RangedParam = struct { entity: u32, column: u32, token: Ast.TokenIndex };
@@ -1063,10 +1086,18 @@ pub fn constantValue(a: *Analyzer, id: RelationId) Error!Value {
     const start = a.builder.instructions.items.len;
     defer a.rewindInstructions(start);
     const def = a.tree.fullDefinition(constant.entry.node).?;
-    const ref = try Lowering.lowerTerm(a, a.tree.nodeData(def.body.?).node_and_node[1]);
+    const rhs = a.tree.nodeData(def.body.?).node_and_node[1];
+    const ref = try Lowering.lowerTerm(a, rhs);
     const ty = a.inference.columns.items[id][0];
-    if (a.tree.nodeTag(def.parameters[0]) == .typed_binding) try Types.annotate(a, ty, a.tree.nodeData(def.parameters[0]).binding.value, null);
+    const typed = a.tree.nodeTag(def.parameters[0]) == .typed_binding;
+    if (typed) try Types.annotate(a, ty, a.tree.nodeData(def.parameters[0]).binding.value, null);
     try Types.unify(a, ty, a.inference.inst_types.items[ref].?, token);
+    if (!typed and Lowering.isLiteral(a, rhs)) {
+        // Keep the original magnitude and admissible types for each use.
+        constant.literal = true;
+        constant.value = a.builder.instructions.items[ref].data.constant;
+        return constant.value.?;
+    }
     for (start..a.builder.instructions.items.len) |i| {
         const inst = &a.builder.instructions.items[i];
         const cell = a.inference.inst_types.items[i].?;

@@ -827,10 +827,10 @@ fn callForm(a: *Analyzer, index: Ast.Node.Index) Error![]const u8 {
     for (keys, 0..) |key, i| if (key != i) return "";
     var text: std.Io.Writer.Allocating = .init(a.scratch);
     const w = &text.writer;
-    w.print("{s}(", .{a.tree.getNodeSource(read.name)}) catch return error.OutOfMemory;
+    w.writeAll("(") catch return error.OutOfMemory;
     for (read.arguments, 0..) |argument, i| w.print("{s}{s}", .{ if (i == 0) "" else ", ", a.tree.getNodeSource(argument) }) catch return error.OutOfMemory;
     for (keys.len..a.inference.columns.items[id].len) |_| w.writeAll(", _") catch return error.OutOfMemory;
-    w.writeAll(")") catch return error.OutOfMemory;
+    w.print(") in {s}", .{a.tree.getNodeSource(read.name)}) catch return error.OutOfMemory;
     return text.written();
 }
 
@@ -843,7 +843,7 @@ pub fn noField(a: *Analyzer, token: Ast.TokenIndex, entity: u32, field: []const 
     const listed = if (fields.len == 0) try std.fmt.allocPrint(a.scratch, "it has no fields besides its key", .{}) else try std.fmt.allocPrint(a.scratch, "its fields are {s}", .{fields});
     if (try Names.visibleName(a, field, token + 1)) |resolved| if (a.names.relations.get(resolved)) |id| if (!isEntity(a, id)) {
         if (a.inference.columns.items[id].len <= e.width)
-            return a.fail(.entity, token, "'{s}' has no field '{s}' ({s}), and a dot reads only fields; test the relation '{s}' with `{s}(...)`", .{ e.name, field, listed, a.builder.relations.items[id].name, field });
+            return a.fail(.entity, token, "'{s}' has no field '{s}' ({s}), and a dot reads only fields; test the relation '{s}' with `(...) in {s}`", .{ e.name, field, listed, a.builder.relations.items[id].name, field });
         return a.fail(.entity, token, "'{s}' has no field '{s}' ({s}), and a dot reads only fields; read the relation '{s}' with brackets, `{s}[...]`", .{ e.name, field, listed, a.builder.relations.items[id].name, field });
     };
     return a.fail(.entity, token, "'{s}' has no field '{s}'; {s}", .{ e.name, field, listed });
@@ -867,7 +867,7 @@ fn fieldNames(a: *Analyzer, entity: u32) Allocator.Error![]const u8 {
 ///
 /// `d.field else default` is the field where `d` has a row and `default`
 /// where it has none: `E(d, ..., result, ...) or (not E(d, _, ...) and
-/// result = default)`, as for a defaulted call argument.
+/// result = default)`.
 pub fn entityField(a: *Analyzer, token: Ast.TokenIndex, entity: u32, key: []const Ref, column: usize, default: ?Ast.Node.Index) Error!Ref {
     const e = a.entities.types.items[entity];
     assert(key.len == e.width);

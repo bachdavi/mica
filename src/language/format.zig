@@ -611,8 +611,8 @@ pub const Options = struct {
         \\    mica fmt - format Mica source
         \\
         \\SYNOPSIS
-        \\    mica fmt [--check] [--add-types] [<file>...]
-        \\    mica fmt [--check] [--add-types] --stdin
+        \\    mica fmt [--check] [<file>...]
+        \\    mica fmt [--check] --stdin
         \\
         \\DESCRIPTION
         \\    Format source files in place, or read source from standard input.
@@ -626,19 +626,12 @@ pub const Options = struct {
         \\    --stdin
         \\        Read standard input and write formatted source to standard output.
         \\
-        \\    --add-types
-        \\        Instead of formatting, add the inferred type to every head
-        \\        parameter without one, e.g. `define p(x)` becomes `define p(x: i64)`.
-        \\        Each file is analyzed on its own; parameters whose type comes
-        \\        from an external table or an imported file are left as they are.
-        \\
         \\    --
         \\        Treat remaining arguments as file names.
         \\
     ;
     check: bool = false,
     stdin: bool = false,
-    @"add-types": bool = false,
     @"--": void = {},
     paths: []const []const u8 = &.{},
 };
@@ -658,7 +651,7 @@ pub fn run(gpa: Allocator, io: std.Io, dir: std.Io.Dir, options: Options, out: *
         var reader = std.Io.File.stdin().reader(io, &buffer);
         const source = try reader.interface.allocRemainingAlignedSentinel(gpa, .unlimited, .of(u8), 0);
         defer gpa.free(source);
-        const result = rewrite(gpa, options, source, "<stdin>", err) catch |e| {
+        const result = format(gpa, source, "<stdin>", err) catch |e| {
             if (e == error.InvalidSource) return 1;
             return e;
         };
@@ -676,79 +669,6 @@ pub fn run(gpa: Allocator, io: std.Io, dir: std.Io.Dir, options: Options, out: *
         };
     }
     return status;
-}
-
-fn rewrite(gpa: Allocator, options: Options, source: [:0]const u8, path: []const u8, diagnostics: *std.Io.Writer) ![]u8 {
-    return if (options.@"add-types") addTypes(gpa, source, path, diagnostics) else format(gpa, source, path, diagnostics);
-}
-
-/// `source` with `: <type>` after every head parameter that has no type, as
-/// analysis infers it.
-/// Nothing else changes. Caller owns the result.
-pub fn addTypes(gpa: Allocator, source: [:0]const u8, path: []const u8, diagnostics: *std.Io.Writer) ![]u8 {
-    var tree = try Ast.parseWithOptions(gpa, source, .{ .require_parameter_types = false });
-    defer tree.deinit(gpa);
-    if (tree.errors.items.len != 0) {
-        for (tree.errors.items) |err| {
-            const location = tree.tokenLocation(err.token);
-            try diagnostics.print("{s}:{d}:{d}: ", .{ path, location.line + 1, location.column + 1 });
-            try tree.renderError(err, diagnostics);
-            try diagnostics.writeByte('\n');
-        }
-        return error.InvalidSource;
-    }
-    var air = try Air.analyzeWithOptions(gpa, &tree, .{ .require_types = false });
-    defer air.deinit();
-    if (air.diagnostics.len != 0) {
-        for (air.diagnostics) |d| try diagnostics.print("{s}:{d}:{d}: {s}\n", .{ path, d.location.line + 1, d.location.column + 1, d.message });
-        return error.InvalidSource;
-    }
-    const Insertion = struct { offset: usize, ty: []const u8 };
-    // Domain binders carry their types through membership. The generated
-    // expectations share these source locations with the head.
-    var domains: std.AutoHashMapUnmanaged(usize, void) = .empty;
-    defer domains.deinit(gpa);
-    for (tree.nodes.items(.tag), tree.nodes.items(.data), tree.nodes.items(.main_token)) |tag, data, token| {
-        if (tag == .identifier and data == .binding)
-            try domains.put(gpa, tree.tokens.items[token].loc.start, {});
-    }
-    var insertions: std.ArrayList(Insertion) = .empty;
-    defer insertions.deinit(gpa);
-    for (air.definitions) |definition| {
-        const relation = air.relations[definition.relation];
-        // Instance and comparison-side relations reuse the `forall`
-        // binders of a check. None of these are typed head parameters.
-        if (relation.metadata.role == .instances or relation.metadata.role == .side or relation.kind == .requirement) continue;
-        const columns = relation.columns;
-        for (definition.parameters, columns[0..definition.parameters.len]) |ref, ty| {
-            const inst = air.instructions[ref];
-            // `_` in a `remove` head takes no type.
-            if (inst.data != .arg or ty == .unknown or std.mem.eql(u8, inst.data.arg, "_")) continue;
-            const location = inst.location;
-            if (domains.contains(location.start)) continue;
-            // Headless rows name their columns k0, k1, ... at the `define` token.
-            if (!std.mem.eql(u8, source[location.start..location.end], inst.data.arg)) continue;
-            var next = location.end;
-            while (next < source.len and std.ascii.isWhitespace(source[next])) next += 1;
-            if (next < source.len and source[next] == ':') continue;
-            try insertions.append(gpa, .{ .offset = location.end, .ty = @tagName(ty) });
-        }
-    }
-    std.mem.sort(Insertion, insertions.items, {}, struct {
-        fn lessThan(_: void, a: Insertion, b: Insertion) bool {
-            return a.offset < b.offset;
-        }
-    }.lessThan);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    var start: usize = 0;
-    for (insertions.items) |insertion| {
-        try out.appendSlice(gpa, source[start..insertion.offset]);
-        try out.print(gpa, ": {s}", .{insertion.ty});
-        start = insertion.offset;
-    }
-    try out.appendSlice(gpa, source[start..]);
-    return out.toOwnedSlice(gpa);
 }
 
 /// Columns of the current (last) line of `output`.
@@ -914,7 +834,7 @@ fn formatFile(gpa: Allocator, io: std.Io, dir: std.Io.Dir, options: Options, pat
     const check = options.check;
     const source = try dir.readFileAllocOptions(io, path, gpa, .unlimited, .of(u8), 0);
     defer gpa.free(source);
-    const result = try rewrite(gpa, options, source, path, err);
+    const result = try format(gpa, source, path, err);
     defer gpa.free(result);
     if (std.mem.eql(u8, source, result)) return;
     if (check) {
@@ -987,7 +907,7 @@ test "a quantifier filter keeps the indentation of nested reducer arguments" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const formatted = try format(gpa, "define x -> i64 { sum { f(g(h(j(if exists k in r, z where p(z) { q(k) } { 1 } else { 0 },),),),) for i in items } }", "test", &err.writer);
+    const formatted = try format(gpa, "define x -> i64 { sum { f(g(h(j(if exists k in r, z where z in p { k in q } { 1 } else { 0 },),),),) for i in items } }", "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
         \\define x -> i64 {
@@ -997,8 +917,8 @@ test "a quantifier filter keeps the indentation of nested reducer arguments" {
         \\                h(
         \\                    j(
         \\                        if exists k in r,
-        \\                        z where p(z) {
-        \\                            q(k)
+        \\                        z where z in p {
+        \\                            k in q
         \\                        } {
         \\                            1
         \\                        } else {
@@ -1024,10 +944,10 @@ test "reducers that do not fit on a line break at their clauses" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const formatted = try format(gpa, "use std::{sum, count, max}; define cost(p: i64, total: f64) { total = sum { fixed * a + opening * o for m, fixed, opening, a, o where modeCosts(m, p, fixed, opening) and modeActive(m, p, a) and (modeOpened(m, p, o) or modeClosed(m, p, o)) } orelse 0 and p > 1 }\n" ++
-        "define short(n: i64) { n = count { for x where q(x) and x > 1 } + max { x for x where q(x) } orelse 0 }\n" ++
-        "define nested(n: i64) { n = 2 * sum { x * max { y for y where r(x, y) } for x where exists z { r(x, z) and z > 0 } } + 1 }\n" ++
-        "define comment(n: i64) { n = sum { x for x where q(x) // every x\n } }\n", "test", &err.writer);
+    const formatted = try format(gpa, "use std::{sum, count, max}; define cost(p: i64, total: f64) { total = sum { fixed * a + opening * o for m, fixed, opening, a, o where (m, p, fixed, opening) in modeCosts and (m, p, a) in modeActive and ((m, p, o) in modeOpened or (m, p, o) in modeClosed) } orelse 0 and p > 1 }\n" ++
+        "define short(n: i64) { n = count { for x where x in q and x > 1 } + max { x for x where x in q } orelse 0 }\n" ++
+        "define nested(n: i64) { n = 2 * sum { x * max { y for y where (x, y) in r } for x where exists z { (x, z) in r and z > 0 } } + 1 }\n" ++
+        "define comment(n: i64) { n = sum { x for x where x in q // every x\n } }\n", "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
         \\use std::{count, max, sum};
@@ -1036,22 +956,22 @@ test "reducers that do not fit on a line break at their clauses" {
         \\        fixed * a + opening * o
         \\        for m, fixed, opening, a, o
         \\        where
-        \\            modeCosts(m, p, fixed, opening) and
-        \\            modeActive(m, p, a) and
-        \\            (modeOpened(m, p, o) or modeClosed(m, p, o))
+        \\            (m, p, fixed, opening) in modeCosts and
+        \\            (m, p, a) in modeActive and
+        \\            ((m, p, o) in modeOpened or (m, p, o) in modeClosed)
         \\    } orelse 0 and
         \\    p > 1
         \\}
         \\define short(n: i64) {
-        \\    n = count { for x where q(x) and x > 1 } + max { x for x where q(x) } orelse 0
+        \\    n = count { for x where x in q and x > 1 } + max { x for x where x in q } orelse 0
         \\}
         \\define nested(n: i64) {
         \\    n = 2 * sum {
-        \\        x * max { y for y where r(x, y) }
+        \\        x * max { y for y where (x, y) in r }
         \\        for x
         \\        where
         \\            exists z {
-        \\                r(x, z) and
+        \\                (x, z) in r and
         \\                z > 0
         \\            }
         \\    } + 1
@@ -1061,7 +981,7 @@ test "reducers that do not fit on a line break at their clauses" {
         \\        x
         \\        for x
         \\        where
-        \\            q(x) // every x
+        \\            x in q // every x
         \\    }
         \\}
         \\
@@ -1118,18 +1038,18 @@ test "binders: a domain and a filter stay with their variables" {
     ).diff(formatted);
 }
 
-test "a call argument's orelse is spaced like an operator, inside and outside reducers" {
+test "a read's orelse is spaced like an operator, inside and outside reducers" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const formatted = try format(gpa, "use std::{sum}; define f(k: i64, c: f64) { s(k) and a(k,c   orelse   0.0) and c = sum { x for x where b(k, x orelse 1.0) } orelse 2.0 }\n", "test", &err.writer);
+    const formatted = try format(gpa, "use std::{sum}; define f(k: i64, c: f64) { k in s and c = a[k]   orelse   0.0 and c = sum { x for x where x = b[k] orelse 1.0 } orelse 2.0 }\n", "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
         \\use std::sum;
         \\define f(k: i64, c: f64) {
-        \\    s(k) and
-        \\    a(k, c orelse 0.0) and
-        \\    c = sum { x for x where b(k, x orelse 1.0) } orelse 2.0
+        \\    k in s and
+        \\    c = a[k] orelse 0.0 and
+        \\    c = sum { x for x where x = b[k] orelse 1.0 } orelse 2.0
         \\}
         \\
     ).diff(formatted);
@@ -1173,7 +1093,7 @@ test "a read without keys drops its brackets only where a bare name reads the sa
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const source = "define total { 5 } define fee { 1 } define p(total: i64, x: i64) { total in 0..10 and total[] = total and x = fee[] and x = plan::cap[] and x = fee[] orelse 0 and x = r[sum { v for v where q(v) and v > 0 }] }\n";
+    const source = "define total { 5 } define fee { 1 } define p(total: i64, x: i64) { total in 0..10 and total[] = total and x = fee[] and x = plan::cap[] and x = fee[] orelse 0 and x = r[sum { v for v where v in q and v > 0 }] }\n";
     const formatted = try format(gpa, source, "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
@@ -1189,7 +1109,7 @@ test "a read without keys drops its brackets only where a bare name reads the sa
         \\    x = fee and
         \\    x = plan::cap and
         \\    x = fee[] orelse 0 and
-        \\    x = r[sum { v for v where q(v) and v > 0 }]
+        \\    x = r[sum { v for v where v in q and v > 0 }]
         \\}
         \\
     ).diff(formatted);
@@ -1225,9 +1145,9 @@ test "a parenthesized group stays on its line, or is indented around a block" {
     defer err.deinit();
     const formatted = try format(gpa,
         \\define f(k: i64) {
-        \\    s(k) and (k = 1 or
-        \\    (k = 2 and t(k))) and (t(k) or exists j { u(k, j) and j > 0 }) and
-        \\    (exists j { u(k, j) }) and (k > 3 or // high
+        \\    k in s and (k = 1 or
+        \\    (k = 2 and k in t)) and (k in t or exists j { (k, j) in u and j > 0 }) and
+        \\    (exists j { (k, j) in u }) and (k > 3 or // high
         \\    k < 0)
         \\}
         \\
@@ -1235,15 +1155,15 @@ test "a parenthesized group stays on its line, or is indented around a block" {
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
         \\define f(k: i64) {
-        \\    s(k) and
-        \\    (k = 1 or (k = 2 and t(k))) and
-        \\    (t(k) or
+        \\    k in s and
+        \\    (k = 1 or (k = 2 and k in t)) and
+        \\    (k in t or
         \\        exists j {
-        \\            u(k, j) and
+        \\            (k, j) in u and
         \\            j > 0
         \\        }) and
         \\    (exists j {
-        \\        u(k, j)
+        \\        (k, j) in u
         \\    }) and
         \\    (k > 3 or // high
         \\        k < 0)
@@ -1262,10 +1182,10 @@ test "formatter handles decisions requirements objectives and external columns" 
     var diagnostics: std.Io.Writer.Allocating = .init(gpa);
     defer diagnostics.deinit();
     const formatted = try format(gpa, "// model\nmodule app{define worker(w:string){@\"duckdb://sql.workers\"(_,w)} " ++
-        "choose staffing(w:string) -> (hours:integer,active:binary){worker(w)} choose finish -> (value: continuous); " ++
-        "require nonnegative {exists x{finish(x) and x>=0.0}} " ++
-        "require staffed { forall w where worker(w) { exists h,a{staffing(w,h,a) and h>=a}} } " ++
-        "require worked{forall w in worker{exists h{staffing(w,h,_) and h>=1.0}}} " ++
+        "choose staffing(w:string) -> (hours:integer,active:binary){w in worker} choose finish -> (value: continuous); " ++
+        "require nonnegative {exists x{x in finish and x>=0.0}} " ++
+        "require staffed { forall w where w in worker { exists h,a{(w,h,a) in staffing and h>=a}} } " ++
+        "require worked{forall w in worker{exists h{(w,h,_) in staffing and h>=1.0}}} " ++
         "minimize time { finish[] } maximize capacity { 1 }}", "model", &diagnostics.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
@@ -1275,19 +1195,19 @@ test "formatter handles decisions requirements objectives and external columns" 
         \\        @"duckdb://sql.workers"(_, w)
         \\    }
         \\    choose staffing(w: string) -> (hours: integer, active: binary) {
-        \\        worker(w)
+        \\        w in worker
         \\    }
         \\    choose finish -> (value: continuous);
         \\    require nonnegative {
         \\        exists x {
-        \\            finish(x) and
+        \\            x in finish and
         \\            x >= 0.0
         \\        }
         \\    }
         \\    require staffed {
-        \\        forall w where worker(w) {
+        \\        forall w where w in worker {
         \\            exists h, a {
-        \\                staffing(w, h, a) and
+        \\                (w, h, a) in staffing and
         \\                h >= a
         \\            }
         \\        }
@@ -1295,7 +1215,7 @@ test "formatter handles decisions requirements objectives and external columns" 
         \\    require worked {
         \\        forall w in worker {
         \\            exists h {
-        \\                staffing(w, h, _) and
+        \\                (w, h, _) in staffing and
         \\                h >= 1.0
         \\            }
         \\        }
@@ -1414,7 +1334,7 @@ test "a trailing comma lays a list out one item per line, as in Zig" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const source = "use std::{sum}; entity Plant(id:string){capacity: f64} entity Store(id:string){demand: f64,} define route(p: Plant,s: Store,)->(cost: f64,){(\"a\",\"b\",1.0)} define r(p: Plant){route(p,_,c,) and c > sum { v for v where q(v,) }} update route(p,s,c){p=\"a\" and c=2.0}";
+    const source = "use std::{sum}; entity Plant(id:string){capacity: f64} entity Store(id:string){demand: f64,} define route(p: Plant,s: Store,)->(cost: f64,){(\"a\",\"b\",1.0)} define r(p: Plant){(p,_,c) in route and c > sum { v for v where v in q }} update route(p,s,c){p=\"a\" and c=2.0}";
     const formatted = try format(gpa, source, "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
@@ -1432,19 +1352,8 @@ test "a trailing comma lays a list out one item per line, as in Zig" {
         \\    ("a", "b", 1.0)
         \\}
         \\define r(p: Plant) {
-        \\    route(
-        \\        p,
-        \\        _,
-        \\        c,
-        \\    ) and
-        \\    c > sum {
-        \\        v
-        \\        for v
-        \\        where
-        \\            q(
-        \\                v,
-        \\            )
-        \\    }
+        \\    (p, _, c) in route and
+        \\    c > sum { v for v where v in q }
         \\}
         \\update route(p, s, c) {
         \\    p = "a" and
@@ -1515,42 +1424,6 @@ test "formatter preserves string contents and rejects invalid source" {
     try std.testing.expectEqualStrings(result, again);
     try std.testing.expectError(error.InvalidSource, format(gpa, "define p(x: i64) {", "test", &err.writer));
     try std.testing.expectError(error.InvalidSource, format(gpa, "define p(x: i64) { x = 1__000 }", "test", &err.writer));
-}
-
-test "add-types inserts inferred head types and changes nothing else" {
-    const gpa = std.testing.allocator;
-    var diagnostics: std.Io.Writer.Allocating = .init(gpa);
-    defer diagnostics.deinit();
-    const typed = try addTypes(gpa,
-        \\// untyped heads, as written before types were required
-        \\use std::{sum};
-        \\define p(x,  y: u64) { x = 1 and y = 2 }
-        \\expect positive { forall k in 1..3 { k > 0 } }
-        \\choose pick(k) -> (v: binary) { p(k, _) }
-        \\define spend(k, s) { exists v { pick(k, v) and s = 2.0 * v } }
-        \\require cap { forall k where pick(k, _) { exists s { spend(k, s) and s <= 1 } } }
-        \\minimize cost { sum { v for k, v where pick(k, v) } }
-        \\define rows { (1, "a") }
-        \\define rate((i, j) in rows, d in 1..3) -> i64 { i + d }
-        \\define ext(id) { @"duckdb://t"(id, _) and id > 0 }
-    , "model", &diagnostics.writer);
-    defer gpa.free(typed);
-    try snaptest.snap(@src(),
-        \\// untyped heads, as written before types were required
-        \\use std::{sum};
-        \\define p(x: i64,  y: u64) { x = 1 and y = 2 }
-        \\expect positive { forall k in 1..3 { k > 0 } }
-        \\choose pick(k: i64) -> (v: binary) { p(k, _) }
-        \\define spend(k: i64, s: f64) { exists v { pick(k, v) and s = 2.0 * v } }
-        \\require cap { forall k where pick(k, _) { exists s { spend(k, s) and s <= 1 } } }
-        \\minimize cost { sum { v for k, v where pick(k, v) } }
-        \\define rows { (1, "a") }
-        \\define rate((i, j) in rows, d in 1..3) -> i64 { i + d }
-        \\define ext(id: i64) { @"duckdb://t"(id, _) and id > 0 }
-    ).diff(typed);
-    try std.testing.expectEqualStrings("", diagnostics.written());
-    try std.testing.expectError(error.InvalidSource, addTypes(gpa, "define p(x) { missing(x) }", "model", &diagnostics.writer));
-    try std.testing.expectEqualStrings("model:1:15: unknown relation 'missing'\n", diagnostics.written());
 }
 
 test "an entity with expectations lists its fields one per line, and an expectation of one condition stays on its line" {
@@ -1728,13 +1601,13 @@ test "a comment in a head lays its parameters out one per line" {
         \\    // one per route
         \\    from: string, to: string
         \\) -> (amount: continuous, // tons
-        \\  used: binary) { route(from, to, _) }
-        \\output plan::shipped { for from, to, amount where ship(from, to, amount, _) {
+        \\  used: binary) { (from, to, _) in route }
+        \\output plan::shipped { for from, to, amount where (from, to, amount, _) in ship {
         \\  from, to, // the route
         \\  amount // tons
         \\} }
-        \\define open( // no parameters
-        \\) { route(_, _, _) }
+        \\function open( // no parameters
+        \\) -> bool { (_, _, _) in route }
         \\update route(from, to, // the key
         \\  _) { from = "a" and to = "b" }
         \\
@@ -1757,18 +1630,18 @@ test "a comment in a head lays its parameters out one per line" {
         \\    amount: continuous, // tons
         \\    used: binary,
         \\) {
-        \\    route(from, to, _)
+        \\    (from, to, _) in route
         \\}
         \\output plan::shipped {
-        \\    for from, to, amount where ship(from, to, amount, _) {
+        \\    for from, to, amount where (from, to, amount, _) in ship {
         \\        from,
         \\        to, // the route
         \\        amount // tons
         \\    }
         \\}
-        \\define open( // no parameters
-        \\) {
-        \\    route(_, _, _)
+        \\function open( // no parameters
+        \\) -> bool {
+        \\    (_, _, _) in route
         \\}
         \\update route(
         \\    from,

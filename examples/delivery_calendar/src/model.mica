@@ -33,7 +33,7 @@ module source {
     entity Order(id: string) { customer: string, depot: Depot, placed: i64, due: i64, pallets: f64 }
     define Order(id, customer, depot, placed, due, pallets) {
         exists raw_customer, raw_depot, raw_placed, raw_due {
-            export(id as string, raw_customer, raw_depot, raw_placed, raw_due, pallets) and
+            (id as string, raw_customer, raw_depot, raw_placed, raw_due, pallets) in export and
             customer = trim(raw_customer) and
             depot = splitPart(lower(trim(raw_depot)), "-", 1) as Depot and
             placed = parseDate(raw_placed) and
@@ -42,7 +42,7 @@ module source {
     }
     // A date that does not parse has no day number and drops its order.
     expect everyOrder {
-        forall id where export(id, _, _, _, _, _) {
+        forall id where (id, _, _, _, _, _) in export {
             exists o in Order {
                 o.id = id
             }
@@ -51,7 +51,7 @@ module source {
 
     define holiday(day: i64) {
         exists text {
-            holidayText(text) and
+            text in holidayText and
             day = parseDate(text)
         }
     }
@@ -77,9 +77,9 @@ module calendar {
     }
     // Trucks run Monday (1) to Friday (5), except on holidays.
     define workday(day: i64) {
-        horizon(day) and
+        day in horizon and
         weekday(day) <= 5 and
-        not holiday(day)
+        not day in holiday
     }
 }
 
@@ -95,7 +95,7 @@ module plan {
 
     // An order goes out after the day it was placed, at most a week late.
     define option(o: Order, day: i64) -> (cost: f64) {
-        workday(day) and
+        day in workday and
         day > o.placed and
         day <= o.due + 7 and
         cost = delayCost(o, day)
@@ -145,7 +145,7 @@ module report {
         }
     }
     define customerPallets(d: Depot, name: string) -> (total: f64) {
-        customer(d, name) and
+        (d, name) in customer and
         total = sum { o.pallets for o in Order where o.depot = d and o.customer = name }
     }
     output depots {
@@ -156,8 +156,8 @@ module report {
             median: median { o.pallets for o in Order where o.depot = d } orelse 0.0,
             p90: quantile { o.pallets, 0.9 for o in Order where o.depot = d } orelse 0.0,
             stddev: stddev { o.pallets for o in Order where o.depot = d } orelse 0.0,
-            largest: argmax { name, total for name, total where customerPallets(d, name, total) } orelse "",
-            customers: stringAgg { name, ", " for name where customer(d, name) } orelse "",
+            largest: argmax { name, total for name, total where (d, name, total) in customerPallets } orelse "",
+            customers: stringAgg { name, ", " for name where (d, name) in customer } orelse "",
         }
     }
 
@@ -172,7 +172,7 @@ module report {
     // of 2026, and 4 January starts week 1 of 2027.
     define weekLabel(day: i64) -> (label: string) {
         exists week, pad {
-            workday(day) and
+            day in workday and
             week = isoWeek(day) and
             ((week < 10 and pad = "-W0") or (week >= 10 and pad = "-W")) and
             label = concat(isoYear(day) as string, pad, week as string)
@@ -190,13 +190,13 @@ module report {
     }
     define week(label: string) {
         exists day {
-            weekLabel(day, label)
+            (day, label) in weekLabel
         }
     }
     output weeks {
         for week in week {
             week,
-            pallets: sum { o.pallets * deliver[o, day] for o, day where weekLabel(day, week) },
+            pallets: sum { o.pallets * deliver[o, day] for o, day where (day, week) in weekLabel },
         }
     }
 }

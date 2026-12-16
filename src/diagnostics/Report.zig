@@ -493,12 +493,12 @@ pub fn duplicateMessage(buffer: []u8, plan: *const Plan, duplicate: evaluator.Du
     const prefix = plan.relations[duplicate.relation].read_prefix;
     if (prefix == 0)
         // Read by value (`Air.Key.prefix`): a key of no columns.
-        return std.fmt.bufPrint(buffer, "grounding failed: '{s}' has several rows, but it is read as a value (`{s}`), which needs at most one; keep one, or join its rows with a call, e.g. `exists v {{ {s}(v) and ... }}`", .{ name, name, name });
+        return std.fmt.bufPrint(buffer, "grounding failed: '{s}' has several rows, but it is read as a value (`{s}`), which needs at most one; keep one result or define a set and match it with `v in {s}`", .{ name, name, name });
     if (prefix) |width| {
         // Read by a prefix of its columns: a key of them.
         if (duplicate.count == 1)
-            return std.fmt.bufPrint(buffer, "grounding failed: '{s}' has several rows with {s} in its {f}, but `{s}[...]` reads its value by them, which needs at most one row; mark its `key` columns, or join its rows with a call, e.g. `{s}(...)`", .{ name, duplicate.key, FirstColumns{ .count = width }, name, name });
-        return std.fmt.bufPrint(buffer, "grounding failed: '{s}' has several rows for {d} values of its {f}, e.g. {s}, but `{s}[...]` reads its value by them, which needs at most one row; mark its `key` columns, or join its rows with a call, e.g. `{s}(...)`", .{ name, duplicate.count, FirstColumns{ .count = width }, duplicate.key, name, name });
+            return std.fmt.bufPrint(buffer, "grounding failed: '{s}' has several rows with {s} in its {f}, but `{s}[...]` needs at most one row per key; keep one result per key or define a set and match full rows with `(...) in {s}`", .{ name, duplicate.key, FirstColumns{ .count = width }, name, name });
+        return std.fmt.bufPrint(buffer, "grounding failed: '{s}' has several rows for {d} values of its {f}, e.g. {s}, but `{s}[...]` needs at most one row per key; keep one result per key or define a set and match full rows with `(...) in {s}`", .{ name, duplicate.count, FirstColumns{ .count = width }, duplicate.key, name, name });
     }
     if (duplicate.count == 1)
         return std.fmt.bufPrint(buffer, "grounding failed: '{s}' has two rows with key {s}, but a keyed relation has one row per key; {s}", .{ name, duplicate.key, advice });

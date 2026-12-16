@@ -154,7 +154,7 @@ test "benchmark: trivial constraint scaling" {
             \\define edge(g: i64, i: i64) {{ g in bucket and exists j {{ j in 0..10 and i = g * 10 + j }} }}
             \\{s}
             \\choose x(i in site) -> (v: continuous) {{ v >= 0.0 }}
-            \\require cap {{ forall g in bucket {{ std::sum {{ {s}x[i] for i where edge(g, i) }} <= 10.0 }} }}
+            \\require cap {{ forall g in bucket {{ std::sum {{ {s}x[i] for i where (g, i) in edge }} <= 10.0 }} }}
             \\maximize total {{ std::sum {{ x[i] for i in site }} }}
         , .{ n / 10, n, if (weighted) "define weight(i in site) -> f64 { 1.0 }" else "", if (weighted) "weight[i] * " else "" }, 0);
         defer gpa.free(sparse);
@@ -234,9 +234,9 @@ test "benchmark: end-to-end 750k constraints 75k variables" {
     // x[k]=9 for every variable, objective=9*variable_count. This validates
     // the full returned assignment, not just a successful API status.
     const source = try std.fmt.allocPrintSentinel(gpa, "define domain(k: i64) {{ k in 0..{d} }} define threshold(t: f64) {{ exists i {{ i in 0..10 and t = i as f64 }} }} " ++
-        "choose x(k: i64) -> (value: integer) {{ domain(k) }} " ++
-        "require bound {{ forall k, t where domain(k) and threshold(t) {{ exists v {{ x(k,v) and v>=t }} }} }} " ++
-        "use std::{{sum}}; minimize total {{ sum {{ v for k, v where x(k,v) }} }}", .{variable_count}, 0);
+        "choose x(k: i64) -> (value: integer) {{ k in domain }} " ++
+        "require bound {{ forall k, t where k in domain and t in threshold {{ exists v {{ (k,v) in x and v>=t }} }} }} " ++
+        "use std::{{sum}}; minimize total {{ sum {{ v for k, v where (k,v) in x }} }}", .{variable_count}, 0);
     defer gpa.free(source);
     bench.report("variables={d}, constraints={d}, objectives=1, source bytes={d}", .{ variable_count, constraint_count, source.len });
     bench.report("HiGHS: 4 threads", .{});

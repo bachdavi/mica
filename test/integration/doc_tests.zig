@@ -127,7 +127,7 @@ const expectations = [_]Expectation{
     .{ .anchor = "floor(distance+0.5)", .arguments = &.{"total"}, .csv = "value\n3\n" },
     // Reducers: the total is 18; each distinct cost once is 13.
     .{ .anchor = "define itemCount(n: u64)", .arguments = &.{"total"}, .csv = "t\n18\n" },
-    .{ .anchor = "define itemCount(n: u64)", .arguments = &.{ "--expr", "use std::{sum}; output distinct { t: sum { cost for cost where model::price(_, cost) } }" }, .csv = "t\n13\n" },
+    .{ .anchor = "define itemCount(n: u64)", .arguments = &.{ "--expr", "use std::{sum}; output distinct { t: sum { cost for cost where (_, cost) in model::price } }" }, .csv = "t\n13\n" },
     // `cheapest` is 5 for a and b, and 0 for c.
     .{ .anchor = "define cheapest(g: string, c: i64)", .arguments = &.{"cheapest"}, .csv = "g,c\na,5\nb,5\nc,0\n" },
     // `total` is 13, 5 and 0.
@@ -136,7 +136,7 @@ const expectations = [_]Expectation{
     .{ .anchor = "define total -> (t: f64) { t = sum { cost[k] orelse 0.0 for k in item } }", .arguments = &.{"total"}, .csv = "t\n9\n" },
     .{ .anchor = "define priced(t: f64)", .arguments = &.{"priced"}, .csv = "t\n9\n" },
     // Statistics: `best` is cheap for north and fast for south.
-    .{ .anchor = "define summary(l: string, best: string", .arguments = &.{ "--expr", "output best { for l, b where model::summary(l, b, _, _) { l, b } }" }, .csv = "l,b\nnorth,cheap\nsouth,fast\n" },
+    .{ .anchor = "define summary(l: string, best: string", .arguments = &.{ "--expr", "output best { for l, b where (l, b, _, _) in model::summary { l, b } }" }, .csv = "l,b\nnorth,cheap\nsouth,fast\n" },
     // `std::string`: `cleaned` has a row for 1 only.
     .{ .anchor = "define cleaned(row: i64, region: string, quantity: i64)", .arguments = &.{"cleaned"}, .csv = "row,region,quantity\n1,north,12\n" },
 };
@@ -466,8 +466,8 @@ test "a run names the failing instances of each conjunct of an expectation, besi
     try project.write("src/model.mica",
         \\define p { 0; 1; 2; 3 }
         \\define q { 1; 2 }
-        \\expect both { forall x in q { x > 1 } and forall y in p { q(y) } and exists z { p(z) and z > 5 } }
-        \\expect ratio { forall x where p(x) { 6 / x > 2 } }
+        \\expect both { forall x in q { x > 1 } and forall y in p { y in q } and exists z { z in p and z > 5 } }
+        \\expect ratio { forall x where x in p { 6 / x > 2 } }
         \\expect range { forall x in p { x >= 1 and x < 3 and x != 2 } }
         \\
     );
@@ -480,26 +480,26 @@ test "a run names the failing instances of each conjunct of an expectation, besi
     try snaptest.snap(@src(),
         \\$ mica build run
         \\Compilation time: <snap:ignore>
-        \\src/model.mica:4:40: error: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float)
+        \\src/model.mica:4:42: error: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float)
         \\  |
-        \\4 | expect ratio { forall x where p(x) { 6 / x > 2 } }
-        \\  |                                        ^
+        \\4 | expect ratio { forall x where x in p { 6 / x > 2 } }
+        \\  |                                          ^
         \\src/model.mica:3:33: error: expectation both fails for x = 1
         \\  |
-        \\3 | expect both { forall x in q { x > 1 } and forall y in p { q(y) } and exists z { p(z) and z > 5 } }
+        \\3 | expect both { forall x in q { x > 1 } and forall y in p { y in q } and exists z { z in p and z > 5 } }
         \\  |                                 ^
-        \\src/model.mica:3:59: error: expectation both fails for 2 instances, e.g. (y = 0), (y = 3)
+        \\src/model.mica:3:64: error: expectation both fails for 2 instances, e.g. (y = 0), (y = 3)
         \\  |
-        \\3 | expect both { forall x in q { x > 1 } and forall y in p { q(y) } and exists z { p(z) and z > 5 } }
-        \\  |                                                           ^
-        \\src/model.mica:3:70: error: expectation both fails
+        \\3 | expect both { forall x in q { x > 1 } and forall y in p { y in q } and exists z { z in p and z > 5 } }
+        \\  |                                                                ^
+        \\src/model.mica:3:72: error: expectation both fails
         \\  |
-        \\3 | expect both { forall x in q { x > 1 } and forall y in p { q(y) } and exists z { p(z) and z > 5 } }
-        \\  |                                                                      ^~~~~~
-        \\src/model.mica:4:44: error: expectation ratio fails for 2 instances
+        \\3 | expect both { forall x in q { x > 1 } and forall y in p { y in q } and exists z { z in p and z > 5 } }
+        \\  |                                                                        ^~~~~~
+        \\src/model.mica:4:46: error: expectation ratio fails for 2 instances
         \\  |
-        \\4 | expect ratio { forall x where p(x) { 6 / x > 2 } }
-        \\  |                                            ^
+        \\4 | expect ratio { forall x where x in p { 6 / x > 2 } }
+        \\  |                                              ^
         \\x | 6 / x
         \\--+------
         \\0 | -
@@ -534,7 +534,7 @@ test "a model brings the run's results in with `use solution`; a query has them 
         \\maximize total { make[1] + make[2] }
         \\module report {
         \\    USE
-        \\    output state { for s, v where solution::status(s) and solution::objective(v) { s, v } }
+        \\    output state { for s, v where s in solution::status and v in solution::objective { s, v } }
         \\}
         \\
     ;
@@ -542,10 +542,10 @@ test "a model brings the run's results in with `use solution`; a query has them 
     const failure = try project.run(a, &.{"build"}) orelse return error.TestUnexpectedResult;
     try snaptest.snap(@src(),
         \\$ mica build
-        \\src/model.mica:5:35: error: unknown relation 'solution::status'
+        \\src/model.mica:5:40: error: unknown relation 'solution::status'
         \\  |
-        \\5 |     output state { for s, v where solution::status(s) and solution::objective(v) { s, v } }
-        \\  |                                   ^~~~~~~~
+        \\5 |     output state { for s, v where s in solution::status and v in solution::objective { s, v } }
+        \\  |                                        ^~~~~~~~
         \\help: The run's results are no part of the model; add `use solution;` to this file.
         \\
     ).diff(failure);
@@ -554,7 +554,7 @@ test "a model brings the run's results in with `use solution`; a query has them 
     var out: std.Io.Writer.Allocating = .init(a);
     for ([_][]const []const u8{
         &.{ "build", "run" },
-        &.{ "query", "--csv", "--expr", "output state { for s, v where solution::status(s) and solution::objective(v) { s, v } }" },
+        &.{ "query", "--csv", "--expr", "output state { for s, v where s in solution::status and v in solution::objective { s, v } }" },
     }) |args| switch (try project.output(a, args)) {
         .failed => |text| {
             std.debug.print("{s}\n", .{text});
@@ -579,14 +579,14 @@ test "snippets are fenced Mica, sh --expr arguments, and inline query expression
     defer arena.deinit();
     const a = arena.allocator();
     const doc: Doc = .{ .name = "doc.md", .text =
-        \\Inline `define x { 1 }` is prose; `output result { for k where model::x(k) { k } }` is a query.
+        \\Inline `define x { 1 }` is prose; `output result { for k where k in model::x { k } }` is a query.
         \\`module w { }` is prose; `module what_if { }` is a what-if.
         \\```mica
         \\define x { 1 }
         \\```
         \\```sh
         \\mica build run
-        \\mica query --expr 'output result { for k where model::x(k) { k } }'
+        \\mica query --expr 'output result { for k where k in model::x { k } }'
         \\```
         \\```zig
         \\.{ .model = "`output o { for k where k = 1 { k } }`" }
@@ -598,11 +598,11 @@ test "snippets are fenced Mica, sh --expr arguments, and inline query expression
     var out: std.Io.Writer.Allocating = .init(a);
     for (snippets.items) |snippet| try out.writer.print("{d} {t}: {s}|\n", .{ snippet.line, snippet.kind, snippet.text });
     try snaptest.snap(@src(),
-        \\1 query: output result { for k where model::x(k) { k } }|
+        \\1 query: output result { for k where k in model::x { k } }|
         \\2 model: module what_if { }|
         \\4 model: define x { 1 }
         \\|
-        \\8 query: output result { for k where model::x(k) { k } }|
+        \\8 query: output result { for k where k in model::x { k } }|
         \\
     ).diff(out.written());
 }
@@ -610,7 +610,7 @@ test "snippets are fenced Mica, sh --expr arguments, and inline query expression
 test "a patch removes whole declarations" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const source = "module n {\n    define a { 1 }\n    require r {\n        exists v { x(v) and { v } }\n    }\n    define b { 2 }\n}\n";
+    const source = "module n {\n    define a { 1 }\n    require r {\n        exists v { v in x and { v } }\n    }\n    define b { 2 }\n}\n";
     try snaptest.snap(@src(),
         \\module n {
         \\    define a { 1 }
