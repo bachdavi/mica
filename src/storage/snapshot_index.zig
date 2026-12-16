@@ -110,6 +110,27 @@ fn appendLocked(file: File, io: Io, bytes: []const u8) !u64 {
     return offset;
 }
 
+/// Build both header slots on a private replacement file. Keep the high
+/// water mark even when the latest reservations were abandoned.
+pub fn rebuild(a: std.mem.Allocator, file: File, io: Io, original: Header, offsets: []const u64) !void {
+    assert(offsets.len == original.count);
+    var h = original;
+    const table = try a.alloc(u64, h.pages());
+    defer a.free(table);
+    var groups = std.mem.window(u64, offsets, slots, slots);
+    for (table) |*entry| {
+        const group = groups.next().?;
+        entry.* = 0;
+        if (std.mem.allEqual(u64, group, 0)) continue;
+        var page: Page = @splat(0);
+        @memcpy(page[0..group.len], group);
+        entry.* = try appendLocked(file, io, std.mem.asBytes(&page));
+    }
+    h.table = try appendLocked(file, io, std.mem.sliceAsBytes(table));
+    try h.publish(file, io);
+    try h.publish(file, io);
+}
+
 // A short first write can leave a sparse zero page and only the prefix of
 // generation one. Never reinitialize a file with other bytes or later data.
 fn initializing(file: File, io: Io) !bool {

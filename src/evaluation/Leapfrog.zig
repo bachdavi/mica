@@ -59,6 +59,7 @@ const Relation = @import("../storage/Relation.zig");
 const Plan = @import("../planning/Plan.zig");
 const kernels = @import("kernels.zig");
 const operators = @import("operators.zig");
+const progress = @import("../diagnostics/progress.zig");
 const snaptest = @import("../testing/snaptest.zig");
 
 cursors: []Cursor,
@@ -75,6 +76,10 @@ loaded: bool = false,
 /// A stored input has no rows left: nothing more matches.
 exhausted: bool = false,
 done: bool = false,
+span: ?progress.Stream = null,
+driver_rows: u64 = 0,
+output_rows: u64 = 0,
+batches: usize = 0,
 
 /// The rows `[start, end)` of a relation ordered by the key, whose rank `r`
 /// is its column `ranks[r]`, and the variable each of its columns binds in
@@ -300,8 +305,32 @@ pub fn keyRank(join: *const Leapfrog, variable: Plan.VariableId) ?u32 {
     return null;
 }
 
+pub fn endSpan(join: *Leapfrog) void {
+    const span = join.span orelse return;
+    var stored_rows: u64 = 0;
+    for (join.cursors) |cursor| {
+        stored_rows += if (cursor.input.buffer) |buffer| buffer.relation.row_count else cursor.input.end - cursor.input.start;
+    }
+    span.end(.{
+        .stored_rows = stored_rows,
+        .driver_rows = join.driver_rows,
+        .output_rows = join.output_rows,
+        .batches = join.batches,
+        .complete = join.done,
+    });
+    join.span = null;
+}
+
 pub fn next(join: *Leapfrog, graph: *operators.Graph) operators.Error!?Relation.Batch {
     if (!join.loaded) {
+        if (progress.spans != null) {
+            try graph.traced_leapfrogs.append(graph.arena.allocator(), join);
+            join.span = progress.Stream.start("Leapfrog join", .{
+                .keys = join.key_width,
+                .stored_inputs = join.cursors.len,
+                .driven = join.driver != null,
+            });
+        }
         join.loaded = true;
         for (join.cursors) |*cursor| if (cursor.input.buffer) |buffer| {
             if (buffer.operator.exactRows()) |rows| try buffer.relation.ensureTotalCapacityPrecise(graph.gpa, std.math.cast(usize, rows) orelse return error.TooManyRows);
@@ -309,7 +338,13 @@ pub fn next(join: *Leapfrog, graph: *operators.Graph) operators.Error!?Relation.
             cursor.open(0, buffer.relation.row_count);
         };
     }
-    return if (join.driver != null) join.nextDriven(graph) else join.nextStored();
+    const result = if (join.driver != null) try join.nextDriven(graph) else join.nextStored();
+    if (result) |batch| {
+        join.output_rows += batch.row_count;
+        join.batches += 1;
+    }
+    if (join.done) join.endSpan();
+    return result;
 }
 
 fn nextStored(join: *Leapfrog) ?Relation.Batch {
@@ -348,6 +383,7 @@ fn nextDriven(join: *Leapfrog, graph: *operators.Graph) operators.Error!?Relatio
                 break;
             };
             driver.batch = batch;
+            join.driver_rows += batch.row_count;
             driver.row = 0;
             for (driver.keys, driver.ranks) |*key, column| key.* = batch.columns[column];
         }

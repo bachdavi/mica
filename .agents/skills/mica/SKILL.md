@@ -152,7 +152,11 @@ output tight { for m where solution::plan::capacity::status(m, "binding") { m } 
 
 2. Run `mica fmt` on the files you changed, then `mica build` until ready.
    This checks analysis, source schemas, planning and outputs without solving.
-3. Run `mica build run` with the intended `--profile`. Capture the run ID,
+3. Use `mica version` for the version and short Git commit. `mica build run`
+   reports model size, phase timings and potentially expensive cross products
+   on stderr. Inspect `spans.jsonl` in the run directory for row counts and
+   join input sizes. Set `keep_runs` to prune old runs and compact the database.
+   Run `mica build run` with the intended `--profile`. Capture the run ID,
    status and objective from stderr; stdout carries the outputs. Inspect
    `mica config --help` for settings. HiGHS is the default; use `.gurobi`
    with a licensed install. Solver option names differ (`time_limit=60`

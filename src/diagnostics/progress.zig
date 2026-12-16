@@ -23,6 +23,43 @@ threadlocal var current_span: u32 = 0;
 /// `Spans`, which must outlive every scope started while it is set.
 pub var spans: ?*Spans = null;
 
+/// Human-readable notices are independent of the live terminal display.
+pub const Notices = struct { io: std.Io, err: *std.Io.Writer };
+pub threadlocal var notices: ?Notices = null;
+pub threadlocal var evaluation: ?*Evaluation = null;
+
+pub const Evaluation = struct {
+    name: []const u8,
+    started: std.Io.Timestamp,
+    calls: usize = 0,
+    reported: bool = false,
+
+    pub fn init(name: []const u8) Evaluation {
+        return .{ .name = name, .started = if (notices) |n| .now(n.io, .awake) else .zero };
+    }
+
+    pub fn check(self: *Evaluation, finished: bool) void {
+        const n = notices orelse return;
+        if (self.reported) return;
+        self.calls +%= 1;
+        if (!finished and self.calls % 64 != 0) return;
+        const ms = self.started.untilNow(n.io, .awake).toMilliseconds();
+        if (ms < 2000) return;
+        self.reported = true;
+        n.err.print("info: {s} {s} ({d} ms)\n", .{ if (finished) "evaluated" else "still evaluating", self.name, ms }) catch {};
+        flush();
+    }
+
+    pub fn crossProduct(self: *Evaluation, left: ?u64, right: ?u64) void {
+        const n = notices orelse return;
+        const l = left orelse return;
+        const r = right orelse return;
+        if (l <= 1 or r <= 1 or l *| r < 1_000_000) return;
+        n.err.print("info: evaluating {s}: cross product of up to {d} × {d} rows ({d} pairs)\n", .{ self.name, l, r, l *| r }) catch {};
+        flush();
+    }
+};
+
 pub const Scope = struct {
     parent: std.Progress.Node,
     node: std.Progress.Node,
@@ -63,6 +100,24 @@ pub fn startWith(name: []const u8, total: usize, data: anytype) Scope {
     if (spans) |log| log.beginEvent(&scope, total, data);
     return scope;
 }
+
+/// Pull-based operator lifetimes overlap across batches. Record their
+/// spans as siblings without keeping them on the active scope stack.
+pub const Stream = struct {
+    scope: Scope,
+
+    pub fn start(name: []const u8, data: anytype) ?Stream {
+        const log = spans orelse return null;
+        var scope: Scope = .{ .parent = .none, .node = .none, .name = name };
+        log.beginEvent(&scope, 0, data);
+        current_span = scope.parent_span;
+        return .{ .scope = scope };
+    }
+
+    pub fn end(self: Stream, data: anytype) void {
+        if (spans) |log| log.endEvent(self.scope, data);
+    }
+};
 
 /// A scope shown on the terminal only, for work entered too often to record
 /// (per batch, per declaration).

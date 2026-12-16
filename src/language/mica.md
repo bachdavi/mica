@@ -37,7 +37,8 @@ Declarations put those pieces together:
 
 ### A complete first model
 
-Run `mica init`, then replace `src/model.mica` with:
+`mica version` prints the Mica version and short Git commit (`unknown` for
+builds without Git metadata). Run `mica init`, then replace `src/model.mica` with:
 
 ```mica
 use std::sum;
@@ -1740,7 +1741,10 @@ effective settings, and `mica config --help` describes each one.
   it (`.mps` or `.lp`, as `highs.lp` etc.) and the solver's solution file
   (`highs.sol`).
 - `keep_runs` (default `null`, keep all): after each run, delete the oldest
-  runs beyond this many.
+  runs beyond this many. After deleting runs, Mica compacts the database by
+  copying live snapshots into a temporary file and replacing the original.
+  Shared blocks are copied once. If another writer is active, compaction
+  waits until a later cleanup.
 - `max_rounds` (default 50): the most solves of one run. A model with lazy
   requirements is solved again while they add constraint rows (see *Lazy
   requirements*); a run that still adds rows after this many solves fails.
@@ -1748,7 +1752,9 @@ effective settings, and `mica config --help` describes each one.
   `mica build run` and `mica query` work. Every run records its progress
   regardless, as JSON lines in `spans.jsonl` in its run directory
   (`query_spans.jsonl` for evaluations), one begin and one end event per step, so `tail -f` shows what a
-  long run is doing.
+  long run is doing. Stage spans report final row counts; rule spans count
+  batches and rows before deduplication. Join spans include input bounds
+  when known and actual build, probe and output row counts.
 - `profiles`: named overrides, selected with `mica build run --profile quick`.
   Each may set `description`, `model`, `include` (replacing the list),
   `external` (each of `duckdb` and `csv`
@@ -1766,6 +1772,13 @@ and the seven preceding IDs, skipping missing snapshots. Each run writes its own
 snapshot becomes queryable after solving, even for
 an infeasible model or if an output subsequently fails. Concurrent runs can
 finish out of order; the highest published ID is the default for queries.
+
+Standard error reports compilation, grounding, solver and (when applicable)
+post-solve query time, including output formatting and expectation checks.
+Before each solve, Mica reports variable counts by type, constraint rows and
+nonzero coefficients in the grounded matrix. It also flags slow evaluation
+stages and large cross products (at least a million potential pairs).
+Input bounds can overestimate the work when filters remove rows.
 
 `.mica/runs/<run-id>` holds artifacts: `metadata.json`, outputs, progress
 spans, solver options in `solver.options`, and the solver log (`highs.log`,
@@ -1799,7 +1812,7 @@ accept `--jsonl` (one object per relation or one storage report).
 `mica clean` removes finished runs, `--failed` the failed and stopped ones,
 and `--keep <n>` all but the newest n finished runs. Add `--artifacts` to
 remove only run directories and keep published snapshots queryable.
-Removing snapshots does not shrink the database file.
+Manual cleanup does not shrink the database file.
 `mica query` explores the latest published run without solving again (see
 "Querying a saved run"); `--run <id|path>` selects a particular ID or the
 latest snapshot of another project database. Its assignment checks validate a saved

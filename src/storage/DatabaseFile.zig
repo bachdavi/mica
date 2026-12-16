@@ -119,14 +119,22 @@ generation: index.Header = .{},
 older: [7]?[]const Entry = @splat(null),
 pending: std.ArrayList(Entry) = .empty,
 writable: bool = false,
+// Stable across atomic replacement. Hold shared from before opening the
+// database through publication; readers can keep using the old inode.
+writer_lock: ?std.Io.File = null,
 
 pub fn begin(gpa: Allocator, io: std.Io, filename: []const u8) !Self {
+    const lock_name = try std.mem.concat(gpa, u8, &.{ filename, ".lock" });
+    defer gpa.free(lock_name);
+    const lock = try std.Io.Dir.cwd().createFile(io, lock_name, .{ .truncate = false, .read = true, .lock = .shared });
+    errdefer lock.close(io);
     const file = try std.Io.Dir.cwd().createFile(io, filename, .{ .read = true, .truncate = false });
     errdefer file.close(io);
     const h = try index.reserve(gpa, file, io);
     var db: Self = .{ .file = file, .io = io, .arena = .init(gpa), .id = h.count, .writable = true };
     errdefer db.arena.deinit();
     db.generation = h;
+    db.writer_lock = lock;
     if (h.root != 0) {
         const offset = try h.lookup(file, io, h.root);
         const c = try catalog(file, io, h.root, offset);
@@ -192,12 +200,74 @@ pub fn history(a: Allocator, io: std.Io, dir: std.Io.Dir) ![]const []const u8 {
 
 pub fn remove(a: Allocator, io: std.Io, dir: std.Io.Dir, ids: []const u64) !void {
     if (ids.len == 0) return;
+    const lock = try dir.createFile(io, path ++ ".lock", .{ .truncate = false, .read = true, .lock = .shared });
+    defer lock.close(io);
     const file = try dir.openFile(io, path, .{ .mode = .read_write });
     defer file.close(io);
     try index.remove(a, file, io, ids);
 }
 
-fn readEntries(db: *Self, c: Catalog, offset: u64) ![]const Entry {
+/// Copy only reachable blocks, once per physical offset. A busy writer
+/// defers compaction until a later cleanup. Never modify the live file.
+pub fn compact(gpa: Allocator, io: std.Io, dir: std.Io.Dir) !bool {
+    const lock = dir.createFile(io, path ++ ".lock", .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |e| switch (e) {
+        error.WouldBlock => return false,
+        else => return e,
+    };
+    defer lock.close(io);
+    const file = try dir.openFile(io, path, .{});
+    defer file.close(io);
+    const h = try index.current(file, io);
+    const offsets = try h.offsets(gpa, file, io);
+    defer gpa.free(offsets);
+    var dest = try dir.createFileAtomic(io, path, .{ .replace = true, .permissions = (try file.stat(io)).permissions });
+    defer dest.deinit(io);
+    try dest.file.setLength(io, index.start);
+    var moved: std.AutoHashMapUnmanaged(u64, Block) = .empty;
+    defer moved.deinit(gpa);
+    var scratch: Self = .{ .file = file, .io = io, .arena = .init(gpa), .id = 0 };
+    defer scratch.arena.deinit();
+    var buffer: [block_size]u8 = undefined;
+    var pos: u64 = index.start;
+    for (offsets, 1..) |*offset, id| {
+        if (offset.* == 0) continue;
+        _ = scratch.arena.reset(.retain_capacity);
+        const a = scratch.arena.allocator();
+        var c = try catalog(file, io, id, offset.*);
+        const entries = try scratch.readEntries(c, offset.*);
+        for (entries) |*entry| {
+            const blocks = try a.alloc(Block, entry.blocks.len);
+            for (entry.blocks, blocks) |old, *new| {
+                const slot = try moved.getOrPut(gpa, old.offset);
+                if (!slot.found_existing) {
+                    const bytes = buffer[0..old.length];
+                    try index.read(file, io, bytes, old.offset);
+                    pos = std.mem.alignForward(u64, pos, Relation.packed_alignment);
+                    try dest.file.writePositionalAll(io, bytes, pos);
+                    slot.value_ptr.* = .{ .offset = @intCast(pos), .length = old.length };
+                    pos += old.length;
+                }
+                new.* = slot.value_ptr.*;
+                if (new.length != old.length) return error.InvalidDatabase;
+            }
+            entry.blocks = blocks;
+        }
+        const prefix = try a.alloc(u8, @intCast(c.metadata + c.model));
+        try index.read(file, io, prefix, offset.* + @sizeOf(Catalog));
+        const text = try std.json.Stringify.valueAlloc(a, entries, .{});
+        c.entries = text.len;
+        offset.* = pos;
+        for ([_][]const u8{ std.mem.asBytes(&c), prefix, text }) |bytes| {
+            try dest.file.writePositionalAll(io, bytes, pos);
+            pos += bytes.len;
+        }
+    }
+    try index.rebuild(gpa, dest.file, io, h, offsets);
+    try dest.replace(io);
+    return true;
+}
+
+fn readEntries(db: *Self, c: Catalog, offset: u64) ![]Entry {
     const a = db.arena.allocator();
     const bytes = try a.alloc(u8, @intCast(c.entries));
     try index.read(db.file, db.io, bytes, offset + @sizeOf(Catalog) + c.metadata + c.model);
@@ -218,6 +288,7 @@ fn readEntries(db: *Self, c: Catalog, offset: u64) ![]const Entry {
 }
 
 pub fn deinit(db: *Self) void {
+    if (db.writer_lock) |lock| lock.close(db.io);
     db.file.close(db.io);
     db.arena.deinit();
     db.* = undefined;
@@ -333,6 +404,8 @@ pub fn commit(db: *Self, model: []const u8, metadata: []const u8) !void {
     }
     try index.commit(a, db.file, db.io, db.id, offset);
     db.writable = false;
+    if (db.writer_lock) |lock| lock.close(db.io);
+    db.writer_lock = null;
 }
 
 pub const WriteEntry = struct {
@@ -616,10 +689,13 @@ test "a pinned writer can reuse across cleanup; storage counts shared blocks onc
     var pinned = try begin(gpa, io, filename);
     defer pinned.deinit();
     try write(gpa, io, filename, &.{});
-    var outside = try begin(gpa, io, filename);
-    defer outside.deinit();
-    try std.testing.expect(try outside.cached("answer", key) == null);
+    {
+        var outside = try begin(gpa, io, filename);
+        defer outside.deinit();
+        try std.testing.expect(try outside.cached("answer", key) == null);
+    }
     try remove(gpa, io, tmp.dir, &.{1});
+    try std.testing.expect(!try compact(gpa, io, tmp.dir));
     try pinned.stage("answer", &values, key);
     try pinned.commit("", "{}");
     try std.testing.expectEqual(1, pinned.find("answer").?.version);
@@ -636,10 +712,22 @@ test "a pinned writer can reuse across cleanup; storage counts shared blocks onc
     try std.testing.expectEqual(3 * bytes.len, before.logical_bytes);
     try std.testing.expectEqual(bytes.len, before.unique_bytes);
     try std.testing.expectEqual(bytes.len, before.shared_bytes);
+    try std.testing.expect(try compact(gpa, io, tmp.dir));
+    const compacted = try usage(gpa, io, tmp.dir);
+    try std.testing.expect(compacted.file_bytes < before.file_bytes);
+    try std.testing.expectEqual(before.shared_bytes, compacted.shared_bytes);
+    var reopened = try open(gpa, io, filename);
+    defer reopened.deinit();
+    try std.testing.expectEqual(13, reopened.id);
+    for ([_]*Self{ &reader, &reopened }) |db| {
+        var result = try db.load(gpa, db.find("answer").?);
+        defer result.deinit(gpa);
+        try std.testing.expectEqual(42, result.value(0, 0).i64);
+    }
     try remove(gpa, io, tmp.dir, &.{ 9, 12, 13 });
     const after = try usage(gpa, io, tmp.dir);
     try std.testing.expectEqual(0, after.unique_bytes);
-    try std.testing.expect(after.unreferenced_bytes >= before.unreferenced_bytes + bytes.len);
+    try std.testing.expect(after.unreferenced_bytes >= compacted.unreferenced_bytes + bytes.len);
 }
 
 test "index grows beyond a page and retained blocks outlive their original snapshot" {
@@ -675,12 +763,18 @@ test "index grows beyond a page and retained blocks outlive their original snaps
     try std.testing.expect(both.metadata_bytes > retained.metadata_bytes + index.start / 2);
     try std.testing.expectEqual(both.unique_bytes, retained.unique_bytes);
     try std.testing.expectEqual(0, retained.shared_bytes);
+    try std.testing.expect(try compact(gpa, io, tmp.dir));
     try std.testing.expectError(error.UnknownRun, openRun(gpa, io, filename, first.id));
     var db = try open(gpa, io, filename);
     defer db.deinit();
     const entry = db.find("answer").?;
     try std.testing.expectEqual(first.id, entry.version);
-    try std.testing.expectEqual(first.entries[0].blocks[0].offset, entry.blocks[0].offset);
+    try std.testing.expectEqualStrings("next", db.model);
+    try std.testing.expectEqual(513, db.id);
+    var writer = try begin(gpa, io, filename);
+    defer writer.deinit();
+    try std.testing.expectEqual(514, writer.id);
+    try std.testing.expectEqual(first.id, (try writer.cached("answer", key)).?.version);
     var loaded = try db.load(gpa, entry);
     defer loaded.deinit(gpa);
     try std.testing.expectEqual(42, loaded.value(0, 0).i64);

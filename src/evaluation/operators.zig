@@ -60,7 +60,16 @@ pub fn physicalColumns(a: Allocator, columns: []const Plan.Column, guarded: bool
     return result;
 }
 
+pub const InputSize = struct {
+    operator: Plan.OpId,
+    source: []const u8,
+    relation: ?[]const u8,
+    rows: u64,
+};
+
 pub const Options = struct {
+    /// When tracing a rule, record the sizes of the scans actually opened.
+    inputs: ?*std.ArrayList(InputSize) = null,
     batch_size: usize,
     disk_buffer: Relation.DiskIterator.BufferOptions = .{},
     delta_scan: ?Plan.OpId = null,
@@ -91,6 +100,7 @@ pub const Graph = struct {
     options: Options,
     root: *Operator,
     joins: std.ArrayList(*Join) = .empty,
+    traced_leapfrogs: std.ArrayList(*Leapfrog) = .empty,
     reductions: std.ArrayList(*Reduce) = .empty,
     /// The sorts that make projections distinct (`Project.distinct`).
     sorts: std.ArrayList(*Sort) = .empty,
@@ -128,6 +138,7 @@ pub const Graph = struct {
     }
 
     pub fn deinit(graph: *Graph) void {
+        for (graph.traced_leapfrogs.items) |join| join.endSpan();
         for (graph.disks.items) |disk| disk.deinit();
         for (graph.buffers.items) |relation| relation.deinit(graph.gpa);
         for (graph.decisions.items) |decisions| if (decisions.rows) |*rows| rows.deinit(graph.gpa);
@@ -135,6 +146,7 @@ pub const Graph = struct {
         for (graph.reductions.items) |reduce| reduce.deinit(graph.gpa);
         for (graph.sorts.items) |sort| sort.deinit(graph.gpa);
         for (graph.joins.items) |join| {
+            join.endSpan();
             if (join.index) |*index| index.deinit(graph.gpa);
             if (join.build) |*relation| relation.deinit(graph.gpa);
         }
@@ -381,6 +393,15 @@ pub const Graph = struct {
                     node.data.scan.position = morsel.start;
                     node.data.scan.end = morsel.end;
                 };
+                if (graph.options.inputs) |inputs| try inputs.append(graph.gpa, .{
+                    .operator = id,
+                    .source = @tagName(definition.source),
+                    .relation = if (definition.source == .relation and graph.options.program != null)
+                        graph.options.program.?.relations[definition.source.relation].name
+                    else
+                        null,
+                    .rows = node.data.scan.end - node.data.scan.position,
+                });
                 if (source == .relation or source == .disk) {
                     const scan = &node.data.scan;
                     @memset(scan.mapping, std.math.maxInt(usize));
@@ -1502,6 +1523,7 @@ pub const Operator = struct {
     }
 
     pub fn next(op: *Operator, graph: *Graph) Error!?Batch {
+        if (progress.evaluation) |timer| timer.check(false);
         const status = progress.startTransient(@tagName(op.data), 0);
         defer status.end();
         switch (op.data) {
@@ -2336,6 +2358,9 @@ pub const Join = struct {
     provisional: ?Plan.OpRange = null,
     /// Left rows seen, to settle `provisional`.
     probe_rows: u64 = 0,
+    span: ?progress.Stream = null,
+    output_rows: u64 = 0,
+    batches: usize = 0,
     /// Read the probe side even when the build side is empty: a key reads a
     /// value computed with a partial operation, so the empty side does not
     /// guard it (`Plan.Operator.Join.partial_keys`).
@@ -2426,9 +2451,31 @@ pub const Join = struct {
         return count;
     }
 
+    fn endSpan(join: *Join) void {
+        const span = join.span orelse return;
+        span.end(.{
+            .probe_rows = join.probe_rows,
+            .build_rows = if (join.borrowed) |batch| batch.row_count else if (join.build) |build| build.row_count else 0,
+            .output_rows = join.output_rows,
+            .batches = join.batches,
+            .complete = join.done,
+        });
+        join.span = null;
+    }
+
     pub fn next(join: *Join, graph: *Graph) Error!?Batch {
         if (join.done) return null;
+        defer if (join.done) join.endSpan();
         if (join.index == null) {
+            const cross = !join.anti and join.keys.len == 0;
+            join.span = progress.Stream.start(if (join.anti) "Anti join" else if (cross) "Cross product" else "Hash join", .{
+                .keys = join.keys.len,
+                .probe_bound = join.left.rowBound(),
+                .build_bound = join.right.rowBound(),
+                .probe_columns = join.left.columns.len,
+                .build_columns = join.right.columns.len,
+            });
+            if (cross) if (progress.evaluation) |timer| timer.crossProduct(join.left.rowBound(), join.right.rowBound());
             const block = profile.beginBlock("eval.join_build");
             defer profile.endBlock(block);
             if (join.right.data == .scan) {
@@ -2447,7 +2494,8 @@ pub const Join = struct {
             if (!join.anti and batch.row_count == 0) {
                 join.done = true;
                 var probed = false;
-                if (join.drain) while (try join.left.next(graph)) |_| {
+                if (join.drain) while (try join.left.next(graph)) |batch_left| {
+                    join.probe_rows += batch_left.row_count;
                     probed = true;
                 };
                 // Every group of the aggregate may lack a value; its rows
@@ -2517,6 +2565,8 @@ pub const Join = struct {
                     }
                 },
             };
+            join.output_rows += count;
+            join.batches += 1;
             return join.output.batch(count);
         }
     }

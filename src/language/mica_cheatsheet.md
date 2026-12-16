@@ -186,7 +186,7 @@ describes them:
     .solver = .highs,             // or .gurobi
     .solver_options = .{"time_limit=60"},
     .solver_files = .{ .model = .lp, .solution = true },  // runs always keep the log
-    .keep_runs = 50,              // retain 50 finished runs in .mica/mica.db
+    .keep_runs = 50,              // retain 50 finished runs; compact after pruning
     .max_rounds = 50,             // most solves of a run with lazy requirements
     .profiles = .{ .{ .name = "quick", .solver_options = .{"time_limit=5"} } },
 }
@@ -195,9 +195,10 @@ describes them:
 ## Commands
 
 ```sh
+mica version                    # version and short Git commit
 mica init                       # src/model.mica and a commented mica.zon
 mica build [--profile quick]    # model and output errors, without solving
-mica build run                  # solve mica.zon's model, print its outputs
+mica build run                  # outputs on stdout; size, timings and slow steps on stderr
 mica build run --profile quick  # apply a named profile from mica.zon
 mica run model.mica             # solve one file without mica.zon; saves no run
 mica run --jsonl model.mica     # its outputs as JSON lines, one object per row

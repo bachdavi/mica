@@ -10,6 +10,9 @@ pub const Dump = enum { air, plan };
 
 pub const Command = union(enum) {
     pub const help = usage;
+    version: struct {
+        pub const help = "mica version - print the Mica version and Git commit\n";
+    },
     init: struct {
         pub const help =
             \\NAME
@@ -135,6 +138,7 @@ pub const Command = union(enum) {
             \\
             \\    .keep_runs = 20
             \\        After each run, delete the oldest runs beyond this many.
+            \\        Compact the database after pruning if no other writer is active.
             \\
             \\    .max_rounds = 50
             \\        The most solves of one run. A model with lazy requirements
@@ -280,6 +284,7 @@ const usage =
     \\    inline data, or DuckDB tables and CSV files listed in mica.zon.
     \\
     \\COMMANDS
+    \\    version             Print the Mica version and Git commit.
     \\    init                Create a project in the current directory.
     \\    build               Check the model without solving it.
     \\    build run           Solve the model and save its results.
@@ -428,7 +433,8 @@ const run_usage =
     \\    decisions at their solved values, printed, and saved as CSV.
     \\
     \\    Standard output carries only the outputs' tables; the run summary
-    \\    (run ID, status, objective) and diagnostics go to standard error.
+    \\    (run ID, model size, status, objective, phase timings) and
+    \\    diagnostics go to standard error.
     \\    For one output as CSV or JSON lines, use mica query --csv <output>.
     \\
     \\OPTIONS

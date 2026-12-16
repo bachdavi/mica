@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 const Env = @import("Env.zig");
 const commands = @import("commands.zig");
 const Artifact = @import("../Artifact.zig");
+const DatabaseFile = @import("../storage/DatabaseFile.zig");
 const ProjectConfig = @import("../ProjectConfig.zig");
 const Air = @import("../language/Air.zig");
 const Plan = @import("../planning/Plan.zig");
@@ -56,6 +57,7 @@ pub fn run(env: *const Env, dir: std.Io.Dir, command: Command, options: Options)
     @memcpy(roots[1..], config.include);
     var compilation: Compilation = undefined;
     defer compilation.deinit();
+    const started: std.Io.Timestamp = .now(io, .awake);
     const compiled = try compilation.init(gpa, a, io, .{
         .dir = dir,
         .roots = roots,
@@ -65,6 +67,7 @@ pub fn run(env: *const Env, dir: std.Io.Dir, command: Command, options: Options)
         .analyze_only = options.dump == .air,
     }, err);
     if (!compiled) return 1;
+    const compilation_seconds = execute.secondsSince(io, started);
     if (options.dump == .air) {
         try compilation.air.?.render(out);
         return 0;
@@ -115,11 +118,24 @@ pub fn run(env: *const Env, dir: std.Io.Dir, command: Command, options: Options)
         try err.writeByte('\n');
     } else if (options.profile) |profile| try err.print("Profile: {s}\n", .{profile});
     if (!options.in_memory) try err.print("Run: {s}\n", .{artifact.id});
+    try err.print("Compilation time: {f}\n", .{execute.Seconds{ .value = compilation_seconds }});
     const status = try execute.run(gpa, io, &compilation, &config, &artifact, options.format, out, err);
     artifact.release();
     if (config.keep_runs) |keep| {
+        // Even a failed run may still hold a writer reservation.
+        if (artifact.database) |*db| db.deinit();
+        artifact.database = null;
         const deleted = try Artifact.clean(a, io, dir, .{ .keep = keep });
-        if (deleted != 0) try err.print("Deleted {d} old run{s} (keep_runs = {d}).\n", .{ deleted, if (deleted == 1) "" else "s", keep });
+        if (deleted != 0) {
+            try err.print("Deleted {d} old run{s} (keep_runs = {d}).\n", .{ deleted, if (deleted == 1) "" else "s", keep });
+            const compacting = progress.start("Compacting database", 0);
+            defer compacting.end();
+            const compacted = DatabaseFile.compact(gpa, io, dir) catch |e| {
+                try err.print("Could not compact database: {s}\n", .{@errorName(e)});
+                return status;
+            };
+            if (compacted) try err.writeAll("Compacted .mica/mica.db.\n") else try err.writeAll("Compaction deferred: another writer is active.\n");
+        }
     }
     return status;
 }

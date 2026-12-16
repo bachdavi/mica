@@ -2,6 +2,7 @@
 //! the command in an `Env`. `main.zig` is a thin wrapper that makes the
 //! `Env` for the process and exits with the status `run` returns.
 const std = @import("std");
+const build_info = @import("config");
 const assert = std.debug.assert;
 pub const Env = @import("Env.zig");
 pub const Output = @import("Output.zig");
@@ -29,6 +30,9 @@ pub const docs = struct {
 /// exit status: 0 on success, 1 when the command failed, 2 for invalid
 /// arguments or settings.
 pub fn run(env: *const Env, args: []const []const u8) !u8 {
+    const previous = progress.notices;
+    progress.notices = .{ .io = env.io, .err = env.err };
+    defer progress.notices = previous;
     const a = env.arena;
     const out = env.out;
     const err = env.err;
@@ -50,6 +54,10 @@ pub fn run(env: *const Env, args: []const []const u8) !u8 {
         else => return e,
     };
     switch (command) {
+        .version => {
+            try out.print("mica {s} ({s})\n", .{ build_info.version, build_info.commit });
+            return 0;
+        },
         .init => {
             const folder = std.fs.path.basename(env.cwd_path);
             const name = if (folder.len == 0) "model" else folder;
@@ -423,6 +431,8 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\--- stderr
         \\Project: work
         \\Run: <snap:ignore>
+        \\Compilation time: <snap:ignore>
+        \\Model: 2 variables (0 binary, 2 integer, 0 continuous), 1 constraint, 2 nonzeros
         \\Results: .mica/mica.db
         \\Status: optimal (HiGHS 7)
         \\Solution: optimal
@@ -433,6 +443,7 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
         \\
+        \\Post-solve query time: <snap:ignore>
         \\--- status 0
         \\$ mica build run
         \\plan::production:
@@ -444,6 +455,8 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\--- stderr
         \\Project: work
         \\Run: <snap:ignore>
+        \\Compilation time: <snap:ignore>
+        \\Model: 2 variables (0 binary, 2 integer, 0 continuous), 1 constraint, 2 nonzeros
         \\Results: .mica/mica.db
         \\Status: optimal (HiGHS 7)
         \\Solution: optimal
@@ -454,6 +467,7 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
         \\
+        \\Post-solve query time: <snap:ignore>
         \\--- status 0
         \\$ mica query plan::make
         \\model::plan::make:
@@ -650,6 +664,8 @@ test "boolean conditions distinguish explicit false from absence" {
         \\3  | false | false | true
         \\(3 rows)
         \\--- stderr
+        \\Compilation time: <snap:ignore>
+        \\Model: 0 variables (0 binary, 0 integer, 0 continuous), 0 constraints, 0 nonzeros
         \\Status: optimal (HiGHS 7)
         \\Solution: optimal
         \\Objective: feasibility
@@ -657,6 +673,7 @@ test "boolean conditions distinguish explicit false from absence" {
         \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
         \\
+        \\Post-solve query time: <snap:ignore>
         \\--- status 0
         \\
     ).diff(log.written());
@@ -687,6 +704,8 @@ test "a file runs on its own, in memory" {
         \\--- status 2
         \\$ mica run --objective high model.mica
         \\--- stderr
+        \\Compilation time: <snap:ignore>
+        \\Model: 1 variable (0 binary, 0 integer, 1 continuous), 0 constraints, 0 nonzeros
         \\Status: optimal (HiGHS 7)
         \\Solution: optimal
         \\Objective: high (maximize)
@@ -722,6 +741,8 @@ test "a file's outputs print as JSON lines" {
         \\{"relation":"named","k":1,"text":"a | b","value":4}
         \\{"relation":"named","k":2,"text":"c, \"d\"","value":4}
         \\--- stderr
+        \\Compilation time: <snap:ignore>
+        \\Model: 1 variable (0 binary, 0 integer, 1 continuous), 0 constraints, 0 nonzeros
         \\Status: optimal (HiGHS 7)
         \\Solution: optimal
         \\Objective: high (maximize)
@@ -730,6 +751,7 @@ test "a file's outputs print as JSON lines" {
         \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
         \\
+        \\Post-solve query time: <snap:ignore>
         \\--- status 0
         \\
     ).diff(log.written());

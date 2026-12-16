@@ -112,6 +112,18 @@ fn check(plan: *const Plan, state: *const Database, options: Options) Error!void
 /// Evaluates one stage over the stages before it, to its fixed point.
 fn executeStage(gpa: Allocator, plan: *const Plan, state: *Database, stage: Plan.Stage, options: Options) Error!void {
     if (stage.initial_rules.len == 0) return;
+    const name = plan.relations[stage.relations[0]].name;
+    var timer = progress.Evaluation.init(name);
+    const previous = progress.evaluation;
+    progress.evaluation = &timer;
+    defer progress.evaluation = previous;
+    defer timer.check(true);
+    const stage_status = progress.startWith(name, 0, .{ .recursive = stage.recursive, .relations = stage.relations.len, .rules = stage.initial_rules.len });
+    defer {
+        var rows: u64 = 0;
+        for (stage.relations) |id| rows += state.relations[id].row_count;
+        stage_status.endWith(.{ .output_rows = rows });
+    }
     if (!stage.recursive and stage.initial_rules.len == 1) if (snapshotEntry(plan, state, stage.initial_rules[0])) |entry| {
         const block_load = profile.beginBlock("eval.load_entry");
         defer profile.endBlock(block_load);
@@ -127,8 +139,6 @@ fn executeStage(gpa: Allocator, plan: *const Plan, state: *Database, stage: Plan
         try checkKeys(gpa, plan, state, stage, options.duplicates, options.failed);
         return;
     };
-    const stage_status = progress.start(plan.relations[stage.relations[0]].name, 0);
-    defer stage_status.end();
     const stage_block = profile.beginBlock("eval.stage");
     defer profile.endBlock(stage_block);
     var runtime: Runtime = .{ .gpa = gpa, .plan = plan, .state = state, .stage = stage, .batch_size = options.batch_size, .disk_buffer = options.disk_buffer, .grounding = options.grounding, .undefined_rows = options.undefined_rows, .failed = options.failed };
@@ -484,8 +494,18 @@ const Runtime = struct {
         const block = profile.beginBlock("eval.rule");
         defer profile.endBlock(block);
         const rule = rt.plan.rules[rule_id];
-        const status = progress.start(rt.plan.relations[rule.target].name, 0);
-        defer status.end();
+        const candidate = &candidates[rt.localIndex(rule.target)];
+        const before = candidate.row_count;
+        var batches: usize = 0;
+        var inputs: std.ArrayList(operators.InputSize) = .empty;
+        defer inputs.deinit(rt.gpa);
+        const status = progress.startWith(rt.plan.relations[rule.target].name, 0, .{
+            .rule = rule_id,
+            .delta_scan = delta_scan,
+            .columns = candidate.schema.len,
+            .operator = @tagName(rt.plan.graph.get(rule.root).data),
+        });
+        defer status.endWith(.{ .inputs = inputs.items, .output_rows = candidate.row_count - before, .batches = batches });
         // A `choose` rule's keys are its instance domain (see `operators.Decisions`).
         var domain: ?Relation = if (rt.plan.graph.get(rule.root).data == .decisions and rt.grounding != null)
             try model.decisionDomain(rt.gpa, rt.plan, rt.state, rt.grounding.?, .{ .batch_size = rt.batch_size, .disk_buffer = rt.disk_buffer }, rule)
@@ -493,6 +513,7 @@ const Runtime = struct {
             null;
         defer if (domain) |*keys| keys.deinit(rt.gpa);
         var graph = try operators.Graph.init(rt.gpa, rt.plan.graph, rt.state, rule.root, .{
+            .inputs = if (progress.spans != null) &inputs else null,
             .batch_size = rt.batch_size,
             .disk_buffer = rt.disk_buffer,
             .delta_scan = delta_scan,
@@ -503,7 +524,6 @@ const Runtime = struct {
             .decision_domain = if (domain) |*keys| keys else null,
         });
         defer graph.deinit();
-        const candidate = &candidates[rt.localIndex(rule.target)];
         var adapter = try Adapter.init(rt.gpa, rt.plan.relations[rule.target], rt.plan.graph.get(rule.root), rt.batch_size, rt.grounding);
         defer adapter.deinit(rt.gpa);
         const preserve_order = candidate.row_count == 0 and graph.root.sortedUnique() and adapter.lifts.len == 0;
@@ -511,7 +531,10 @@ const Runtime = struct {
             const count = std.math.cast(usize, rows) orelse return error.TooManyRows;
             try candidate.ensureTotalCapacityPrecise(rt.gpa, std.math.add(usize, candidate.row_count, count) catch return error.TooManyRows);
         }
-        while (try graph.next()) |batch| try candidate.appendBatch(rt.gpa, try adapter.adapt(batch));
+        while (try graph.next()) |batch| {
+            try candidate.appendBatch(rt.gpa, try adapter.adapt(batch));
+            batches += 1;
+        }
         if (preserve_order) candidate.sorted_unique = true;
     }
 

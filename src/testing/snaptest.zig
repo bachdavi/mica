@@ -159,7 +159,7 @@ fn equal_excluding_ignored(got: []const u8, snapshot: []const u8) bool {
 
     var got_rest = got;
     var snapshot_rest = snapshot;
-    for (0..10) |_| {
+    while (true) {
         // Cut the part before the first ignore, it should be equal between two strings...
         const common_prefix, snapshot_rest = stdx.cut(snapshot_rest, "<snap:ignore>") orelse break;
         got_rest = stdx.cut_prefix(got_rest, common_prefix) orelse return false;
@@ -174,7 +174,7 @@ fn equal_excluding_ignored(got: []const u8, snapshot: []const u8) bool {
         // If <snap:ignore> matched an empty string, or several lines, report it as an error.
         if (ignored.len == 0) return false;
         if (std.mem.indexOfScalar(u8, ignored, '\n') != null) return false;
-    } else @panic("more than 10 ignores");
+    }
 
     return std.mem.eql(u8, got_rest, snapshot_rest);
 }

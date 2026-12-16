@@ -16,6 +16,9 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     // The mica version, which `mica init` writes into a new mica.zon.
     options.addOption([]const u8, "version", manifest.version);
+    var exit_code: u8 = undefined;
+    const commit = b.runAllowFail(&.{ "git", "rev-parse", "--short", "HEAD" }, &exit_code, .ignore) catch "unknown";
+    options.addOption([]const u8, "commit", std.mem.trim(u8, commit, " \r\n"));
     options.addOption(bool, "profiling_enabled", b.option(bool, "profiling_enabled", "Enable profiling") orelse false);
     options.addOption(bool, "profiling_page_faults", b.option(bool, "profiling_page_faults", "Collect per-span minor page faults") orelse false);
     const filters = b.option([]const []const u8, "test-filter", "Run tests matching a filter") orelse &.{};

@@ -479,6 +479,7 @@ test "a run names the failing instances of each conjunct of an expectation, besi
     while (lines.next()) |line| if (!std.mem.startsWith(u8, line, "Run: ")) try messages.writer.print("{s}\n", .{line});
     try snaptest.snap(@src(),
         \\$ mica build run
+        \\Compilation time: <snap:ignore>
         \\src/model.mica:4:40: error: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float)
         \\  |
         \\4 | expect ratio { forall x where p(x) { 6 / x > 2 } }

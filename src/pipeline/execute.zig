@@ -104,7 +104,26 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
     const outcome = while (true) {
         solves += 1;
         artifact.metadata.stage = "solving";
-        const solving = progress.start("Solving", 0);
+        var binary: usize = 0;
+        var integer: usize = 0;
+        for (model.variables) |variable| switch (variable.kind) {
+            .binary => binary += 1,
+            .integer => integer += 1,
+            .continuous => {},
+        };
+        const size = .{
+            .variables = model.variables.len,
+            .binary = binary,
+            .integer = integer,
+            .continuous = model.variables.len - binary - integer,
+            .constraints = model.matrix.lower.len,
+            .nonzeros = model.matrix.values.len,
+        };
+        try err.print("Model: {d} variable{s} ({d} binary, {d} integer, {d} continuous), {d} constraint{s}, {d} nonzero{s}\n", .{
+            size.variables,   plural(size.variables),   size.binary,   size.integer,          size.continuous,
+            size.constraints, plural(size.constraints), size.nonzeros, plural(size.nonzeros),
+        });
+        const solving = progress.startWith("Solving", 0, size);
         const solved = solve.run(gpa, solver, &model, values, chosen) catch |e| {
             solving.end();
             try artifact.failure(@errorName(e));
@@ -113,7 +132,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
             } else try err.print("Solver failed: {s}\n", .{@errorName(e)});
             return 1;
         };
-        solving.end();
+        solving.endWith(.{ .status = solved.result.status, .solve_seconds = solved.result.solve_seconds });
         if (solved.result.solve_seconds) |seconds| solve_seconds = (solve_seconds orelse 0) + seconds;
         // Without a solution nothing is selected: the run ends as solved.
         if (!rounds.active() or !solved.result.has_primal) break solved;
@@ -247,7 +266,9 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
         // Separates the summary from the outputs on a terminal, not in
         // standard output.
         try err.writeByte('\n');
+        const querying: std.Io.Timestamp = .now(io, .awake);
         if (!try evaluateOutputs(gpa, io, compilation, artifact, solved, output_format, out, err) and status == 0) status = 1;
+        try err.print("Post-solve query time: {f}\n", .{Seconds{ .value = secondsSince(io, querying) }});
     }
     return status;
 }
@@ -496,14 +517,14 @@ fn dupeDrops(a: std.mem.Allocator, drops: []const SolverModel.Drop) ![]const Sol
     return copy;
 }
 
-fn secondsSince(io: std.Io, started: std.Io.Timestamp) f64 {
+pub fn secondsSince(io: std.Io, started: std.Io.Timestamp) f64 {
     const ns = @max(0, started.untilNow(io, .awake).toNanoseconds());
     return @as(f64, @floatFromInt(ns)) / std.time.ns_per_s;
 }
 
 /// Formats a duration in seconds as milliseconds below one second, as
 /// seconds below a minute, and as minutes and seconds above.
-const Seconds = struct {
+pub const Seconds = struct {
     value: f64,
 
     pub fn format(seconds: Seconds, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -569,6 +590,7 @@ test "a run solves, prints its summary and outputs, and reports failed expectati
         \\(2 rows)
         \\
         \\--- stderr
+        \\Model: 2 variables (0 binary, 0 integer, 2 continuous), 2 constraints, 2 nonzeros
         \\Status: optimal (HiGHS 7)
         \\Solution: optimal
         \\Objective: cost (minimize)
@@ -585,6 +607,7 @@ test "a run solves, prints its summary and outputs, and reports failed expectati
         \\--+--------
         \\2 | 4
         \\Expectations fail after solving (see above).
+        \\Post-solve query time: <snap:ignore>
         \\--- status 1
         \\
     ));
@@ -607,6 +630,7 @@ test "a run reports infeasible requirements and data errors at the source" {
         \\
     , .{}, snaptest.snap(@src(),
         \\--- stderr
+        \\Model: 1 variable (0 binary, 0 integer, 1 continuous), 1 constraint, 1 nonzero
         \\Status: infeasible (HiGHS 8)
         \\Solution: no feasible solution found.
         \\Objective: feasibility
@@ -686,7 +710,9 @@ test "a lazy requirement is solved again until a solve adds no row" {
         \\3 | 1
         \\(3 rows)
         \\--- stderr
+        \\Model: 3 variables (0 binary, 0 integer, 3 continuous), 0 constraints, 0 nonzeros
         \\Solve 1: lazy requirements add 2 constraint rows
+        \\Model: 3 variables (0 binary, 0 integer, 3 continuous), 2 constraints, 2 nonzeros
         \\Status: optimal (HiGHS 7)
         \\Solves: 2
         \\Solution: optimal
@@ -696,12 +722,14 @@ test "a lazy requirement is solved again until a solve adds no row" {
         \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
         \\
+        \\Post-solve query time: <snap:ignore>
         \\--- status 0
         \\
     ));
     // One solve is not enough.
     try expectRun(model, .{ .max_rounds = 1 }, snaptest.snap(@src(),
         \\--- stderr
+        \\Model: 3 variables (0 binary, 0 integer, 3 continuous), 0 constraints, 0 nonzeros
         \\Solve 1: lazy requirements add 2 constraint rows
         \\Lazy requirements still add constraint rows after 1 solve (max_rounds in mica.zon), so the last solution does not satisfy them.
         \\--- status 1
