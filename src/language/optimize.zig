@@ -1228,6 +1228,22 @@ const Rewriter = struct {
 
     const Definer = struct { clause: usize, variable: Ref, term: Ref };
 
+    fn readsPartial(r: *const Rewriter, ref: Ref) bool {
+        const Search = struct {
+            r: *const Rewriter,
+            found: bool = false,
+            fn visit(s: *@This(), operand: Ref) void {
+                if (s.found) return;
+                if (s.r.partial[operand]) {
+                    s.found = true;
+                } else visitOperands(s.r.input[operand].data, s);
+            }
+        };
+        var search: Search = .{ .r = r };
+        search.visit(ref);
+        return search.found;
+    }
+
     /// Rewrite the conjunction at `ref` (a single clause when not an `and`).
     /// `locals` are the variables of the `exists` whose body it is, which
     /// propagation may eliminate.
@@ -1238,6 +1254,7 @@ const Rewriter = struct {
         // Equalities defining a variable, in clause order. A later one may
         // define the term of an earlier one; `resolve` follows the chain.
         var definers: std.ArrayList(Definer) = .empty;
+        var reads_partial: ?bool = null;
         defer for (definers.items) |definer| {
             r.substitutes[definer.variable] = null;
         };
@@ -1259,6 +1276,13 @@ const Rewriter = struct {
             else if (isVariable(r.input[lhs].data)) lhs else rhs;
             const term = if (variable == lhs) rhs else lhs;
             if (!r.propagates(variable, term)) continue;
+            // A test of an outer variable in an existential that reads a
+            // partial result is not a candidate generator. Substituting the
+            // test into a scan would make it guard the outer operation.
+            if (locals.len != 0 and !contains(locals, variable)) {
+                if (reads_partial == null) reads_partial = r.readsPartial(ref);
+                if (reads_partial.?) continue;
+            }
             assert(r.substitutes[variable] == null and r.resolve(term) == term);
             r.substitutes[variable] = term;
             try definers.append(r.local, .{ .clause = i, .variable = variable, .term = term });

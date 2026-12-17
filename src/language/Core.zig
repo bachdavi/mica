@@ -1345,8 +1345,8 @@ test "an objective is its value, a term" {
         \\minimize scaled { 2.0 * sum { x for k, x where (k, x) in buy } + 1.0 }
         \\define first -> (value: f64) { (1, value) in price }
         \\define zero -> (value: f64) { true in ok and value = 0.0 }
-        \\minimize mixed { spend[] + first[] }
-        \\minimize constant { zero[] }
+        \\minimize mixed { spend + first }
+        \\minimize constant { zero }
     ));
 }
 
@@ -1745,7 +1745,7 @@ test "a read is the value of the row with its keys, joined to the formula around
         \\define tax(s: Site) -> (t: f64) { ("n", 0.5) }
         \\define base -> (v: f64) { v = 1.0 }
         \\choose x(s: Site) -> (v: continuous) { s in Site and v <= cost[s] }
-        \\define total(s: Site) -> (t: f64) { s in Site and t = x[s] * tax[s] + base[] }
+        \\define total(s: Site) -> (t: f64) { s in Site and t = x[s] * tax[s] + base }
         \\define cheap(s: Site) { s in Site and not cost[s] > 3.0 }
         \\define filled(s: Site, c: f64) { s in Site and c = tax[s as Site] orelse 0.0 }
         \\define root(s: Site, r: f64) { s in Site and r = std::math::sqrt(s.cap) + std::math::max(s.cap, 1.0) }
@@ -1808,7 +1808,7 @@ test "`in` binds every column of a relation, or its keys" {
 
 test "a max or min bounding a requirement is one constraint per element; abs, max and min of two bound by parts" {
     try snaptest.snapOwned(@src(),
-        \\define $range82($value: i64)
+        \\define $range80($value: i64)
         \\  facts
         \\
         \\define item(i: i64, w: f64)
@@ -1830,7 +1830,7 @@ test "a max or min bounding a requirement is one constraint per element; abs, ma
         \\  domain: top$domain(i)
         \\
         \\define bottom$domain(k: i64, i: i64)
-        \\  body: $range82(k) and exists $other { item(i, $other) } and i != k
+        \\  body: $range80(k) and exists $other { item(i, $other) } and i != k
         \\
         \\require bottom(k: i64, i: i64)
         \\  body: bottom$domain(k, i) and exists $read, $read { peak($read) and x(i, $read) and $read <= $read }
@@ -1858,10 +1858,10 @@ test "a max or min bounding a requirement is one constraint per element; abs, ma
         \\define item(i: i64) -> (w: f64) { (1, 2.0); (2, 3.0) }
         \\choose x(i: i64) -> (v: continuous) { i in item }
         \\choose peak -> (v: continuous);
-        \\require top { peak[] >= max { item[i] * x[i] for i where i in item } }
-        \\require bottom { forall k in 1..3 { min { x[i] for i where i in item and i != k } >= peak[] } }
-        \\require near { forall i in item { peak[] >= std::math::abs(x[i] - item[i]) } }
-        \\require under { forall i in item { x[i] <= std::math::min(item[i], peak[]) } }
+        \\require top { peak >= max { item[i] * x[i] for i where i in item } }
+        \\require bottom { forall k in 1..3 { min { x[i] for i where i in item and i != k } >= peak } }
+        \\require near { forall i in item { peak >= std::math::abs(x[i] - item[i]) } }
+        \\require under { forall i in item { x[i] <= std::math::min(item[i], peak) } }
         \\define data(m: f64) { m = max { w for i, w where (i, w) in item } orelse 0.0 }
     ));
 }

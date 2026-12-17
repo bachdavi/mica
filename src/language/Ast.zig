@@ -221,6 +221,8 @@ pub const Error = struct {
         /// `minimize cost { a + b for a, b where ... }`: an objective is a term.
         objective_formula,
         empty_definition_head,
+        empty_decision_head,
+        empty_read,
         /// `require name(...)` or `expect name(...)`: neither has a head.
         instances_head,
         /// `forall a, b in relation`: several variables need parentheses.
@@ -470,7 +472,6 @@ pub fn lastToken(tree: *const Ast, index: Node.Index) TokenIndex {
                 const items = tree.span(n.data.extra_range);
                 if (items.len == 0) return n.main_token + offset;
                 if ((n.tag == .row and tree.tokenTag(n.main_token) == .paren_open) or n.tag == .tuple) offset += 1;
-                if (n.tag == .relation_name and tree.tokenTag(tree.lastToken(items[items.len - 1]) + 1) == .bracket_close) offset += 1;
                 current = items[items.len - 1];
             },
             .call, .read => return n.data.call.end + offset,
@@ -547,6 +548,8 @@ pub fn renderError(tree: *const Ast, diagnostic: Error, writer: *std.Io.Writer) 
     switch (diagnostic.tag) {
         .invalid_token => return writer.writeAll("invalid token"),
         .empty_definition_head => return writer.writeAll("a relation needs at least one column; for a condition write `define ready -> bool { ... }`"),
+        .empty_decision_head => return writer.writeAll("omit the empty key list for a scalar decision, e.g. `choose x -> binary;`"),
+        .empty_read => return writer.writeAll("brackets require a key; read a scalar by name, e.g. `fee`"),
         .forall_domain => return writer.writeAll("a `forall` states its domain: forall x in relation { ... }, or forall x, y where formula { ... }"),
         .binder_term => return writer.writeAll("`forall`, `exists` and `for` declare variables: write names here, e.g. forall k in r { ... } or forall (a, b) in r { ... }; to test a term, write `k + 1 in r` as a formula, e.g. after `where`"),
         .reducer_default_inside => return writer.writeAll("a reducer's default follows its braces: `min { ... } orelse 0.0`"),
@@ -573,7 +576,7 @@ pub fn renderError(tree: *const Ast, diagnostic: Error, writer: *std.Io.Writer) 
         .expected_token => tokenSymbol(diagnostic.expected_tag.?),
         .expected_literal => "literal",
         .expected_term => "identifier or literal",
-        .empty_definition_head, .invalid_token, .file_module_qualified, .rows_need_headless, .objective_head, .objective_formula, .instances_head, .tuple_parentheses, .forall_domain, .binder_term, .reducer_default_inside, .reducer_for, .empty_rows, .missing_parameter_type, .typed_external_column, .default_parentheses => unreachable,
+        .empty_definition_head, .empty_decision_head, .empty_read, .invalid_token, .file_module_qualified, .rows_need_headless, .objective_head, .objective_formula, .instances_head, .tuple_parentheses, .forall_domain, .binder_term, .reducer_default_inside, .reducer_for, .empty_rows, .missing_parameter_type, .typed_external_column, .default_parentheses => unreachable,
     };
     const found = tree.tokenTag(diagnostic.token);
     try writer.print("expected {s}, found {s}", .{ expected, tokenSymbol(found) });
@@ -675,8 +678,8 @@ test "model declaration views preserve keys decisions and exact source ranges" {
         \\choose timing(t: i64) -> (start: continuous, end: continuous) { t in task }
         \\choose scalar -> (x: integer);
         \\require bound { exists x { x in scalar and x >= 0 } }
-        \\minimize cost { scalar[] }
-        \\maximize reward { scalar[] }
+        \\minimize cost { scalar }
+        \\maximize reward { scalar }
         \\define worker(w: i64) { @"duckdb://planning.workers"(w, _, 1) }
         \\require ordered { forall t in task { exists s, e { (t, s, e) in timing and e >= s } } }
     ;

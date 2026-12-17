@@ -39,7 +39,7 @@ const seeds = [_][]const u8{
     "choose v(k: i64) -> (x: continuous) { k in 0..3 } require bad(k: i64) { exists x { (k,x) in v and x>=0.0 } }",
     "choose v(k: i64) -> (x: continuous) { k in 0..3 } require r { forall k where (k,_) in v { k > 1 implies exists x { (k,x) in v and x>=0.0 } } }",
     "define d { 0..3 } choose v(k: i64) -> (x: continuous) { k in d } require bad { forall k in d { exists x { (k,x) in v and x>=0.0 } } and forall k in d { exists x { (k,x) in v and x<=1.0 } } }",
-    "choose x -> (v: continuous); minimize cost { x[] } maximize other { x[]*2.0 }",
+    "choose x -> (v: continuous); minimize cost { x } maximize other { x*2.0 }",
     "define p(x: string) { @\"duckdb://schema.table\"(x, _) }",
     "define d(x: i64) { x in 0..3 } define all -> bool { forall x in d {x in d} }",
     "define d { 0; 1 } function flip(b: bool) -> bool { not b } define ok(i in d) -> bool { flip(i = 0) }",

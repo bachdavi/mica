@@ -164,6 +164,7 @@ pub const Command = union(enum) {
         profile: ?[]const u8 = null,
     },
     query: Query,
+    explain: Explain,
     runs: struct {
         pub const help =
             \\NAME
@@ -257,6 +258,56 @@ pub const Command = union(enum) {
         pub const help = run_usage;
         profile: ?[]const u8 = null,
     };
+    pub const Explain = struct {
+        pub const help =
+            \\NAME
+            \\    mica explain - inspect a saved model, solution or alternative
+            \\
+            \\SYNOPSIS
+            \\    mica explain [options] [target]
+            \\    mica explain --resolve <condition>
+            \\
+            \\    Give a declaration, a literal-key instance, a Mica expression or
+            \\    infeasibility. Quote expressions to protect them from the shell.
+            \\    Without a target, enter one per line until quit or EOF.
+            \\
+            \\OPTIONS
+            \\    --run <id|path>       Select a saved run (default: latest).
+            \\    --baseline <id|path>  Compare with another run.
+            \\    --view grouped        Total solver terms by decision name.
+            \\    --view source         Evaluate source calculations instead of terms.
+            \\    --limit <n>           Items per collection (default 10, maximum 100).
+            \\    --depth <n>           Expansion depth (default 2, range 0..16).
+            \\    --jsonl               One JSON object per successful question.
+            \\    --resolve             Solve one condition using the saved backend's
+            \\                          defaults and saved inputs. No baseline.
+            \\
+            \\EXAMPLES
+            \\    mica explain plan::profit --view grouped
+            \\    mica explain 'plan::capacity["A"]'
+            \\    mica explain 'plan::make["A", 1] >= 10' --resolve
+            \\
+        ;
+        run: ?[]const u8 = null,
+        baseline: ?[]const u8 = null,
+        limit: u16 = 10,
+        depth: u8 = 2,
+        view: ?enum { grouped, source } = null,
+        jsonl: bool = false,
+        resolve: bool = false,
+        @"--": void = {},
+        target: ?[]const u8 = null,
+
+        pub const max_nodes = 100;
+
+        pub fn invalid(o: Explain) ?[]const u8 {
+            if (o.limit == 0 or o.limit > max_nodes) return "--limit must be between 1 and 100.";
+            if (o.depth > 16) return "--depth must be between 0 and 16.";
+            if (o.resolve and o.target == null) return "--resolve requires a condition on the command line.";
+            if (o.resolve and o.baseline != null) return "Choose either --resolve or --baseline.";
+            return null;
+        }
+    };
     pub const Query = struct {
         pub const help = query_usage;
         run: ?[]const u8 = null,
@@ -269,6 +320,18 @@ pub const Command = union(enum) {
         csv: bool = false,
         @"--": void = {},
         names: []const []const u8 = &.{},
+
+        pub fn invalid(o: Query) ?[]const u8 {
+            const code = o.expr != null or o.file != null;
+            if ((o.expr != null and o.file != null) or (o.list and o.describe) or (code and (o.list or o.describe)))
+                return "Choose one of --list, --describe, --expr or --file.";
+            if (code and o.names.len != 0) return "Give relation names or a query, not both.";
+            if (o.describe and o.names.len != 1) return "--describe needs one relation name.";
+            if (o.jsonl and o.csv) return "Choose either --jsonl or --csv.";
+            if (o.csv and !code and (o.list or o.describe or o.names.len != 1)) return "--csv needs a single table.";
+            if (o.jsonl and !code and !o.list and o.names.len == 0) return "The run overview is text only. Try --list --jsonl.";
+            return null;
+        }
     };
 };
 
@@ -279,51 +342,26 @@ const usage =
     \\SYNOPSIS
     \\    mica <command> [options]
     \\
-    \\DESCRIPTION
-    \\    Write a model, build and solve it, and read its outputs. Models can use
-    \\    inline data, or DuckDB tables and CSV files listed in mica.zon.
-    \\
-    \\COMMANDS
-    \\    version             Print the Mica version and Git commit.
+    \\PROJECT
     \\    init                Create a project in the current directory.
     \\    build               Check the model without solving it.
     \\    build run           Solve the model and save its results.
     \\    run <file>          Solve one file without a project; save nothing.
-    \\    query               Query a saved run in Mica (latest by default).
-    \\    runs [<id>]         List saved runs, or show one.
-    \\    clean               Delete saved runs.
+    \\    fmt                 Format Mica source files.
     \\    config              Show the effective project settings.
     \\
+    \\SAVED RESULTS (latest by default)
+    \\    query [relation]    Inspect a run or print a table.
+    \\    explain [target]    Explain a decision, constraint or expression.
+    \\    runs [<id>]         List saved runs, or show one.
+    \\    clean               Delete saved runs.
+    \\
+    \\REFERENCE
     \\    docs                Read the Mica quick reference; --full for details.
-    \\    fmt                 Format Mica source files.
     \\    skill               Print the bundled agent skill.
+    \\    version             Print the Mica version and Git commit.
     \\
-    \\OPTIONS
-    \\    -h, --help
-    \\        Show help. Use mica <command> --help for command options.
-    \\
-    \\EXAMPLES
-    \\    mica init
-    \\    mica build
-    \\    mica build run --profile quick
-    \\    mica query --list
-    \\
-    \\FILES
-    \\    mica.zon
-    \\        Project settings; see mica config --help. Commands run in
-    \\        the nearest directory with mica.zon, from the current
-    \\        directory upward, so they work from any project subdirectory.
-    \\
-    \\    .mica/mica.db
-    \\        Saved model, inputs, and results for each published run.
-    \\    .mica/runs/<run-id>/
-    \\        Logs, progress spans and exported outputs.
-    \\
-    \\SEE ALSO
-    \\    mica build run --help
-    \\    mica config --help
-    \\    mica query --help
-    \\    mica docs
+    \\Run 'mica <command> --help' for options and examples.
     \\
 ;
 
@@ -486,18 +524,11 @@ const query_usage =
     \\
     \\SYNOPSIS
     \\    mica query [options] [<relation>...]
-    \\    mica query [options] --list [<prefix>...]
-    \\    mica query [options] --describe <relation>
-    \\    mica query [options] --expr <mica>
-    \\    mica query [options] --file <path>
     \\
     \\DESCRIPTION
     \\    Explore a run without solving again. With nothing to evaluate,
     \\    show status, objective, counts, and next steps. Relation names
     \\    print whole tables and may omit the model:: prefix.
-    \\
-    \\    The model's own output declarations are evaluated by
-    \\    mica build run; use query for questions they do not answer.
     \\
     \\    The model is in scope under model::, with decisions at their saved
     \\    values and objectives as one-value relations. Solve results are

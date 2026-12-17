@@ -793,45 +793,35 @@ pub fn lowerHead(a: *Analyzer, def: Ast.full.Definition, token: Ast.TokenIndex, 
     if (def.headless) {
         // Rows bind no variables; positional names label the columns.
         for (params, a.inference.columns.items[id], 0..) |*ref, ty, i| ref.* = try a.emit(token, .{ .arg = try std.fmt.allocPrint(a.gpa, "k{d}", .{i}) }, ty);
-    } else if (a.entities.layouts.get(id) != null and def.parameters.len <= a.entities.layouts.get(id).?.len) {
-        // A head of one parameter per key of an entity with a composite
-        // key; a head may also list every column.
-        for (def.parameters, a.entities.layouts.get(id).?[0..def.parameters.len]) |marked, param| {
-            const inner = if (a.tree.nodeTag(marked) == .key_binding) a.tree.nodeData(marked).node else marked;
-            const typed = a.tree.nodeTag(inner) == .typed_binding;
-            const variable = if (typed) a.tree.nodeData(inner).binding.name else inner;
-            const columns = a.inference.columns.items[id][param.column..][0..param.width];
+        return;
+    }
+    const layout = a.entities.layouts.get(id);
+    const require_types = def.kind == .definition and a.options.require_types and !entity_analysis.isEntity(a, named);
+    for (def.parameters, 0..) |marked, i| {
+        // A head can give one parameter per logical key or per physical column.
+        const param: entity_analysis.Param = if (layout != null and def.parameters.len <= layout.?.len) layout.?[i] else .{ .column = @intCast(i) };
+        const columns = a.inference.columns.items[id][param.column..][0..param.width];
+        const inner = if (a.tree.nodeTag(marked) == .key_binding) a.tree.nodeData(marked).node else marked;
+        const binding = if (a.tree.nodeTag(inner) == .typed_binding) a.tree.nodeData(inner).binding else null;
+        const variable = if (binding) |b| b.name else inner;
+        const location = a.tree.nodeMainToken(variable);
+        if (binding) |b| {
             if (param.entity == no_entity) {
-                if (typed) {
-                    const ty = a.tree.nodeData(inner).binding.value;
-                    try Types.annotate(a, columns[0], ty, entity_analysis.entityKey(a, named, param.column));
-                    if (entity_analysis.findEntity(a, entity_analysis.typeText(a, ty))) |entity|
-                        try ranged.append(a.scratch, .{ .entity = entity, .column = param.column, .token = a.tree.nodeMainToken(variable) });
-                }
-                params[param.column] = try Lowering.declare(a, variable, 0, columns[0], true);
-                continue;
-            }
-            if (typed and entity_analysis.compositeType(a, a.tree.nodeData(inner).binding.value) != param.entity)
-                return a.fail(.type_mismatch, a.tree.nodeMainToken(a.tree.nodeData(inner).binding.value), "parameter '{s}' of '{s}' holds keys of {s} in its first head", .{ a.tree.tokenSlice(a.tree.nodeMainToken(variable)), a.builder.relations.items[id].name, a.entities.types.items[param.entity].name });
+                try Types.annotate(a, columns[0], b.value, entity_analysis.entityKey(a, named, param.column));
+            } else if (entity_analysis.compositeType(a, b.value) != param.entity)
+                return a.fail(.type_mismatch, a.tree.nodeMainToken(b.value), "parameter '{s}' of '{s}' holds keys of {s} in its first head", .{ a.tree.tokenSlice(location), a.builder.relations.items[id].name, a.entities.types.items[param.entity].name });
+            if (entity_analysis.findEntity(a, entity_analysis.typeText(a, b.value))) |entity|
+                try ranged.append(a.scratch, .{ .entity = entity, .column = param.column, .token = location });
+        } else if (require_types and a.tree.nodeData(inner) != .binding and a.inference.missing_head_type == null) {
+            a.inference.missing_head_type = .{ .token = location, .ty = columns[0] };
+        }
+        if (param.entity != no_entity) {
             const parts = try Lowering.declareComposite(a, variable, 0, param.entity, columns, true);
             @memcpy(params[param.column..][0..param.width], parts);
-            if (typed) try ranged.append(a.scratch, .{ .entity = param.entity, .column = param.column, .token = a.tree.nodeMainToken(variable) });
+            continue;
         }
-    } else for (def.parameters, a.inference.columns.items[id][0..params.len], params, 0..) |marked, ty, *ref, column| {
-        const param = if (a.tree.nodeTag(marked) == .key_binding) a.tree.nodeData(marked).node else marked;
-        const variable = if (a.tree.nodeTag(param) == .typed_binding) blk: {
-            const binding = a.tree.nodeData(param).binding;
-            try Types.annotate(a, ty, binding.value, entity_analysis.entityKey(a, named, column));
-            if (entity_analysis.findEntity(a, entity_analysis.typeText(a, binding.value))) |entity| if (!a.entities.types.items[entity].composite())
-                try ranged.append(a.scratch, .{ .entity = entity, .column = @intCast(column), .token = a.tree.nodeMainToken(binding.name) });
-            break :blk binding.name;
-        } else untyped: {
-            if (def.kind == .definition and a.options.require_types and a.tree.nodeData(param) != .binding and !entity_analysis.isEntity(a, named) and a.tree.tokenTag(token) != .keyword_let and a.inference.missing_head_type == null)
-                a.inference.missing_head_type = .{ .token = a.tree.nodeMainToken(param), .ty = ty };
-            break :untyped param;
-        };
         const anything = allow_anything and Lowering.isAnything(a, variable);
-        ref.* = if (anything) try a.emit(a.tree.nodeMainToken(variable), .{ .arg = "_" }, ty) else try Lowering.declare(a, variable, 0, ty, true);
+        params[param.column] = if (anything) try a.emit(location, .{ .arg = "_" }, columns[0]) else try Lowering.declare(a, variable, 0, columns[0], true);
     }
 }
 
@@ -860,7 +850,7 @@ fn lowerBody(a: *Analyzer, def: Ast.full.Definition, token: Ast.TokenIndex, name
             a.lowering.body_tokens = .{ a.tree.firstToken(body), a.tree.lastToken(body) };
             const keys = a.builder.relations.items[named].key.declared();
             var formula = formula: {
-                if (def.kind == .definition and a.tree.nodeTag(body) == .is_true and params.len > keys.len + 1 and keys.len != 0) {
+                if (def.kind == .definition and a.tree.nodeTag(body) == .is_true and params.len > keys.len + 1 and a.builder.relations.items[named].key != .none) {
                     const expr = a.ungrouped(a.tree.nodeData(body).node);
                     if (try Lowering.recordRead(a, expr) != null)
                         break :formula try Lowering.forwardRecord(a, expr, params[keys.len..]);
@@ -928,7 +918,7 @@ fn rowValue(a: *Analyzer, item: Ast.Node.Index) Error!Ref {
         return a.fail(.type_mismatch, token, "supply each part of a composite key in its own column", .{});
     if (cast_analysis.scalarTarget(a, target)) |ty| {
         const value = a.builder.instructions.items[ref].data.constant;
-        const converted = conversion.constant(.into(ty), value) orelse
+        const converted = try conversion.constantAlloc(a.gpa, .into(ty), value) orelse
             return a.fail(.invalid_literal, token, "cannot convert this literal to {t} in a row", .{ty});
         a.builder.instructions.items[ref].data.constant = converted;
         a.inference.inst_types.items[ref] = try Types.newType(a);
@@ -1105,12 +1095,13 @@ pub fn constantValue(a: *Analyzer, id: RelationId) Error!Value {
         try Types.constrain(a, cell, bit(target), token);
         const value: ?Value = switch (inst.data) {
             .constant => |v| coerceConstant(v, target),
-            .convert => |c| conversion.constant(c.function, a.builder.instructions.items[c.input].data.constant),
+            .convert => |c| try conversion.constantAlloc(a.gpa, c.function, a.builder.instructions.items[c.input].data.constant),
             .add, .subtract, .multiply, .divide, .remainder => |pair| constant_fold.arithmetic(inst.data, a.builder.instructions.items[pair.lhs].data.constant, a.builder.instructions.items[pair.rhs].data.constant),
             else => null,
         };
         inst.data = .{ .constant = value orelse return a.failAt(.invalid_literal, inst.location, "constant expression is undefined or not representable", .{}) };
     }
+    if (typed) try entity_analysis.recordEntityLiteral(a, ref, null);
     constant.value = a.builder.instructions.items[ref].data.constant;
     return constant.value.?;
 }

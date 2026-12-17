@@ -126,7 +126,13 @@ pub const ResultKind = union(enum) {
     }
 };
 pub const Location = struct { line: usize, column: usize, start: usize, end: usize };
-pub const EntityLiteral = struct { entity: RelationId, value: Value, location: Location };
+pub const EntityLiteral = struct {
+    entity: RelationId,
+    value: Value,
+    location: Location,
+    /// An output-only local is checked when that output is evaluated.
+    output: ?RelationId = null,
+};
 pub const IntegrityCheck = struct {
     report: RelationId,
     location: Location,
@@ -181,7 +187,17 @@ pub const Key = union(enum) {
     prefix: u32,
 
     pub fn declared(key: Key) []const u32 {
-        return if (key == .columns) key.columns else &.{};
+        return key.declaredKey() orelse &.{};
+    }
+
+    /// Null for sets and inferred solution-table prefixes. A declared
+    /// scalar has a real key with zero columns.
+    pub fn declaredKey(key: Key) ?[]const u32 {
+        return switch (key) {
+            .none => null,
+            .columns => |cols| cols,
+            .prefix => |width| if (width == 0) &.{} else null,
+        };
     }
 
     pub fn readPrefix(key: Key) ?u32 {
@@ -929,6 +945,8 @@ pub fn reachable(air: *const Air, gpa: Allocator, roots: []const RelationId) All
 /// separate from calls: they don't participate in recursion or scheduling.
 pub fn includeIntegrityRoots(air: *const Air, arena: Allocator, roots: *std.ArrayList(RelationId)) Allocator.Error!void {
     var edges: std.ArrayList(Calls.Edge) = .empty;
+    for (air.entity_literals) |literal| if (literal.output) |output|
+        try edges.append(arena, .{ .from = output, .to = literal.entity });
     for (air.integrity_checks) |check| for (check.owners) |owner|
         try edges.append(arena, .{ .from = owner, .to = check.report });
     for (air.relations, 0..) |relation, id| {
@@ -1218,13 +1236,13 @@ test "entity choices diagnose the original name, type and candidate predicate" {
 
 test "HiGHS eligibility rejects nonlinear AIR before planning" {
     const sources = [_][:0]const u8{
-        "choose x -> (v: continuous); minimize cost { x[]*x[] }",
-        "choose x -> (v: continuous); define square -> (t: f64) { exists v { v in x and t=v*v } } minimize cost { square[] }",
+        "choose x -> (v: continuous); minimize cost { x*x }",
+        "choose x -> (v: continuous); define square -> (t: f64) { exists v { v in x and t=v*v } } minimize cost { square }",
         "choose x -> (v: continuous); require bound { exists v { v in x and 1.0/v>=2.0 } }",
         "choose x -> (v: continuous); require bound { exists v { v in x and v>2.0 } }",
         "choose x -> (v: continuous); require bound { exists v { v in x and not (v<=1.0) } }",
-        "choose x -> (v: continuous); choose b -> (u: binary); require bound { b[] >= 1 implies x[] != 2.0 }",
-        "choose n -> (v: integer); choose x -> (v: continuous); require bound { total[] > 1 } define total -> f64 { n[] + part[] } define part -> f64 { x[] }",
+        "choose x -> (v: continuous); choose b -> (u: binary); require bound { b >= 1 implies x != 2.0 }",
+        "choose n -> (v: integer); choose x -> (v: continuous); require bound { total > 1 } define total -> f64 { n + part } define part -> f64 { x }",
     };
     for (sources) |source| {
         var tree = try Ast.parse(std.testing.allocator, source);
@@ -1240,10 +1258,10 @@ test "HiGHS eligibility rejects nonlinear AIR before planning" {
 test "disjunctions, negations and strict comparisons of integer decisions are eligible" {
     const sources = [_][:0]const u8{
         "choose x -> (v: continuous); require bound { exists v { v in x and (v<=1.0 or v>=2.0) } }",
-        "choose n -> (v: integer); require bound { not (n[] <= 1 and n[] >= -1) }",
-        "choose n -> (v: integer); require bound { n[] != 3 and not (n[] > 7) }",
-        "choose x -> (v: continuous); choose b -> (u: binary); require link { b[] >= 1 implies x[] <= 5.0 }",
-        "choose n -> (v: integer); choose x -> (v: integer); require bound { total[] > 1 } define total -> f64 { n[] + part[] } define part -> f64 { x[] }",
+        "choose n -> (v: integer); require bound { not (n <= 1 and n >= -1) }",
+        "choose n -> (v: integer); require bound { n != 3 and not (n > 7) }",
+        "choose x -> (v: continuous); choose b -> (u: binary); require link { b >= 1 implies x <= 5.0 }",
+        "choose n -> (v: integer); choose x -> (v: integer); require bound { total > 1 } define total -> f64 { n + part } define part -> f64 { x }",
     };
     for (sources) |source| {
         var tree = try Ast.parse(std.testing.allocator, source);
@@ -2028,7 +2046,26 @@ test "constant dependencies, lexical scope and conditional guards" {
     }));
 }
 
-test "a name alone reads a relation without keys, as its brackets do" {
+test "scalar syntax, constant changes and composite heads" {
+    try snaptest.snapOwned(@src(),
+        \\1: syntax_error: 1:39: brackets require a key; read a scalar by name, e.g. `fee`
+        \\2: syntax_error: 1:10: omit the empty key list for a scalar decision, e.g. `choose x -> binary;`
+        \\3: change: 1:12: 'x' is a constant; only relations can be changed
+        \\4: change: 1:12: 'x' is a constant; only relations can be changed
+        \\5: change: 1:12: 'x' is a constant; only relations can be changed
+        \\6: syntax_error: 1:59: head parameter 'n' needs a type; write `n: i64`
+        \\
+    , diagnosticsFor(&.{
+        "define x -> i64 { 1 } output o { v: x[] }",
+        "choose x() -> binary;",
+        "let x = 1; insert x { 2 }",
+        "let x = 1; remove x { 1 }",
+        "let x = 1; update x { 2 }",
+        "entity Op(a:i64,b:i64); define Op { (1,2) } define r(j:Op,n) { j in Op and n = 3 }",
+    }));
+}
+
+test "a name alone reads a scalar" {
     try snaptest.snapOwned(@src(),
         \\relation @0 fee(f64)
         \\relation @1 plan::base(f64)
@@ -2071,7 +2108,7 @@ test "a name alone reads a relation without keys, as its brackets do" {
         \\module plan {
         \\    use fee;
         \\    define base -> (v: f64) { v = 2.0 }
-        \\    define total -> (t: f64) { t = (fee + base) * fee[] }
+        \\    define total -> (t: f64) { t = (fee + base) * fee }
         \\}
     ));
 }
@@ -2480,7 +2517,7 @@ test "expectations that read a decision or the solution hold after solving" {
         \\expect values { forall k in d { x[k] * x[k] <= 4.0 } }
         \\expect keys { forall k where (k, _) in x { k > 1 } }
         \\expect selected { forall k where x[k] > 1.5 { k = 2 } }
-        \\expect derived { total[] <= 3.0 }
+        \\expect derived { total <= 3.0 }
         \\expect parts { forall k in d { k > 0 } and forall k in d { x[k] < 5.0 } }
         \\use solution;
         \\expect solved { "optimal" in solution::status }
@@ -2848,7 +2885,7 @@ test "an objective has no head, and its value is one number" {
         \\4: unbound_variable: 1:46: variable 'v' is not declared; use a head parameter or quantifier
         \\5: syntax_error: 1:48: an objective is one term, without `for` or `where`: add up values over rows in a sum, e.g. minimize cost { fixed + sum { price[k] * buy[k] for k in item } }, and define a relation for anything else
         \\6: type_mismatch: 1:47: incompatible scalar types: f64 and string
-        \\7: invalid_declaration: 1:80: 'cost' is a requirement or objective, not a relation
+        \\7: invalid_declaration: 1:78: 'cost' is a requirement or objective, not a relation
         \\
     , diagnosticsFor(&.{
         "choose x -> (v: continuous); minimize cost(t: f64) { t in x }",
@@ -2856,8 +2893,8 @@ test "an objective has no head, and its value is one number" {
         "choose x -> (v: continuous); minimize cost { v for v }",
         "choose x -> (v: continuous); minimize cost { v }",
         "choose x -> (v: continuous); minimize cost { v where v in x }",
-        "define name -> string { \"a\" } minimize cost { name[] }",
-        "choose x -> (v: continuous); minimize cost { x[] } define twice(t: f64) { t in cost }",
+        "define name -> string { \"a\" } minimize cost { name }",
+        "choose x -> (v: continuous); minimize cost { x } define twice(t: f64) { t in cost }",
     }));
 }
 
@@ -3192,7 +3229,7 @@ test "model declarations and external columns retain their meaning in AIR" {
         \\    }
         \\} }
         \\minimize cost { sum { selected for w, selected where (w, selected) in assigned } }
-        \\maximize budget { limit[] }
+        \\maximize budget { limit }
     ));
 }
 
@@ -3465,7 +3502,7 @@ test "model compiler allocation failures and borrowed source teardown" {
                     \\            (id, selected, amount) in assigned and adjusted = offset(amount) and adjusted >= selected
                     \\        }
                     \\    } }
-                    \\    minimize cost { scalar[] }
+                    \\    minimize cost { scalar }
                     \\}
                 , 0);
                 defer gpa.free(source);
@@ -3608,7 +3645,7 @@ test "reads, key iteration and bounding reducers: diagnostics" {
         \\1: arity_mismatch: 1:216: 'pair' has 2 columns, and 2 are given in the brackets, which leaves no value to read; test membership with `(...) in pair`
         \\2: arity_mismatch: 1:216: 'set' has 1 column, and 1 is given in the brackets, which leaves no value to read; test membership with `(...) in set`
         \\3: arity_mismatch: 1:216: 'x' has 1 key column, but 2 are given in the brackets; the columns after its keys are decisions, which select no row
-        \\4: arity_mismatch: 1:216: 'item' has 1 key column, but 0 are given in the brackets; give every key
+        \\4: arity_mismatch: 1:216: 'item' has 1 key column: read its value with `item[...]`; a name alone reads a relation without keys
         \\5: unbound_variable: 1:221: '_' (any value) cannot select the row of a read, which has at most one value; match a row of 'pair', e.g. `(..., _, ...) in pair`
         \\6: invalid_declaration: 1:216: 'item' has several value columns (w, t), and brackets read one value; bind them with `(i, w, t) in item`
         \\7: invalid_declaration: 1:217: 'std::string::contains' is a test, not a value: write it as a formula, std::string::contains(text, fragment)
@@ -3618,21 +3655,21 @@ test "reads, key iteration and bounding reducers: diagnostics" {
         \\11: arity_mismatch: 1:230: 'item' has 3 columns, 1 of them keys, but 2 variables are bound with `in`; bind its keys or every column
         \\12: syntax_error: 1:219: `in` binds one variable, or several in parentheses: forall (a, b) in relation { ... }; `forall a, b where ...` takes a filter
         \\13: syntax_error: 1:202: a requirement or expectation has no head: `forall` states its instances, e.g. require cap { forall m in machine { load[m] <= machine[m] } }, or forall m, h where machine(m, h) { ... }
-        \\14: stage: 1:258: 'v' holds a value of decision 'x', but the `for` variables of a max that bounds a requirement name its constraints, one per element, so they must be data
-        \\15: nonlinear: 1:231: a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element
+        \\14: stage: 1:256: 'v' holds a value of decision 'x', but the `for` variables of a max that bounds a requirement name its constraints, one per element, so they must be data
+        \\15: nonlinear: 1:229: a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element
         \\16: nonlinear: 1:236: a max of decision-dependent values is linear only as a requirement's whole constraint, bounded from above: `require r { forall ... { x >= max { ... } } }`, one constraint per element
-        \\17: nonlinear: 1:214: the absolute value of a decision-dependent value is linear only as a lower bound's other side: write `x >= std::math::abs(...)`
-        \\18: nonlinear: 1:215: the larger of decision-dependent values is linear only as a lower bound's other side: write `x >= std::math::max(a, b)`
+        \\17: nonlinear: 1:212: the absolute value of a decision-dependent value is linear only as a lower bound's other side: write `x >= std::math::abs(...)`
+        \\18: nonlinear: 1:213: the larger of decision-dependent values is linear only as a lower bound's other side: write `x >= std::math::max(a, b)`
         \\19: unbound_variable: 1:246: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
         \\20: unbound_variable: 1:246: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
-        \\21: unbound_variable: 1:245: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
+        \\21: unbound_variable: 1:243: nothing ranges 'i': give it a domain (`for i in relation`) or a formula (`for i where ...`), or read a relation with it in the value
         \\
     , diagnosticsFor(&.{
         // No value left, the wrong number of keys, `_`, several values.
         prefix ++ "define p(v: i64) { v = pair[1, 2] }",
         prefix ++ "define p(v: i64) { v = set[1] and v = 1 }",
         prefix ++ "define p(v: f64) { v = x[1, 2] }",
-        prefix ++ "define p(v: f64) { v = item[] }",
+        prefix ++ "define p(v: f64) { v = item }",
         prefix ++ "define p(v: i64) { v = pair[_] }",
         prefix ++ "define p(v: f64) { v = item[1] }",
         // Functions: a test is no value, and a function needs no default.
@@ -3645,16 +3682,16 @@ test "reads, key iteration and bounding reducers: diagnostics" {
         prefix ++ "expect c { forall a, b in pair { a < b } }",
         prefix ++ "require r(i: i64) { x[i] >= 0.0 }",
         // A bounding reducer's elements are named by data.
-        prefix ++ "use std::{max}; require r { peak[] >= max { v for i, v where (i, v) in x } }",
+        prefix ++ "use std::{max}; require r { peak >= max { v for i, v where (i, v) in x } }",
         // The other direction, an equation, and part of a constraint are not linear.
-        prefix ++ "use std::{max}; require r { peak[] <= max { x[i] for i where i in item } orelse 0.0 }",
-        prefix ++ "use std::{max}; require r { exists m { m = max { x[i] for i where i in item } orelse 0.0 and peak[] >= m } }",
-        prefix ++ "require r { peak[] = std::math::abs(x[1]) }",
-        prefix ++ "require r { peak[] <= std::math::max(x[1], 2.0) }",
+        prefix ++ "use std::{max}; require r { peak <= max { x[i] for i where i in item } orelse 0.0 }",
+        prefix ++ "use std::{max}; require r { exists m { m = max { x[i] for i where i in item } orelse 0.0 and peak >= m } }",
+        prefix ++ "require r { peak = std::math::abs(x[1]) }",
+        prefix ++ "require r { peak <= std::math::max(x[1], 2.0) }",
         // Without `where` or `in`, the reads of the value range the `for` variables.
         prefix ++ "use std::{sum}; define p(t: f64) { t = sum { 1.0 for i } }",
         prefix ++ "use std::{count}; define p(n: u64) { n = count { for i } }",
-        prefix ++ "use std::{max}; require r { peak[] >= max { 1.0 for i } }",
+        prefix ++ "use std::{max}; require r { peak >= max { 1.0 for i } }",
     }));
 }
 

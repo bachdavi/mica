@@ -43,6 +43,7 @@ pub const State = struct {
     keys: std.ArrayList(struct { entity: RelationId, relation: RelationId, token: Ast.TokenIndex }) = .empty,
     /// Only relations with composite parameters need a physical layout.
     layouts: std.AutoHashMapUnmanaged(RelationId, []const Param) = .empty,
+    seen_literals: std.HashMapUnmanaged(EntityLiteral, void, LiteralContext, std.hash_map.default_max_load_percentage) = .empty,
 };
 
 /// An `entity` declaration: its relation, its key columns (`width` of
@@ -97,7 +98,6 @@ fn recordEntityLiterals(a: *Analyzer) Error!void {
         } else false;
         if (removes) @memset(in_remove[definition.start..definition.end], true);
     }
-    var seen: std.HashMapUnmanaged(EntityLiteral, void, LiteralContext, std.hash_map.default_max_load_percentage) = .empty;
     for (a.builder.instructions.items, in_remove) |inst, skip| {
         if (skip) continue;
         var operands: [2]Ref = undefined;
@@ -111,8 +111,8 @@ fn recordEntityLiterals(a: *Analyzer) Error!void {
             .call => |call| arguments = call.arguments,
             else => {},
         }
-        for (operands[0..count]) |ref| try recordEntityLiteral(a, &seen, ref);
-        for (arguments) |ref| try recordEntityLiteral(a, &seen, ref);
+        for (operands[0..count]) |ref| try recordEntityLiteral(a, ref, null);
+        for (arguments) |ref| try recordEntityLiteral(a, ref, null);
     }
 }
 
@@ -128,7 +128,7 @@ const LiteralContext = struct {
         return hasher.final();
     }
     pub fn eql(_: LiteralContext, x: EntityLiteral, y: EntityLiteral) bool {
-        if (x.entity != y.entity or std.meta.activeTag(x.value) != std.meta.activeTag(y.value)) return false;
+        if (x.entity != y.entity or x.output != y.output or std.meta.activeTag(x.value) != std.meta.activeTag(y.value)) return false;
         return switch (x.value) {
             .string => |text| std.mem.eql(u8, text, y.value.string),
             else => std.meta.eql(x.value, y.value),
@@ -136,14 +136,17 @@ const LiteralContext = struct {
     }
 };
 
-fn recordEntityLiteral(a: *Analyzer, seen: anytype, ref: Ref) Error!void {
+/// Explicit `let` annotations can supply keys even without a comparison
+/// or call. Capture those before the constant's instructions are rewound.
+pub fn recordEntityLiteral(a: *Analyzer, ref: Ref, output: ?RelationId) Error!void {
     const inst = a.builder.instructions.items[ref];
     if (inst.data != .constant) return;
     const ty = a.inference.inst_types.items[ref] orelse return;
     const tag = a.inference.info(ty).entity;
     if (tag == no_entity) return;
-    const literal: EntityLiteral = .{ .entity = a.entities.types.items[tag].relation, .value = inst.data.constant, .location = inst.location };
-    if ((try seen.getOrPut(a.scratch, literal)).found_existing) return;
+    const value = Types.coerceConstant(inst.data.constant, try Types.resolvedType(a, ty, inst.location));
+    const literal: EntityLiteral = .{ .entity = a.entities.types.items[tag].relation, .value = value, .location = inst.location, .output = output };
+    if ((try a.entities.seen_literals.getOrPut(a.scratch, literal)).found_existing) return;
     try a.builder.entity_literals.append(a.gpa, literal);
 }
 
@@ -447,6 +450,10 @@ pub fn expandChain(a: *Analyzer, id: RelationId, body: Ast.Node.Index, requireme
 /// whole key), every parameter, or the key parameters. Null when they
 /// are one column each.
 pub fn binderParams(a: *Analyzer, domain: Ast.Node.Index, count: usize) Error!?[]const Param {
+    return matchParams(a, domain, count, false);
+}
+
+pub fn matchParams(a: *Analyzer, domain: Ast.Node.Index, count: usize, whole: bool) Error!?[]const Param {
     const relation_node = Lowering.domainSource(a, domain);
     if (a.tree.nodeTag(relation_node) == .comprehension) {
         // Before lowering the body (also when sizing `forall` instances)
@@ -493,8 +500,14 @@ pub fn binderParams(a: *Analyzer, domain: Ast.Node.Index, count: usize) Error!?[
         return try a.scratch.dupe(Param, &.{.{ .column = e.key, .width = e.width, .entity = entity }});
     }
     const layout = a.entities.layouts.get(id) orelse return null;
-    if (count == layout.len) return layout;
-    const keys = (try lookups.readKeys(a, id)) orelse return null;
+    const declared = try lookups.readKeys(a, id);
+    // A flattened key can have the same arity as a logical full row.
+    // Only an explicit composite operand selects the full row in that case.
+    if (count == layout.len) {
+        if (!whole and declared != null and declared.?.len == count) return null;
+        return layout;
+    }
+    const keys = declared orelse return null;
     var params: std.ArrayList(Param) = .empty;
     for (layout) |param| if (std.mem.indexOfScalar(u32, keys, param.column) != null) try params.append(a.scratch, param);
     return if (params.items.len == count) params.items else null;
@@ -972,7 +985,7 @@ pub fn compositeOf(a: *const Analyzer, index: Ast.Node.Index) ?u32 {
 /// physical columns. Match its logical parameter before flattening.
 fn compositeResult(a: *const Analyzer, n: Ast.Node) ?Param {
     const pair = n.data.node_and_node;
-    const read = Names.readOf(a, pair[0]) orelse return null;
+    const read = Names.readOf(a, a.ungrouped(pair[0])) orelse return null;
     const id = a.names.relations.get(a.names.resolved_names[read.name] orelse return null) orelse return null;
     const target = lookups.describedBy(a, id);
     if (lookups.valueGroup(a, id) != null or target >= a.decls.heads.items.len) return null;
@@ -1000,7 +1013,7 @@ pub fn lowerComposite(a: *Analyzer, index: Ast.Node.Index) Error!Composite {
         .cast => return lowerCompositeCast(a, node),
         .field => {
             const group = compositeResult(a, n).?;
-            return .{ .entity = group.entity, .parts = try lookups.readValues(a, n.data.node_and_node[0], null, group) };
+            return .{ .entity = group.entity, .parts = try lookups.readValues(a, a.ungrouped(n.data.node_and_node[0]), null, group) };
         },
         .read => {
             const read = Names.readOf(a, node).?;

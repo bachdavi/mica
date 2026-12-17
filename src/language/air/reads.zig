@@ -53,12 +53,11 @@ pub fn checkColumnOrder(a: *Analyzer, table: []const u8, source_columns: []const
 }
 
 /// The key columns a read `name[...]` supplies: a decision's keys, a
-/// relation's declared inputs, or none for a relation of one column (a
-/// scalar). Null where nothing says which columns are keys. Allocated
+/// relation's declared inputs, or an empty slice for a declared scalar.
+/// Null where nothing says which columns are keys. Allocated
 /// in `scratch` or borrowed from the relation.
 pub fn readKeys(a: *Analyzer, base: RelationId) Allocator.Error!?[]const u32 {
     if (try declaredKeys(a, base)) |declared| return declared.keys;
-    if (a.inference.columns.items[describedBy(a, base)].len == 1) return &.{};
     return null;
 }
 
@@ -75,9 +74,7 @@ pub fn declaredKeys(a: *Analyzer, base: RelationId) Allocator.Error!?struct { ke
         for (keys, 0..) |*key, i| key.* = @intCast(i);
         return .{ .keys = keys, .decision = true };
     }
-    if (signature.key == .columns) return .{ .keys = signature.key.columns, .decision = false };
-    if (signature.key.readPrefix() == 0) return .{ .keys = &.{}, .decision = false };
-    return null;
+    return .{ .keys = signature.key.declaredKey() orelse return null, .decision = false };
 }
 
 /// How many columns the bracket terms of `read` fill: one per term, or
@@ -218,15 +215,15 @@ pub fn valueGroup(a: *const Analyzer, id: RelationId) ?Param {
     const target = describedBy(a, id);
     const signature = a.builder.relations.items[target];
     const width = a.inference.columns.items[id].len;
-    const leading: usize = if (signature.kind == .variable) signature.kind.variable.key_count else a.decls.savedKeys(target) orelse 0;
     const layout = a.entities.layouts.get(target) orelse return null;
+    const leading: ?usize = if (signature.kind == .variable) signature.kind.variable.key_count else a.decls.savedKeys(target);
+    const key_count = leading orelse (signature.key.declaredKey() orelse return null).len;
     for (layout) |param| {
-        if (param.entity == no_entity or param.width + (if (leading != 0) leading else signature.key.declared().len) != width) continue;
+        if (param.entity == no_entity or param.width + key_count != width) continue;
         const keyed = for (param.column..param.column + param.width) |c| {
-            if (leading != 0 and c < leading) break true;
-            if (std.mem.indexOfScalar(u32, signature.key.declared(), @intCast(c)) != null) break true;
+            if (if (leading) |n| c < n else signature.key.includes(c)) break true;
         } else false;
-        if (!keyed and (leading != 0 or signature.key.declared().len != 0 or signature.key.readPrefix() == 0)) return param;
+        if (!keyed) return param;
     }
     return null;
 }
@@ -258,8 +255,8 @@ pub fn readProjection(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.In
     const id = try Names.referencedValue(a, read.name);
     const name = a.builder.relations.items[id].name;
     const columns = a.inference.columns.items[id];
-    if (Names.isBareRead(a, index)) {
-        const text = a.tree.tokenSlice(token);
+    if (!parens and read.arguments.len == 0) {
+        const text = a.tree.getNodeSource(index);
         if (entity_analysis.isEntity(a, id)) return a.fail(.entity, token, "'{s}' is an entity, not a value: range its keys with `x in {s}`, or read a field of a key, `x.field`", .{ text, text });
         if (try readKeys(a, id)) |keys| if (keys.len != 0)
             return a.fail(.arity_mismatch, token, "'{s}' has {d} key column{s}: read its value with `{s}[...]`; a name alone reads a relation without keys", .{ name, keys.len, if (keys.len == 1) "" else "s", text });
@@ -416,7 +413,7 @@ pub fn readProjection(a: *Analyzer, index: Ast.Node.Index, default: ?Ast.Node.In
 pub fn fieldValue(a: *Analyzer, n: Ast.Node, default: ?Ast.Node.Index) Error!Ref {
     const token = n.main_token;
     const field = a.tree.tokenSlice(a.tree.nodeMainToken(n.data.node_and_node[1]));
-    const base = n.data.node_and_node[0];
+    const base = a.ungrouped(n.data.node_and_node[0]);
     if (try Lowering.recordRead(a, base) != null) return (try readProjection(a, base, default, null, .{ .field = field }))[0];
     // A single named scalar result can be selected just like one of
     // several. Entity-valued reads keep their entity field semantics.

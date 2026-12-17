@@ -89,7 +89,7 @@ Use the same few forms throughout:
 | Bind names | `forall m in machine`, `exists m { (p, m, _) in recipe }`, `for p, m where (p, m, _) in recipe` |
 | Mix explicit and inferred names | `exists p in demand, m { (p, m, _) in recipe }` binds `m` in the body. `forall` needs its names bound by `in` or `where`. |
 | Match a row | `(p, m, rate) in recipe`; `(p, m) in recipe` for keys alone |
-| Compute a value | `recipe[p, m] * make[p, m]`; read a scalar by name |
+| Compute a value | `recipe[p, m] * make[p, m]`; brackets require keys. Read a scalar by name, e.g. `peak` for `choose peak -> continuous;` |
 | Derive a set | `define busy(m: string) { machine[m] > 30.0 }` |
 | Derive a keyed value | `define hours(m in machine) -> f64 { machine[m] }` or `-> (h: f64) { h = machine[m] }` |
 | Share within a block | `let rate = recipe[p, m];`, `let ok = (j, m) in eligible;`, `let live = { i for i in item where stock[i] > 0 };` |
@@ -245,6 +245,16 @@ output result { for p, m, rate, hours where (p, m, rate) in model::source::recip
 ```
 
 ## Diagnose and explain
+
+Use `mica explain 'plan::make["widget","A"]'` for one decision's bounds,
+objective contribution and constraints, or `mica explain 'plan::capacity["A"]'`
+for a requirement's grounded terms. Use `--view source` to inspect calculations,
+`--view grouped` for totals by decision, `--baseline <id>` for a comparison and
+`--jsonl` for structured results. With no target, `mica explain` reads one
+question per line and reuses the loaded run. A binding row
+alone does not prove why the solver picked a value. Only when an alternative
+solve is wanted, use `mica explain 'plan::make["widget","A"] >= 3' --resolve`
+and compare solver statuses, bounds and changed decisions.
 
 `build run` diagnoses an infeasible model once (bound propagation, then an LP
 certificate summed per declaration) and `mica query` points to it:

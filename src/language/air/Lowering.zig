@@ -57,6 +57,7 @@ ranging_heads: bool = false,
 /// First and last token of the predicate body being lowered.
 body_tokens: [2]Ast.TokenIndex = .{ 0, 0 },
 decision_bounds: std.ArrayList(Definition.Bound) = .empty,
+terms: std.ArrayList(TermFrame) = .empty,
 
 /// Reuse the scratch buffers, but no bindings or deferred expressions from
 /// the previous definition. Capture both spans before emitting any AIR.
@@ -71,6 +72,7 @@ pub fn begin(l: *Lowering, id: RelationId, start: Ref, edges_start: usize) void 
         .bindings = l.bindings,
         .pending = l.pending,
         .decision_bounds = l.decision_bounds,
+        .terms = l.terms,
     };
 }
 
@@ -375,7 +377,7 @@ pub fn domainSource(a: *const Analyzer, node: Ast.Node.Index) Ast.Node.Index {
 fn namedDomain(a: *Analyzer, node: Ast.Node.Index) Error!?Ast.Node.Index {
     if (a.tree.nodeTag(node) == .range_domain) return node;
     const read = Names.readOf(a, node) orelse return null;
-    if (read.arguments.len != 0 or a.tree.tokenTag(a.tree.lastToken(node)) == .bracket_close) return null;
+    if (read.arguments.len != 0) return null;
     const id = a.names.relations.get(try Names.resolveName(a, read.name)) orelse return null;
     const signature = a.builder.relations.items[id];
     if (signature.metadata.role == .module_constant) return null;
@@ -449,9 +451,9 @@ fn lowerLocal(a: *Analyzer, item: Ast.Node.Index) Error!void {
         if (typed or a.tree.nodeTag(node) != .identifier) return a.fail(.type_mismatch, token, "a domain needs a single untyped name", .{});
         return a.lowering.bindings.append(a.scratch, .{ .name = try localName(a, node), .ref = 0, .domain_source = domain });
     }
-    if (try recordRead(a, b.value)) |id| {
+    if (try recordRead(a, rhs)) |id| {
         if (typed) return a.fail(.type_mismatch, token, "a record needs field access or destructuring", .{});
-        const values = try lookups.readProjection(a, b.value, null, null, .all);
+        const values = try lookups.readProjection(a, rhs, null, null, .all);
         if (a.tree.nodeTag(node) == .variables) {
             const names = a.tree.listItems(node).?;
             try a.checkArity(values.len, names.len, token);
@@ -476,7 +478,11 @@ fn lowerLocal(a: *Analyzer, item: Ast.Node.Index) Error!void {
     }
     const value = try lowerTerm(a, b.value);
     const ty = a.inference.inst_types.items[value].?;
-    if (typed) try Types.annotate(a, ty, a.tree.nodeData(b.name).binding.value, null);
+    if (typed) {
+        try Types.annotate(a, ty, a.tree.nodeData(b.name).binding.value, null);
+        const owner = a.lowering.relation;
+        try entity_analysis.recordEntityLiteral(a, value, if (Names.isOutput(a, owner)) owner else null);
+    }
     try a.lowering.bindings.append(a.scratch, .{ .name = name, .ref = value, .literal = !typed and isLiteral(a, rhs) });
 }
 
@@ -594,14 +600,106 @@ fn defaultedTerm(a: *Analyzer, token: Ast.TokenIndex, target: Ast.Node.Index, de
     return result;
 }
 
-pub fn lowerTerm(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
+const TermFrame = struct { index: Ast.Node.Index, lhs: ?Ref = null };
+
+pub fn lowerTerm(a: *Analyzer, root: Ast.Node.Index) Error!Ref {
+    return lowerTree(a, root, .arithmetic, false);
+}
+
+const TreeKind = enum { arithmetic, conjunction, disjunction, guard };
+
+/// Emit in postorder, retaining the left value while visiting the right
+/// subtree. Stop at scope boundaries: each disjunct owns its witnesses,
+/// while adjacent conjuncts let the same pending values float out.
+fn lowerTree(a: *Analyzer, root: Ast.Node.Index, comptime kind: TreeKind, negative: bool) Error!Ref {
+    const stack = &a.lowering.terms;
+    const top = stack.items.len;
+    defer stack.shrinkRetainingCapacity(top);
+    var index = a.ungrouped(root);
+    while (true) {
+        const descend = switch (a.names.tags[index]) {
+            .logical_and => kind == .conjunction or kind == .guard,
+            .logical_or => kind == .disjunction,
+            .add, .subtract, .multiply, .divide, .remainder => kind == .arithmetic,
+            .negate => if (kind == .arithmetic) neg: {
+                const child = a.tree.nodeData(index).node;
+                if (a.tree.nodeTag(child) != .integer and a.tree.nodeTag(child) != .float) {
+                    try stack.append(a.scratch, .{ .index = index });
+                    index = a.ungrouped(child);
+                    continue;
+                }
+                break :neg false;
+            } else false,
+            else => false,
+        };
+        if (descend) {
+            try stack.append(a.scratch, .{ .index = index });
+            index = a.ungrouped(a.tree.nodeData(index).node_and_node[0]);
+            continue;
+        }
+        var value = switch (kind) {
+            .arithmetic => try lowerAtom(a, index),
+            .disjunction => try lowerPredicate(a, index, negative),
+            .conjunction => try lowerOperand(a, index, negative),
+            .guard => try lowerGuard(a, index, .guard_conjunct),
+        };
+        while (stack.items.len > top) {
+            const frame = &stack.items[stack.items.len - 1];
+            const n = a.tree.node(frame.index);
+            if (n.tag == .negate) {
+                value = try negate(a, n.main_token, value);
+            } else if (frame.lhs) |lhs| {
+                const pair: Inst.Binary = .{ .lhs = lhs, .rhs = value };
+                value = switch (kind) {
+                    .arithmetic => try arithmetic(a, n, lhs, value),
+                    .conjunction, .guard => try a.emit(n.main_token, .{ .logical_and = pair }, null),
+                    .disjunction => try a.emit(n.main_token, .{ .logical_or = pair }, null),
+                };
+            } else {
+                frame.lhs = value;
+                index = a.ungrouped(n.data.node_and_node[1]);
+                break;
+            }
+            _ = stack.pop();
+        } else return value;
+    }
+}
+
+fn negate(a: *Analyzer, token: Ast.TokenIndex, rhs: Ref) Error!Ref {
+    const ty = a.inference.inst_types.items[rhs].?;
+    try Types.constrain(a, ty, numeric_types, token);
+    const zero = try a.emit(token, .{ .constant = .{ .u64 = 0 } }, ty);
+    return a.emit(token, .{ .subtract = .{ .lhs = zero, .rhs = rhs } }, ty);
+}
+
+fn arithmetic(a: *Analyzer, n: Ast.Node, lhs: Ref, rhs: Ref) Error!Ref {
+    const tag = n.tag;
+    const ty = a.inference.inst_types.items[lhs].?;
+    if (tag == .remainder) for ([_]Ref{ lhs, rhs }) |operand| {
+        const mask = a.inference.info(a.inference.inst_types.items[operand].?).mask;
+        var name: [maskNameCapacity]u8 = undefined;
+        if (mask & integer_types == 0) return a.fail(.type_mismatch, n.main_token, "'%' takes integer operands, found {s}", .{maskName(&name, mask)});
+    };
+    try Types.constrain(a, ty, if (tag == .remainder) integer_types else numeric_types, n.main_token);
+    try Types.unify(a, ty, a.inference.inst_types.items[rhs].?, n.main_token);
+    const pair: Inst.Binary = .{ .lhs = lhs, .rhs = rhs };
+    return a.emit(n.main_token, switch (tag) {
+        .add => .{ .add = pair },
+        .subtract => .{ .subtract = pair },
+        .multiply => .{ .multiply = pair },
+        .divide => .{ .divide = pair },
+        .remainder => .{ .remainder = pair },
+        else => unreachable,
+    }, ty);
+}
+
+fn lowerAtom(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
     const n = a.tree.node(index);
     if (a.lowering.evaluating_constant) switch (n.tag) {
         .integer, .float, .string, .boolean, .identifier, .read, .grouped, .negate, .add, .subtract, .multiply, .divide, .remainder => {},
         .cast => if (cast_analysis.scalarTarget(a, n.data.node_and_node[1]) == null) return a.fail(.type_mismatch, n.main_token, "a constant needs a scalar type", .{}),
         else => return a.fail(.invalid_declaration, n.main_token, "a module let requires a constant expression", .{}),
     };
-    if (n.tag == .grouped) return lowerTerm(a, n.data.node);
     if (Ast.isPredicateTag(a.names.tags[index]))
         return lowerConditional(a, n.main_token, index, null);
     switch (a.names.tags[index]) {
@@ -618,8 +716,9 @@ pub fn lowerTerm(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
         .read => return lookups.lowerRead(a, index, null),
         .field => return choice_analysis.lowerField(a, n, null),
         .field_default => {
-            var target = n.data.node_and_node[0];
+            var target = a.ungrouped(n.data.node_and_node[0]);
             const default = n.data.node_and_node[1];
+            if (a.tree.nodeTag(target) == .reducer) return reducers.lowerReducer(a, target, null, default);
             // `orelse` attaches to the lookup itself, before its joins.
             // Follow aliases of a lookup, including a destructured field.
             while (a.tree.nodeTag(target) == .identifier and !Names.isRead(a, target)) {
@@ -635,31 +734,10 @@ pub fn lowerTerm(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
             if (Names.isRead(a, target)) return lookups.lowerRead(a, target, default);
             if (a.names.tags[target] == .call) return lowerTerm(a, target);
             if (a.tree.nodeTag(target) != .field)
-                return a.fail(.invalid_declaration, n.main_token, "`orelse` needs a read; use `{s}[]` to name a scalar relation explicitly", .{a.tree.tokenSlice(a.tree.nodeMainToken(n.data.node_and_node[0]))});
+                return a.fail(.invalid_declaration, n.main_token, "`orelse` needs a read or an expression with a potentially missing value", .{});
             return choice_analysis.lowerField(a, a.tree.node(target), default);
         },
         .cast => return cast_analysis.lowerCast(a, index),
-        .add, .subtract, .multiply, .divide, .remainder => |tag| {
-            const lhs = try lowerTerm(a, n.data.node_and_node[0]);
-            const rhs = try lowerTerm(a, n.data.node_and_node[1]);
-            const ty = a.inference.inst_types.items[lhs].?;
-            if (tag == .remainder) for ([_]Ref{ lhs, rhs }) |operand| {
-                const mask = a.inference.info(a.inference.inst_types.items[operand].?).mask;
-                var name: [maskNameCapacity]u8 = undefined;
-                if (mask & integer_types == 0) return a.fail(.type_mismatch, n.main_token, "'%' takes integer operands, found {s}", .{maskName(&name, mask)});
-            };
-            try Types.constrain(a, ty, if (tag == .remainder) integer_types else numeric_types, n.main_token);
-            try Types.unify(a, ty, a.inference.inst_types.items[rhs].?, n.main_token);
-            const pair: Inst.Binary = .{ .lhs = lhs, .rhs = rhs };
-            return a.emit(n.main_token, switch (tag) {
-                .add => .{ .add = pair },
-                .subtract => .{ .subtract = pair },
-                .multiply => .{ .multiply = pair },
-                .divide => .{ .divide = pair },
-                .remainder => .{ .remainder = pair },
-                else => unreachable,
-            }, ty);
-        },
         .negate => {
             const operand = a.tree.node(n.data.node);
             const literal = a.tree.tokenSlice(operand.main_token);
@@ -682,13 +760,9 @@ pub fn lowerTerm(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
                 try Types.constrain(a, ty, floatLiteralMask(magnitude), n.main_token);
                 return a.emit(n.main_token, .{ .constant = .{ .f64 = if (magnitude == 0) 0 else -magnitude } }, ty);
             }
-            const rhs = try lowerTerm(a, n.data.node);
-            const ty = a.inference.inst_types.items[rhs].?;
-            try Types.constrain(a, ty, numeric_types, n.main_token);
-            const zero = try a.emit(n.main_token, .{ .constant = .{ .u64 = 0 } }, ty);
-            return a.emit(n.main_token, .{ .subtract = .{ .lhs = zero, .rhs = rhs } }, ty);
+            return negate(a, n.main_token, try lowerTerm(a, n.data.node));
         },
-        .reducer => return reducers.lowerReducer(a, index, null),
+        .reducer => return reducers.lowerReducer(a, index, null, null),
         else => {},
     }
     const text = a.tree.tokenSlice(n.main_token);
@@ -841,11 +915,7 @@ const OperandScope = enum { join, guard, guard_conjunct };
 /// Ordinary reads must stay in the guard so absence selects `else`.
 fn lowerGuard(a: *Analyzer, index: Ast.Node.Index, scope: OperandScope) Error!Ref {
     const n = a.tree.node(a.ungrouped(index));
-    if (n.tag == .logical_and) {
-        const lhs = try lowerGuard(a, n.data.node_and_node[0], .guard_conjunct);
-        const rhs = try lowerGuard(a, n.data.node_and_node[1], .guard_conjunct);
-        return a.emit(n.main_token, .{ .logical_and = .{ .lhs = lhs, .rhs = rhs } }, null);
-    }
+    if (n.tag == .logical_and) return lowerTree(a, index, .guard, true);
     const base = enterPending(a);
     defer a.lowering.pending_base = base;
     const mark = a.lowering.pending_base;
@@ -917,7 +987,7 @@ pub fn lowerResult(a: *Analyzer, operand: Ast.Node.Index, output: Ref) Error!Ref
     const mark = a.lowering.pending.items.len;
     const term = a.ungrouped(operand);
     const formula = if (a.tree.nodeTag(term) == .reducer)
-        try reducers.lowerReducer(a, term, output)
+        try reducers.lowerReducer(a, term, output, null)
     else
         try compare(a, .equal, a.tree.firstToken(operand), output, try lowerTerm(a, operand));
     return wrapPending(a, mark, formula);
@@ -1025,7 +1095,10 @@ fn functionBound(a: *Analyzer, n: Ast.Node) Error!?Ref {
 }
 
 fn membershipTerms(a: *Analyzer, token: Ast.TokenIndex, target: Ast.Node.Index, nodes: []const Ast.Node.Index, negative: bool) Error!Ref {
-    const layout = try entity_analysis.binderParams(a, target, nodes.len);
+    const whole = for (nodes) |node| {
+        if (entity_analysis.compositeOf(a, node) != null) break true;
+    } else false;
+    const layout = try entity_analysis.matchParams(a, target, nodes.len, whole);
     var values: std.ArrayList(Ref) = try .initCapacity(a.scratch, nodes.len);
     var computed: std.ArrayList(Ref) = .empty;
     var temporaries: std.ArrayList(Ref) = .empty;
@@ -1072,7 +1145,8 @@ fn membershipTerms(a: *Analyzer, token: Ast.TokenIndex, target: Ast.Node.Index, 
     return a.emit(token, .{ .exists = .{ .variables = temporaries.items, .body = result } }, null);
 }
 
-fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
+fn lowerFormula(a: *Analyzer, root: Ast.Node.Index, negative: bool) Error!Ref {
+    const index = a.ungrouped(root);
     const n = a.tree.node(index);
     switch (a.names.tags[index]) {
         .is_true, .read, .identifier => {
@@ -1148,7 +1222,6 @@ fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
             return a.emit(n.main_token, .{ .external = .{ .table = table, .width = @intCast(terms.len), .columns = columns, .arguments = arguments } }, null);
         },
         // Parentheses group; floating results pass through them.
-        .grouped => return lowerFormula(a, n.data.node, negative),
         .range_binding => {
             const match = a.tree.fullMembership(index).?;
             return membershipTerms(a, n.main_token, match.name, match.arguments, negative);
@@ -1188,7 +1261,17 @@ fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
             // is `not exists c { cap(m, c) and c > 0.0 }`, so `not` is
             // classical (`a implies b` is `not a or b`, De Morgan holds)
             // and holds for a key without the row.
-            const operand = try lowerPredicate(a, n.data.node, !negative);
+            // One negation for odd chains, two for even chains. Keeping
+            // the double negation matters: it cannot bind an outer variable.
+            var child = a.ungrouped(n.data.node);
+            const second = a.tree.nodeMainToken(child);
+            var odd = true;
+            while (a.names.tags[child] == .logical_not) {
+                odd = !odd;
+                child = a.ungrouped(a.tree.nodeData(child).node);
+            }
+            var operand = try lowerPredicate(a, child, negative != odd);
+            if (!odd) operand = try a.emit(second, .{ .logical_not = operand }, null);
             return a.emit(n.main_token, .{ .logical_not = operand }, null);
         },
         .logical_and, .logical_or => {
@@ -1198,11 +1281,7 @@ fn lowerFormula(a: *Analyzer, index: Ast.Node.Index, negative: bool) Error!Ref {
             // A field read belongs to its own branch of `or`: the other
             // branch holds for keys without that row. Under `and` it
             // floats on to the formula around the conjunction.
-            const disjunct = n.tag == .logical_or;
-            const lhs = if (disjunct) try lowerPredicate(a, n.data.node_and_node[0], negative) else try lowerOperand(a, n.data.node_and_node[0], negative);
-            const rhs = if (disjunct) try lowerPredicate(a, n.data.node_and_node[1], negative) else try lowerOperand(a, n.data.node_and_node[1], negative);
-            const binary: Inst.Binary = .{ .lhs = lhs, .rhs = rhs };
-            return a.emit(n.main_token, if (n.tag == .logical_and) .{ .logical_and = binary } else .{ .logical_or = binary }, null);
+            return if (n.tag == .logical_or) lowerTree(a, index, .disjunction, negative) else lowerTree(a, index, .conjunction, negative);
         },
         .exists, .forall => {
             const old = a.lowering.bounds_forbidden;

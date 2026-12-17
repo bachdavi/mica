@@ -141,15 +141,25 @@ pub fn parse(comptime Target: type, text: []const u8) ?Target {
     return std.fmt.parseInt(Target, text, 0) catch null;
 }
 
+/// Text is borrowed from the value or allocated in `strings`.
+pub fn constantAlloc(strings: Allocator, function: types.Conversion, value: types.Value) Allocator.Error!?types.Value {
+    if (function != .to_string) return constant(function, value);
+    return .{ .string = try formatValue(strings, value) };
+}
+
+fn formatValue(strings: Allocator, value: types.Value) Allocator.Error![]const u8 {
+    return switch (value) {
+        .string => |text| text,
+        .bool => |b| if (b) "true" else "false",
+        inline else => |v| try std.fmt.allocPrint(strings, "{d}", .{v}),
+    };
+}
+
 /// Each value of `input` as text: a number in decimal (the shortest digits
 /// that read back as it), `true` or `false`, and text unchanged.
 fn format(input: kernels.Operand, output: []Relation.String, strings: Allocator) Allocator.Error!void {
     switch (input) {
-        .constant => |value| @memset(output, .{ .text = switch (value) {
-            .string => |text| text,
-            .bool => |b| if (b) "true" else "false",
-            inline .u8, .u32, .u64, .u128, .i32, .i64, .f32, .f64 => |v| try std.fmt.allocPrint(strings, "{d}", .{v}),
-        } }),
+        .constant => |value| @memset(output, .{ .text = try formatValue(strings, value) }),
         .column => |column| switch (column) {
             .string, .string_ids => switch (kernels.Text.of(input)) {
                 inline else => |text, shape| for (output, 0..) |*result, row| {

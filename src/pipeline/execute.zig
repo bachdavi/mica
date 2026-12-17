@@ -32,6 +32,7 @@ const model_builder = @import("../evaluation/model.zig");
 const undefined_rows = @import("../evaluation/undefined.zig");
 const external = @import("../connector/external.zig");
 const run_results = @import("../storage/run_results.zig");
+const affine_cache = @import("../storage/affine_cache.zig");
 const source_map = @import("../diagnostics/source_map.zig");
 const progress = @import("../diagnostics/progress.zig");
 const Report = @import("../diagnostics/Report.zig");
@@ -46,6 +47,27 @@ const snaptest = @import("../testing/snaptest.zig");
 /// way.
 /// `output_format` is how the outputs are printed.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, config: *const ProjectConfig, artifact: *Artifact, output_format: query.Format, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    return execute(gpa, io, compilation, config, artifact, output_format, out, err, null);
+}
+
+/// The callback sees borrowed data before solver and evaluation storage are
+/// released. No saved run, solver files, or model outputs are produced.
+pub const Alternative = struct {
+    context: *anyopaque,
+    accept: *const fn (*anyopaque, run_results.Run) anyerror!void,
+};
+
+pub fn counterfactual(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, db: *const DatabaseFile, config: *const ProjectConfig, condition: []const u8, sink: Alternative, err: *std.Io.Writer) !bool {
+    var compilation: Compilation = undefined;
+    defer compilation.deinit();
+    if (!try compilation.alternative(gpa, a, io, db, condition, err)) return false;
+    var artifact = Artifact.memory(a, io, .{ .objective = config.objective });
+    defer artifact.deinit();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    return try execute(gpa, io, &compilation, config, &artifact, .table, &discard.writer, err, sink) == 0;
+}
+
+fn execute(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, config: *const ProjectConfig, artifact: *Artifact, output_format: query.Format, out: *std.Io.Writer, err: *std.Io.Writer, alternative: ?Alternative) !u8 {
     errdefer if (artifact.database == null or artifact.database.?.writable) artifact.failure("Run failed; see command diagnostics.") catch {};
     const plan = &compilation.plan.?;
     const report = compilation.reporter(err);
@@ -212,6 +234,11 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
         .sources = try source_map.entries(run_arena.allocator(), source),
         .metrics = metrics.items,
     };
+    if (alternative) |sink| {
+        if (result.has_primal and !outcome.verification.passed()) return error.InvalidAlternative;
+        try sink.accept(sink.context, solved);
+        return 0;
+    }
     if (artifact.database) |*db| {
         artifact.metadata.stage = "saving";
         const saving = progress.start("Saving results", 0);
@@ -432,7 +459,7 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
             } else try err.print("Input snapshot failed: {s}\n", .{@errorName(e)});
             return null;
         };
-    } else assert(sources.len == 0);
+    } else assert(compilation.snapshot != null or sources.len == 0);
     artifact.metadata.stage = "grounding";
     const started: std.Io.Timestamp = .now(io, .awake);
     defer seconds.* = secondsSince(io, started);
@@ -444,6 +471,7 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
     };
     const state = &rounds.state.?;
     if (artifact.database) |*file| try state.attach(gpa, plan, file, null);
+    if (compilation.snapshot) |file| try state.attach(gpa, plan, file, null);
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const reuse = if (artifact.database) |*db| try Reuse.prepare(scratch.allocator(), gpa, plan, state, db) else null;
@@ -498,6 +526,13 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
         return null;
     };
     artifact.metadata.drops = try dupeDrops(artifact.allocator, model.drops);
+    if (artifact.database) |*db| {
+        errdefer {
+            var owned = model;
+            owned.deinit();
+        }
+        try affine_cache.stage(gpa, db, plan, state, grounding);
+    }
     return model;
 }
 

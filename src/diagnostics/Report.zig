@@ -361,8 +361,17 @@ fn integrityMessage(gpa: std.mem.Allocator, plan: *const Plan, state: *const Dat
 /// never holds for them. Warnings only: a literal may be a sentinel on
 /// purpose. Skipped for an entity without rows.
 pub fn entityLiterals(self: Report, air: *const Air, state: *const Database) !void {
-    const plan = self.plan;
+    try checkEntityLiterals(self, self.plan, air, state, false);
+}
+
+pub fn literalWarning(self: Report, location: Air.Location, message: []const u8) !void {
+    try self.sources.warn(self.err, location.start, location.end, message, self.color);
+}
+
+pub fn checkEntityLiterals(sink: anytype, plan: *const Plan, air: *const Air, state: *const Database, outputs: bool) !void {
     for (air.entity_literals) |literal| {
+        if ((literal.output != null) != outputs) continue;
+        if (literal.output) |id| if (!evaluated(plan, id)) continue;
         const keys = plan.relations[literal.entity].checked_key.?;
         if (keys.len != 1) continue;
         if (!evaluated(plan, literal.entity)) continue;
@@ -384,7 +393,7 @@ pub fn entityLiterals(self: Report, air: *const Air, state: *const Database) !vo
             inline else => |v| std.fmt.bufPrint(&shown, "{any}", .{v}) catch "?",
         };
         const message = std.fmt.bufPrint(&buffer, "{s} is not a key of '{s}' (a misspelled key?): it matches no row of it", .{ text, plan.relations[literal.entity].name }) catch continue;
-        try self.sources.warn(self.err, literal.location.start, literal.location.end, message, self.color);
+        try sink.literalWarning(literal.location, message);
     }
 }
 

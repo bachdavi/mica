@@ -196,41 +196,6 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
         if (r.filter) |where| reducer_token[where] = true;
         reducer_token[r.end] = true;
     }
-    // Marks the brackets of every read without keys, `total[]`, written
-    // `total`: one form for a read of a relation without keys. Not where a
-    // bare name would mean something else: a variable of that name
-    // (declared anywhere in the file, which errs toward keeping them), or
-    // before `orelse`, which a bare identifier does not take.
-    var variables: std.StringHashMapUnmanaged(void) = .empty;
-    defer variables.deinit(gpa);
-    for (tree.nodes.items(.tag), tree.nodes.items(.data)) |node_tag, data| switch (node_tag) {
-        .typed_binding => try variables.put(gpa, tree.tokenSlice(tree.nodeMainToken(data.binding.name)), {}),
-        .local_binding => if (tree.nodeTag(data.binding.name) == .identifier) try variables.put(gpa, tree.tokenSlice(tree.nodeMainToken(data.binding.name)), {}),
-        .variables => for (tree.extra_data.items[data.extra_range.start..data.extra_range.end]) |item| {
-            if (tree.nodeTag(item) == .identifier) try variables.put(gpa, tree.tokenSlice(tree.nodeMainToken(item)), {});
-        },
-        .key_binding => if (tree.nodeTag(data.node) == .identifier) try variables.put(gpa, tree.tokenSlice(tree.nodeMainToken(data.node)), {}),
-        else => {},
-    };
-    const empty_read = try gpa.alloc(bool, tree.tokens.items.len);
-    defer gpa.free(empty_read);
-    @memset(empty_read, false);
-    for (tree.nodes.items(.tag), tree.nodes.items(.data)) |node_tag, data| {
-        if (node_tag != .read or data.call.arguments.start != data.call.arguments.end) continue;
-        // A bare name ends in its last segment.
-        const close = data.call.end;
-        if (tree.tokens.items[close].tag != .bracket_close) continue;
-        assert(tree.tokens.items[close - 1].tag == .bracket_open);
-        const segments = tree.nodeData(data.call.name).extra_range;
-        if (segments.end - segments.start == 1) {
-            if (tree.tokens.items[close + 1].tag == .keyword_orelse) continue;
-            if (variables.contains(tree.tokenSlice(tree.nodeMainToken(data.call.name)))) continue;
-        }
-        // A comment between the brackets is kept, and so are they.
-        if (std.mem.indexOf(u8, source[tree.tokens.items[close - 1].loc.end..tree.tokens.items[close].loc.start], "//") != null) continue;
-        empty_read[close - 1] = true;
-        empty_read[close] = true;
-    }
     // Marks every `and` and `or` that stays on its line.
     const inline_connective = try gpa.alloc(bool, tree.tokens.items.len);
     defer gpa.free(inline_connective);
@@ -326,7 +291,7 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
             if (tree.tokenTag(after) == .comma) multiline[after] = true;
         }
     }
-    const short_checks = try shortEntityChecks(gpa, &tree, empty_read);
+    const short_checks = try shortEntityChecks(gpa, &tree);
     defer gpa.free(short_checks);
     var i: usize = 0;
     while (i < tree.tokens.items.len) {
@@ -340,12 +305,6 @@ pub fn format(gpa: Allocator, input: [:0]const u8, path: []const u8, diagnostics
             .keyword_define, .keyword_function, .keyword_choose, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_output, .keyword_module, .keyword_use, .keyword_let => true,
             else => false,
         };
-        if (empty_read[i]) {
-            try p.trivia(source[end..token.loc.start], false);
-            end = token.loc.end;
-            i += 1;
-            continue;
-        }
         try p.trivia(source[end..token.loc.start], declaration);
         end = token.loc.end;
         const tag = token.tag;
@@ -679,10 +638,8 @@ fn lineWidth(output: []const u8) usize {
 
 /// Per token: for the `{` of a check directly in an entity whose body is
 /// one condition (no braces, `and`, `or` or comment), the width of the body
-/// on one line; 0 for every other token. The brackets of `dropped` (empty
-/// reads, written without them) do not count, so the width is the same
-/// for the formatted text. Owned by the caller.
-fn shortEntityChecks(gpa: Allocator, tree: *const Ast, dropped: []const bool) Allocator.Error![]usize {
+/// on one line; 0 for every other token. Owned by the caller.
+fn shortEntityChecks(gpa: Allocator, tree: *const Ast) Allocator.Error![]usize {
     const tokens = tree.tokens.items;
     const widths = try gpa.alloc(usize, tokens.len);
     @memset(widths, 0);
@@ -705,7 +662,6 @@ fn shortEntityChecks(gpa: Allocator, tree: *const Ast, dropped: []const bool) Al
                     else => {},
                 }
                 if (std.mem.indexOf(u8, tree.source[tokens[close - 1].loc.end..tokens[close].loc.start], "//") != null) break false;
-                if (dropped[close]) continue;
                 if (width != 0) width += 1;
                 width += tokens[close].loc.end - tokens[close].loc.start;
             } else false;
@@ -1000,7 +956,7 @@ test "binders: a domain and a filter stay with their variables" {
     const formatted = try format(gpa, "use std::{sum, min}; define f(t: f64) { t = sum { r[k]   for k } and t = sum { r[k] for k in d where k > 1 and k < 5 } and t = sum { p[a, b] for (a,b) in p } and t = min { r[k] for k } orelse 0.0 }\n" ++
         "expect c { exists (a, b) in p where a > 1 and b > 1 { p[a, b] > 2.5 and a > 0 } }\n" ++
         "expect d { forall k in d where k < 3 and k > 0 { r[k] > 1.0 } }\n" ++
-        "define long(total: f64) { total = sum { assigned[nurse, day, shift] * weight[nurse, day, shift] * penalty[nurse, shift] * scale[] for nurse, day, shift } and total = sum { assigned[nurse, day, shift] * weight[nurse, day, shift] * penalty[nurse, shift] for day in horizon where day > 1 and day < 4 } orelse 0.0 }\n", "test", &err.writer);
+        "define long(total: f64) { total = sum { assigned[nurse, day, shift] * weight[nurse, day, shift] * penalty[nurse, shift] * scale for nurse, day, shift } and total = sum { assigned[nurse, day, shift] * weight[nurse, day, shift] * penalty[nurse, shift] for day in horizon where day > 1 and day < 4 } orelse 0.0 }\n", "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
         \\use std::{min, sum};
@@ -1059,7 +1015,7 @@ test "terms before `in` and a reducer's orelse after its braces" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const source = "use std::{sum, min}; define f(k: i64, t: f64) { 1 in d and k+1 in d and (k,1) in u and (k) in d and not k in r and not cost[k]>fee[] and t = min { r[j] for j }   orelse   0.0 }\n" ++
+    const source = "use std::{sum, min}; define f(k: i64, t: f64) { 1 in d and k+1 in d and (k,1) in u and (k) in d and not k in r and not cost[k]>fee and t = min { r[j] for j }   orelse   0.0 }\n" ++
         "define long(node: i64, total: f64) { total = sum { assigned[node, day, shift] * weight[node, day, shift] * penalty[node, shift] for day, shift } orelse 0.0 }\n";
     const formatted = try format(gpa, source, "test", &err.writer);
     defer gpa.free(formatted);
@@ -1089,37 +1045,40 @@ test "terms before `in` and a reducer's orelse after its braces" {
     try std.testing.expectEqualStrings(formatted, again);
 }
 
-test "a read without keys drops its brackets only where a bare name reads the same" {
+test "negated membership stays inside its read key" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const source = "define total { 5 } define fee { 1 } define p(total: i64, x: i64) { total in 0..10 and total[] = total and x = fee[] and x = plan::cap[] and x = fee[] orelse 0 and x = r[sum { v for v where v in q and v > 0 }] }\n";
+    const formatted = try format(gpa, "define x -> i64 { r[not 1 in d] }", "test", &err.writer);
+    defer gpa.free(formatted);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "r[not (1 in d)]") != null);
+}
+
+test "shadowed scalars use qualified names" {
+    const gpa = std.testing.allocator;
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const source = "define p(total: i64, x: i64) { total in 0..10 and plan::total = total and x = fee and x = plan::cap and x = fee orelse 0 and x = r[sum { v for v where v in q and v > 0 }] }\n";
     const formatted = try format(gpa, source, "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
-        \\define total {
-        \\    5
-        \\}
-        \\define fee {
-        \\    1
-        \\}
         \\define p(total: i64, x: i64) {
         \\    total in 0..10 and
-        \\    total[] = total and
+        \\    plan::total = total and
         \\    x = fee and
         \\    x = plan::cap and
-        \\    x = fee[] orelse 0 and
+        \\    x = fee orelse 0 and
         \\    x = r[sum { v for v where v in q and v > 0 }]
         \\}
         \\
     ).diff(formatted);
 }
 
-test "an integer keeps its space before a field, and an entity check's width ignores dropped brackets" {
+test "an integer keeps its space before a field, and a short entity check stays inline" {
     const gpa = std.testing.allocator;
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const source = "define p(x: f64) { x = 1 .f + 1.5 .g } entity E(id: i64) { a: f64 expect c { aaaaaaaaaa[ ] + bbbbbbbbbb[ ] + cccccccccc[ ] + dddddddddd[ ] + eeeeeeeeee[ ] + ffffffff[ ] > a } }\n";
+    const source = "define p(x: f64) { x = 1 .f + 1.5 .g } entity E(id: i64) { a: f64 expect c { aaaaaaaaaa + bbbbbbbbbb + cccccccccc + dddddddddd + eeeeeeeeee + ffffffff > a } }\n";
     const formatted = try format(gpa, source, "test", &err.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
@@ -1186,7 +1145,7 @@ test "formatter handles decisions requirements objectives and external columns" 
         "require nonnegative {exists x{x in finish and x>=0.0}} " ++
         "require staffed { forall w where w in worker { exists h,a{(w,h,a) in staffing and h>=a}} } " ++
         "require worked{forall w in worker{exists h{(w,h,_) in staffing and h>=1.0}}} " ++
-        "minimize time { finish[] } maximize capacity { 1 }}", "model", &diagnostics.writer);
+        "minimize time { finish } maximize capacity { 1 }}", "model", &diagnostics.writer);
     defer gpa.free(formatted);
     try snaptest.snap(@src(),
         \\// model

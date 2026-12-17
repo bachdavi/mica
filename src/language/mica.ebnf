@@ -60,10 +60,10 @@ tuple-rows = "(", row-value, ",", [ row-value, { ",", row-value }, [ "," ] ], ")
                    the entity { exists other fields { entity(fields) and
                    body } } *)
 head-domain   = domain-binding, {",", domain-binding}, [","] ;
-decision      = "choose", relation-name, [ "(", [typed-parameters | head-domain], ")" ], "->",
+decision      = "choose", relation-name, [ "(", (typed-parameters | head-domain), ")" ], "->",
                 (qualified-name | "(", decision-binding, { ",", decision-binding }, [ "," ], ")"),
                 (";" | "{", [ {local}, implication ], "}") ;
-                 (* a decision without keys can omit its parentheses:
+                 (* a decision without keys has no parentheses:
                    choose makespan -> (time: continuous); *)
 decision-binding = identifier, ":", qualified-name ;
 parameters    = parameter, { ",", parameter }, [ "," ] ;
@@ -118,8 +118,9 @@ term          = implication ;
 arithmetic    = { scalar-primary, ("+" | "-" | "*" | "/" | "%") }, default-value ;
 default-value = scalar-primary | defaulted ;
 defaulted     = "-", defaulted
-              | ( identifier | read | aggregate | base, { field | "as", qualified-name }, field ),
-                "orelse", default-value ;
+              | default-target, "orelse", default-value ;
+default-target = identifier | read | aggregate | "(", default-target, ")"
+              | base, { field | "as", qualified-name }, field ;
 scalar-primary = "-", scalar-primary
               | base, { field | "as", qualified-name } ;
 base          = operand | tuple, "as", qualified-name ;
@@ -130,11 +131,11 @@ operand       = identifier | unsigned-literal | aggregate | read | conditional
                    values of an entity with a composite key, `(order, 2)
                    as Op`. A field may follow a cast, `(o, 2) as Op.due`. *)
 field         = ".", identifier ;
-read          = relation-name, "[", [ term, { ",", term }, [ "," ] ], "]"
+read          = relation-name, "[", term, { ",", term }, [ "," ], "]"
               | relation-name, "(", [ term, { ",", term }, [ "," ] ], ")"
               | identifier, "::", qualified-name ;
                 (* A bare identifier is a variable or the value of a
-                   relation without keys (`fee`, the same as `fee[]`); a
+                   relation without keys (`fee`); a
                    bare qualified name (`plan::total`) is always the
                    relation's. `orelse` follows a read, a field or an
                    aggregate's braces (`cost[k] orelse 0.0`, `plan::total
@@ -230,7 +231,8 @@ keyword       = "define" | "function" | "choose" | "require" | "expect" | "minim
      r* is r's fixed point: r's own rules and the changes read r unchanged,
      every other reference reads it changed. Their columns and types are
      those of r; `_` in a remove or update head is any value (in update, the
-     row's value). `update` needs r to have key columns.
+     row's value). `update` needs a declared key, including a scalar's
+     empty key. Module constants cannot be changed.
    - `t.f` reads field f of the entity row whose key is t (a join on the
      key, within the comparison or call that reads it, so `not t.f > 1.0`
      holds where t has no row); `t.f orelse d` is d where t has no row;
@@ -238,7 +240,7 @@ keyword       = "define" | "function" | "choose" | "require" | "expect" | "minim
    - `r[k1, k2]` reads the value of the row of r with these keys, joined
      like a field: r is a decision (its keys are the columns before `->`),
      a definition with `->`, an entity, or a relation without keys
-     (`total[]`, written `total`). A bare name of a relation with keys is an
+     (`total`). A bare name of a relation with keys is an
      error; an entity's name is no value. Brackets read one value column: a
      relation with several uses a field (`route[w,s].cost`) or membership (`(w, s, cost, cap) in route`).
      `.name` after a read reads the field of the entity the value is a key
@@ -252,7 +254,7 @@ keyword       = "define" | "function" | "choose" | "require" | "expect" | "minim
    - A variable cannot shadow one of an enclosing scope, nor a nested
      module a top-level one. A variable may take the name of a
      relation: in its scope the name is the variable, and the relation is
-     reached as `r[]` or `x in r`; outside it a bare name reads the relation.
+     reached by a qualified name or `x in r`; outside it a bare name reads the relation.
      Only a declared scalar can be read without keys. Its empty key
      allows at most one row. Ordinary unary relations are sets.
      `use`, of std too, serves its own file.

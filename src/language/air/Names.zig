@@ -604,7 +604,8 @@ fn collectBinders(a: *Analyzer, binders: *std.ArrayList(Binder), decl: Ast.Node.
         const items = tree.listItems(variables).?;
         var from = tree.firstToken(index);
         for (items) |variable| from = @min(from, tree.firstToken(variable));
-        const to = tree.lastToken(index);
+        // A reducer's fallback is outside the scope of its `for` variables.
+        const to = if (tree.nodeTag(index) == .reducer) tree.nodeData(index).reducer.end else tree.lastToken(index);
         for (items) |variable| try addBinder(a, binders, variable, from, to);
     }
 }
@@ -681,10 +682,6 @@ pub fn isFunction(a: *const Analyzer, name: []const u8) bool {
     if (isStandard(name)) return mathFunction(name) != null or builtinFunction(name) != null or std.mem.eql(u8, name, "std::math::pi");
     const id = a.names.relations.get(name) orelse return false;
     return a.builder.relations.items[id].metadata.properties.requires_binding;
-}
-
-pub fn isBareRead(a: *const Analyzer, index: Ast.Node.Index) bool {
-    return a.tree.nodeTag(index) == .identifier and isRead(a, index);
 }
 
 pub fn isRead(a: *const Analyzer, index: Ast.Node.Index) bool {

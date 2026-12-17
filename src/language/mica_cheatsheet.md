@@ -81,12 +81,15 @@ module plan {
   value, `(a, b) in r` matches keys, `(a, b, v) in r` matches a row,
   and `(a, _, _) in r` ignores the last two columns. A set needs all columns.
   `r[a, b].cost` selects a named result. Use `define ready -> bool { _ in item }` as `ready`.
-  Read a scalar (`define fee -> f64 { 2 }`) by name.
+  Read a scalar (`define fee -> f64 { 2 }`) by name. Brackets require a
+  key. Write `choose peak -> continuous;` and read `peak`.
 - `entity Plant(id: string) { capacity: f64 }` declares a key type.
   `define Plant { ("A", 40.0) }` supplies rows. `p: Plant` only specifies
   the key type. `p in Plant` in a keyed head requires every plant.
   `p.capacity` reads a field, `s as Plant` checks a key, `s in Plant` filters.
   Pass composite keys whole (`start[j]`); build one with `(o, s) as Op`.
+  For a two-part key, `(o, s) in start` matches keys; `(_, _, v) in start`
+  matches rows with result `v`.
 
 ## Bindings and expressions
 
@@ -236,6 +239,10 @@ mica runs --jsonl               # one JSON object (saved metadata) per run
 mica clean [--failed] [--keep 10]   # delete saved runs
 mica clean --artifacts              # delete logs and exports, keep snapshots
 mica query                      # overview of the latest run with next steps
+mica explain 'plan::make["widget", "A"]'  # bounds, value, objective and constraints
+mica explain 'plan::capacity["A"]'        # grounded terms, activity and slack
+mica explain                    # reuse one snapshot; one target per line
+mica explain infeasibility      # conflicts from a saved run
 mica query --list [plan::]      # every relation: typed columns, row count, meaning
 mica query --describe plan::make          # meaning, rows, definition, first rows
 mica query plan::make solution::diagnosis # print whole relations by name

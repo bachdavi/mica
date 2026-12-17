@@ -16,6 +16,7 @@ const file_modules = @import("../language/file_modules.zig");
 const format = @import("../language/format.zig");
 const progress = @import("../diagnostics/progress.zig");
 const query = @import("../query.zig");
+pub const explain = @import("explain.zig");
 const snaptest = @import("../testing/snaptest.zig");
 
 /// The documentation shipped in the binary, for `mica skill` and
@@ -143,10 +144,32 @@ pub fn run(env: *const Env, args: []const []const u8) !u8 {
             try Artifact.list(a, env.io, project.dir, out, options.jsonl, .{ .status = options.status, .profile = options.profile });
             return 0;
         },
-        .query => |options| {
+        inline .explain, .query => |options, tag| {
+            if (options.invalid()) |message| {
+                try err.print("{s}\nRun 'mica {t} --help' for usage.\n", .{ message, tag });
+                return 2;
+            }
             var project = try Project.open(env);
             defer project.close(env.io);
-            return queryCommand(env, &project, options);
+            var db = resolveRun(env, &project, options.run orelse "latest") catch |e| {
+                if (e == error.NoSavedRuns) {
+                    try err.writeAll("No saved results found in .mica/mica.db. Run a model first or pass a results database path.\n");
+                } else try err.print("{s}: {t}\n", .{ options.run orelse "latest run", e });
+                return 1;
+            };
+            defer db.deinit();
+            var earlier = if (options.baseline) |id| resolveRun(env, &project, id) catch |e| {
+                try err.print("{s}: {t}\n", .{ id, e });
+                return 1;
+            } else null;
+            defer if (earlier) |*file| file.deinit();
+            const baseline = if (earlier) |*file| file else null;
+            if (tag == .query) return queryCommand(env, &project, options, &db, baseline);
+            return explain.command(env, options, &db, baseline) catch |e| {
+                if (e == error.OutOfMemory or e == error.WriteFailed) return e;
+                try err.print("Cannot explain target: {t}\n", .{e});
+                return 1;
+            };
         },
         .build => |step| {
             var project = try Project.open(env);
@@ -234,46 +257,20 @@ const Project = struct {
     }
 };
 
-fn queryCommand(env: *const Env, project: *const Project, options: commands.Command.Query) !u8 {
+fn queryCommand(env: *const Env, project: *const Project, options: commands.Command.Query, results: *DatabaseFile, baseline: ?*DatabaseFile) !u8 {
     const a = env.arena;
     const io = env.io;
     const err = env.err;
-    const modes = @as(u8, @intFromBool(options.expr != null)) + @intFromBool(options.file != null) + @intFromBool(options.list) + @intFromBool(options.describe);
-    const named = options.names.len != 0;
-    const valid = modes <= 1 and !(options.jsonl and options.csv) and
-        !((options.expr != null or options.file != null) and named) and
-        !(options.describe and options.names.len != 1) and
-        !((options.list or options.describe or (modes == 0 and !named)) and options.csv) and
-        !(options.csv and options.names.len > 1) and
-        !(modes == 0 and !named and options.jsonl);
-    if (!valid) {
-        try err.writeAll("Give relation names, --list [prefixes], --describe <relation>, --expr, or --file (at most one); at most one of --jsonl and --csv. --csv needs a single table, and the overview is text only.\nRun 'mica query --help' for usage.\n");
-        return 2;
-    }
     const mode: query.Mode = if (options.list)
         .{ .list = options.names }
     else if (options.describe)
         .{ .describe = options.names[0] }
     else if (options.expr != null or options.file != null)
         .query
-    else if (named)
+    else if (options.names.len != 0)
         .{ .show = options.names }
     else
         .overview;
-    // Run IDs name runs of the project; results database paths are the
-    // user's, relative to where the command runs.
-    var results = resolveRun(env, project, options.run orelse "latest") catch |e| {
-        if (e == error.NoSavedRuns) {
-            try err.writeAll("No saved results found in .mica/mica.db. Run a model first or pass a results database path.\n");
-        } else try err.print("{s}: {s}\n", .{ options.run orelse "latest run", @errorName(e) });
-        return 1;
-    };
-    defer results.deinit();
-    var baseline = if (options.baseline) |requested| resolveRun(env, project, requested) catch |e| {
-        try err.print("{s}: {s}\n", .{ requested, @errorName(e) });
-        return 1;
-    } else null;
-    defer if (baseline) |*db| db.deinit();
     const directory = try std.fmt.allocPrint(a, "{s}/.mica/runs/{d}", .{ project.location.root, results.id });
     const model_path = try std.fmt.allocPrint(a, "{s}:run {d}", .{ DatabaseFile.path, results.id });
     const query_path = options.file orelse "--expr";
@@ -300,7 +297,7 @@ fn queryCommand(env: *const Env, project: *const Project, options: commands.Comm
     defer progress.spans = null;
     const spans_path = try std.fs.path.join(a, &.{ directory, "query_spans.jsonl" });
     if (!Artifact.isPath(options.run orelse "") and exists(io, directory)) spans.attach(.cwd(), spans_path) catch |e| try err.print("{s}: {s}; continuing without progress spans.\n", .{ project.shown(spans_path), @errorName(e) });
-    const ok = try query.runSnapshot(env.gpa, io, &results, if (baseline) |*db| db else null, .{
+    const ok = try query.runSnapshot(env.gpa, io, results, baseline, .{
         .model = results.model,
         .model_path = project.shown(model_path),
         .query = text,
@@ -363,6 +360,8 @@ test "invalid arguments point to the help of the command they name" {
     try runForTest(tmp.dir, &.{"solve"}, &log.writer);
     try runForTest(tmp.dir, &.{ "build", "run", "--bogus" }, &log.writer);
     try runForTest(tmp.dir, &.{ "query", "--list", "--describe", "x" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "explain", "--resolve" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "explain", "--limit", "101" }, &log.writer);
     try runForTest(tmp.dir, &.{ "runs", "1-0", "--status", "optimal" }, &log.writer);
     try runForTest(tmp.dir, &.{ "fmt", "--stdin", "model.mica" }, &log.writer);
     try snaptest.snap(@src(),
@@ -378,8 +377,18 @@ test "invalid arguments point to the help of the command they name" {
         \\--- status 2
         \\$ mica query --list --describe x
         \\--- stderr
-        \\Give relation names, --list [prefixes], --describe <relation>, --expr, or --file (at most one); at most one of --jsonl and --csv. --csv needs a single table, and the overview is text only.
+        \\Choose one of --list, --describe, --expr or --file.
         \\Run 'mica query --help' for usage.
+        \\--- status 2
+        \\$ mica explain --resolve
+        \\--- stderr
+        \\--resolve requires a condition on the command line.
+        \\Run 'mica explain --help' for usage.
+        \\--- status 2
+        \\$ mica explain --limit 101
+        \\--- stderr
+        \\--limit must be between 1 and 100.
+        \\Run 'mica explain --help' for usage.
         \\--- status 2
         \\$ mica runs 1-0 --status optimal
         \\--- stderr
@@ -553,6 +562,118 @@ test "recursive scenario changes agree with fresh solves and reuse older version
     try std.testing.expect(std.mem.indexOf(u8, log.written(), "\"relation\":\"derived/reach\",\"version\":1,\"rows\":3") != null);
     try runForTest(project.dir, &.{ "runs", "--storage", "--jsonl" }, &log.writer);
     try std.testing.expect(std.mem.indexOf(u8, log.written(), "\"snapshots\":6") != null);
+}
+
+test "explain navigates a snapshot, including isolated alternatives" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "mica.zon", .data =
+        \\.{ .model = "model.mica", .external = .{ .csv = .{ .{ .name = "items", .path = "items.csv" } } } }
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data =
+        \\define item(i: i64) { @"csv://items"(i) }
+        \\define eligible(i: i64) { i in item and i > 1 }
+        \\choose take(i in eligible) -> binary;
+        \\define score -> f64 { std::sum { take[i] * (i as f64) for i in eligible } }
+        \\define through(j in item) -> f64 { std::sum { take[i] for i in eligible where i <= j } }
+        \\define micaAlternative -> i64 { 2 }
+        \\require cap { std::sum { take[i] for i in eligible } <= 1 }
+        \\maximize total { score + 5 }
+    });
+    var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer log.deinit();
+    for ([_][]const u8{ "i\n1\n2\n", "i\n1\n2\n3\n" }) |data| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "items.csv", .data = data });
+        log.clearRetainingCapacity();
+        try runForTest(tmp.dir, &.{ "build", "run" }, &log.writer);
+        if (!std.mem.endsWith(u8, log.written(), "--- status 0\n")) return std.testing.expectEqualStrings("", log.written());
+    }
+    try tmp.dir.deleteFile(io, "items.csv");
+    try tmp.dir.deleteFile(io, "model.mica");
+    const cases = [_]struct { []const []const u8, []const u8 }{
+        .{ &.{"take[3]"}, "binding cap" },
+        .{ &.{"take[1]"}, "i in eligible  false" },
+        .{ &.{"1.0 / take[2]"}, "undefined 1.0 / take[2]" },
+        .{ &.{"1 in eligible"}, "i > 1  false" },
+        .{ &.{ "cap", "--limit", "1" }, "term take[3] = 1" },
+        .{ &.{"score"}, "grounded score = 3" },
+        .{ &.{ "score", "--view", "source" }, "binding contribution = 3" },
+        .{ &.{ "through[2]", "--view", "source" }, "rows aggregate bindings (1)" },
+        .{ &.{ "total", "--view", "grouped" }, "contribution take = 3 (2)" },
+        .{ &.{ "total", "--baseline", "1", "--jsonl" }, "\"delta\":1" },
+        .{ &.{ "take[2] = 1", "--resolve" }, "objective change vs saved assignment = -1" },
+        .{ &.{ "take[2] + take[3] >= 2", "--resolve" }, "alternative infeasible  regrounded" },
+        .{ &.{ "take[99] = 1", "--resolve", "--jsonl" }, "\"label\":\"micaAlternative0_\"" },
+        .{ &.{"total"}, "maximize total = 8" },
+    };
+    for (cases) |case| {
+        log.clearRetainingCapacity();
+        var args: [6][]const u8 = undefined;
+        args[0] = "explain";
+        @memcpy(args[1..][0..case[0].len], case[0]);
+        try runForTest(tmp.dir, args[0 .. case[0].len + 1], &log.writer);
+        if (!std.mem.endsWith(u8, log.written(), "--- status 0\n") or std.mem.indexOf(u8, log.written(), case[1]) == null)
+            return std.testing.expectEqualStrings(case[1], log.written());
+    }
+}
+
+test "explain distinguishes missing assignments from false predicates and keeps all defining rules" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "mica.zon", .data =
+        \\.{ .model = "model.mica" }
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data =
+        \\define micaProbe0 -> i64 { 1 }
+        \\define micaAlternative -> i64 { 2 }
+        \\define item(i: i64) { 1; 2; 3 }
+        \\define eligible(i: i64) { i in item and i = 1 }
+        \\define eligible(i: i64) { i in item and i = 2 }
+        \\entity Product(id: string) { cost: f64, hours: f64 }
+        \\define Product { ("A", 3, 4) }
+        \\choose take(i in eligible) -> binary;
+        \\require impossible { take[1] >= 2 }
+        \\maximize total { std::sum { take[i] for i in eligible } }
+    });
+    var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer log.deinit();
+    try runForTest(tmp.dir, &.{ "build", "run" }, &log.writer);
+    const cases = [_]struct { []const u8, []const u8, u8 }{
+        .{ "infeasibility", "conflict impossible", 0 },
+        .{ "take[1] > 0", "unavailable take[1] > 0  no saved assignment", 0 },
+        .{ "std::sum { take[i] for i in eligible }", "no saved assignment", 0 },
+        .{ "2 in eligible", "rule i in item and i = 2  true", 0 },
+        .{ "3 in eligible", "rule i in item and i = 2  false", 0 },
+        .{ "Product[\"A\"]", "value hours = 4", 0 },
+        .{ "take[1,2]", "WrongKeyCount", 1 },
+        .{ "1 + 2 // note", "= 3", 0 },
+    };
+    for (cases) |case| {
+        log.clearRetainingCapacity();
+        try runForTest(tmp.dir, &.{ "explain", case[0] }, &log.writer);
+        if (std.mem.indexOf(u8, log.written(), case[1]) == null or !std.mem.endsWith(u8, log.written(), if (case[2] == 0) "--- status 0\n" else "--- status 1\n"))
+            return std.testing.expectEqualStrings(case[1], log.written());
+    }
+    // Exercise the full path through the injected output and evaluator.
+    for ([_]struct { []const u8, usize, []const u8, []const u8, []const u8 }{
+        .{ "not ", 3000, "true", "", "true  true\n" },
+        .{ "not ", 3001, "true", "", "true  false\n" },
+        .{ "(", 8000, "7", ")", " = 7\n" },
+        .{ "1+", 5000, "1", "", " = 5001\n" },
+        .{ "1+(", 3500, "1", ")", " = 3501\n" },
+    }) |case| {
+        const prefix, const count, const leaf, const suffix, const expected = case;
+        var question: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer question.deinit();
+        try question.writer.splatBytesAll(prefix, count);
+        try question.writer.writeAll(leaf);
+        if (suffix.len != 0) try question.writer.splatBytesAll(suffix, count);
+        log.clearRetainingCapacity();
+        try runForTest(tmp.dir, &.{ "explain", question.written(), "--depth", "0" }, &log.writer);
+        try std.testing.expect(std.mem.indexOf(u8, log.written(), expected) != null);
+    }
 }
 
 test "project snapshots reuse data, invalidate dependent definitions, and survive artifact cleanup" {

@@ -1243,7 +1243,7 @@ fn model(g: *Gen) !void {
     // The objective: a sum of many terms.
     const terms: usize = if (g.rarely(4)) g.range(10, 90) else g.range(1, 5);
     var sum: std.ArrayList([]const u8) = .empty;
-    for (0..terms) |_| try sum.append(g.a, try g.print("{s}[]", .{g.symbolic.items[g.below(g.symbolic.items.len)]}));
+    for (0..terms) |_| try sum.append(g.a, g.symbolic.items[g.below(g.symbolic.items.len)]);
     const total = try std.mem.join(g.a, " + ", sum.items);
     std.mem.reverse([]const u8, sum.items);
     const reversed = try std.mem.join(g.a, " + ", sum.items);

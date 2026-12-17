@@ -105,10 +105,10 @@ use the relation:
 | Head | Body besides literal rows | How to use it |
 |---|---|---|
 | `define expensive(i: i64)` | Formula selecting rows | `i in expensive` |
-| `define ready -> bool` | Boolean expression | `ready` or `ready[]` |
+| `define ready -> bool` | Boolean expression | `ready` |
 | `define doubled(i: i64) -> i64` | Term computing one result | `doubled[i]` |
 | `define price(i: i64) -> (cost: i64)` | Formula binding the named result | `price[i]` or `(i, cost) in price` |
-| `define fee -> f64` | Term with no keys | `fee` or `fee[]` |
+| `define fee -> f64` | Term with no keys | `fee` |
 
 `->` promises **at most one** result row per distinct combination of
 the columns before it, the key. Two different results for the same key
@@ -339,6 +339,10 @@ A read joins the comparison or membership test that uses it. `price[i] > 5` mean
 `exists v { (i, v) in price and v > 5 }`. Without a row, that comparison
 fails and its negation holds. `price[i] <= 5` still needs a row.
 
+The same rule applies to Boolean reads. If `flag[i]` is missing, both
+`flag[i] = true` and `flag[i] = false` are false, while `not flag[i]` is
+true. Use `flag[i] orelse false` to supply a Boolean value for that row.
+
 Use `fee orelse 0.0` for a scalar or `cost[k] orelse 0.0` for a keyed read.
 Group arithmetic after `orelse`: `(cost[k] orelse 2) * 3` triples either
 value; `cost[k] orelse (2 * 3)` uses 6 only for missing rows. The ungrouped
@@ -405,7 +409,9 @@ Here `first` is a `Machine` key and `scale` uses `f64` division. Without
 a context that selects a type, an integer literal defaults to `i64`.
 
 An entity annotation gives a literal its key type immediately, so you can
-read fields without a cast. In a literal row, `"test"` and `"test" as Machine`
+read fields without a cast. An unknown literal key can trigger a warning.
+Use `as Machine` in a rule for a checked conversion that fails on an unknown
+key. In a literal row, `"test"` and `"test" as Machine`
 both work when the column is declared `Machine`:
 
 ```mica
@@ -728,9 +734,14 @@ module shop {
   aggregate binder can also infer a composite key from a keyed read
   in its value, as in `sum { cost[j] for j }`. Otherwise a variable is one value, and passing it where a
   key belongs is an arity error.
-- A key passes whole: `start[j]`, `(j, n) in next`, `j in next`; `_` stands for
-  a whole key where the arguments are fewer than the columns, as in
-  `(j, _) in next`. A key of another entity in its place is a type error.
+- A key passes whole: `start[j]`, `(j, n) in next`, `j in next`. In
+  `(j, _) in next`, `_` stands for the second whole key. A key of another
+  entity in its place is a type error.
+- With a two-part key and one result, `start[o, s]` reads the value and
+  `(o, s) in start` tests the key. `(_, s) in start` matches any first
+  part. To match a result, write `(_, _, v) in start` or use an explicit
+  whole key, `(j, v) in start`. When the two forms have the same number
+  of arguments, the individual key parts take precedence.
 - `j.order` and `j.step` are its parts, read without a join; `j.hours`
   reads its row; `j.order.due` chains.
 - `j = k` compares every part, `j != k` holds when one differs, and `<`,
@@ -1333,7 +1344,7 @@ each round. Other result relations are available only after solving.
 - `//` starts a line comment.
 - Names are case-sensitive. Module qualification uses `::`.
 - Keywords are reserved and never names (of relations, variables, columns, or
-  modules): `define choose require expect minimize maximize output module
+  modules): `define function choose require expect minimize maximize output module
   use entity insert remove update as and or not implies exists
   forall in for where let if else orelse true false`. Neither are the type names `u8 u32
   u64 u128 i32 i64 f32 f64 string bool binary integer continuous`, `std`, `super`, or `_`.
@@ -1345,7 +1356,10 @@ each round. Other result relations are available only after solving.
   the variable, and membership such as `x in day` still names the relation.
   So `define day(day: i64) { day in 0..7 }`, `for week in week` and
   `count = count { ... }` are valid. A bare name can read a scalar
-  declared with `->`; a unary set still needs `in`.
+  declared with `->`; a unary set still needs `in`. When a variable shadows
+  a scalar, qualify the scalar (`plan::total`) or rename the variable.
+  Brackets require at least one key. Write `choose peak -> continuous;`
+  and read `peak`. Only functions take an empty argument list, as in `fee()`.
 - By convention entities are UpperCamelCase (`Plant`), relations declared
   with `define`, `choose`, `require`, `expect`, `minimize`, `maximize`, and `output`
   are lowerCamelCase (`meetDemand`), as are standard library functions
@@ -1372,6 +1386,8 @@ each round. Other result relations are available only after solving.
   condition, not an imperative assignment. Scalar arithmetic/comparisons require
   compatible types; integer and real values are not implicitly coerced:
   convert with `as` (see *Converting values*).
+- A minus sign on a numeric literal belongs to that literal: `-3 as string`
+  converts the value `-3`, just as in a literal row.
 - Precedence, tightest first: fields and `as`, read defaults (`orelse`),
   unary `-`, `* / %`, `+ -`, comparisons and `in`, `not`, `and`, `or`, `implies`.
   Comparisons do not chain. `implies` and `orelse` group to the right.
@@ -1995,6 +2011,59 @@ Saved artifacts contain typed variable keys, affine rows and coefficients, named
 roots, solver outcome, primal assignments when available, and source provenance.
 Everything about a saved run is read with `mica query`.
 
+### Explaining a saved run
+
+`mica explain` inspects the latest published snapshot. Specify `--run <id>`
+to use a different one. Give names as written in the model, with their
+module paths. Quote expressions in the shell.
+
+```sh
+mica explain plan::make
+mica explain 'plan::make["widget", "A"]'
+mica explain 'plan::capacity["A"]'
+mica explain '("widget", "B") in source::recipe'
+mica explain plan::hours --view grouped
+mica explain infeasibility
+mica explain
+```
+
+For a decision, inspect its bounds, saved value, objective coefficient and
+participating comparisons. For a requirement, brackets here select a grounded
+instance by its `forall` keys. Activity, bounds, slack and coefficients refer
+to the **normalized solver row**, which can differ from the source expression.
+An absent instance differs from a contradiction and from a decision set to
+zero. Without an assignment, values and slack are unavailable.
+
+Objectives and cached affine calculations show the constant and largest terms
+by absolute contribution (coefficient without an assignment). Use `--view grouped`
+for totals by decision declaration. A run caches a bounded subset of unguarded
+named linear calculations, with coefficients rounded as for the solver.
+`--view source` evaluates expressions from the saved model instead. This can show
+operands, aggregate bindings, membership conditions or candidate witnesses.
+Evidence comes from separate projections; a failed condition can be examined
+even when another condition fails. A projection may require a large join.
+
+`--limit N` limits each displayed collection (default 10, range 1..100); `--depth N`
+limits expansion (default 2, maximum 16). Each run's display is capped at
+100 nodes. These are display limits, not timeouts.
+Without a target, `mica explain` accepts one target per line (up to 16,383
+bytes) until `quit` or EOF, reusing the loaded snapshot and
+indexes. `--jsonl` writes one JSON object per successful question.
+`--baseline <id>` includes the earlier explanation and the difference of
+numeric root values when both exist.
+
+```sh
+mica explain 'plan::make["widget", "A"] >= 3' --resolve
+```
+
+Only `--resolve` starts an alternative solve. It imposes the given condition
+using an isolated copy of the matrix for a simple numeric decision bound,
+or recompiles the saved model with an extra requirement against saved inputs
+for general conditions and lazy requirements. It uses the saved backend with
+default options. The resulting assignment does not replace the saved one.
+Compare statuses and bounds before interpreting an objective difference:
+two incumbents need not be two proven optima.
+
 ### Querying a saved run
 
 The model's outputs answer the questions known in advance; `mica query`
@@ -2157,6 +2226,8 @@ mica query --run <original-run-id> model::plan::totalHours
 #### Changing relations
 
 `insert`, `remove` and `update` take their types and keys from the target.
+The target must be a relation. A module `let` is a constant. A scalar
+has an empty key: `update fee { 3.0 }` replaces its one row if present.
 Write literal rows or list **all columns in order** as in a full row, without
 `->`. A formula body can use local bindings, membership and field reads:
 

@@ -18,6 +18,23 @@ const test_options = @import("test_options");
 
 const Phase = enum { tokenize, parse, analyze, format, plan };
 
+test "benchmark: explain wide objective" {
+    var bench = Bench.init(@src());
+    defer bench.deinit();
+    const terms = 736_062;
+    const rounds: usize = if (test_options.benchmark) 180 else 1;
+    var checksum: usize = 0;
+    bench.start();
+    for (0..rounds) |round| {
+        var top: mica.cli.explain.Top = .{ .limit = 10 };
+        for (0..terms) |col| top.offer(col, @floatFromInt((col * 31 + round) % 100003));
+        checksum +%= top.items[0].index;
+    }
+    const elapsed = bench.stop();
+    bench.report("rounds={d}, terms={d}, checksum={d}", .{ rounds, terms, checksum });
+    bench.timing("select top ten", elapsed);
+}
+
 test "benchmark: compiler decision dependency chain" {
     var bench = Bench.init(@src());
     defer bench.deinit();
@@ -26,10 +43,10 @@ test "benchmark: compiler decision dependency chain" {
     defer source.deinit();
     // Alternate membership and scalar reads. The last declaration in source
     // order supplies the only decision dependency.
-    try source.writer.writeAll("minimize cost { r0[] }\n");
+    try source.writer.writeAll("minimize cost { r0 }\n");
     for (0..256) |i| {
         if (i % 2 == 0)
-            try source.writer.print("define r{d} -> f64 {{ r{d}[] + 1.0 }}\n", .{ i, i + 1 })
+            try source.writer.print("define r{d} -> f64 {{ r{d} + 1.0 }}\n", .{ i, i + 1 })
         else
             try source.writer.print("define r{d} -> (v: f64) {{ v in r{d} }}\n", .{ i, i + 1 });
     }
@@ -131,7 +148,7 @@ fn fixture(gpa: std.mem.Allocator, target_bytes: usize) ![:0]u8 {
             \\        (w, selected, hours) in assignment and value in budget and hours <= value
             \\    }
             \\} }
-            \\minimize limit { budget[] }
+            \\minimize limit { budget }
             \\}
             \\
         );

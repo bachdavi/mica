@@ -152,7 +152,7 @@ pub const ExpectFailure = struct {
     /// nothing). An expectation in the entity named `entity` names its
     /// instances as keys of it: `... for Job "j"`, `... for Op ("A17", 1)`.
     /// Then what it compared: without keys, the `sides`
-    /// (`expectation c fails: total[] is 5`); with keys and sides, only the
+    /// (`expectation c fails: total is 5`); with keys and sides, only the
     /// count (`... fails for 3 instances`), as `writeTable` shows them;
     /// otherwise the `reads` (`expectation s fails: status is "optimal"`,
     /// or `...; cap is 5` after instances).

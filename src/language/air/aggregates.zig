@@ -236,9 +236,10 @@ fn declareCoverage(a: *Analyzer, rows: Contribution, token: Ast.TokenIndex) Erro
 /// aggregate's `default`. Any other is
 /// `(exists xs { body } and reduce) or (not exists xs { body } and result = default)`,
 /// so the core and the planner see only constructs they already have.
-pub fn lowerReducer(a: *Analyzer, index: Ast.Node.Index, into: ?Ref) Error!Ref {
+pub fn lowerReducer(a: *Analyzer, index: Ast.Node.Index, into: ?Ref, grouped_default: ?Ast.Node.Index) Error!Ref {
     const n = a.tree.node(index);
-    const r = n.data.reducer;
+    var r = n.data.reducer;
+    if (grouped_default) |fallback| r.default = fallback;
     const token = n.main_token;
     // Resolved ahead of lowering, as the names of reads are.
     const kind = a.names.aggregate_kinds[index].?;

@@ -1602,14 +1602,14 @@ const Builder = struct {
                         if (clause.* == .bind and b.partial(clause.bind.value) and !b.requirement and
                             !b.ops.items[current].guarded and position(columns, clause.bind.variable) == null)
                         {
-                            // A pending `or` may need this value to test a
-                            // negation, yet have no candidate in either arm.
+                            // An existential or disjunction may need this value
+                            // to test a comparison, yet have no candidate.
                             // Filter on the candidates first, keeping the full
                             // test pending until the value exists (Lean guardOf).
                             for (clauses, done) |other, complete| {
-                                if (complete or other.* != .disj or !b.mentions(other, clause.bind.variable)) continue;
-                                if (!b.candidateCalls(other, clause.bind.variable, columns)) continue;
-                                const candidates = try b.generate(other, current);
+                                if (complete or (other.* != .disj and other.* != .exists) or !b.mentions(other, clause.bind.variable)) continue;
+                                if (!b.candidateCalls(other, clause.bind.variable)) continue;
+                                const candidates = try b.generateMode(other, current, true);
                                 current = try b.projectDistinct(ref, candidates, columns);
                             }
                         }
@@ -2030,22 +2030,19 @@ const Builder = struct {
     /// `generate` implements Formula.candidates exactly for data calls
     /// independent of the new binding, with negations omitted. Don't run
     /// dependent calls or other computed values ahead of their definitions.
-    fn candidateCalls(b: *const Builder, f: *const Core.Formula, target: Air.Ref, columns: []const Column) bool {
+    fn candidateCalls(b: *const Builder, f: *const Core.Formula, target: Air.Ref) bool {
         return switch (f.*) {
-            .tt, .neg => true,
-            // A bound comparison cannot generate a binding, so `generate`
-            // ignores it just as it ignores negations.
-            .cmp => |cmp| b.valueReady(cmp.lhs, columns) and b.valueReady(cmp.rhs, columns),
+            .tt, .neg, .forall, .cmp => true,
             .atom => |atom| switch (atom.source) {
                 .external => false,
                 .relation => |id| !b.mentions(f, target) and b.air.relations[id].kind == .relation and
                     !b.air.relations[id].metadata.properties.reads_decisions and !b.air.relations[id].metadata.properties.requires_binding,
             },
             .conj => |c| for (c.items) |item| {
-                if (!b.candidateCalls(item, target, columns)) break false;
+                if (!b.candidateCalls(item, target)) break false;
             } else true,
-            .disj => |pair| b.candidateCalls(pair.lhs, target, columns) and b.candidateCalls(pair.rhs, target, columns),
-            .exists => |q| b.candidateCalls(q.body, target, columns),
+            .disj => |pair| b.candidateCalls(pair.lhs, target) and b.candidateCalls(pair.rhs, target),
+            .exists => |q| b.candidateCalls(q.body, target),
             else => false,
         };
     }
@@ -2056,7 +2053,12 @@ const Builder = struct {
     /// the entire predicate against the generated bindings. In particular, OR
     /// may project partial branch bindings here, but never in final evaluation.
     fn generate(b: *Builder, f: *const Core.Formula, input: OpId) Error!OpId {
+        return b.generateMode(f, input, false);
+    }
+
+    fn generateMode(b: *Builder, f: *const Core.Formula, input: OpId, calls_only: bool) Error!OpId {
         const ref = f.ref();
+        if (calls_only and f.* == .cmp) return input;
         switch (f.*) {
             .atom => |atom| return b.join(ref, input, switch (atom.source) {
                 .relation => |relation| try b.scan(ref, relation, atom.args),
@@ -2088,24 +2090,38 @@ const Builder = struct {
             // Calls to a fixed point, then computed values (as in `lower`).
             .conj => |c| {
                 var current = input;
+                if (calls_only) {
+                    for (c.items) |item| current = try b.generateMode(item, current, true);
+                    return current;
+                }
+                // A child reaches its own fixed point. Only revisit it when
+                // a sibling supplies an input it mentions. Re-emitting every
+                // nested existential on every pass grows the plan exponentially.
+                const seen = try b.scratch.alloc(?usize, c.items.len);
+                defer b.scratch.free(seen);
+                @memset(seen, null);
+                var comparisons = false;
                 while (true) {
                     const width = b.ops.items[current].columns.len;
-                    while (true) {
-                        const before = b.ops.items[current].columns.len;
-                        for (c.items) |item| if (!isComparison(item)) {
-                            current = try b.generate(item, current);
-                        };
-                        if (b.ops.items[current].columns.len == before) break;
-                    }
-                    for (c.items) |item| if (isComparison(item)) {
+                    for (c.items, seen) |item, *previous| {
+                        if (isComparison(item) != comparisons) continue;
+                        if (previous.*) |start| {
+                            if (item.* == .atom) continue;
+                            for (b.ops.items[current].columns[start..]) |col| {
+                                if (b.mentions(item, col.variable)) break;
+                            } else continue;
+                        }
                         current = try b.generate(item, current);
-                    };
-                    if (b.ops.items[current].columns.len == width) return current;
+                        previous.* = b.ops.items[current].columns.len;
+                    }
+                    if (b.ops.items[current].columns.len != width) {
+                        comparisons = false;
+                    } else if (comparisons) return current else comparisons = true;
                 }
             },
             .disj => |pair| {
-                const left = try b.generate(pair.lhs, input);
-                const right = try b.generate(pair.rhs, input);
+                const left = try b.generateMode(pair.lhs, input, calls_only);
+                const right = try b.generateMode(pair.rhs, input, calls_only);
                 var common: std.ArrayList(Column) = .empty;
                 for (b.ops.items[left].columns) |col| {
                     if (position(b.ops.items[right].columns, col.variable)) |index| {
@@ -2119,7 +2135,7 @@ const Builder = struct {
                 return b.add(ref, common.items, .{ .union_set = .{ .left = l, .right = r } });
             },
             .exists => |q| {
-                const body = try b.generate(q.body, input);
+                const body = try b.generateMode(q.body, input, calls_only);
                 var columns: std.ArrayList(Column) = .empty;
                 for (b.ops.items[body].columns) |col| {
                     if (std.mem.indexOfScalar(Air.Ref, q.variables, col.variable) == null) try columns.append(b.gpa, col);
@@ -2975,7 +2991,7 @@ test "staffing model plans domains decisions guards and objective roots" {
 test "constant false requirements retain rows and symbolic arithmetic builds nodes" {
     var plan = try fromSource(std.testing.allocator, "choose x -> (value: continuous); require impossible { exists v { v in x and 1=2 } } " ++
         "require positive { exists v { v in x and v>=0.0 } } " ++
-        "minimize cost { 3.0*x[]+2.0 }");
+        "minimize cost { 3.0*x+2.0 }");
     defer plan.deinit();
     const false_root = plan.graph.get(plan.rules[1].root);
     try std.testing.expect(false_root.guarded);
@@ -3031,7 +3047,7 @@ test "relation facts come from the lowered rules: a definition does not guard" {
         \\    }
         \\}
         \\define doubled(k: i64, t: f64) { exists v { (k, v) in x and t = 2.0 * v } }
-        \\minimize total { both[] + sum { u for k, u where (k, u) in doubled } }
+        \\minimize total { both + sum { u for k, u where (k, u) in doubled } }
     );
     defer plan.deinit();
     var checked: usize = 0;
@@ -3199,6 +3215,19 @@ test "delays disjunction until branch-specific free bindings are available" {
     ));
 }
 
+test "nested candidate scopes produce a bounded plan" {
+    var plan = try fromSource(std.testing.allocator,
+        \\define d { 1; 2 }
+        \\define p(x: i64, y: i64) {
+        \\    exists a { a in d and exists b { b in d and exists c { c in d and
+        \\        exists e { e in d and exists f { f in d and x in d and y > f } }
+        \\    } } } and exists g { g in d and y in d and x > g }
+        \\}
+    );
+    defer plan.deinit();
+    try std.testing.expect(plan.graph.operators.len < 100);
+}
+
 test "handles mutually correlated scopes without dropping residual predicates" {
     for ([_][:0]const u8{
         "define p(x: i64,y: i64) { exists z {x = 1 and z = y} and exists w {y = 2 and w = x} }",
@@ -3358,26 +3387,22 @@ test "an anchored reduce waits for a group that only candidates bind" {
         \\  rule 3:
         \\    %3 = unit() -> []
         \\    %4 = scan(@0:a; [c0]) -> [$21:i64]
-        \\    %5 = scan(@0:a; [c0]) -> [$21:i64]
-        \\    %6 = join(%4, %5; keys=[c0=c0]; right=[]) -> [$21:i64]
-        \\    %7 = scan(@0:a; [c0]) -> [$21:i64]
-        \\    %8 = join(%6, %7; keys=[c0=c0]; right=[]) -> [$21:i64]
-        \\    %9 = scan(@1:b; [c0]) -> [$21:i64]
-        \\    %10 = union_set(%8, %9) -> [$21:i64]
-        \\    %11 = extend(%10; c0) -> [$21:i64, $22:i64]
-        \\    %12 = project(%11; [c1]; distinct) -> [$22:i64]
-        \\    %13 = scan(@2:e; [c0, c1]) -> [$22:i64, $25:i64]
-        \\    %14 = join(%12, %13; keys=[c0=c0]; right=[c1]) -> [$22:i64, $25:i64]
-        \\    %15 = reduce(%14; groups=[c0]; @sum(c1, c1)) -> [$22:i64, $23:i64]
-        \\    %16 = join(%11, %15; keys=[c1=c0]; right=[c1]) -> [$21:i64, $22:i64, $23:i64]
-        \\    %17 = scan(@0:a; [c0]) -> [$21:i64]
-        \\    %18 = join(%16, %17; keys=[c0=c0]; right=[]) -> [$21:i64, $22:i64, $23:i64]
-        \\    %19 = filter(%18; greater c2, 0) -> [$21:i64, $22:i64, $23:i64]
-        \\    %20 = scan(@1:b; [c0]) -> [$21:i64]
-        \\    %21 = join(%16, %20; keys=[c0=c0]; right=[]) -> [$21:i64, $22:i64, $23:i64]
-        \\    %22 = union_set(%19, %21) -> [$21:i64, $22:i64, $23:i64]
-        \\    %23 = project(%22; [c0]; distinct) -> [$21:i64]
-        \\    write @3 <- %23
+        \\    %5 = scan(@1:b; [c0]) -> [$21:i64]
+        \\    %6 = union_set(%4, %5) -> [$21:i64]
+        \\    %7 = extend(%6; c0) -> [$21:i64, $22:i64]
+        \\    %8 = project(%7; [c1]; distinct) -> [$22:i64]
+        \\    %9 = scan(@2:e; [c0, c1]) -> [$22:i64, $25:i64]
+        \\    %10 = join(%8, %9; keys=[c0=c0]; right=[c1]) -> [$22:i64, $25:i64]
+        \\    %11 = reduce(%10; groups=[c0]; @sum(c1, c1)) -> [$22:i64, $23:i64]
+        \\    %12 = join(%7, %11; keys=[c1=c0]; right=[c1]) -> [$21:i64, $22:i64, $23:i64]
+        \\    %13 = scan(@0:a; [c0]) -> [$21:i64]
+        \\    %14 = join(%12, %13; keys=[c0=c0]; right=[]) -> [$21:i64, $22:i64, $23:i64]
+        \\    %15 = filter(%14; greater c2, 0) -> [$21:i64, $22:i64, $23:i64]
+        \\    %16 = scan(@1:b; [c0]) -> [$21:i64]
+        \\    %17 = join(%12, %16; keys=[c0=c0]; right=[]) -> [$21:i64, $22:i64, $23:i64]
+        \\    %18 = union_set(%15, %17) -> [$21:i64, $22:i64, $23:i64]
+        \\    %19 = project(%18; [c0]; distinct) -> [$21:i64]
+        \\    write @3 <- %19
         \\
     , renderSource(
         \\use std::{sum};

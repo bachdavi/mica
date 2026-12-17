@@ -44,6 +44,11 @@ const Allocator = std.mem.Allocator;
 const Value = types.Value;
 
 pub const Request = struct {
+    /// Evaluate only these model outputs for a saved-run explanation. Unlike
+    /// normal post-solve reporting this must not run unrelated expectations.
+    probe_outputs: ?[]const []const u8 = null,
+    /// Allows a probe to distinguish undefined operations from missing facts.
+    undefined_count: ?*u64 = null,
     relation_sink: ?RelationSink = null,
     /// On-demand solver diagnostics (`solution::iis`); null uses the backend
     /// that solved the run.
@@ -157,8 +162,23 @@ pub fn evaluate(gpa: Allocator, io: std.Io, evaluated: Run, request: Request, ou
         const in_query = request.mode == .query;
         var analyzed = (try session.analyze(if (in_query) request.query else "", request.query_path, err)) orelse return false;
         defer analyzed.deinit(gpa);
-        const outputs = try outputRelations(a, &analyzed.air, in_query);
-        const expectations = try expectationRelations(a, &analyzed.air, &model_air, loaded.has_primal);
+        const available = try outputRelations(a, &analyzed.air, in_query);
+        const outputs = if (request.probe_outputs) |names| blk: {
+            const selected = try a.alloc(Output, names.len);
+            for (names, selected) |name, *slot| {
+                for (available) |candidate| {
+                    if (!std.mem.eql(u8, candidate.title, name)) continue;
+                    slot.* = candidate;
+                    break;
+                } else return error.UnknownProbe;
+            }
+            break :blk selected;
+        } else available;
+        if (request.probe_outputs != null and !loaded.has_primal) {
+            const reads = try decisionReaders(a, &analyzed.air, &model_air);
+            for (outputs) |output| if (reads[output.relation]) return error.NoAssignment;
+        }
+        const expectations = if (request.probe_outputs != null) &.{} else try expectationRelations(a, &analyzed.air, &model_air, loaded.has_primal);
         if (outputs.len == 0 and expectations.len == 0) {
             if (!in_query) return true;
             try err.writeAll("The expression must declare an output, e.g. `output shipped { for (w, s) in model::ship { w, s, units: model::ship[w, s] } }`.\n");
@@ -185,6 +205,7 @@ pub fn evaluate(gpa: Allocator, io: std.Io, evaluated: Run, request: Request, ou
         // (`evaluation/undefined.zig`) are errors that fail `.query` and
         // `.outputs` after their tables are printed.
         const complete = grounded.undefined_rows == 0;
+        if (request.undefined_count) |count| count.* = grounded.undefined_rows;
         if (!complete) try errors.writer.writeAll("Rows are missing above: operations without a result are errors; guard them (e.g. `c != 0.0 and r = l / c`).\n");
         const held = try session.reportExpectations(&analyzed, &grounded, expectations, &errors.writer);
         if (errors.written().len != 0) {
@@ -373,6 +394,23 @@ const Views = struct {
     }
 };
 
+/// A prefix for generated declarations that cannot shadow a model name.
+pub fn freshName(a: Allocator, source: []const u8, base: []const u8) ![]const u8 {
+    var name = base;
+    var i: usize = 0;
+    while (std.mem.indexOf(u8, source, name) != null) : (i += 1)
+        name = try std.fmt.allocPrint(a, "{s}{d}_", .{ base, i });
+    return name;
+}
+
+pub fn snapshotCatalog(a: Allocator, db: *const DatabaseFile) !Catalog {
+    const views = try a.create(Views);
+    views.* = .{ .a = a };
+    const state = try a.create(QueryCatalog);
+    state.* = .{ .inputs = .{ .snapshot = db }, .views = views };
+    return state.catalog();
+}
+
 /// Shapes of the input snapshot's sources (entries named by
 /// `external.entryName`) and of the views. A snapshot holds only the columns
 /// the model read; other columns are `missing`.
@@ -534,11 +572,7 @@ const Builder = struct {
         b.status_cache = status;
         if (!loaded.has_primal) return status;
         const activity = try b.a.alloc(f64, m.lower.len);
-        for (activity, 0..) |*value, row| {
-            var sum: f64 = 0;
-            for (m.columns[m.starts[row]..m.starts[row + 1]], m.values[m.starts[row]..m.starts[row + 1]]) |col, coefficient| sum += coefficient * loaded.values[@intCast(col)];
-            value.* = sum;
-        }
+        for (activity, 0..) |*value, row| value.* = m.activity(row, loaded.values);
         b.activity = activity;
         const ranks = try b.a.alloc(u8, loaded.model.roots.len);
         @memset(ranks, 0);
@@ -551,10 +585,9 @@ const Builder = struct {
             if (inactive.isSet(row)) continue;
             const r: usize = @intCast(root);
             has_rows[r] = true;
-            slacks[r] = @min(slacks[r], @min(if (std.math.isFinite(lo)) value - lo else std.math.inf(f64), if (std.math.isFinite(hi)) hi - value else std.math.inf(f64)));
-            const place = verify.position(value, lo, hi);
-            const rank: u8 = if (place.excess > 0) 2 else if (place.at_lower or place.at_upper) 1 else 0;
-            ranks[r] = @max(ranks[r], rank);
+            const comparison = verify.Comparison.at(value, lo, hi);
+            slacks[r] = @min(slacks[r], comparison.slack);
+            ranks[r] = @max(ranks[r], @backingInt(comparison.rank));
         }
         for (status, slacks, ranks, has_rows) |*s, slack, rank, has| {
             if (!has or !std.math.isFinite(slack)) continue;
@@ -1071,6 +1104,28 @@ fn instances(a: Allocator, model: *const SolverModel) ![]const []const Value {
     return result.items;
 }
 
+/// Both `solution::diagnosis` and `explain` render the saved proof.
+/// The iterator and its lines borrow the caller's arena.
+pub fn diagnosisLines(a: Allocator, loaded: *const run_results.Results) !std.mem.SplitIterator(u8, .scalar) {
+    const method = loaded.conflict_method orelse "";
+    const certificate = if (std.mem.eql(u8, method, "lp_certificate")) blk: {
+        const multipliers = try a.alloc(f64, loaded.model.matrix.lower.len);
+        @memset(multipliers, 0);
+        for (loaded.certificate) |pair| {
+            if (pair.row >= multipliers.len) return error.InvalidResults;
+            multipliers[@intCast(pair.row)] = pair.multiplier;
+        }
+        break :blk multipliers;
+    } else null;
+    var text: std.Io.Writer.Allocating = .init(a);
+    try diagnosis.write(a, loaded.sources, &text.writer, &loaded.model, .{
+        .certificate = certificate,
+        .integrality = std.mem.eql(u8, method, "integrality"),
+        .note = loaded.diagnosis_note,
+    });
+    return std.mem.splitScalar(u8, std.mem.trim(u8, text.written(), "\n"), '\n');
+}
+
 /// Keys as text, as DuckDB casts them: strings quoted, numbers and Booleans
 /// plain, separated by ", ".
 fn keyText(a: Allocator, keys: []const Value) ![]const u8 {
@@ -1102,12 +1157,12 @@ fn duckDouble(w: *std.Io.Writer, v: anytype) !void {
     try w.print("{d}", .{v});
 }
 
-fn indexOf(list: []const []const u8, name: []const u8) ?usize {
+pub fn indexOf(list: []const []const u8, name: []const u8) ?usize {
     for (list, 0..) |item, i| if (std.mem.eql(u8, item, name)) return i;
     return null;
 }
 
-fn keysEqual(a: []const Value, b: []const Value) bool {
+pub fn keysEqual(a: []const Value, b: []const Value) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| if (!valueEqual(x, y)) return false;
     return true;
@@ -1210,6 +1265,10 @@ const Session = struct {
         located: Located,
         err: *std.Io.Writer,
 
+        pub fn literalWarning(sink: IntegritySink, loc: Air.Location, message: []const u8) !void {
+            try sink.located.warn(sink.err, loc.start, loc.end, message);
+        }
+
         pub fn integrityError(sink: IntegritySink, location: ?Air.Location, message: []const u8) !void {
             const loc = location orelse return sink.err.print("error: {s}\n", .{message});
             try sink.located.render(sink.err, loc.start, loc.end, message, &.{}, null);
@@ -1271,6 +1330,7 @@ const Session = struct {
             grounded.deinit(self.gpa);
             return null;
         }
+        try Report.checkEntityLiterals(sink, &grounded.plan, &analyzed.air, &grounded.state, true);
         return grounded;
     }
 
@@ -1469,21 +1529,7 @@ const Session = struct {
         if (uses_diagnosis) {
             const view = self.views.find("diagnosis_lines").?;
             view.rows.clearRetainingCapacity();
-            const method = loaded.conflict_method;
-            var certificate: ?[]f64 = null;
-            if (method != null and std.mem.eql(u8, method.?, "lp_certificate")) {
-                const multipliers = try a.alloc(f64, model.matrix.lower.len);
-                @memset(multipliers, 0);
-                for (loaded.certificate) |pair| multipliers[@intCast(pair.row)] = pair.multiplier;
-                certificate = multipliers;
-            }
-            var text: std.Io.Writer.Allocating = .init(a);
-            try diagnosis.write(a, loaded.sources, &text.writer, model, .{
-                .certificate = certificate,
-                .integrality = method != null and std.mem.eql(u8, method.?, "integrality"),
-                .note = loaded.diagnosis_note,
-            });
-            var lines = std.mem.splitScalar(u8, std.mem.trim(u8, text.written(), "\n"), '\n');
+            var lines = try diagnosisLines(a, loaded);
             var number: i64 = 1;
             while (lines.next()) |line| : (number += 1) try self.views.row(view, &.{ .{ .i64 = number }, .{ .string = line } });
         }
@@ -1674,14 +1720,20 @@ fn sortedRows(a: Allocator, rows: []const []const Value) ![]const []const Value 
     const sorted = try a.dupe([]const Value, rows);
     std.mem.sort([]const Value, sorted, {}, struct {
         fn lessThan(_: void, x: []const Value, y: []const Value) bool {
-            for (x, y) |l, r| {
-                const order = compareValues(l, r);
-                if (order != .eq) return order == .lt;
-            }
-            return false;
+            return compareKeys(x, y) == .lt;
         }
     }.lessThan);
     return sorted;
+}
+
+pub fn compareKeys(left: []const Value, right: []const Value) std.math.Order {
+    if (left.len != right.len) return std.math.order(left.len, right.len);
+    for (left, right) |x, y| {
+        if (x.ty() != y.ty()) return std.math.order(@backingInt(x.ty()), @backingInt(y.ty()));
+        const cmp = compareValues(x, y);
+        if (cmp != .eq) return cmp;
+    }
+    return .eq;
 }
 
 fn compareValues(x: Value, y: Value) std.math.Order {
@@ -2178,25 +2230,34 @@ const Expectation = struct {
     skipped: bool = false,
 };
 
+/// Outputs and expectations that need the saved assignment, transitively.
+fn decisionReaders(a: Allocator, air: *const Air, model: *const Air) ![]bool {
+    // The model's decisions: the query reads their saved values under the
+    // same names, in `model::`.
+    var decision_names: std.StringHashMapUnmanaged(void) = .empty;
+    for (model.relations) |relation| if (relation.kind == .variable) {
+        const name = if (relation.choiceView()) |view| model.relations[view].name else relation.name;
+        try decision_names.put(a, name, {});
+    };
+    var decisions: std.ArrayList(Air.RelationId) = .empty;
+    for (air.relations, 0..) |relation, index| {
+        const id: Air.RelationId = @intCast(index);
+        const own = std.mem.cutPrefix(u8, relation.name, "model::") orelse continue;
+        if (decision_names.contains(own)) try decisions.append(a, id);
+    }
+    return air.calls.callers.reach(a, decisions.items);
+}
+
 /// The expectations in `air` (the saved model `model` with its outputs), in
 /// declaration order. Allocated in `a`.
 fn expectationRelations(a: Allocator, air: *const Air, model: *const Air, include_decisions: bool) ![]const Expectation {
     if (model.after_solve.len == 0) return &.{};
-    // The model's decisions: the query reads their saved values under the
-    // same names, in `model::`.
-    var decision_names: std.StringHashMapUnmanaged(void) = .empty;
-    if (!include_decisions) {
-        for (model.relations) |relation| if (relation.kind == .variable) try decision_names.put(a, relation.name, {});
-    }
-    var decisions: std.ArrayList(Air.RelationId) = .empty;
     var expectations: std.ArrayList(Expectation) = .empty;
     for (air.relations, 0..) |relation, index| {
-        const id: Air.RelationId = @intCast(index);
-        const own = std.mem.cutPrefix(u8, relation.name, "model::") orelse continue;
-        if (relation.metadata.role == .expectation) try expectations.append(a, .{ .relation = id, .domain = null });
-        if (decision_names.contains(own)) try decisions.append(a, id);
+        if (relation.metadata.role == .expectation and std.mem.startsWith(u8, relation.name, "model::"))
+            try expectations.append(a, .{ .relation = @intCast(index), .domain = null });
     }
-    const reads = if (include_decisions) null else try air.calls.callers.reach(a, decisions.items);
+    const reads = if (include_decisions) null else try decisionReaders(a, air, model);
     for (expectations.items) |*expectation| {
         const name = air.relations[expectation.relation].name;
         if (reads) |dependent| if (dependent[expectation.relation]) {

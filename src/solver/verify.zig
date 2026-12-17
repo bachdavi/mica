@@ -55,6 +55,22 @@ pub const Position = struct {
     excess: f64,
 };
 
+/// The tightest side of a comparison and its status, shared by saved-run
+/// queries and single-row explanations. Higher ranks take precedence when
+/// several comparisons belong to one requirement instance.
+pub const Comparison = struct {
+    slack: f64,
+    rank: enum(u8) { slack, binding, violated },
+
+    pub fn at(value: f64, lower: f64, upper: f64) Comparison {
+        const place = position(value, lower, upper);
+        return .{
+            .slack = @min(value - lower, upper - value),
+            .rank = if (place.excess > 0) .violated else if (place.at_lower or place.at_upper) .binding else .slack,
+        };
+    }
+};
+
 pub fn position(value: f64, lower: f64, upper: f64) Position {
     const below = if (std.math.isFinite(lower)) lower - value - diagnosis.tolerance(value, lower) else -std.math.inf(f64);
     const above = if (std.math.isFinite(upper)) value - upper - diagnosis.tolerance(value, upper) else -std.math.inf(f64);

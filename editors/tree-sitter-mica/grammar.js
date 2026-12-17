@@ -178,7 +178,7 @@ module.exports = grammar({
 
     // `d.storage orelse 0.0`, `cost[k] orelse 0.0`, `min { ... } orelse 0.0`.
     field_default: ($) =>
-      prec.right(PREC.postfix, seq(field('value', choice($.identifier, $.field_access, $.read, $.call, $.aggregate)), 'orelse', field('default', $._expression))),
+      prec.right(PREC.postfix, seq(field('value', choice($.identifier, $.field_access, $.read, $.call, $.aggregate, $.parenthesized_expression)), 'orelse', field('default', $._expression))),
 
     // `s as Location`; `(order, 2) as Op`, a key of an entity with a
     // composite key from its key values.
@@ -208,7 +208,7 @@ module.exports = grammar({
 
     // `cost[w, s]`: the value of the row of `cost` with these keys, a term.
     // `std::math::sqrt(x)` is a call instead. A name alone
-    // reads a relation without keys, as `peak[]` does: `plan::total`.
+    // reads a relation without keys: `plan::total`.
     // A plain `peak` stays an identifier.
     read: ($) =>
       choice(
@@ -219,7 +219,7 @@ module.exports = grammar({
     // A relation name with `::`; the plain identifier is no read of its own.
     _bare_relation_name: ($) => seq($.identifier, repeat1(seq('::', $.identifier))),
 
-    read_keys: ($) => seq('[', optional(commaSep1($._expression)), ']'),
+    read_keys: ($) => seq('[', commaSep1($._expression), ']'),
 
     call_arguments: ($) => seq('(', optional(commaSep1($._expression)), ')'),
 

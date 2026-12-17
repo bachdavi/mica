@@ -15,6 +15,7 @@ const Air = @import("../language/Air.zig");
 const file_modules = @import("../language/file_modules.zig");
 const Plan = @import("../planning/Plan.zig");
 const ProjectConfig = @import("../ProjectConfig.zig");
+const DatabaseFile = @import("../storage/DatabaseFile.zig");
 const DuckDbInputs = @import("../connector/DuckDbInputs.zig");
 const DuckDbLibrary = @import("../connector/DuckDbLibrary.zig");
 const Inputs = @import("../connector/Inputs.zig");
@@ -41,6 +42,29 @@ plan: ?Plan = null,
 /// The external sources only outputs and expectations after solving read,
 /// which a run snapshots too.
 output_sources: []const Air.ExternalSource = &.{},
+/// Borrowed by isolated counterfactuals instead of reopening live sources.
+snapshot: ?*const DatabaseFile = null,
+
+pub fn alternative(self: *Compilation, gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, db: *const DatabaseFile, condition: []const u8, err: *std.Io.Writer) !bool {
+    self.* = .{ .gpa = gpa, .color = false, .inputs = .{ .io = io, .dir = .cwd() }, .snapshot = db, .paths = &.{"saved.mica"} };
+    const name = try query.freshName(a, db.model, "micaAlternative");
+    const text = try std.fmt.allocPrint(a, "{s}\nrequire {s} {{ {s}\n}}", .{ db.model, name, condition });
+    self.sources = try SourceSet.init(gpa, &.{.{ .path = self.paths[0], .text = text }});
+    self.tree = try Ast.parse(gpa, self.sources.?.text);
+    if (self.tree.?.errors.items.len != 0) return error.InvalidCondition;
+    self.air = try Air.analyzeWithOptions(gpa, &self.tree.?, .{ .catalog = try query.snapshotCatalog(a, db), .optimize = true });
+    if (self.air.?.diagnostics.len != 0) {
+        for (self.air.?.diagnostics) |diag| try self.sources.?.renderDiagnostic(err, diag, false);
+        return false;
+    }
+    var diagnostic: Plan.Diagnostic = .{};
+    self.plan = Plan.initWithDiagnostic(gpa, &self.air.?, &diagnostic) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        try Report.planFailure(err, &self.sources.?, e, &diagnostic, false);
+        return false;
+    };
+    return true;
+}
 
 pub const Options = struct {
     /// The directory the paths below are relative to: the project's.

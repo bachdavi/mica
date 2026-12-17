@@ -2818,7 +2818,7 @@ test "differential: disconnected binary bounds can make the model infeasible" {
     const text = try run(
         \\choose disconnected -> (v: binary) { v >= 1.5 }
         \\choose x -> binary;
-        \\minimize cost { x[] }
+        \\minimize cost { x }
     , .{ .require_model = true });
     defer std.testing.allocator.free(text);
 }
@@ -2921,7 +2921,7 @@ test "differential: entity choices infer surviving keys and weight selected fiel
     );
     try compareChoice(data ++
         \\choose plan -> Machine;
-        \\minimize cost { plan[].rate }
+        \\minimize cost { plan.rate }
     , data ++
         \\choose plan(m in Machine) -> binary;
         \\require one { std::sum { plan[m] for m in Machine } = 1 }
@@ -3003,7 +3003,7 @@ test "differential: a duplicate key is found by native and the oracle alike" {
         // A keyed relation read once stays materialized, so its key is checked.
         "define raw { (1, 1.0); (1, 2.0) } define c(k: i64) -> (v: f64) { (k, v) in raw and v > 0.0 } define d(k: i64, t: f64) { k = 1 and t = c[k] * 2.0 }",
         // Read by value, a relation has a key of no columns: one row at most.
-        "define x -> (v: f64) { 1.0; 2.0 } define y -> (v: f64) { 10.0; 20.0 } define s(t: f64) { t = x[] + y[] }",
+        "define x -> (v: f64) { 1.0; 2.0 } define y -> (v: f64) { 10.0; 20.0 } define s(t: f64) { t = x + y }",
         "define raw { 1.0; 2.0 } define fee -> (f: f64) { f in raw and f > 0.0 } define doubled(t: f64) { t = fee * 2.0 }",
         // The arrow checks the whole domain, even keys not read here.
         "define price(item: i64) -> f64 { (1, 2.0); (1, 3.0); (2, 4.0) } define d(k: i64, t: f64) { k = 2 and t = price[k] }",

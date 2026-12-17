@@ -127,6 +127,8 @@ pub fn resolveDeltas(a: *Analyzer) Error!void {
         a.names.resolved_names[declaration.target] = a.builder.relations.items[declaration.relation].name;
         const name = a.builder.relations.items[target].name;
         const signature = a.builder.relations.items[target];
+        if (signature.metadata.role == .module_constant)
+            return a.fail(.change, declaration.token, "'{s}' is a constant; only relations can be changed", .{name});
         if (signature.metadata.properties.requires_binding)
             return a.fail(.change, declaration.token, "'{s}' is a function; only relations can be changed", .{name});
         if (signature.kind != .relation or Names.isOutput(a, target) or signature.choiceBits() != null)
@@ -136,7 +138,7 @@ pub fn resolveDeltas(a: *Analyzer) Error!void {
                 .requirement => "a requirement",
                 .minimize, .maximize => "an objective",
             } });
-        if (declaration.kind == .update and signature.key.declared().len == 0) {
+        if (declaration.kind == .update and signature.key.declaredKey() == null) {
             const failure = a.fail(.change, declaration.token, "'{s}' has no key; update replaces rows by key", .{name});
             if (failure == error.AnalysisFailed) a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].help = "Declare its key columns before `->` in a head, e.g. `define route(from: string, to: string) -> (cost: f64)`, or change rows with remove and insert.";
             return failure;
