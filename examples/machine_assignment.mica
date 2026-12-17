@@ -1,0 +1,11 @@
+entity Job(id: string) { hours: f64 }
+define Job { ("A", 4.0); ("B", 3.0); ("C", 5.0) }
+entity Machine(id: string) { capacity: f64, rate: f64 }
+define Machine { ("M1", 8.0, 10.0); ("M2", 8.0, 15.0) }
+choose assigned(j in Job) -> Machine;
+define load(m in Machine) -> f64 {
+    std::sum { j.hours for j in Job where assigned[j] = m }
+}
+require capacity { forall m in Machine { load[m] <= m.capacity } }
+minimize cost { std::sum { assigned[j].rate * j.hours for j in Job } }
+output plan { for j in Job { j, machine: assigned[j] } }

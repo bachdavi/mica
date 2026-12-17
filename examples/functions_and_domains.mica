@@ -1,0 +1,17 @@
+entity Product(id: string) { price: f64 }
+define Product { ("tea", 12.0); ("coffee", 8.0) }
+
+// The field read supplies products; the comparison keeps only tea.
+define premium(p: Product) { p.price >= 10.0 }
+
+// The caller supplies p. Only premium products get a discount.
+function discount(p: Product) -> (v: f64) {
+    p in premium and v = 2.0
+}
+function net(price: f64, saving: f64) -> f64 {
+    std::math::max(0.0, price - saving)
+}
+
+// The domain supplies every product, including those without a discount.
+define offer(p in Product) -> f64 { net(p.price, discount(p) orelse 0.0) }
+output offers { for p in offer { p, original: p.price, final: offer[p], discounted: p in premium } }

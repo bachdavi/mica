@@ -1,0 +1,23 @@
+/* Token colors for the docs' code blocks (Zine, from the tree-sitter
+   grammar's captures) and the playground's editor (highlight.js). */
+.comment { color: #52667a; font-style: italic; }
+.keyword { color: #7830ad; }
+.string { color: #c42342; }
+code :is(.number, .constant, .boolean) { color: #005c5c; }
+.function, .function_call, code .constant.function { color: #900; }
+.function_builtin, .variable { color: #075b91; }
+.property, .variable_parameter { color: #006354; }
+.type { color: #264baf; }
+.operator { color: #575c78; }
+code :is(.keyword, .function, .type) { font-weight: bold; }
+@media (prefers-color-scheme: dark) {
+  .comment { color: #98abc1; }
+  .keyword { color: #df9dff; }
+  .string { color: #64e693; }
+  code :is(.number, .constant, .boolean) { color: #ff9090; }
+  .function, .function_call, code .constant.function { color: #c0afff; }
+  .function_builtin, .variable { color: #74caff; }
+  .property, .variable_parameter { color: #6edac4; }
+  .operator { color: #b4bdd8; }
+  .type { color: #91afff; }
+}

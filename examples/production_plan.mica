@@ -1,0 +1,27 @@
+module source {
+    // `machine[m]` reads the hours available on machine m.
+    define machine(m: string) -> (hours: f64) { ("A", 40.0); ("B", 20.0) }
+    define recipe(p: string, m: string) -> (rate: f64) {
+        ("widget", "A", 2.0); ("widget", "B", 3.0); ("gizmo", "A", 5.0)
+    }
+    define demand(p: string) -> (units: f64) { ("widget", 15.0); ("gizmo", 4.0) }
+}
+module plan {
+    use source::{demand, machine, recipe};
+    use std::sum;
+    // One decision per recipe: `(p, m) in recipe` binds its keys.
+    choose make((p, m) in recipe) -> (units: continuous) { units >= 0.0 }
+    require capacity {
+        forall m in machine {
+            sum { recipe[p, m] * make[p, m] for p } <= machine[m]
+        }
+    }
+    require meetDemand {
+        forall p in demand {
+            sum { make[p, m] for m } >= demand[p]
+        }
+    }
+    minimize totalHours { sum { recipe[p, m] * make[p, m] for p, m } }
+    // Printed by `mica run` after the solve, decisions at their values.
+    output production { for (p, m) in recipe where make[p, m] > 0.0 { p, m, units: make[p, m] } }
+}

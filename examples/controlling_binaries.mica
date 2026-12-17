@@ -1,0 +1,9 @@
+let demand: f64 = 3.0;
+expect validDemand { demand >= 0.0 }
+choose opened -> binary;
+choose shipped -> (units: continuous) { units >= 0.0 and units <= 10.0 }
+choose courier -> (units: continuous) { units >= 0.0 }
+require link { opened >= 1 or shipped <= 0.0 }
+require service { shipped + courier >= demand }
+minimize cost { 5.0 * opened + shipped + 4.0 * courier }
+output dispatch { opened, shipped, courier, used: shipped > 0.0 }

@@ -1,0 +1,8 @@
+use std::sum;
+
+define item { 0..3 }
+choose amount(k in item) -> (value: integer) { value >= 2 }
+
+minimize total { sum { amount[k] for k } }
+
+output amounts { for k in item { k, value: amount[k] } }

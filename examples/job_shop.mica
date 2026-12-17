@@ -1,0 +1,135 @@
+// A small job shop: each order runs through its steps in sequence, a machine
+// does one step at a time, and late orders cost their weight per hour.
+// An operation is identified by its order and its step, so `Op` has a
+// composite key: a variable of it (`j`) is one key of two columns, passed
+// whole (`start[j]`, `(i, k) in pair`) and read by field (`j.order`, `j.hours`).
+// `start[next[j]]` is the start of the step after `j`.
+// Solve: cd examples/job_shop && mica run
+// Expected optimum: 1. A17 finishes half an hour late at weight 2: its
+// mill step waits for B04's, which the mill's maintenance delays.
+use std::sum;
+
+module source {
+    entity Machine(name: string);
+    entity Order(id: string) { due: f64, weight: f64 }
+    // Step `step` of order `order`.
+    entity Op(order: Order, step: i64) { machine: Machine, hours: f64 }
+
+    define Machine {
+        "lathe";
+        "mill";
+        "drill"
+    }
+    define Order {
+        ("A17", 5.0, 2.0);
+        ("B04", 6.0, 1.0);
+        ("C22", 7.0, 1.0)
+    }
+    define Op {
+        ("A17", 1, "lathe", 2.0);
+        ("A17", 2, "mill", 1.5);
+        ("A17", 3, "drill", 1.0);
+        ("B04", 1, "mill", 2.0);
+        ("B04", 2, "lathe", 2.0);
+        ("C22", 1, "drill", 1.5);
+        ("C22", 2, "lathe", 1.0);
+        ("C22", 3, "mill", 2.0)
+    }
+    // The plant calendar names machines as plain strings.
+    define maintenance(machine: string) -> (from: f64, to: f64) {
+        ("mill", 0.0, 1.0)
+    }
+    // Steps a customer asked to start early, by order and step number.
+    define expedite(order: string, step: i64) {
+        ("C22", 2)
+    }
+}
+
+module plan {
+    use source::{Machine, Op, Order, expedite, maintenance};
+
+    // Match two existing steps so a last step has no successor.
+    define next(j: Op) -> (n: Op) {
+        j in Op and
+        n in Op and
+        n.order = j.order and
+        n.step = j.step + 1
+    }
+    // Two steps on one machine, each pair once: `<` orders keys by order,
+    // then by step.
+    define pair(i: Op, k: Op) {
+        i.machine = k.machine and
+        i < k
+    }
+    // `as Machine` checks each name against `Machine`: a name that is no
+    // machine is reported as an error.
+    define down(m: Machine) -> (from: f64, to: f64) {
+        exists name {
+            (name, from, to) in maintenance and
+            m = name as Machine
+        }
+    }
+
+    choose start(j in Op) -> (hour: continuous) {
+        hour >= 0.0 and
+        hour <= 24.0
+    }
+    choose late(o in Order) -> (hours: continuous) {
+        hours >= 0.0
+    }
+
+    require sequence {
+        forall j in next {
+            start[j] + j.hours <= start[next[j]]
+        }
+    }
+    require oneAtATime {
+        forall (i, k) in pair {
+            start[i] + i.hours <= start[k] or
+            start[k] + k.hours <= start[i]
+        }
+    }
+    // A step on a machine under maintenance runs before or after it.
+    // Match the full row of `down` to bind both endpoints.
+    require maintained {
+        forall j in Op {
+            forall from, to where (j.machine, from, to) in down {
+                start[j] + j.hours <= from or
+                start[j] >= to
+            }
+        }
+    }
+    // An expedited step starts within two hours. Its key values build an
+    // `Op`, checked like any cast: a pair that is no step is reported.
+    require expedited {
+        forall o, s where (o, s) in expedite {
+            start[(o, s) as Op] <= 2.0
+        }
+    }
+    // The last step of an order sets how late it is.
+    require lateness {
+        forall j in Op where not ((j, _) in next) {
+            late[j.order] >= start[j] + j.hours - j.order.due
+        }
+    }
+
+    minimize tardiness {
+        sum { o.weight * late[o] for o in Order }
+    }
+
+    output schedule {
+        for j in Op {
+            let from = start[j];
+            j,
+            machine: j.machine,
+            from,
+            to: from + j.hours,
+        }
+    }
+    output lateOrders {
+        for o in Order where late[o] > 0.001 {
+            o,
+            hours: late[o],
+        }
+    }
+}

@@ -1,0 +1,220 @@
+// Self-contained staffing and scheduling example.
+//
+// Solve: cd examples/staffing && mica run
+//        (operatingCost; --profile completion_time or --profile preferred_assignments for the others)
+// Prints the assignment table (output plan::assignment) after each solve.
+// Expected optima: operatingCost 215, completion_time 7, preferred_assignments 6.
+//
+// All input data is written below as literal rows. Columns that multiply
+// decisions are f64; integer data read from DuckDB needs `as f64` before it
+// meets a decision.
+use std::sum;
+
+module source {
+    // An entity is a thing with a key: `w.hours` reads a field of worker
+    // `w`, and a worker id is never passed where a task id belongs.
+    entity Worker(id: i64) { name: string, hours: f64, overtime_limit: f64, rate: f64, department: string }
+    define Worker {
+        (1, "Ada", 8.0, 4.0, 30.0, "engineering");
+        (2, "Ben", 8.0, 2.0, 25.0, "operations");
+        (3, "Cleo", 6.0, 3.0, 35.0, "engineering");
+        (4, "Dara", 8.0, 2.0, 20.0, "support")
+    }
+
+    entity Task(id: i64) { effort: f64, duration: f64, demand: f64, deadline: f64 }
+    define Task {
+        (101, 3.0, 2.0, 1.0, 4.0);
+        (102, 4.0, 3.0, 2.0, 8.0);
+        (103, 2.0, 1.0, 1.0, 8.0);
+        (104, 3.0, 2.0, 1.0, 12.0)
+    }
+
+    define eligible(w: Worker, t: Task) -> (cost: f64, preferred: bool) {
+        (1, 101, 40.0, true);
+        (2, 101, 55.0, false);
+        (3, 101, 45.0, false);
+        (1, 102, 65.0, true);
+        (2, 102, 50.0, true);
+        (3, 102, 70.0, false);
+        (2, 103, 30.0, true);
+        (3, 103, 35.0, false);
+        (4, 103, 25.0, true);
+        (1, 104, 45.0, false);
+        (2, 104, 40.0, true);
+        (4, 104, 35.0, true)
+    }
+
+    define precedes(before: Task, after: Task) {
+        (101, 102);
+        (101, 103);
+        (102, 104);
+        (103, 104)
+    }
+
+    define unavailable(w: Worker, t: Task) {
+        (3, 102);
+        (2, 103)
+    }
+}
+
+module domain {
+    use source::{Task, Worker, eligible, precedes, unavailable};
+
+    // Conjunction joins on shared variables; negation removes unavailable
+    // pairs. Match the full row of `eligible` to bind just the cost.
+    define candidate(w: Worker, t: Task) -> (cost: f64) {
+        (w, t, cost, _) in eligible and
+        not (w, t) in unavailable
+    }
+
+    // Match the preference flag and skip the cost with `_`.
+    define preferredPair(w: Worker, t: Task) {
+        (w, t, _, true) in eligible
+    }
+
+    // A keyed lookup: `policy["overtime_penalty"]`.
+    define policy(name: string) -> (value: f64) {
+        ("overtime_penalty", 2.0)
+    }
+
+    // The definitions from here to the end of the module are not read by the
+    // plan; they are facts to query, e.g. `mica query domain::upstream`.
+
+    // Disjunction and string constants are ordinary domain modelling too.
+    define specialist(w: Worker) {
+        w.department = "engineering" or
+        w.department = "operations"
+    }
+
+    // Repeated definitions form a union. Positive recursion models reachability.
+    define upstream(a: Task, b: Task) {
+        (a, b) in precedes
+    }
+    define upstream(a: Task, c: Task) {
+        exists b {
+            (a, b) in upstream and
+            (b, c) in precedes
+        }
+    }
+
+    // A half-open integer range, and a universal quantifier.
+    define day(d: i64) {
+        d in 0..7
+    }
+    define terminalTask(t: Task) {
+        t in Task and forall other in Task {
+            not (t, other) in precedes
+        }
+    }
+}
+
+module plan {
+    use domain::{candidate, preferredPair};
+    use source::{Task, Worker};
+
+    // Keys are left of ->; the solver chooses the columns to its right.
+    // Only candidate pairs get decisions: `in` ranges over the keys of a
+    // relation.
+    choose assigned(w: Worker, t: Task) -> binary {
+        (w, t) in candidate
+    }
+
+    // Every worker has both decisions. Only overtime needs an explicit bound.
+    choose overtime(w in Worker) -> (hours: integer) {
+        hours >= 0
+    }
+    choose active(w: Worker) -> binary {
+        w in Worker
+    }
+
+    // Real-valued decisions per task.
+    choose start(t in Task) -> (hour: continuous) {
+        hour >= 0.0
+    }
+    choose end(t: Task) -> (hour: continuous) {
+        hour <= t.deadline
+    }
+
+    // No keys: exactly one standalone decision, with its bound in the body.
+    choose makespan -> (value: continuous) {
+        value >= 0.0
+    }
+
+    // define introduces no new decisions. These relations derive symbolic values
+    // from existing decisions, and can be reused in requirements or objectives.
+    // A sum ranges over the rows its value reads: the workers that may be
+    // assigned to `t`.
+    define covered(t in Task) -> (total: f64) {
+        total = sum { assigned[w, t] for w }
+    }
+
+    // Without `in`, the tasks `w` may be assigned to: `for t in Task` would
+    // read a decision for every task, and a run reports the missing ones.
+    define load(w in Worker) -> (total: f64) {
+        total = sum { t.effort * assigned[w, t] for t }
+    }
+
+    // A requirement states its instances with `forall`; the braces hold the
+    // constraint, which reads fields of an entity's key (`t.demand`) and
+    // relations by their keys (`covered[t]`).
+    require coverage {
+        forall t in Task {
+            covered[t] >= t.demand
+        }
+    }
+
+    require capacity {
+        forall w in Worker {
+            load[w] <= w.hours * active[w] + overtime[w] and
+            // This limit depends on another decision, so it stays a requirement.
+            overtime[w] <= w.overtime_limit * active[w]
+        }
+    }
+
+    require timing {
+        forall t in Task {
+            end[t] = start[t] + t.duration and
+            end[t] <= makespan
+        }
+    }
+
+    require precedence {
+        forall (before, after) in source::precedes {
+            end[before] <= start[after]
+        }
+    }
+
+    // The `for` variables identify each contribution: (w, t) names an
+    // assignment, whatever its cost.
+    define assignmentCost -> f64 {
+        sum { candidate[w, t] * assigned[w, t] for w, t }
+    }
+
+    define overtimeCost -> f64 {
+        sum { w.rate * overtime[w] for w in Worker }
+    }
+
+    // Three separate objectives, neither weighted nor ranked: mica.zon and
+    // its profiles choose the one a run solves.
+    minimize operatingCost {
+        assignmentCost + domain::policy["overtime_penalty"] * overtimeCost
+    }
+
+    minimize completionTime {
+        makespan
+    }
+
+    // `where` states what the sum ranges: every preferred pair. One that is
+    // no candidate has no decision, and counts 0.
+    maximize preferredAssignments {
+        sum { assigned[w, t] orelse 0.0 for w, t where (w, t) in preferredPair }
+    }
+
+    output assignment {
+        for (w, t) in assigned where assigned[w, t] = 1.0 {
+            w,
+            name: w.name,
+            t,
+        }
+    }
+}
