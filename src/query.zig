@@ -168,18 +168,19 @@ pub fn evaluate(gpa: Allocator, io: std.Io, evaluated: Run, request: Request, ou
     var info = runInfo(loaded);
     info.has_baseline = evaluated.baseline != null;
     var explorer: Explorer = .{ .session = session, .info = info, .io = io, .out = out, .err = err };
-    if (request.mode != .query and request.mode != .outputs) {
-        var base = (try session.analyze("", request.query_path, err)) orelse return false;
-        defer base.deinit(gpa);
-        explorer.relations = try catalog(a, &base.air, &model_air, builder.entries.items);
-        if (!try explorer.submit(a, request.mode, "")) return false;
-        if (request.interactive) |editor| {
-            try out.flush();
-            try editor.run(editor.context, explorer);
-        }
-        return true;
+    switch (request.mode) {
+        .query, .outputs, .projection, .value => return explorer.submit(a, request.mode, request.query),
+        else => {},
     }
-    return explorer.submit(a, request.mode, request.query);
+    var base = (try session.analyze("", request.query_path, err)) orelse return false;
+    defer base.deinit(gpa);
+    explorer.relations = try catalog(a, &base.air, &model_air, builder.entries.items);
+    if (!try explorer.submit(a, request.mode, "")) return false;
+    if (request.interactive) |editor| {
+        try out.flush();
+        try editor.run(editor.context, explorer);
+    }
+    return true;
 }
 
 /// The analyzed model, prelude, catalog and lazily populated views live for
@@ -198,6 +199,7 @@ pub const Explorer = struct {
         session.request.mode = mode;
         session.request.query = text;
         return switch (mode) {
+            .projection, .value => self.read(scratch, "", text, if (mode == .projection) .projection else .value),
             .query, .outputs => executeQuery(session, self.io, self.out, self.err, null),
             .overview => overview(session, session.builder, self.info, self.relations, self.out),
             .show => |names| show(session, self.info, self.relations, names, self.out, self.err),
@@ -228,7 +230,7 @@ pub const Explorer = struct {
         }
         const name = try freshName(scratch, try std.mem.concat(scratch, u8, &.{ definitions, text }), "micaResult");
         const source = try std.fmt.allocPrint(scratch, "{s}output {s} {{ {s}{s}\n}}", .{ definitions, name, if (kind == .value) "value: " else "", text });
-        session.expression = .{ .start = source.len - text.len - 2, .text = text };
+        session.expression = .{ .start = source.len - text.len - 2, .text = text, .name = name };
         session.request.query = source;
         return executeQuery(session, self.io, self.out, self.err, null);
     }
@@ -250,7 +252,11 @@ fn executeQuery(session: Session, io: std.Io, out: *std.Io.Writer, err: *std.Io.
         }
         try err.print("No session relation named `{s}`.\n", .{name});
         return false;
-    } else try outputRelations(a, &analyzed.air, in_query);
+    } else blk: {
+        const declared = try outputRelations(a, &analyzed.air, in_query);
+        if (session.expression != null and declared.len == 1) declared[0].title = "result";
+        break :blk declared;
+    };
     const outputs = if (request.probe_outputs) |names| blk: {
         const selected = try a.alloc(Output, names.len);
         for (names, selected) |name, *slot| {
@@ -1488,8 +1494,12 @@ const Session = struct {
             // Explanations report undefined operations as a node, not as
             // missing rows in a table the user never asked to print.
             if (self.request.undefined_count != null) continue;
-            // The model's relations as the model names them.
-            const message = try std.mem.replaceOwned(u8, self.a, try undefined_rows.message(self.a, plan, site), "of 'model::", "of '");
+            const name = plan.relations[site.relation].name;
+            const title = if (self.expression != null and std.mem.eql(u8, self.expression.?.name, name))
+                "result"
+            else
+                std.mem.cutPrefix(u8, name, "model::") orelse name;
+            const message = try undefined_rows.messageNamed(self.a, plan, site, title);
             try located.render(err, location.start, location.end, message, &.{}, null);
         }
         return total;
@@ -1809,7 +1819,7 @@ fn overview(session: Session, builder: *Builder, info: RunInfo, relations: []con
         if (requirement) |name| try hints.append(a, .{ try std.mem.concat(a, u8, &.{ prefix, name }), "binding, slack, or violated per instance" });
     }
     try hints.append(a, .{ if (interactive) ":describe <relation>" else "mica query --describe <relation>", "columns, meaning, definition, first rows" });
-    try hints.append(a, .{ if (interactive) "output r { status: solution::status }" else "mica query --expr 'output result { for ... { ... } }'", "any other question, in Mica" });
+    try hints.append(a, .{ if (interactive) "for s in solution::status { s }" else "mica query 'for s in solution::status { s }'", "custom queries in Mica" });
     var width: usize = 0;
     for (hints.items) |hint| width = @max(width, hint[0].len);
     try out.writeAll("\nNext:\n");
@@ -1976,7 +1986,7 @@ fn describe(session: Session, info: RunInfo, relations: []const Listed, name: []
         try out.print("{s}\n  {s}\n  rows: {d}", .{ try signature(a, relation), relation.entry.description, total });
         if (reason) |why| try out.print(" (empty: {s})", .{why});
         if (definition) |text| {
-            try out.print("\n  defined at {s}:{d}: {s}\n", .{ session.request.model_path, relation.line.? + 1, text });
+            try out.print("\n  defined at {s}:{d}: {s}\n", .{ session.request.model_path, relation.line.? + 1, try text_table.clip(a, text, 400) });
         } else try out.writeAll("\n  generated from the saved run\n");
         if (total == 0) return true;
         try out.writeByte('\n');
@@ -2001,41 +2011,77 @@ fn describe(session: Session, info: RunInfo, relations: []const Listed, name: []
     return true;
 }
 
-/// Prints one evaluated output in sorted order; returns the rows printed.
+/// Only format the visible edges, even when the result has millions of rows.
+const Preview = struct {
+    total: usize,
+    edge: usize,
+
+    fn len(p: Preview) usize {
+        return if (p.edge == 0) p.total else 2 * p.edge + 1;
+    }
+
+    fn index(p: Preview, i: usize) ?usize {
+        if (p.edge == 0 or i < p.edge) return i;
+        if (i == p.edge) return null;
+        return p.total - (p.len() - i);
+    }
+};
+
+fn printTable(a: Allocator, out: *std.Io.Writer, output: Output, relation: *const Relation, rows: usize, sample: ?Sample) !void {
+    const height: Preview = .{ .total = rows, .edge = if (rows > 20) 5 else 0 };
+    const width: Preview = .{ .total = output.columns.len, .edge = if (output.columns.len > 10) 4 else 0 };
+    const columns = try a.alloc([]const u8, width.len());
+    for (columns, 0..) |*name, j| {
+        name.* = if (width.index(j)) |col| try text_table.clip(a, output.columns[col], 80) else "...";
+    }
+    const cells = try a.alloc([]const u8, height.len() * width.len());
+    for (0..height.len()) |i| for (0..width.len()) |j| {
+        const slot = &cells[i * width.len() + j];
+        slot.* = "...";
+        const row = height.index(i) orelse continue;
+        const col = width.index(j) orelse continue;
+        const value = relation.value(row, col);
+        slot.* = try cell(a, value, .table);
+    };
+    try text_table.write(a, out, columns, cells);
+    if (width.edge != 0) {
+        try out.print("({d} row{s} × {d} columns)\n", .{ relation.row_count, if (relation.row_count == 1) "" else "s", width.total });
+    } else if (sample) |shown| {
+        if (shown.total > rows) try out.print("(first {d} of {d} rows)\n", .{ rows, shown.total }) else try text_table.footer(out, rows);
+    } else try text_table.footer(out, rows);
+}
+
+/// Prints one evaluated output in sorted order; returns the unsliced count
+/// for ordinary queries, or the sample size for --describe.
 fn print(a: Allocator, out: *std.Io.Writer, format: Format, output: Output, relation: *const Relation, index: usize, titled: bool, sample: ?Sample) !usize {
     assert(relation.sorted_unique);
     const rows: usize = if (sample) |s| @min(s.limit, relation.row_count) else relation.row_count;
-    const width = output.columns.len;
-    const cells = try a.alloc([]const u8, rows * width);
-    for (0..rows) |row| for (0..width) |col| {
-        cells[row * width + col] = try cell(a, relation.value(row, col), format);
-    };
-    switch (format) {
-        .jsonl => for (0..rows) |row| {
+    if (format == .table) {
+        if (titled) try out.print("{s}{s}:\n", .{ if (index == 0) "" else "\n", output.title });
+        try printTable(a, out, output, relation, rows, sample);
+        return rows;
+    }
+    if (format == .csv) {
+        for (output.columns, 0..) |name, col| try out.print("{s}{s}", .{ if (col == 0) "" else ",", name });
+        try out.writeByte('\n');
+    }
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for (0..rows) |row| {
+        defer _ = arena.reset(.retain_capacity);
+        if (format == .jsonl) {
             try out.writeAll("{\"relation\":");
             try std.json.Stringify.value(output.title, .{}, out);
-            for (output.columns, cells[row * width ..][0..width]) |name, text| {
+        }
+        for (output.columns, 0..) |name, col| {
+            if (format == .jsonl) {
                 try out.writeByte(',');
                 try std.json.Stringify.value(name, .{}, out);
-                try out.print(":{s}", .{text});
-            }
-            try out.writeAll("}\n");
-        },
-        .csv => {
-            for (output.columns, 0..) |name, col| try out.print("{s}{s}", .{ if (col == 0) "" else ",", name });
-            try out.writeByte('\n');
-            for (0..rows) |row| {
-                for (cells[row * width ..][0..width], 0..) |text, col| try out.print("{s}{s}", .{ if (col == 0) "" else ",", text });
-                try out.writeByte('\n');
-            }
-        },
-        .table => {
-            if (titled) try out.print("{s}{s}:\n", .{ if (index == 0) "" else "\n", output.title });
-            try text_table.write(a, out, output.columns, cells);
-            if (sample) |shown| {
-                if (shown.total > rows) try out.print("(first {d} of {d} rows)\n", .{ rows, shown.total }) else try text_table.footer(out, rows);
-            } else try text_table.footer(out, rows);
-        },
+                try out.writeByte(':');
+            } else if (col != 0) try out.writeByte(',');
+            try out.writeAll(try cell(arena.allocator(), relation.value(row, col), format));
+        }
+        try out.writeAll(if (format == .jsonl) "}\n" else "\n");
     }
     return rows;
 }
@@ -2048,7 +2094,10 @@ fn cell(a: Allocator, value: Value, format: Format) ![]const u8 {
         else => return text_table.cell(a, value, .{}),
     };
     return switch (format) {
-        .table => text_table.escapeControl(a, text),
+        .table => blk: {
+            const prefix = try text_table.clip(a, text, 80);
+            break :blk text_table.clip(a, try text_table.escapeControl(a, prefix), 80);
+        },
         .jsonl => std.json.Stringify.valueAlloc(a, text, .{}),
         .csv => if (std.mem.indexOfAny(u8, text, ",\"\n\r") == null) a.dupe(u8, text) else std.fmt.allocPrint(a, "\"{s}\"", .{try std.mem.replaceOwned(u8, a, text, "\"", "\"\"")}),
     };
@@ -2058,6 +2107,9 @@ pub const Format = enum { table, jsonl, csv };
 
 /// What `run` does with the saved run.
 pub const Mode = union(enum) {
+    /// A single inline comprehension or expression without an output declaration.
+    projection,
+    value,
     /// Evaluate the outputs `Request.query` declares.
     query,
     /// Evaluate the model's own outputs, each with a title; nothing without.
@@ -2235,7 +2287,7 @@ pub fn matches(name: []const u8, prefixes: []const []const u8) bool {
 
 pub const sample_rows = 5;
 
-const Expression = struct { start: usize, text: []const u8 };
+const Expression = struct { start: usize, text: []const u8, name: []const u8 };
 
 /// Maps combined-source offsets back to the model or query file.
 pub const Located = struct {

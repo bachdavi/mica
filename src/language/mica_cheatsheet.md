@@ -260,11 +260,12 @@ mica explain plan::totalHours --view source
 mica explain infeasibility              # inspect the saved conflict
 ```
 
-For custom tables, `mica query --file report.mica` or `--expr` takes output
-declarations over `model::` (saved model) and `solution::` (solver results).
+Quote a formula or `for` projection directly (`--expr` is optional).
+Text tables are previews; `--csv` and `--jsonl` export full results.
+Use `mica query --file report.mica` for programs with named outputs.
 
 ```sh
-mica query --expr 'output result { for p, m, u where (p, m, u) in model::plan::make and u > 0.0 { p, m, u } }'
+mica query 'for p, m, u where (p, m, u) in model::plan::make and u > 0.0 { p, m, u }'
 ```
 
 To **solve again** with one extra condition, use

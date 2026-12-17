@@ -124,6 +124,95 @@ const Terminal = struct {
     }
 };
 
+/// Exercise the same generated questions through the standalone command
+/// and the editor. Only compare answers after the editor has stopped echoing.
+/// Increase REPL_CASES for a campaign; REPL_SEED replays its input stream.
+fn fuzzSetting(comptime key: Text, fallback: usize) !usize {
+    const text = std.process.Environ.getAlloc(testing.environ, testing.allocator, key) catch |e| switch (e) {
+        error.EnvironmentVariableMissing => return fallback,
+        else => return e,
+    };
+    defer testing.allocator.free(text);
+    return std.fmt.parseInt(usize, text, 10);
+}
+
+fn compareAnswer(t: *Terminal, a: std.mem.Allocator, binary: Text, command: Text, text: Text, keys: Text, expected: ?Text, flag: bool) !void {
+    errdefer std.debug.print("mica {s} '{s}' keys={any}\n", .{ command, text, keys });
+    const result = try std.process.run(a, io, .{
+        .argv = if (flag and std.mem.eql(u8, command, "query")) &.{ binary, command, "--expr", text } else &.{ binary, command, text },
+        .cwd = .{ .dir = t.tmp.dir },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    errdefer std.debug.print("stdout: {s}\nstderr: {s}\n", .{ result.stdout, result.stderr });
+    try t.send(keys, ready);
+    const begin = std.mem.indexOf(u8, t.buffer.items, submitted) orelse return error.NoSubmission;
+    const reply = t.buffer.items[begin + submitted.len ..];
+    if (expected) |answer| {
+        try testing.expect(result.term.success());
+        try testing.expect(std.mem.indexOf(u8, result.stdout, answer) != null);
+        const lines = try std.mem.replaceOwned(u8, a, result.stdout, "\n", "\r\n");
+        try testing.expect(std.mem.indexOf(u8, reply, lines) != null);
+    } else {
+        try testing.expect(result.term == .exited and result.term.exited == 1);
+        try testing.expect(std.mem.indexOf(u8, result.stderr, "error:") != null);
+        try testing.expect(std.mem.indexOf(u8, reply, "error:") != null);
+    }
+}
+
+test "fuzz REPL and one-shot query and explain" {
+    const seed = try fuzzSetting("REPL_SEED", 20261217);
+    const cases = try fuzzSetting("REPL_CASES", 4);
+    var t = try Terminal.init();
+    defer t.deinit();
+    const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, mica_binary.path, testing.allocator);
+    defer testing.allocator.free(binary);
+    for ([_]Text{ "query", "explain" }) |command| {
+        const query = std.mem.eql(u8, command, "query");
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        try t.start(command, false);
+        for (0..cases) |i| {
+            errdefer std.debug.print("REPL_SEED={d} case {d}\n", .{ seed, i });
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const fmt = std.fmt.allocPrint;
+            const x = random.uintLessThan(usize, 100);
+            const y = random.uintLessThan(usize, 9) + 1;
+            const prefix: Text = if (query) "model::" else "";
+            const price = try fmt(a, "{s}plan::price", .{prefix});
+            const products = try fmt(a, "{s}plan::products", .{prefix});
+            const bad = switch (random.uintLessThan(u8, 4)) {
+                0 => try fmt(a, "{s} + missing{d}", .{ price, x }),
+                1 => try fmt(a, "{s}plan::make[\"bad{d}\"]", .{ prefix, y }),
+                2 => try fmt(a, "{d} + * {d}", .{ x, y }),
+                else => try fmt(a, "({d} + {d}) ]", .{ x, y }),
+            };
+            try compareAnswer(&t, a, binary, command, bad, try fmt(a, "{s}\r", .{bad}), null, random.boolean());
+            const expr, const value = switch (random.uintLessThan(u8, 4)) {
+                0 => .{ try fmt(a, "({s} + {d}) * {d}", .{ price, x, y }), (2 + x) * y },
+                1 => .{ try fmt(a, "std::sum {{ i * {d} for i in {s} }}", .{ y, products }), 3 * y },
+                2 => .{ try fmt(a, "if {d} in {s} {{ {s} }} else {{ {d} }}", .{ y, products, price, x }), if (y <= 2) @as(usize, 2) else x },
+                else => .{ try fmt(a, "{d} + {d} * ({s} + 1)", .{ x, y, price }), x + y * 3 },
+            };
+            const split = random.uintLessThan(usize, expr.len);
+            const keys = switch (random.uintLessThan(u8, 4)) {
+                0 => try fmt(a, "\x1b[200~{s}\x1b[201~\r", .{expr}),
+                1 => try fmt(a, "{s}x\x7f{s}\r", .{ expr[0..split], expr[split..] }),
+                2 => try fmt(a, "{s}\x01x\x7f\x05\r", .{expr}),
+                else => try fmt(a, "discard\x15{s}\r", .{expr}),
+            };
+            const answer = if (query) try fmt(a, "\n{d}\n", .{value}) else try fmt(a, "value {s} = {d}\n", .{ expr, value });
+            try compareAnswer(&t, a, binary, command, expr, keys, answer, random.boolean());
+            if (query) {
+                const projection = try fmt(a, "for i in 0..{d} {{ i, n: i * {d} }}", .{ x + 2, y });
+                try compareAnswer(&t, a, binary, command, projection, try fmt(a, "{s}\r", .{projection}), try fmt(a, "({d} rows)", .{x + 2}), random.boolean());
+            }
+        }
+        try t.stop();
+    }
+}
+
 test "explain REPL completion, cancellation and error recovery" {
     var t = try Terminal.init();
     defer t.deinit();
@@ -200,6 +289,7 @@ test "query REPL evaluates values, formulas and projections without output decla
     try t.enter("define xs { 1; 3 }", "Defined xs");
     try t.enter("for x in xs\rwhere x > 1 {\rresult: x * 3\r}", "\n9\r\n");
     try t.enter("for x in xs { v: missing }", "query:1:18: error:");
+    try t.enter("for i in 0..3 { i, n: 6 / i }", "1 row of 'result'");
     try t.enter("std::sum { x for x in xs }", "\n4\r\n");
     try t.stop();
 }

@@ -1216,6 +1216,8 @@ fn expectExpr(p: *Parse, minimum: u8) Error!Node.Index {
                 } else operand = try p.postfix(value);
             },
             .logical_not, .negate => {
+                if (frame.tag == .negate and !p.canBeTerm(lhs))
+                    return p.failMsg(.{ .tag = .expected_term, .token = start });
                 if (frame.tag == .logical_not) lhs = try p.condition(lhs, start);
                 operand = try p.addNode(.{ .tag = frame.tag, .main_token = frame.main, .data = .{ .node = lhs } });
             },
@@ -1667,6 +1669,7 @@ test "predicate-only definitions and scalar operands" {
         "define p(x: bool) { true }",
         "define a(k: i64) { p(k) in d }",
         "define p(x: i64) { q(x)+1=2 }",
+        "define p(x: i64) { not -q(x) = 2 }",
         "define p(x: i64) { q(x)=q(x) }",
         "define p(x: i64, y: i64) { (1, 2,) }",
         "define p(x: i64, y: i64) { (1, 2,); (3, 4) }",
@@ -1681,7 +1684,8 @@ test "predicate-only definitions and scalar operands" {
         "define p(x: i64) { x < 2 < 3 }",     "define p[:1](x: i64) { x=1 }",
         "define p[\"name\"](x: i64) { x=1 }", "define p[1](x: i64) { x=1 }",
         "define p[:a, true](x: i64) { x=1 }", "define p[:true](x: i64) { x=1 }",
-        "define p[:a::](x: i64) { x=1 }",
+        "define p[:a::](x: i64) { x=1 }",     "let x = - not true;",
+        "let x = - exists i { i = 1 };",      "let x = - @\"t\"();",
     }) |source| {
         var tree = try Ast.parse(std.testing.allocator, source);
         defer tree.deinit(std.testing.allocator);

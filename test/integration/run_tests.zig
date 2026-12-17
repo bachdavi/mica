@@ -1337,11 +1337,13 @@ test "std functions and statistics evaluate over a saved run" {
         \\    exists s { (i, _, _, s) in model::item and d = parseDate(s) and y = year(d) and m = month(d) and dd = day(d) and
         \\        wd = weekday(d) and yd = dayOfYear(d) and w = isoWeek(d) and wy = isoYear(d) and later = formatDate(d + 7) }
         \\{ i, d, y, m, dd, wd, yd, w, wy, later } }
-        \\output numbers { for a, lo, hi, p, angle, r, c, t, e, l, g, n, f, made where
+        \\output numbers { for a, lo, hi, p, angle, r, c, t where
         \\    a = abs(-4) and lo = min(3, -9) and hi = max("a", "b") and p = pow(2, 10) and angle = atan2(1, 0) and
-        \\    r = round(-2.5) and c = ceil(1.2) and t = trunc(-1.7) and
+        \\    r = round(-2.5) and c = ceil(1.2) and t = trunc(-1.7)
+        \\{ a, lo, hi, p, angle, r, c, t } }
+        \\output conversions { for e, l, g, n, f, made where
         \\    e = exp(0) and l = ln(1) and g = log10(1000) and n = "-12" as i64 and f = "2.5e1" as f64 and made = makeDate(1970, 1, 2)
-        \\{ a, lo, hi, p, angle, r, c, t, e, l, g, n, f, made } }
+        \\{ e, l, g, n, f, made } }
         \\define depots(d: string) { exists raw { (_, raw, _, _) in model::item and d = trim(raw) } }
         \\output stats { for depot in depots {
         \\    depot,
@@ -1381,9 +1383,15 @@ test "std functions and statistics evaluate over a saved run" {
         \\(3 rows)
         \\
         \\numbers:
-        \\a | lo | hi | p    | angle              | r  | c | t  | e | l | g | n   | f  | made
-        \\--+----+----+------+--------------------+----+---+----+---+---+---+-----+----+-----
-        \\4 | -9 | b  | 1024 | 1.5707963267948966 | -3 | 2 | -1 | 1 | 0 | 3 | -12 | 25 | 1
+        \\a | lo | hi | p    | angle              | r  | c | t
+        \\--+----+----+------+--------------------+----+---+---
+        \\4 | -9 | b  | 1024 | 1.5707963267948966 | -3 | 2 | -1
+        \\(1 row)
+        \\
+        \\conversions:
+        \\e | l | g | n   | f  | made
+        \\--+---+---+-----+----+-----
+        \\1 | 0 | 3 | -12 | 25 | 1
         \\(1 row)
         \\
         \\stats:
@@ -2625,11 +2633,11 @@ test "query explores a run by overview, relation names, and description" {
         \\Requirements: 1 instance of 1 declaration (budget 1): 0 violated, 1 binding, 0 slack
         \\
         \\Next:
-        \\  mica query --list                                      every relation with its row count
-        \\  mica query model::take                                 saved decision values
-        \\  mica query solution::budget::status                    binding, slack, or violated per instance
-        \\  mica query --describe <relation>                       columns, meaning, definition, first rows
-        \\  mica query --expr 'output result { for ... { ... } }'  any other question, in Mica
+        \\  mica query --list                             every relation with its row count
+        \\  mica query model::take                        saved decision values
+        \\  mica query solution::budget::status           binding, slack, or violated per instance
+        \\  mica query --describe <relation>              columns, meaning, definition, first rows
+        \\  mica query 'for s in solution::status { s }'  custom queries in Mica
         \\====
         \\model::take:
         \\k | v

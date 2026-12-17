@@ -15,6 +15,18 @@ const snaptest = @import("testing/snaptest.zig");
 const Allocator = std.mem.Allocator;
 const Value = types.Value;
 
+/// Bound displayed text without splitting a UTF-8 character.
+pub fn clip(a: Allocator, text: []const u8, max_bytes: usize) ![]const u8 {
+    if (text.len <= max_bytes) return text;
+    assert(max_bytes >= "...".len);
+    const edge = (max_bytes - "...".len) / 2;
+    var end = edge;
+    while (end > 0 and text[end] & 0xc0 == 0x80) end -= 1;
+    var start = text.len - edge;
+    while (start < text.len and text[start] & 0xc0 == 0x80) start += 1;
+    return std.mem.concat(a, u8, &.{ text[0..end], "...", text[start..] });
+}
+
 pub const Options = struct {
     /// Print floats with this many significant digits (rounded) instead of
     /// the shortest exact representation.

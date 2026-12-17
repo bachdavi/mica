@@ -207,7 +207,7 @@ mica query </dev/null                      # overview only; on a terminal opens 
 mica query --list plan:: solution::       # restrict the catalog to these prefixes
 mica query --describe solution::plan::capacity::status
 mica query plan::make solution::plan::capacity::status  # whole relations (model:: optional)
-mica query --expr 'output result { for p, m, u where (p, m, u) in model::plan::make and u > 0.0 { p, m, u } }'
+mica query 'for p, m, u where (p, m, u) in model::plan::make and u > 0.0 { p, m, u }'
 mica query --file report.mica --jsonl     # one or more outputs from a file
 ```
 
@@ -245,8 +245,9 @@ output result { for p, m, rate, hours where (p, m, rate) in model::source::recip
 In a terminal, bare `mica query` opens a stateful editor. Submit `define`,
 `let` or `use` with Enter, then enter a table name, expression, formula or
 `for ... { ... }` projection directly. `:show` lists session definitions
-and `:reset` clears them. Scripts use
-`--expr` or `--file` with explicit outputs.
+and `:reset` clears them. Scripts can pass a quoted expression or projection
+with or without `--expr`; use `--file` for programs with explicit outputs.
+Text tables are previews. Use `--csv` or `--jsonl` for full results.
 
 For `/explain` or `\explain` followed by a question or target, follow the
 companion workflow printed by `mica skill explain`. Drive one long-lived

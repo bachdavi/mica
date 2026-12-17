@@ -59,8 +59,9 @@ An `error` reply is recoverable: correct the target in the same session.
 Check `truncated` before drawing conclusions about missing terms. Options
 are fixed per process. Start with the default view; use `--view grouped`
 for large sums or `--view source` for a focused calculation. Source
-evaluation can repeat expensive joins. Use `mica query --expr` for full
-`output` programs, with `model::` for saved data and `solution::` for results.
+evaluation can repeat expensive joins. Use `mica query 'for ... { ... }'`
+with `model::` for saved data and `solution::` for results. Text tables are
+previews; use `--csv` or `--jsonl` when you need every row.
 
 ## Follow the evidence
 

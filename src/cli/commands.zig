@@ -429,6 +429,7 @@ const query_usage =
     \\
     \\SYNOPSIS
     \\    mica query [options] [<relation>...]
+    \\    mica query [options] '<expression or for projection>'
     \\
     \\DESCRIPTION
     \\    Explore a run without solving again. With nothing to evaluate,
@@ -438,6 +439,9 @@ const query_usage =
     \\    At query> enter a formula or for ... { ... } directly, without output.
     \\    :show lists session definitions; :reset clears them. Ctrl-D exits.
     \\    Table names may omit the model:: prefix.
+    \\    Text tables over 20 rows show the first and last five rows.
+    \\    Wide tables and long cells are shortened. Export all data with
+    \\    --csv or --jsonl.
     \\
     \\    The model is in scope under model::, with decisions at their saved
     \\    values and objectives as one-value relations. Solve results are
@@ -454,12 +458,11 @@ const query_usage =
     \\        Show columns, meaning, row count, definition, and first rows.
     \\
     \\    --expr <mica>
-    \\        Evaluate Mica declaring one or more outputs, e.g.
-    \\        output shipped { for ... { w, s, n } }. Column names come from the
-    \\        output's projection.
+    \\        Evaluate a formula, a for projection, or a program with outputs.
+    \\        A single quoted query also works without --expr.
     \\
     \\    --file <path>
-    \\        Read the Mica to evaluate from a file.
+    \\        Read a Mica program with one or more output declarations.
     \\
     \\OPTIONS
     \\    --run <id|path>
@@ -489,7 +492,9 @@ const query_usage =
     \\    mica query --list plan::
     \\    mica query --describe plan::make
     \\    mica query --run <id> --csv plan::make
-    \\    mica query --expr 'output taken { for k in model::take { k } }'
+    \\    mica query 'for k in model::take { k }'
+    \\    mica query --expr '2 + 2'
+    \\    mica query --file report.mica
     \\
     \\NOTES
     \\    Expressions may not declare into model or solution, nor

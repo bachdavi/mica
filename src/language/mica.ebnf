@@ -125,7 +125,7 @@ scalar-primary = "-", scalar-primary
               | base, { field | "as", qualified-name } ;
 base          = operand | tuple, "as", qualified-name ;
 conditional   = "if", implication, "{", {local}, term, "}", "else", (conditional | "{", {local}, term, "}") ;
-operand       = identifier | unsigned-literal | aggregate | read | conditional
+operand       = identifier | literal | aggregate | read | conditional
               | "(", term, ")" ;
                 (* `c as f64 * x` converts c. A tuple only before `as`: the key
                    values of an entity with a composite key, `(order, 2)
@@ -161,7 +161,6 @@ row-value     = literal, [ "as", qualified-name ] ;
 row           = row-value | "(", row-value, { ",", row-value }, [ "," ], ")"
               | literal, "..", literal ;
 literal       = [ "-" ], (integer | float) | string | "true" | "false" ;
-unsigned-literal = integer | float | string | "true" | "false" ;
 
 identifier    = (letter | "_"), { letter | digit | "_" } ;
 integer       = digits ;

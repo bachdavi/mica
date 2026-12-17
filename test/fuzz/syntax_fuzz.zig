@@ -875,6 +875,16 @@ test "fuzz mica syntax deterministic programs" {
 
 // Mica sources written by hand: the docs' snippets and the example models.
 // The parser accepts exactly those of them the grammar derives.
+test "fuzz mica syntax: signed literals take postfixes before a grouped field default" {
+    var grammar = try loadGrammar();
+    defer grammar.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var counts: Counts = .{};
+    try checkAgreement(std.testing.allocator, arena.allocator(), &grammar, "let x = (-1 as E.field) orelse 0;", &counts);
+    try std.testing.expectEqual(1, counts.mutants_accepted);
+}
+
 test "fuzz mica syntax corpus: the parser and mica.ebnf agree on the docs and examples" {
     var grammar = try loadGrammar();
     defer grammar.deinit();

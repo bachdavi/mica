@@ -18,6 +18,7 @@ const progress = @import("../diagnostics/progress.zig");
 const query = @import("../query.zig");
 pub const explain = @import("explain.zig");
 const Repl = @import("Repl.zig");
+const QueryScope = @import("QueryScope.zig");
 const snaptest = @import("../testing/snaptest.zig");
 
 /// The documentation shipped in the binary, for `mica skill` and
@@ -272,21 +273,27 @@ fn queryCommand(env: *const Env, project: *const Project, options: commands.Comm
     const a = env.arena;
     const io = env.io;
     const err = env.err;
+    const inline_text = options.expr orelse if (options.names.len == 1) options.names[0] else null;
     const mode: query.Mode = if (options.list)
         .{ .list = options.names }
     else if (options.describe)
         .{ .describe = options.names[0] }
-    else if (options.expr != null or options.file != null)
+    else if (options.file != null)
         .query
-    else if (options.names.len != 0)
+    else if (inline_text) |text| switch (QueryScope.classify(try a.dupeSentinel(u8, text, 0))) {
+        .name => .{ .show = &.{text} },
+        .projection => .projection,
+        .value => .value,
+        else => .query,
+    } else if (options.names.len != 0)
         .{ .show = options.names }
     else
         .overview;
     const directory = try std.fmt.allocPrint(a, "{s}/.mica/runs/{d}", .{ project.location.root, results.id });
     const model_path = try std.fmt.allocPrint(a, "{s}:run {d}", .{ DatabaseFile.path, results.id });
-    const query_path = options.file orelse "--expr";
+    const query_path = options.file orelse if (options.expr != null) "--expr" else "query";
     const text: []const u8 = blk: {
-        if (options.expr) |expr| break :blk expr;
+        if (inline_text) |expr| break :blk expr;
         const file = options.file orelse break :blk "";
         break :blk env.cwd.readFileAlloc(io, file, a, .unlimited) catch |e| {
             try err.print("{s}: {s}\n", .{ query_path, @errorName(e) });
@@ -631,6 +638,75 @@ test "explain navigates a snapshot, including isolated alternatives" {
         try runForTest(tmp.dir, args[0 .. case[0].len + 1], &log.writer);
         if (!std.mem.endsWith(u8, log.written(), "--- status 0\n") or std.mem.indexOf(u8, log.written(), case[1]) == null)
             return std.testing.expectEqualStrings(case[1], log.written());
+    }
+}
+
+test "inline queries preview large tables and export complete results" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "mica.zon", .data = ".{ .model = \"model.mica\" }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data = "choose x -> binary; maximize best { x }" });
+    var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer log.deinit();
+    try runForTest(tmp.dir, &.{"run"}, &log.writer);
+    log.clearRetainingCapacity();
+    const projection = "for i in 1..26 { i }";
+    try runForTest(tmp.dir, &.{ "query", projection }, &log.writer);
+    try runForTest(tmp.dir, &.{ "query", "--expr", "model::x > 0.0" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "query", "--expr", "for i in 1..4 { v: missing }" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "query", "for i in 1..2 { a:i,b:i,c:i,d:i,e:i,f:i,g:i,h:i,j:i,k:i,l:i }" }, &log.writer);
+    try snaptest.snap(@src(),
+        \\$ mica query for i in 1..26 { i }
+        \\i
+        \\---
+        \\1
+        \\2
+        \\3
+        \\4
+        \\5
+        \\...
+        \\21
+        \\22
+        \\23
+        \\24
+        \\25
+        \\(25 rows)
+        \\--- status 0
+        \\$ mica query --expr model::x > 0.0
+        \\value
+        \\-----
+        \\true
+        \\(1 row)
+        \\--- status 0
+        \\$ mica query --expr for i in 1..4 { v: missing }
+        \\--- stderr
+        \\--expr:1:20: error: variable 'missing' is not declared; use a head parameter or quantifier
+        \\  |
+        \\1 | for i in 1..4 { v: missing }
+        \\  |                    ^~~~~~~
+        \\--- status 1
+        \\$ mica query for i in 1..2 { a:i,b:i,c:i,d:i,e:i,f:i,g:i,h:i,j:i,k:i,l:i }
+        \\a | b | c | d | ... | h | j | k | l
+        \\--+---+---+---+-----+---+---+---+--
+        \\1 | 1 | 1 | 1 | ... | 1 | 1 | 1 | 1
+        \\(1 row × 11 columns)
+        \\--- status 0
+        \\
+    ).diff(log.written());
+    for ([_][]const u8{ "--csv", "--jsonl" }) |flag| {
+        log.clearRetainingCapacity();
+        try runForTest(tmp.dir, &.{ "query", flag, "--expr", projection }, &log.writer);
+        var lines = std.mem.tokenizeScalar(u8, log.written(), '\n');
+        _ = lines.next();
+        const csv = std.mem.eql(u8, flag, "--csv");
+        if (csv) try std.testing.expectEqualStrings("i", lines.next().?);
+        for (1..26) |i| {
+            var buf: [64]u8 = undefined;
+            const expected = if (csv) try std.fmt.bufPrint(&buf, "{d}", .{i}) else try std.fmt.bufPrint(&buf, "{{\"relation\":\"result\",\"i\":{d}}}", .{i});
+            try std.testing.expectEqualStrings(expected, lines.next() orelse return error.MissingRow);
+        }
+        try std.testing.expectEqualStrings("--- status 0", lines.next().?);
     }
 }
 

@@ -12,6 +12,7 @@ const execute = @import("../pipeline/execute.zig");
 const solve = @import("../solver/solve.zig");
 const Conflict = @import("../solver/Conflict.zig");
 const query = @import("../query.zig");
+const text_table = @import("../text_table.zig");
 const Model = @import("../solver/Model.zig");
 const Solver = @import("../solver/Solver.zig");
 const verify = @import("../solver/verify.zig");
@@ -379,7 +380,7 @@ pub const Report = struct {
             for (self.nodes.items, 0..) |node, i| {
                 if (i == split) try w.print("Run {d} · {s}\n", .{ session.db.id, Solver.statusName(session.r.status) });
                 for (0..node.depth) |_| try w.writeAll("  ");
-                try w.print("{s} {s}", .{ node.kind, node.label });
+                try w.print("{s} {s}", .{ node.kind, try text_table.clip(self.a, node.label, 400) });
                 if (node.value) |v| try w.print(" = {d}", .{v});
                 if (node.count) |n| try w.print(" ({d})", .{n});
                 if (node.coefficient) |v| try w.print("  coefficient {d}", .{v});
@@ -387,10 +388,11 @@ pub const Report = struct {
                 if (node.slack) |v| try w.print("  slack {d}", .{v});
                 if (node.detail.len != 0) {
                     try w.writeAll("  ");
+                    const detail = try text_table.clip(self.a, node.detail, 400);
                     if (self.color_source and (eql(u8, node.kind, "source") or eql(u8, node.kind, "function")))
-                        try Repl.highlight(self.a, w, node.detail)
+                        try Repl.highlight(self.a, w, detail)
                     else
-                        try w.writeAll(node.detail);
+                        try w.writeAll(detail);
                 }
                 try w.writeByte('\n');
             }
@@ -405,9 +407,7 @@ pub const Report = struct {
         for (r.sources) |s| {
             if (s.declaration != declaration) continue;
             const loc = try std.json.parseFromSliceLeaky(struct { file: Text, line: usize, text: Text }, self.a, s.json, .{ .ignore_unknown_fields = true });
-            var end = @min(400, loc.text.len);
-            while (end < loc.text.len and end > 0 and loc.text[end] & 0xc0 == 0x80) end -= 1;
-            try self.add(.{ .depth = 1, .kind = "source", .label = try fmt(self.a, "{s}:{d}", .{ loc.file, loc.line }), .detail = loc.text[0..end] });
+            try self.add(.{ .depth = 1, .kind = "source", .label = try fmt(self.a, "{s}:{d}", .{ loc.file, loc.line }), .detail = try text_table.clip(self.a, loc.text, 400) });
             break;
         }
     }

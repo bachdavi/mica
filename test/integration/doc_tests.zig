@@ -2,7 +2,7 @@
 //! `--full`, and the bundled skill) through the built `mica` binary, each
 //! in a temporary project, as a reader would.
 //!
-//! Snippets are fenced `mica` blocks, `--expr '...'` arguments in `sh` blocks,
+//! Snippets are fenced `mica` blocks, quoted queries in `sh` blocks,
 //! and inline code that is a whole query (`output ...`) or a whole what-if
 //! (`module what_if { ... }`); inline code counts only when it is a whole
 //! output reading `model::`. A snippet reading `model::` is a query, run with
@@ -164,11 +164,11 @@ fn extract(a: Allocator, doc: Doc, snippets: *std.ArrayList(Snippet)) !void {
         }
         if (fence) |open| {
             if (!std.mem.eql(u8, open.language, "sh")) continue;
-            const marker = "--expr '";
+            const marker: []const u8 = if (std.mem.indexOf(u8, line, "--expr '") != null) "--expr '" else "mica query '";
             const at = std.mem.indexOf(u8, line, marker) orelse continue;
             const argument = line[at + marker.len ..];
             const end = std.mem.indexOfScalar(u8, argument, '\'') orelse continue;
-            try append(a, snippets, doc, number, argument[0..end]);
+            try snippets.append(a, .{ .doc = doc.name, .line = number, .text = argument[0..end], .kind = .query });
             continue;
         }
         var rest = line;
@@ -178,7 +178,11 @@ fn extract(a: Allocator, doc: Doc, snippets: *std.ArrayList(Snippet)) !void {
             const span = after[0..close];
             const what_if = std.mem.startsWith(u8, span, "module what_if {");
             const whole_output = std.mem.startsWith(u8, span, "output ") and isQuery(span);
-            if (whole_output or what_if) try append(a, snippets, doc, number, span);
+            if (std.mem.startsWith(u8, span, "for ") and std.mem.endsWith(u8, span, "}") and
+                (isQuery(span) or std.mem.indexOf(u8, span, "solution::") != null))
+            {
+                try snippets.append(a, .{ .doc = doc.name, .line = number, .text = span, .kind = .query });
+            } else if (whole_output or what_if) try append(a, snippets, doc, number, span);
             rest = after[close + 1 ..];
         }
     }
@@ -588,6 +592,7 @@ test "snippets are fenced Mica, sh --expr arguments, and inline query expression
         \\```sh
         \\mica run
         \\mica query --expr 'output result { for k where k in model::x { k } }'
+        \\mica query 'for s in solution::status { s }'
         \\```
         \\```zig
         \\.{ .model = "`output o { for k where k = 1 { k } }`" }
@@ -604,6 +609,7 @@ test "snippets are fenced Mica, sh --expr arguments, and inline query expression
         \\4 model: define x { 1 }
         \\|
         \\8 query: output result { for k where k in model::x { k } }|
+        \\9 query: for s in solution::status { s }|
         \\
     ).diff(out.written());
 }

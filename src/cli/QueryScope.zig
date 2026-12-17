@@ -43,13 +43,27 @@ pub fn show(self: Scope, out: *std.Io.Writer, name: ?Text) !void {
     }
 }
 
+pub const Input = enum { empty, definitions, program, name, projection, value };
+
+/// Both the shell and command line accept the same shorthand.
+pub fn classify(input: [:0]const u8) Input {
+    var lexer = Tokenizer.init(input);
+    return switch (lexer.next().tag) {
+        .eof => .empty,
+        .keyword_define, .keyword_use, .keyword_let, .keyword_function, .keyword_module, .keyword_entity => .definitions,
+        .keyword_output, .keyword_choose, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_expect, .keyword_insert, .keyword_remove, .keyword_update => .program,
+        .keyword_for => .projection,
+        .identifier => if (query.nameable(input)) .name else .value,
+        else => .value,
+    };
+}
+
 pub fn submit(self: *Scope, arena: Allocator, a: Allocator, explorer: query.Explorer, text: Text) !void {
     const input = try a.dupeSentinel(u8, text, 0);
-    var lexer = Tokenizer.init(input);
-    const first = lexer.next().tag;
-    switch (first) {
-        .eof => return,
-        .keyword_define, .keyword_use, .keyword_let, .keyword_function, .keyword_module, .keyword_entity => {
+    const kind = classify(input);
+    switch (kind) {
+        .empty => return,
+        .definitions => {
             const tree = try Ast.parse(a, input);
             if (tree.errors.items.len == 0) {
                 for (tree.nodes.items(.tag)) |tag| {
@@ -57,15 +71,15 @@ pub fn submit(self: *Scope, arena: Allocator, a: Allocator, explorer: query.Expl
                 } else return self.edit(arena, a, explorer, text, &tree);
             }
         },
-        .keyword_output, .keyword_choose, .keyword_require, .keyword_minimize, .keyword_maximize, .keyword_expect, .keyword_insert, .keyword_remove, .keyword_update => {},
+        .program => {},
         else => {
             const local = self.find(text);
-            if (local == null and query.nameable(text) and !std.ascii.isDigit(text[0]) and
-                (query.resolve(explorer.relations, text) != null or (self.items.items.len == 0 and !eql(u8, text, "true") and !eql(u8, text, "false"))))
+            if (kind == .name and local == null and
+                (query.resolve(explorer.relations, text) != null or self.items.items.len == 0))
             {
                 _ = try explorer.submit(a, .{ .show = &.{text} }, "");
             } else {
-                _ = try explorer.read(a, try source(a, self.items.items, ""), text, if (first == .keyword_for) .projection else if (local != null and local.?.table) .table else .value);
+                _ = try explorer.read(a, try source(a, self.items.items, ""), text, if (kind == .projection) .projection else if (local != null and local.?.table) .table else .value);
             }
             return;
         },

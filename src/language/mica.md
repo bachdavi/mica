@@ -2037,7 +2037,7 @@ Use `:show` to inspect session definitions and `:reset` to clear them.
 `:list [prefix]`, `:describe NAME` and `:overview` explore the session and
 saved run. Tab completes names, Ctrl-R recalls input, Ctrl-C cancels it,
 and Ctrl-D or `:quit` exits. Redirecting stdin or stdout gives just the
-overview. Use `--expr` or `--file` with explicit outputs for scripts.
+overview. In scripts, pass a quoted expression directly to `mica query`.
 
 ### Explaining a saved run
 
@@ -2132,8 +2132,10 @@ top-level values are numeric.
 
 ### Querying a saved run
 
-Pass a relation name to print a table. For a custom report, use `--expr` or
-`--file` with one or more `output` declarations. Inside a query, `model::`
+Pass a relation name to print a table. A single quoted expression or `for`
+projection works with or without `--expr`. For a report with helper
+definitions or several tables, use `--file` with explicit `output`
+declarations. Inside a query, `model::`
 contains the saved model, inputs, decisions and outputs. `solution::` contains
 solver results and needs no import. You can define helpers, but cannot add
 decisions, requirements or declarations to either reserved module.
@@ -2142,7 +2144,8 @@ decisions, requirements or declarations to either reserved module.
 mica query --list plan::
 mica query --describe plan::make
 mica query plan::production solution::plan::capacity::status
-mica query --expr 'output result { for p, m, u where (p, m, u) in model::plan::make and u > 5.0 { p, m, u } }'
+mica query 'for p, m, u where (p, m, u) in model::plan::make and u > 5.0 { p, m, u }'
+mica query --expr '"optimal" in solution::status'
 mica query --jsonl --file report.mica
 ```
 
@@ -2160,6 +2163,12 @@ output large { for p, units where (p, units) in made and units > 10.0 { p, units
 output binding { for m where (m, "binding") in solution::plan::capacity::status { m } }
 output hours { h: model::plan::totalHours }
 ```
+
+Text tables with more than 20 rows show the first and last five and the
+total row count. Above 10 columns, only the first and last four are shown.
+Long cells are shortened. Use `--csv` for a complete table or `--jsonl`
+for complete rows across tables. An unnamed expression or projection has
+the JSONL relation name `result`.
 
 Relation names on the command line may omit `model::`. `--list` prints each
 relation's typed columns, row count, and meaning, and says why an empty relation
@@ -2228,21 +2237,22 @@ output totals {
 #### Common questions
 
 Whole relations need no Mica: `mica query amount`,
-`mica query solution::plan::capacity::status`, `mica query solution::diagnosis`. For filters, joins, and aggregates pass outputs to
-`mica query --expr '...'`, or declare them in the model (there after `use solution;`):
+`mica query solution::plan::capacity::status`, `mica query solution::diagnosis`.
+For filters, joins, and aggregates, enter a projection at `query>` or
+quote it as `mica query 'for ... { ... }'`.
 
 The `amount` queries use the first model in this reference; `plan::capacity`
 queries use the complete model in the quick reference.
 
 | Question | Expression |
 |---|---|
-| Nonzero decisions | `output result { for k, value where (k, value) in model::amount and value > 0.0 { k, value } }` |
-| Instance counts of one requirement by status | `output result { for status where status = "violated" or status = "binding" or status = "slack" { status, n: std::count { for k where (k, status) in solution::plan::capacity::status } } }` |
-| Violated instances of one requirement | `output result { for k, slack where (k, "violated") in solution::plan::capacity::status and (k, slack) in solution::plan::capacity::slack { k, slack } }` |
-| Binding instances of one requirement | `output result { for k where (k, "binding") in solution::plan::capacity::status { k } }` |
-| Per-comparison activity and bounds | `output result { for k, i, activity, bound, limit where (k, i, activity, bound, limit) in solution::plan::capacity::comparison { k, i, activity, bound, limit } }` |
-| Objective contributions | `output result { for k, c where ("total", k, c) in solution::amount::contribution { k, c } }` |
-| LP shadow prices / reduced costs | `output result { for k, p where (k, p) in solution::plan::capacity::shadowPrice { k, p } }`, `(p, m, r) in solution::plan::make::reducedCost` |
+| Nonzero decisions | `for k, value where (k, value) in model::amount and value > 0.0 { k, value }` |
+| Instance counts of one requirement by status | `for status where status = "violated" or status = "binding" or status = "slack" { status, n: std::count { for k where (k, status) in solution::plan::capacity::status } }` |
+| Violated instances of one requirement | `for k, slack where (k, "violated") in solution::plan::capacity::status and (k, slack) in solution::plan::capacity::slack { k, slack }` |
+| Binding instances of one requirement | `for k where (k, "binding") in solution::plan::capacity::status { k }` |
+| Per-comparison activity and bounds | `for k, i, activity, bound, limit where (k, i, activity, bound, limit) in solution::plan::capacity::comparison { k, i, activity, bound, limit }` |
+| Objective contributions | `for k, c where ("total", k, c) in solution::amount::contribution { k, c }` |
+| LP shadow prices / reduced costs | `for k, p where (k, p) in solution::plan::capacity::shadowPrice { k, p }`, `(p, m, r) in solution::plan::make::reducedCost` |
 
 `_` is handy for unused columns: `(k, _, activity, _, _) in solution::plan::capacity::comparison`.
 Counts across all requirements (violated, binding, slack) are in the overview
