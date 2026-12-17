@@ -1,7 +1,7 @@
 // Self-contained, synthetic seven-day nurse-rostering benchmark.
-// Solve: cd examples/nurse_rostering && mica build run
+// Solve: cd examples/nurse_rostering && mica run
 // Inspect: mica query plan::assigned
-// What-if: mica build run --profile sick (src/scenarios/sick.mica).
+// What-if: mica run --profile sick (src/scenarios/sick.mica).
 //
 // Each file is a module, as a module is in Rust:
 //   src/model.mica             this root file: `window` and module plan

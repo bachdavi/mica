@@ -1,6 +1,6 @@
 // Self-contained staffing and scheduling example.
 //
-// Solve: cd examples/staffing && mica build run
+// Solve: cd examples/staffing && mica run
 //        (operatingCost; --profile completion_time or --profile preferred_assignments for the others)
 // Prints the assignment table (output plan::assignment) after each solve.
 // Expected optima: operatingCost 215, completion_time 7, preferred_assignments 6.

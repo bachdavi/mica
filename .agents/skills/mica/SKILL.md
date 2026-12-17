@@ -1,6 +1,6 @@
 ---
 name: mica
-description: Use mica to model LP/MIP optimization problems in Mica over inline, DuckDB, or CSV data, solve them with HiGHS or Gurobi, and report and explain results, surprising solutions, or infeasibility with outputs and `mica query`. Use for any task that writes, runs, debugs, compares, or explains a Mica model.
+description: Use when writing, checking, solving or debugging a Mica LP/MIP model, explaining a decision or infeasibility, or comparing saved runs and what-if scenarios. Covers inline, DuckDB and CSV data, HiGHS and Gurobi, mica query and mica explain.
 ---
 
 # Mica
@@ -13,10 +13,10 @@ for flags. The examples below extend the quick reference's `source` and
 
 ## Start from the question
 
-- For an existing solution, identify the run with `mica runs` and query it.
-  Use `mica runs --relations [id]` for versions and reuse, and
-  `mica runs --storage` for shared and unreferenced database bytes.
-  For a changed assumption, make a new run and compare both IDs.
+- For an existing solution, find its ID with `mica runs`. Use `mica query`
+  for tables and `mica explain` for one decision, requirement or expression.
+  Both default to the latest published run, which may differ from the last
+  attempt. Pin `--run <id>` when investigating a particular result.
 - For a new model, identify the decisions, what distinguishes one decision
   from another, their units, the hard limits and the objective. Clarify
   ambiguous trade-offs before choosing penalties or relaxing requirements.
@@ -165,7 +165,7 @@ directly when `Machine` has a string key.
   the original decisions. Cuts persist: each must be valid for all intended
   solutions, and every invalid solution must trigger a violation.
 
-## Build, run and verify
+## Check, run and verify
 
 1. Declare outputs with keys and units. Inside the quick reference's `plan`:
 
@@ -178,17 +178,13 @@ output hours { h: totalHours }
 output tight { for m where (m, "binding") in solution::plan::capacity::status { m } }
 ```
 
-2. Run `mica fmt` on the files you changed, then `mica build` until ready.
-   This checks analysis, source schemas, planning and outputs without solving.
-3. Use `mica version` for the version and short Git commit. `mica build run`
-   reports model size, phase timings and potentially expensive cross products
-   on stderr. Inspect `spans.jsonl` in the run directory for row counts and
-   join input sizes. Set `keep_runs` to prune old runs and compact the database.
-   Run `mica build run` with the intended `--profile`. Capture the run ID,
-   status and objective from stderr; stdout carries the outputs. Inspect
-   `mica config --help` for settings. HiGHS is the default; use `.gurobi`
-   with a licensed install. Solver option names differ (`time_limit=60`
-   vs `TimeLimit=60`).
+2. Format changed files with `mica fmt`, then use `mica check` to catch
+   syntax, type, schema and planning errors without solving.
+3. Solve the project with `mica run`. Use the same `--profile` for both
+   commands. Passing a file bypasses the project and saves no snapshot.
+   Capture the run ID, status and objective from stderr; stdout carries
+   outputs. For slow runs, inspect phase timings and `spans.jsonl` for
+   unexpectedly large joins.
 4. Check expected instance counts and an independently computed total.
    Use post-solve `expect` for properties the solution should exhibit
    without forcing them. Exit 0 can mean a feasible solution at a limit;
@@ -207,8 +203,8 @@ output tight { for m where (m, "binding") in solution::plan::capacity::status { 
 Start broad, then narrow:
 
 ```sh
-mica query                                 # status, objective, counts, next steps
-mica query --list [plan:: solution::]      # every relation: typed columns, rows, meaning, why empty
+mica query </dev/null                      # overview only; on a terminal opens query>
+mica query --list plan:: solution::       # restrict the catalog to these prefixes
 mica query --describe solution::plan::capacity::status
 mica query plan::make solution::plan::capacity::status  # whole relations (model:: optional)
 mica query --expr 'output result { for p, m, u where (p, m, u) in model::plan::make and u > 0.0 { p, m, u } }'
@@ -246,18 +242,41 @@ output result { for p, m, rate, hours where (p, m, rate) in model::source::recip
 
 ## Diagnose and explain
 
-Use `mica explain 'plan::make["widget","A"]'` for one decision's bounds,
-objective contribution and constraints, or `mica explain 'plan::capacity["A"]'`
-for a requirement's grounded terms. Use `--view source` to inspect calculations,
-`--view grouped` for totals by decision, `--baseline <id>` for a comparison and
-`--jsonl` for structured results. With no target, `mica explain` reads one
-question per line and reuses the loaded run. A binding row
-alone does not prove why the solver picked a value. Only when an alternative
-solve is wanted, use `mica explain 'plan::make["widget","A"] >= 3' --resolve`
-and compare solver statuses, bounds and changed decisions.
+In a terminal, bare `mica query` opens a stateful editor. Submit `define`,
+`let` or `use` with Enter, then enter a table name, expression, formula or
+`for ... { ... }` projection directly. `:show` lists session definitions
+and `:reset` clears them. Scripts use
+`--expr` or `--file` with explicit outputs.
 
-`build run` diagnoses an infeasible model once (bound propagation, then an LP
-certificate summed per declaration) and `mica query` points to it:
+For `/explain` or `\explain` followed by a question or target, follow the
+companion workflow printed by `mica skill explain`. Drive one long-lived
+`mica explain --run ID --jsonl` process per investigation. Write a target
+and newline, flush, then read one JSON reply. Correct an `error` reply in
+the same session. This keeps the snapshot and indexes warm across questions.
+
+Use module-qualified names from the saved run. If a short name matches several
+declarations, check their definitions before choosing one. Inspect a
+requirement directly with `explain` or query its `solution::<requirement>::status` table.
+
+```sh
+mica explain 'plan::make["widget", "B"]'  # value, bounds, objective and constraints
+mica explain 'plan::capacity["A"]'        # activity, slack and contributing decisions
+mica explain 'plan::make["gizmo", "B"]'   # absent: check which domain test failed
+```
+
+Distinguish an absent decision, a zero assignment and a run without a
+solution. Use `--view grouped` for totals by decision and `--view source`
+for the original calculations. Source queries can repeat expensive joins.
+In a terminal, `mica explain` offers Tab completion, Ctrl-R history search
+and `:help`. For scripts, pipe one target per line into `mica explain --jsonl`.
+
+A binding row alone does not prove why the solver picked a value. To test
+one change, `mica explain 'plan::make["widget", "A"] <= 9.0' --resolve`
+solves a separate alternative. Check both statuses and bounds. In the
+quick reference, one widget moves to B and the optimum rises from 55 to 56
+hours. The saved assignment stays intact.
+
+For an infeasible run, start with `mica explain infeasibility`:
 
 1. `mica query solution::diagnosis` says which requirements and bounds
    conflict, with source excerpts. `solution::iis` narrows a large certificate.
@@ -272,9 +291,7 @@ certificate summed per declaration) and `mica query` points to it:
    in the objective; "Soft requirements" in `mica docs --full`) and
    run it to see how much each must give.
 
-For a surprising solution, trace a decision's contribution to the objective,
-then inspect binding constraints and slack. LP shadow prices describe
-local sensitivity; don't use them for MIPs. Assignment checks verify
+LP shadow prices describe local sensitivity; don't use them for MIPs. Assignment checks verify
 feasibility, not optimality. Report the run ID, status, objective, relevant
 decisions with keys and units, and the evidence behind the explanation.
 
@@ -292,9 +309,9 @@ module what_if {
 
 ```sh
 # mica.zon: .profiles = .{ .{ .name = "what_if", .include = .{"src/what_if.mica"} } },
-mica build run --profile what_if
+mica run --profile what_if
 mica query --baseline <base-run-id> solution::domainChange  # instances added/removed
-mica query --run <base-run-id> model::plan::totalHours      # compare objectives
+mica explain --baseline <base-run-id> plan::totalHours     # compare objectives
 ```
 
 To take B offline, remove its recipes as well as the machine. Otherwise

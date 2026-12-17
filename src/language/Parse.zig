@@ -170,6 +170,14 @@ fn listToSpan(p: *Parse, list: []const Node.Index) Allocator.Error!Node.SubRange
     };
 }
 
+/// Parse one standalone expression with the normal precedence and diagnostics.
+pub fn parseExpression(p: *Parse) Error!void {
+    _ = try p.addNode(.{ .tag = .root, .main_token = 0 });
+    const expression = try p.expectExpr(0);
+    _ = try p.expectToken(.eof);
+    p.nodes.items(.data)[0] = .{ .extra_range = try p.listToSpan(&.{expression}) };
+}
+
 /// Root <- Declaration* eof. Call once after init; syntax errors are fail-fast.
 pub fn parseRoot(p: *Parse) Error!void {
     const block = profile.beginBlock("parse.root");

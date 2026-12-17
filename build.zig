@@ -97,8 +97,11 @@ pub fn build(b: *std.Build) void {
         module.addOptions("test_suite", suite_options);
         module.addImport("test_options", test_options_module);
         module.addAnonymousImport("staffing_example", .{ .root_source_file = b.path("examples/staffing/src/model.mica") });
+        // openpty lives in libutil on Linux before glibc 2.34.
+        if (entry.suite == .integration and target.result.os.tag == .linux and target.result.abi.isGnu())
+            module.linkSystemLibrary("util", .{});
         switch (entry.suite) {
-            .docs, .examples => module.addOptions("mica_binary", binary),
+            .integration, .docs, .examples => module.addOptions("mica_binary", binary),
             // `syntax_fuzz.zig` generates from the grammar file, and checks
             // it against the docs' snippets (`mica.cli.docs`).
             .fuzz => module.addAnonymousImport("mica_ebnf", .{ .root_source_file = b.path("src/language/mica.ebnf") }),
@@ -196,10 +199,10 @@ fn addSite(b: *std.Build, options: *std.Build.Step.Options, test_options_module:
     b.step("test-playground", "Run the playground worker and WASI examples in Node.js 22+").dependOn(&playground.step);
 }
 
-/// The documentation shipped in the binary, as `mica_skill`, `mica_docs`
-/// and `mica_cheatsheet`.
+/// The agent skills and language references shipped in the binary.
 fn addDocs(module: *std.Build.Module, b: *std.Build) void {
     module.addAnonymousImport("mica_skill", .{ .root_source_file = b.path(".agents/skills/mica/SKILL.md") });
+    module.addAnonymousImport("explain_skill", .{ .root_source_file = b.path(".agents/skills/explain/SKILL.md") });
     module.addAnonymousImport("mica_docs", .{ .root_source_file = b.path("src/language/mica.md") });
     module.addAnonymousImport("mica_cheatsheet", .{ .root_source_file = b.path("src/language/mica_cheatsheet.md") });
 }

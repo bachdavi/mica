@@ -2,7 +2,7 @@
 // extra shift (+15 pallets), the road from warehouse 1 to store 103 is
 // closed, and tolls raise the cost from warehouse 2 to store 101 to 5.
 //
-//   mica build run --profile peak
+//   mica run --profile peak
 //   mica query --baseline <default-run> solution::domainChange
 
 module peak {

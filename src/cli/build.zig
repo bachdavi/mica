@@ -1,4 +1,4 @@
-//! `mica build check`, `mica build run` and `mica run <file>`: compile the
+//! `mica check`, `mica run` and `mica run <file>`: compile the
 //! model (`pipeline/Compilation.zig`), then either summarize it or run it
 //! (`pipeline/execute.zig`) as a saved run or one kept in memory.
 const std = @import("std");
@@ -17,7 +17,7 @@ const progress = @import("../diagnostics/progress.zig");
 
 pub const Command = enum { check, run };
 
-/// What a build command reads: `config.model`, its includes and file
+/// What `check` and `run` read: `config.model`, its includes and file
 /// modules, analyzed against `config.external` and, for `run`, solved with
 /// the rest of `config`.
 pub const Options = struct {
@@ -87,12 +87,12 @@ pub fn run(env: *const Env, dir: std.Io.Dir, command: Command, options: Options)
                 try compilation.reporter(err).groundingFailure(error.UnsupportedAffineModel, null, &.{});
                 return 1;
             }
-            try out.writeAll("Ready: mica build run\n");
+            try out.writeAll("Ready: mica run\n");
             return 0;
         },
         .run => {
             var discard: std.Io.Writer.Discarding = .init(&.{});
-            if (!try checkObjective(plan, config.objective, if (options.in_memory) "select one with --objective" else objective_hint, &discard.writer, err)) return 2;
+            if (!try checkObjective(plan, config.objective, "select one with --objective", &discard.writer, err)) return 2;
         },
     }
     assert(solving);

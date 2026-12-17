@@ -1,4 +1,4 @@
-//! The stages of `mica build run` and `mica query` around grounding and
+//! The stages of `mica run` and `mica query` around grounding and
 //! solving, over one sparse transportation model read from DuckDB tables:
 //! the input snapshot, grounding from the snapshot on disk, saving and
 //! loading `mica.db`, and a query over the saved run. The solve itself is
@@ -133,7 +133,7 @@ const Workload = struct {
         try inputs.snapshot(gpa, sources, self.database_path, &diagnostic);
     }
 
-    /// Grounds from `mica.db`, as `mica build run` does. Caller owns the model.
+    /// Grounds from `mica.db`, as `mica run` does. Caller owns the model.
     fn ground(self: *const Workload) !SolverModel {
         const gpa = std.testing.allocator;
         var inputs = try DatabaseFile.open(gpa, std.testing.io, self.database_path);

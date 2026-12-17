@@ -17,12 +17,14 @@ const format = @import("../language/format.zig");
 const progress = @import("../diagnostics/progress.zig");
 const query = @import("../query.zig");
 pub const explain = @import("explain.zig");
+const Repl = @import("Repl.zig");
 const snaptest = @import("../testing/snaptest.zig");
 
 /// The documentation shipped in the binary, for `mica skill` and
 /// `mica docs`.
 pub const docs = struct {
     pub const skill = @embedFile("mica_skill");
+    pub const explain_skill = @embedFile("explain_skill");
     pub const full = @embedFile("mica_docs");
     pub const cheatsheet = @embedFile("mica_cheatsheet");
 };
@@ -66,11 +68,14 @@ pub fn run(env: *const Env, args: []const []const u8) !u8 {
                 try err.print("Could not initialize project: {s}\n", .{@errorName(e)});
                 return 1;
             };
-            try out.writeAll("\nNext: mica build run\n");
+            try out.writeAll("\nNext: mica run\n");
             return 0;
         },
-        .skill => {
-            try out.writeAll(docs.skill);
+        .skill => |options| {
+            try out.writeAll(switch (options.name) {
+                .mica => docs.skill,
+                .explain => docs.explain_skill,
+            });
             return 0;
         },
         .docs => |options| {
@@ -171,24 +176,30 @@ pub fn run(env: *const Env, args: []const []const u8) !u8 {
                 return 1;
             };
         },
-        .build => |step| {
+        .check => |options| {
             var project = try Project.open(env);
             defer project.close(env.io);
-            return switch (step) {
-                .check => |options| {
-                    const config = (try project.loadConfig(env, options.profile)) orelse return 2;
-                    return build.run(env, project.dir, .check, .{ .config = config, .profile = options.profile, .dump = options.dump });
-                },
-                .run => |options| {
-                    const config = (try project.loadConfig(env, options.profile)) orelse return 2;
-                    return build.run(env, project.dir, .run, .{ .config = config, .profile = options.profile });
-                },
-            };
+            const config = (try project.loadConfig(env, options.profile)) orelse return 2;
+            return build.run(env, project.dir, .check, .{ .config = config, .profile = options.profile, .dump = options.dump });
         },
         .run => |options| {
-            // No project: the file alone, with default settings.
-            const config: ProjectConfig = .{ .model = options.file, .objective = options.objective };
-            return build.run(env, env.cwd, .run, .{ .config = config, .in_memory = true, .format = if (options.jsonl) .jsonl else .table });
+            const output_format: query.Format = if (options.jsonl) .jsonl else .table;
+            if (options.file) |file| {
+                if (options.profile != null) {
+                    try err.writeAll("--profile needs a project. Omit the file to run the project.\n");
+                    return 2;
+                }
+                return build.run(env, env.cwd, .run, .{
+                    .config = .{ .model = file, .objective = options.objective },
+                    .in_memory = true,
+                    .format = output_format,
+                });
+            }
+            var project = try Project.open(env);
+            defer project.close(env.io);
+            var config = (try project.loadConfig(env, options.profile)) orelse return 2;
+            if (options.objective) |name| config.objective = name;
+            return build.run(env, project.dir, .run, .{ .config = config, .profile = options.profile, .format = output_format });
         },
         .fmt => |options| {
             if (options.stdin or options.paths.len != 0) return format.run(env.gpa, env.io, env.cwd, options, out, err);
@@ -289,7 +300,8 @@ fn queryCommand(env: *const Env, project: *const Project, options: commands.Comm
         error.InvalidConfig => ProjectConfig{},
         else => return e,
     };
-    const live = env.startProgress(config.progress);
+    const interactive = mode == .overview and Repl.enabled(env) and (std.Io.File.stdout().isTty(io) catch false);
+    const live = env.startProgress(config.progress and !interactive);
     defer Env.stopProgress(live);
     var spans: progress.Spans = .init(env.gpa, io);
     defer spans.deinit();
@@ -301,7 +313,8 @@ fn queryCommand(env: *const Env, project: *const Project, options: commands.Comm
         .model = results.model,
         .model_path = project.shown(model_path),
         .query = text,
-        .query_path = query_path,
+        .query_path = if (interactive) "query" else query_path,
+        .interactive = if (interactive) .{ .context = env, .run = Repl.runQuery } else null,
         .format = if (options.jsonl) .jsonl else if (options.csv) .csv else .table,
         .color = env.color,
         .mode = mode,
@@ -358,7 +371,8 @@ test "invalid arguments point to the help of the command they name" {
     var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer log.deinit();
     try runForTest(tmp.dir, &.{"solve"}, &log.writer);
-    try runForTest(tmp.dir, &.{ "build", "run", "--bogus" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "run", "--bogus" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "run", "--profile", "quick", "model.mica" }, &log.writer);
     try runForTest(tmp.dir, &.{ "query", "--list", "--describe", "x" }, &log.writer);
     try runForTest(tmp.dir, &.{ "explain", "--resolve" }, &log.writer);
     try runForTest(tmp.dir, &.{ "explain", "--limit", "101" }, &log.writer);
@@ -370,10 +384,14 @@ test "invalid arguments point to the help of the command they name" {
         \\Unknown command: solve
         \\Run 'mica --help' for usage.
         \\--- status 2
-        \\$ mica build run --bogus
+        \\$ mica run --bogus
         \\--- stderr
         \\Unknown option: --bogus
-        \\Run 'mica build run --help' for usage.
+        \\Run 'mica run --help' for usage.
+        \\--- status 2
+        \\$ mica run --profile quick model.mica
+        \\--- stderr
+        \\--profile needs a project. Omit the file to run the project.
         \\--- status 2
         \\$ mica query --list --describe x
         \\--- stderr
@@ -413,13 +431,13 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
     var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer log.deinit();
     try runForTest(work, &.{"init"}, &log.writer);
-    try runForTest(work, &.{"build"}, &log.writer);
-    try runForTest(work, &.{ "build", "run" }, &log.writer);
+    try runForTest(work, &.{"check"}, &log.writer);
+    try runForTest(work, &.{"run"}, &log.writer);
     // From a subdirectory, the project is found upward.
     try work.createDirPath(io, "notes");
     var notes = try work.openDir(io, "notes", .{});
     defer notes.close(io);
-    try runForTest(notes, &.{ "build", "run" }, &log.writer);
+    try runForTest(notes, &.{"run"}, &log.writer);
     try runForTest(notes, &.{ "query", "plan::make" }, &log.writer);
     try runForTest(notes, &.{ "query", "--run", "99" }, &log.writer);
     try runForTest(notes, &.{ "clean", "--keep", "1" }, &log.writer);
@@ -430,15 +448,15 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\Created src/model.mica
         \\Created mica.zon
         \\
-        \\Next: mica build run
+        \\Next: mica run
         \\--- status 0
-        \\$ mica build
+        \\$ mica check
         \\Model: src/model.mica
         \\Declarations: 1 decision, 1 requirement, 2 expectations, 1 objective, 1 definition, 1 output
         \\Objective: plan::profit (maximize)
-        \\Ready: mica build run
+        \\Ready: mica run
         \\--- status 0
-        \\$ mica build run
+        \\$ mica run
         \\plan::production:
         \\p      | units
         \\-------+------
@@ -459,10 +477,9 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\MIP gap: 0%
         \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
-        \\
         \\Post-solve query time: <snap:ignore>
         \\--- status 0
-        \\$ mica build run
+        \\$ mica run
         \\plan::production:
         \\p      | units
         \\-------+------
@@ -483,7 +500,6 @@ test "a project is initialized, checked, run, listed, queried and cleaned" {
         \\MIP gap: 0%
         \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
-        \\
         \\Post-solve query time: <snap:ignore>
         \\--- status 0
         \\$ mica query plan::make
@@ -549,7 +565,7 @@ test "recursive scenario changes agree with fresh solves and reuse older version
             try dir.writeFile(io, .{ .sub_path = "model.mica", .data = source });
             try dir.writeFile(io, .{ .sub_path = "edges.csv", .data = data });
             output.clearRetainingCapacity();
-            try runForTest(dir, &.{ "build", "run" }, &output.writer);
+            try runForTest(dir, &.{"run"}, &output.writer);
             if (!std.mem.endsWith(u8, output.written(), "--- status 0\n")) return std.testing.expectEqualStrings("", output.written());
             output.clearRetainingCapacity();
             try runForTest(dir, &.{ "query", "--csv", "take" }, &output.writer);
@@ -586,7 +602,7 @@ test "explain navigates a snapshot, including isolated alternatives" {
     for ([_][]const u8{ "i\n1\n2\n", "i\n1\n2\n3\n" }) |data| {
         try tmp.dir.writeFile(io, .{ .sub_path = "items.csv", .data = data });
         log.clearRetainingCapacity();
-        try runForTest(tmp.dir, &.{ "build", "run" }, &log.writer);
+        try runForTest(tmp.dir, &.{"run"}, &log.writer);
         if (!std.mem.endsWith(u8, log.written(), "--- status 0\n")) return std.testing.expectEqualStrings("", log.written());
     }
     try tmp.dir.deleteFile(io, "items.csv");
@@ -618,6 +634,86 @@ test "explain navigates a snapshot, including isolated alternatives" {
     }
 }
 
+test "saved-run diagnostics distinguish module names, requirements and invalid keys" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "mica.zon", .data = ".{ .model = \"model.mica\" }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data =
+        \\module source { define price -> i64 { 1 } }
+        \\module plan {
+        \\    define price -> i64 { 2 }
+        \\    define product { "city"; "road" }
+        \\    choose make(p in product) -> binary;
+        \\    require hours { make["city"] + make["road"] <= 1 }
+        \\}
+    });
+    var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer log.deinit();
+    try runForTest(tmp.dir, &.{"run"}, &log.writer);
+    try tmp.dir.deleteFile(io, "model.mica");
+    log.clearRetainingCapacity();
+    try runForTest(tmp.dir, &.{ "explain", "hours" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "query", "plan::hours" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "query", "--describe", "price" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "query", "--expr", "output r { x: make[\"city\"] }" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "explain", "plan::make[1]" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "explain", "plan::make[" }, &log.writer);
+    try runForTest(tmp.dir, &.{ "explain", "1 + hours >= 2", "--resolve" }, &log.writer);
+    try snaptest.snap(@src(),
+        \\$ mica explain hours
+        \\--- stderr
+        \\explain:1:1: error: 'hours' is not in scope here
+        \\  |
+        \\1 | hours
+        \\  | ^~~~~
+        \\help: requirement `plan::hours`: use `mica explain plan::hours` or `mica query solution::plan::hours::status`
+        \\--- status 1
+        \\$ mica query plan::hours
+        \\--- stderr
+        \\`plan::hours` is not a queryable table.
+        \\help: requirement `plan::hours`: use `mica explain plan::hours` or `mica query solution::plan::hours::status`
+        \\--- status 1
+        \\$ mica query --describe price
+        \\--- stderr
+        \\`price` is not a queryable table.
+        \\help: relation `source::price`: use `mica query source::price`
+        \\  relation `plan::price`: use `mica query plan::price`
+        \\--- status 1
+        \\$ mica query --expr output r { x: make["city"] }
+        \\--- stderr
+        \\--expr:1:15: error: 'make' is not in scope here
+        \\  |
+        \\1 | output r { x: make["city"] }
+        \\  |               ^~~~
+        \\help: decision `plan::make`: use `model::plan::make` in the query
+        \\--- status 1
+        \\$ mica explain plan::make[1]
+        \\--- stderr
+        \\explain:1:12: error: key 1 of 'plan::make' expects string, got 1
+        \\  |
+        \\1 | plan::make[1]
+        \\  |            ^
+        \\--- status 1
+        \\$ mica explain plan::make[
+        \\--- stderr
+        \\explain:1:12: error: expected identifier or literal, found end of file
+        \\  |
+        \\1 | plan::make[
+        \\  |            ^
+        \\--- status 1
+        \\$ mica explain 1 + hours >= 2 --resolve
+        \\--- stderr
+        \\explain:1:5: error: 'hours' is not in scope here
+        \\  |
+        \\1 | 1 + hours >= 2
+        \\  |     ^~~~~
+        \\help: requirement `plan::hours`: use `mica explain plan::hours` or `mica query solution::plan::hours::status`
+        \\--- status 1
+        \\
+    ).diff(log.written());
+}
+
 test "explain distinguishes missing assignments from false predicates and keeps all defining rules" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -639,7 +735,7 @@ test "explain distinguishes missing assignments from false predicates and keeps 
     });
     var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer log.deinit();
-    try runForTest(tmp.dir, &.{ "build", "run" }, &log.writer);
+    try runForTest(tmp.dir, &.{"run"}, &log.writer);
     const cases = [_]struct { []const u8, []const u8, u8 }{
         .{ "infeasibility", "conflict impossible", 0 },
         .{ "take[1] > 0", "unavailable take[1] > 0  no saved assignment", 0 },
@@ -647,7 +743,7 @@ test "explain distinguishes missing assignments from false predicates and keeps 
         .{ "2 in eligible", "rule i in item and i = 2  true", 0 },
         .{ "3 in eligible", "rule i in item and i = 2  false", 0 },
         .{ "Product[\"A\"]", "value hours = 4", 0 },
-        .{ "take[1,2]", "WrongKeyCount", 1 },
+        .{ "take[1,2]", "'take' expects 1 key, got 2", 1 },
         .{ "1 + 2 // note", "= 3", 0 },
     };
     for (cases) |case| {
@@ -696,7 +792,7 @@ test "project snapshots reuse data, invalidate dependent definitions, and surviv
     for ([_][]const u8{ "i\n1\n2\n", "i\n1\n2\n", "i\n1\n3\n4\n" }, 0..) |data, i| {
         try tmp.dir.writeFile(io, .{ .sub_path = "items.csv", .data = data });
         try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data = if (i == 0) source else "// comment\n" ++ source });
-        try runForTest(tmp.dir, &.{ "build", "run" }, &log.writer);
+        try runForTest(tmp.dir, &.{"run"}, &log.writer);
         if (!std.mem.endsWith(u8, log.written(), "--- status 0\n")) return std.testing.expectEqualStrings("", log.written());
     }
     const filename = try tmp.dir.realPathFileAlloc(io, DatabaseFile.path, gpa);
@@ -801,7 +897,6 @@ test "boolean conditions distinguish explicit false from absence" {
         \\Best bound: 0
         \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
-        \\
         \\Post-solve query time: <snap:ignore>
         \\--- status 0
         \\
@@ -879,7 +974,6 @@ test "a file's outputs print as JSON lines" {
         \\Best bound: 4
         \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
-        \\
         \\Post-solve query time: <snap:ignore>
         \\--- status 0
         \\

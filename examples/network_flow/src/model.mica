@@ -1,5 +1,5 @@
 // Maximum flow from node 1 to node 6 through arcs of limited capacity.
-// Solve: cd examples/network_flow && mica build run
+// Solve: cd examples/network_flow && mica run
 // Expected optimum: 13.
 use std::sum;
 

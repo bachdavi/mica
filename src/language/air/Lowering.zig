@@ -787,6 +787,7 @@ fn lowerAtom(a: *Analyzer, index: Ast.Node.Index) Error!Ref {
         }
         const failure = a.fail(.unbound_variable, n.main_token, "variable '{s}' is not declared; use a head parameter or quantifier", .{text});
         if (failure == error.AnalysisFailed) {
+            a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].unresolved_name = try a.gpa.dupe(u8, text);
             try Names.helpUse(a, text);
             try Names.helpStandard(a, text);
         }

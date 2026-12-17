@@ -2,7 +2,7 @@
 // https://jump.dev/JuMP.jl/stable/tutorials/linear/multi_commodity_network/
 // The source relations reproduce all rows of its commodity_nz.db inline;
 // no SQLite download, DuckDB input database, or other setup is needed.
-// Solve: cd examples/multi_commodity_network && mica build run
+// Solve: cd examples/multi_commodity_network && mica run
 // Inspect: mica query plan::flow
 // Expected optimum: 143.228 (shipping 102.428 plus supply 40.8).
 // There are 16 continuous flow decisions and 4 continuous supply decisions.

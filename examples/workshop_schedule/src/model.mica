@@ -1,7 +1,7 @@
 // Self-contained, synthetic one-day workshop schedule. It shows logic over
 // decisions: `or`, `not`, `implies` with a decision antecedent, `!=`, and an
 // `exists` with several witnesses, each lowered to binary decisions.
-// Solve: cd examples/workshop_schedule && mica build run
+// Solve: cd examples/workshop_schedule && mica run
 // Inspect: mica query plan::schedule
 // Hours count from 8:00 (hour 0); the regular shift ends at hour 8 (16:00).
 // Objective: weighted lateness + 10 per machine on overtime + the inspection

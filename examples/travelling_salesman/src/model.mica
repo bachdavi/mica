@@ -5,7 +5,7 @@
 // it reads the solution, selects the cycles that miss a city, and requires
 // an arc out of each. The run solves again with these instances until a
 // solution has no such cycle: one tour.
-// Solve: cd examples/travelling_salesman && mica build run
+// Solve: cd examples/travelling_salesman && mica run
 // Expected optimum: 44.
 module data {
     use std::math::abs;

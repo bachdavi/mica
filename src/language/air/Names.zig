@@ -788,6 +788,7 @@ pub fn relation(a: *Analyzer, index: Ast.Node.Index) Error!RelationId {
     const written = try qualifiedName(a, index);
     const failure = a.fail(.unknown_relation, a.tree.nodeMainToken(index), "unknown relation '{s}'", .{written});
     if (failure == error.AnalysisFailed) {
+        a.builder.diagnostics.items[a.builder.diagnostics.items.len - 1].unresolved_name = try a.gpa.dupe(u8, written);
         try helpUse(a, written);
         helpResults(a, written, name);
         try helpStandard(a, written);

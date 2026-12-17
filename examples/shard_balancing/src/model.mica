@@ -3,7 +3,7 @@
 // against the idlest, while moving few replicas from where they run now.
 // `peak >= max { ... }` and `trough <= min { ... }` bound decisions by the
 // largest and smallest utilization: one constraint per server each.
-// Solve: cd examples/shard_balancing && mica build run
+// Solve: cd examples/shard_balancing && mica run
 // Expected optimum: 16.25, within the solver's tolerances: utilization
 // between 56.25% and 62.5%, after five moves.
 use std::{count, max, min, sum};

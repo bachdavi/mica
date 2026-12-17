@@ -5,7 +5,7 @@
 // (trucks run Monday to Friday, not on public holidays), and summarizes
 // the orders per depot with aggregates over data: count, median,
 // quantile, stddev, argmax and stringAgg.
-// Solve: cd examples/delivery_calendar && mica build run
+// Solve: cd examples/delivery_calendar && mica run
 // Expected optimum: 79. Three large north orders are due by Christmas Eve,
 // but the trucks carry one of them a day: the Grand Hotel's goes out on
 // 28 December, four days late.

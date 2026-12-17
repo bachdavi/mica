@@ -10,7 +10,7 @@ arena: std.mem.Allocator,
 args: []const []const u8,
 diagnostics: *std.Io.Writer,
 help: []const u8 = "",
-/// The commands parsed so far, e.g. `build run`: the first `command_len`
+/// The commands parsed so far: the first `command_len`
 /// arguments, set by `parse`.
 command_len: usize = 0,
 
@@ -26,18 +26,6 @@ fn parseCommand(self: *Flags, comptime T: type, start: usize) Error!T {
     if (@hasDecl(T, "help")) self.help = T.help;
     switch (@typeInfo(T)) {
         .@"union" => |info| {
-            // `default_command` names the variant parsed when no command is
-            // given (no arguments, or an option first); it has no name of
-            // its own on the command line. Its options share the union's help.
-            const default: ?[]const u8 = if (@hasDecl(T, "default_command")) T.default_command else null;
-            if (default != null and (self.args.len == 0 or (std.mem.startsWith(u8, self.args[0], "-") and !isHelp(self.args[0])))) {
-                inline for (info.field_names, info.field_types) |field_name, Field| {
-                    if (comptime std.mem.eql(u8, field_name, default.?)) {
-                        return @unionInit(T, field_name, try self.parseStruct(Field));
-                    }
-                }
-                unreachable;
-            }
             if (self.args.len == 0) {
                 if (@hasDecl(T, "help_on_empty") and T.help_on_empty) return error.Help;
                 return self.fail("Missing command", "");
@@ -46,8 +34,7 @@ fn parseCommand(self: *Flags, comptime T: type, start: usize) Error!T {
             self.args = self.args[1..];
             if (isHelp(name)) return error.Help;
             inline for (info.field_names, info.field_types) |field_name, Field| {
-                const selectable = comptime if (default) |d| !std.mem.eql(u8, field_name, d) else true;
-                if (selectable and std.mem.eql(u8, name, field_name)) {
+                if (std.mem.eql(u8, name, field_name)) {
                     self.command_len = start - self.args.len;
                     return @unionInit(T, field_name, try self.parseCommand(Field, start));
                 }
@@ -166,37 +153,7 @@ const TestArgs = union(enum) {
             files: []const []const u8 = &.{},
         },
     },
-    build: union(enum) {
-        pub const help = "build help";
-        pub const default_command = "check";
-        check: struct { profile: ?[]const u8 = null },
-        run: struct { profile: ?[]const u8 = null },
-    },
 };
-
-test "CLI flags default command" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var diagnostics = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer diagnostics.deinit();
-    var flags: Flags = .{ .arena = arena.allocator(), .diagnostics = &diagnostics.writer, .args = &.{"build"} };
-    try std.testing.expect((try flags.parse(TestArgs)).build.check.profile == null);
-    flags.args = &.{ "build", "--profile", "quick" };
-    try std.testing.expectEqualStrings("quick", (try flags.parse(TestArgs)).build.check.profile.?);
-    flags.args = &.{ "build", "run", "--profile", "quick" };
-    try std.testing.expectEqualStrings("quick", (try flags.parse(TestArgs)).build.run.profile.?);
-    flags.args = &.{ "build", "check" };
-    try std.testing.expectError(error.InvalidArguments, flags.parse(TestArgs));
-    for ([_][]const []const u8{ &.{ "build", "--help" }, &.{ "build", "--profile", "q", "-h" } }) |args| {
-        flags.args = args;
-        try std.testing.expectError(error.Help, flags.parse(TestArgs));
-        try std.testing.expectEqualStrings("build help", flags.help);
-    }
-    try snaptest.snap(@src(),
-        \\Unknown command: check
-        \\
-    ).diff(diagnostics.written());
-}
 
 test "CLI flags nested commands, defaults, repeated options and terminator" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -2,6 +2,7 @@
 //! answer a single question dies with that question's scratch arena.
 const std = @import("std");
 const Env = @import("Env.zig");
+const Repl = @import("Repl.zig");
 const Options = @import("commands.zig").Command.Explain;
 const DatabaseFile = @import("../storage/DatabaseFile.zig");
 const results = @import("../storage/run_results.zig");
@@ -16,6 +17,7 @@ const Solver = @import("../solver/Solver.zig");
 const verify = @import("../solver/verify.zig");
 const backend = @import("../solver/backend.zig");
 const Ast = @import("../language/Ast.zig");
+const diagnostic = @import("../diagnostics/source.zig");
 const Value = @import("../types.zig").Value;
 const probes = @import("probes.zig");
 const Allocator = std.mem.Allocator;
@@ -32,22 +34,38 @@ pub fn command(env: *const Env, options: Options, db: *const DatabaseFile, earli
     var session: Session = .{ .db = db, .r = &loaded.results };
     var baseline: Session = if (earlier) |base| .{ .db = base, .r = &before.?.results } else undefined;
     var buffer: [16384]u8 = undefined;
-    var input = std.Io.File.stdin().reader(env.io, &buffer);
-    const prompt = options.target == null and !options.jsonl and (std.Io.File.stdin().isTty(env.io) catch false);
+    var stdin = std.Io.File.stdin().reader(env.io, &buffer);
+    const input = env.input orelse &stdin.interface;
+    const prompt = options.target == null and env.input == null and !options.jsonl and (std.Io.File.stdin().isTty(env.io) catch false);
+    const stream = options.jsonl and options.target == null;
+    var repl: ?Repl = null;
+    const color_source = env.color and !env.plain_terminal and !options.jsonl and (std.Io.File.stdout().supportsAnsiEscapeCodes(env.io) catch false);
+    if (prompt and Repl.enabled(env)) {
+        session.source = try Ast.parse(env.arena, db.model);
+        repl = try Repl.init(env, &session.source.?);
+    }
     while (true) {
+        var scratch = std.heap.ArenaAllocator.init(env.gpa);
+        defer scratch.deinit();
         const target = options.target orelse blk: {
+            if (repl) |*editor| {
+                const question = try editor.next(scratch.allocator()) orelse break;
+                if (question.len == 0) continue;
+                break :blk question;
+            }
             if (prompt) {
                 try env.err.writeAll("explain> ");
                 try env.err.flush();
             }
-            const line = input.interface.takeDelimiter('\n') catch |e| switch (e) {
+            const line = input.takeDelimiter('\n') catch |e| switch (e) {
                 error.ReadFailed => return e,
                 error.StreamTooLong => {
-                    _ = input.interface.discardDelimiterInclusive('\n') catch |read_err| switch (read_err) {
-                        error.EndOfStream => break,
+                    _ = input.discardDelimiterInclusive('\n') catch |read_err| switch (read_err) {
+                        error.EndOfStream => {},
                         else => return read_err,
                     };
-                    try env.err.print("Target too long (maximum {d} bytes).\n", .{buffer.len - 1});
+                    const message = try fmt(scratch.allocator(), "Target too long (maximum {d} bytes).\n", .{buffer.len - 1});
+                    if (stream) try replyError(env.out, db, null, message) else try env.err.writeAll(message);
                     continue;
                 },
             } orelse break;
@@ -56,18 +74,41 @@ pub fn command(env: *const Env, options: Options, db: *const DatabaseFile, earli
             if (eql(u8, trimmed, "quit")) break;
             break :blk trimmed;
         };
-        var scratch = std.heap.ArenaAllocator.init(env.gpa);
-        defer scratch.deinit();
-        var report: Report = .{ .env = env, .a = scratch.allocator(), .options = options };
-        const ok = report.answer(&session, if (earlier != null) &baseline else null, target) catch |e| {
-            if (options.target != null or e == error.OutOfMemory or e == error.WriteFailed) return e;
-            try env.err.print("Cannot explain target: {t}\n", .{e});
-            continue;
+        // A pipe client can wait for each answer before choosing the next
+        // target. Keep diagnostics in the same record on failure.
+        var request = env.*;
+        var diagnostics: std.Io.Writer.Allocating = .init(scratch.allocator());
+        if (stream) {
+            request.color = false;
+            request.err = &diagnostics.writer;
+        }
+        var report: Report = .{ .env = &request, .a = scratch.allocator(), .options = options, .color_source = color_source };
+        const ok = report.answer(&session, if (earlier != null) &baseline else null, target) catch |e| failed: {
+            if (e != error.Reported) {
+                if (options.target != null or e == error.OutOfMemory or e == error.WriteFailed) return e;
+                try request.err.print("Cannot explain target: {t}\n", .{e});
+            }
+            break :failed false;
         };
+        if (stream and !ok) {
+            try replyError(env.out, db, target, diagnostics.written());
+            continue;
+        }
+        if (stream) try env.err.writeAll(diagnostics.written());
         try env.out.flush();
         if (options.target != null) return if (ok) 0 else 1;
     }
     return 0;
+}
+
+fn replyError(out: *std.Io.Writer, db: *const DatabaseFile, target: ?Text, message: Text) !void {
+    try std.json.Stringify.value(.{
+        .run = db.id,
+        .target = target,
+        .@"error" = if (message.len == 0) "Could not explain target." else std.mem.trimEnd(u8, message, "\n"),
+    }, .{}, out);
+    try out.writeByte('\n');
+    try out.flush();
 }
 
 const Edge = struct { row: u32, position: u32 };
@@ -145,6 +186,12 @@ const Families = struct {
             var i: usize = 0;
             while (i < items.len) {
                 const first = items[i];
+                // Indicators carry the requirement's name and keys. They are
+                // not decision families (unlike the bits of an entity choice).
+                if (@TypeOf(first) == Model.Variable and first.origin != .decision) {
+                    i += 1;
+                    continue;
+                }
                 const entry = try f.names.getOrPut(report.env.arena, first.name);
                 const span = entry.value_ptr;
                 if (!entry.found_existing) span.* = .{ .start = i, .width = first.keys.len } else span.ordered = false;
@@ -159,7 +206,7 @@ const Families = struct {
         var span = f.names.get(t.name) orelse return .{};
         const args = t.args orelse return span;
         if (span.width != args.len) return .{ .width = span.width };
-        span.keys = try t.typed(report.a, items[span.start].keys);
+        span.keys = try t.typed(report, items[span.start].keys);
         if (!span.ordered) return span;
         const Item = @TypeOf(items[0]);
         const lo, const hi = std.sort.equalRange(Item, items[span.start..span.end], span.keys.?, struct {
@@ -193,19 +240,24 @@ pub const Target = struct {
     op: ?Ast.Node.Tag = null,
     bound: f64 = 0,
 
-    fn parse(a: Allocator, text: Text) !Target {
-        const src = try std.mem.concatWithSentinel(a, u8, &.{ "define explainTarget -> bool { ", text, "\n}" }, 0);
-        const tree = try Ast.parse(a, src);
-        if (tree.errors.items.len != 0 or tree.rootDecls().len != 1) return error.InvalidExpression;
-        var id = tree.fullDefinition(tree.rootDecls()[0]).?.body orelse return error.InvalidExpression;
-        if (tree.nodeTag(id) != .equal) return error.InvalidExpression;
-        id = tree.nodeData(id).node_and_node[1];
+    fn parse(report: *Report, text: Text) !Target {
+        const a = report.a;
+        const tree = try Ast.parseExpression(a, try a.dupeSentinel(u8, text, 0));
+        if (tree.errors.items.len != 0) {
+            const failure = tree.errors.items[0];
+            const loc = tree.tokens.items[failure.token].loc;
+            var message: std.Io.Writer.Allocating = .init(a);
+            try tree.renderError(failure, &message.writer);
+            try diagnostic.render(report.env.err, "explain", text, loc.start, loc.end, message.written(), report.env.color);
+            return error.Reported;
+        }
+        var id = tree.rootDecls()[0];
         var result: Target = .{ .name = "", .tree = tree, .expression = id };
         switch (tree.nodeTag(id)) {
             .equal, .greater_equal, .less_equal => |op| {
                 const pair = tree.nodeData(id).node_and_node;
                 result.bound = std.fmt.parseFloat(f64, tree.getNodeSource(pair[1])) catch return result;
-                if (!std.math.isFinite(result.bound)) return error.InvalidBound;
+                if (!std.math.isFinite(result.bound)) return report.invalid(text, "expected a finite numeric bound", .{});
                 result.op = op;
                 id = pair[0];
             },
@@ -228,17 +280,27 @@ pub const Target = struct {
         return result;
     }
 
-    fn typed(t: Target, a: Allocator, keys: []const Value) ![]const Value {
-        const values = try a.alloc(Value, keys.len);
-        for (t.args orelse &.{}, keys, values) |arg, key, *slot| {
-            slot.* = switch (key) {
-                .string => .{ .string = if (arg[0] == '"') try std.json.parseFromSliceLeaky(Text, a, arg, .{}) else return error.ExpectedStringKey },
-                .bool => .{ .bool = if (eql(u8, arg, "true")) true else if (eql(u8, arg, "false")) false else return error.ExpectedBooleanKey },
-                inline .f32, .f64 => |v, tag| @unionInit(Value, @tagName(tag), try std.fmt.parseFloat(@TypeOf(v), arg)),
-                inline else => |v, tag| @unionInit(Value, @tagName(tag), try std.fmt.parseInt(@TypeOf(v), arg, 10)),
+    fn typed(t: Target, report: *Report, keys: []const Value) ![]const Value {
+        const values = try report.a.alloc(Value, keys.len);
+        for (t.args orelse &.{}, keys, values, 0..) |arg, key, *slot, i| {
+            slot.* = parseKey(report.a, arg, key) catch |e| {
+                if (e == error.OutOfMemory) return e;
+                const start = @intFromPtr(arg.ptr) - @intFromPtr(t.tree.source.ptr);
+                const message = try fmt(report.a, "key {d} of '{s}' expects {t}, got {s}", .{ i + 1, t.name, key.ty(), arg });
+                try diagnostic.render(report.env.err, "explain", t.tree.source, start, start + arg.len, message, report.env.color);
+                return error.Reported;
             };
         }
         return values;
+    }
+
+    fn parseKey(a: Allocator, arg: Text, key: Value) !Value {
+        return switch (key) {
+            .string => .{ .string = if (arg[0] == '"') try std.json.parseFromSliceLeaky(Text, a, arg, .{}) else return error.ExpectedStringKey },
+            .bool => .{ .bool = if (eql(u8, arg, "true")) true else if (eql(u8, arg, "false")) false else return error.ExpectedBooleanKey },
+            inline .f32, .f64 => |v, tag| @unionInit(Value, @tagName(tag), try std.fmt.parseFloat(@TypeOf(v), arg)),
+            inline else => |v, tag| @unionInit(Value, @tagName(tag), try std.fmt.parseInt(@TypeOf(v), arg, 10)),
+        };
     }
 };
 
@@ -253,7 +315,7 @@ fn formatKeys(a: Allocator, keys: []const Value) !Text {
     return s.written();
 }
 
-fn label(a: Allocator, item: anytype) !Text {
+pub fn label(a: Allocator, item: anytype) !Text {
     // Alternative solves release their model before the report is printed.
     if (item.keys.len == 0) return a.dupe(u8, item.name);
     return fmt(a, "{s}[{s}]", .{ item.name, try formatKeys(a, item.keys) });
@@ -263,6 +325,7 @@ pub const Report = struct {
     a: Allocator,
     env: *const Env,
     options: Options,
+    color_source: bool = false,
     nodes: std.ArrayList(Node) = .empty,
     omitted: bool = false,
     start: usize = 0,
@@ -280,8 +343,14 @@ pub const Report = struct {
         try self.nodes.append(self.a, node);
     }
 
+    fn invalid(self: *Report, text: Text, comptime message: Text, args: anytype) error{ Reported, OutOfMemory, WriteFailed } {
+        const msg = fmt(self.a, message, args) catch return error.OutOfMemory;
+        diagnostic.render(self.env.err, "explain", text, 0, text.len, msg, self.env.color) catch return error.WriteFailed;
+        return error.Reported;
+    }
+
     fn answer(self: *Report, session: *Session, baseline: ?*Session, text: Text) !bool {
-        const t = try Target.parse(self.a, text);
+        const t = try Target.parse(self, text);
         var previous: ?f64 = null;
         if (baseline) |base| {
             if (!try self.explain(base, text, t)) return false;
@@ -316,7 +385,13 @@ pub const Report = struct {
                 if (node.coefficient) |v| try w.print("  coefficient {d}", .{v});
                 if (node.contribution) |v| try w.print("  contribution {d}", .{v});
                 if (node.slack) |v| try w.print("  slack {d}", .{v});
-                if (node.detail.len != 0) try w.print("  {s}", .{node.detail});
+                if (node.detail.len != 0) {
+                    try w.writeAll("  ");
+                    if (self.color_source and (eql(u8, node.kind, "source") or eql(u8, node.kind, "function")))
+                        try Repl.highlight(self.a, w, node.detail)
+                    else
+                        try w.writeAll(node.detail);
+                }
                 try w.writeByte('\n');
             }
             if (delta) |d| try w.print("Change: {d}\n", .{d});
@@ -346,7 +421,7 @@ pub const Report = struct {
         var wanted: ?[]const Value = null;
         for (0..index.row_count) |i| {
             for (keys, 0..) |*key, j| key.* = index.value(i, j);
-            if (wanted == null) wanted = try t.typed(self.a, keys);
+            if (wanted == null) wanted = try t.typed(self, keys);
             if (!query.keysEqual(keys, wanted.?)) continue;
             const data = try s.table(self.env.arena, try std.mem.concat(self.a, u8, &.{ affine_cache.terms, t.name })) orelse return false;
             const start = index.value(i, n + 1).u32;
@@ -428,7 +503,7 @@ pub const Report = struct {
                 return true;
             }
             if (self.options.resolve) return self.reground(s, text);
-            if (t.op != null) return error.ExpectedSingleDecision;
+            if (t.op != null) return self.invalid(text, "select one decision with '{s}[...]' before comparing it", .{t.name});
             try self.add(.{ .depth = 0, .kind = "decision columns", .label = t.name, .count = count, .detail = if (r.has_primal) try fmt(self.a, "{d} nonzero, {d} fixed", .{ nonzero, fixed }) else "no assignment" });
             try self.source(r, v.declaration);
             for (sample[0..@min(count, self.limit())]) |id| try self.variable(r, model.variables[id], 1);
@@ -441,7 +516,12 @@ pub const Report = struct {
             const roots = try s.roots.select(self, model.roots, t);
             if (t.args) |args| {
                 known = known or roots.width == args.len;
-                if (!known and (vars.width != null or roots.width != null)) return error.WrongKeyCount;
+                if (!known and (vars.width != null or roots.width != null)) {
+                    if (vars.width != null and roots.width != null and vars.width != roots.width)
+                        return self.invalid(text, "'{s}' expects {d} keys for a choice or {d} for a candidate, got {d}", .{ t.name, roots.width.?, vars.width.?, args.len });
+                    const width = vars.width orelse roots.width.?;
+                    return self.invalid(text, "'{s}' expects {d} key{s}, got {d}", .{ t.name, width, if (width == 1) "" else "s", args.len });
+                }
             }
             if (try self.requirement(s, roots, t, text)) return true;
         }

@@ -37,10 +37,10 @@ allow_empty_requirements: []const []const u8 = &.{},
 /// that read the run's results) is solved again while they add constraint
 /// rows; a run that still adds rows after this many solves fails.
 max_rounds: u32 = 50,
-/// Draw live progress on standard error while `build run` and `query` work. Runs
+/// Draw live progress on standard error while `run` and `query` work. Runs
 /// always record their progress in `spans.jsonl` in the run directory.
 progress: bool = false,
-/// Named overrides selected with `mica build run --profile <name>`.
+/// Named overrides selected with `mica run --profile <name>`.
 profiles: []const Profile = &.{},
 
 pub const Module = struct { name: []const u8, path: []const u8 };
@@ -151,7 +151,7 @@ const template_tail =
     \\    .max_rounds = 50, // Most solves of a run with lazy requirements.
     \\    // Draw live progress on stderr; runs always record spans.jsonl.
     \\    .progress = false,
-    \\    // Select with: mica build run --profile quick
+    \\    // Select with: mica run --profile quick
     \\    .profiles = .{
     \\        .{
     \\            .name = "quick",
@@ -169,7 +169,7 @@ const template_tail =
 ;
 
 pub const starter =
-    \\// Run with: mica build run
+    \\// Run with: mica run
     \\// Inspect the solution with: mica query plan::make
     \\use std::sum;
     \\

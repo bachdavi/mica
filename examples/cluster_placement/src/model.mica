@@ -1,7 +1,7 @@
 // Place jobs on machines at minimum hourly cost. A machine is rented when it
 // runs at least one job; jobs need cores, memory, GPUs and disk, and some
 // are pinned to a zone or a CPU architecture.
-// Solve: cd examples/cluster_placement && mica build run
+// Solve: cd examples/cluster_placement && mica run
 // Expected optimum: 9.4 (three machines).
 use std::sum;
 

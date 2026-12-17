@@ -2,7 +2,7 @@
 // The warehouses then hold 85 pallets for a demand of 125: no plan exists,
 // and the run says why.
 //
-//   mica build run --profile storm
+//   mica run --profile storm
 //   mica query solution::diagnosis
 //   mica query solution::plan::demandMet::inConflict
 

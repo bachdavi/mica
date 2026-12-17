@@ -1,6 +1,6 @@
 // The diet problem: buy fast food that keeps each nutrient within its daily
 // bounds at the lowest cost. Servings are fractional.
-// Solve: cd examples/diet && mica build run
+// Solve: cd examples/diet && mica run
 // Expected optimum: 11.8289 (rounded).
 // Sensitivity: mica query --file queries/sensitivity.mica
 use std::sum;

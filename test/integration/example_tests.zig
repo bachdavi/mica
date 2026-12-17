@@ -2,7 +2,7 @@
 //! each in a temporary copy, so saved runs and the solve cache of the
 //! checkout never take part.
 //!
-//! Every example must pass `mica build` with its base settings and with
+//! Every example must pass `mica check` with its base settings and with
 //! each profile of its `mica.zon`; `solves` lists the runs that must also
 //! solve, with the objective value they must report when it is exact, or
 //! that must be found infeasible and diagnosed. The
@@ -13,6 +13,7 @@ const mica = @import("mica");
 const assert = std.debug.assert;
 const ProjectConfig = mica.ProjectConfig;
 const mica_binary = @import("mica_binary");
+const explain_tests = @import("explain_tests.zig");
 const Allocator = std.mem.Allocator;
 
 /// Tests run in the build root.
@@ -58,7 +59,7 @@ const solves = [_]Solve{
 /// Saved evaluations of an example, evaluated over its latest run.
 const queries_path = "queries";
 
-test "every example builds with every profile and solves to its known optimum" {
+test "every example checks with every profile and solves to its known optimum" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -96,7 +97,7 @@ test "every example builds with every profile and solves to its known optimum" {
         profiles[0] = null;
         for (profiles[1..], config.profiles) |*profile, configured| profile.* = configured.name;
         for (profiles) |profile| {
-            const args: []const []const u8 = if (profile) |p| &.{ "build", "--profile", p } else &.{"build"};
+            const args: []const []const u8 = if (profile) |p| &.{ "check", "--profile", p } else &.{"check"};
             if (try run(a, binary, project, args, null)) |failure| {
                 failures += 1;
                 try report.writer.print("{s}:\n{s}\n", .{ name, failure });
@@ -105,7 +106,7 @@ test "every example builds with every profile and solves to its known optimum" {
         var solved = false;
         for (solves) |solve| if (std.mem.eql(u8, solve.example, name)) {
             solved = true;
-            const args: []const []const u8 = if (solve.profile) |p| &.{ "build", "run", "--profile", p } else &.{ "build", "run" };
+            const args: []const []const u8 = if (solve.profile) |p| &.{ "run", "--profile", p } else &.{"run"};
             const failed = if (solve.infeasible)
                 try runInfeasible(a, binary, project, args)
             else
@@ -113,7 +114,7 @@ test "every example builds with every profile and solves to its known optimum" {
             if (failed) |failure| {
                 failures += 1;
                 try report.writer.print("{s}:\n{s}\n", .{ name, failure });
-            }
+            } else if (solve.profile == null) try explain_tests.checkSaved(tmp.dir, name);
         };
 
         if (!solved) {
@@ -160,7 +161,7 @@ test "the project mica init creates is formatted and solves" {
     const commands = [_]struct { args: []const []const u8, objective: ?[]const u8 = null }{
         .{ .args = &.{"init"} },
         .{ .args = &.{ "fmt", "--check" } },
-        .{ .args = &.{ "build", "run" }, .objective = "60" },
+        .{ .args = &.{"run"}, .objective = "60" },
     };
     for (commands) |command| {
         if (try run(a, binary, project, command.args, command.objective)) |failure| {
@@ -170,7 +171,7 @@ test "the project mica init creates is formatted and solves" {
     }
 }
 
-test "build run writes only its outputs to standard output, and a reader that leaves early does not fail the run" {
+test "run writes only its outputs to standard output, and a reader that leaves early does not fail the run" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -187,7 +188,7 @@ test "build run writes only its outputs to standard output, and a reader that le
         \\
     });
 
-    const result = try std.process.run(a, io, .{ .argv = &.{ binary, "build", "run" }, .cwd = .{ .path = project } });
+    const result = try std.process.run(a, io, .{ .argv = &.{ binary, "run" }, .cwd = .{ .path = project } });
     try std.testing.expect(result.term.success());
     // The summary is on standard error; a tab in a value is escaped.
     try std.testing.expect(std.mem.indexOf(u8, result.stderr, "\nStatus: optimal") != null);
@@ -201,7 +202,7 @@ test "build run writes only its outputs to standard output, and a reader that le
     , result.stdout);
 
     // The reader closes the pipe before the outputs are written.
-    var child = try std.process.spawn(io, .{ .argv = &.{ binary, "build", "run" }, .cwd = .{ .path = project }, .stdout = .pipe, .stderr = .ignore });
+    var child = try std.process.spawn(io, .{ .argv = &.{ binary, "run" }, .cwd = .{ .path = project }, .stdout = .pipe, .stderr = .ignore });
     child.stdout.?.close(io);
     child.stdout = null;
     const term = try child.wait(io);
@@ -219,7 +220,7 @@ fn run(a: Allocator, binary: []const u8, project: []const u8, args: []const []co
     argv[0] = binary;
     @memcpy(argv[1..], args);
     const result = try std.process.run(a, std.testing.io, .{ .argv = argv, .cwd = .{ .path = project } });
-    const solving = args.len >= 2 and std.mem.eql(u8, args[1], "run");
+    const solving = std.mem.eql(u8, args[0], "run");
     const expected = if (objective) |value| try std.fmt.allocPrint(a, "\nObjective value: {s}\n", .{value}) else "";
     const ok = result.term.success() and (!solving or
         (std.mem.indexOf(u8, result.stderr, "\nSolution: optimal\n") != null and std.mem.indexOf(u8, result.stderr, expected) != null));
@@ -236,7 +237,7 @@ fn run(a: Allocator, binary: []const u8, project: []const u8, args: []const []co
 /// with a diagnosed conflict; null when it does, else the command and its
 /// output.
 fn runInfeasible(a: Allocator, binary: []const u8, project: []const u8, args: []const []const u8) !?[]const u8 {
-    assert(args.len >= 2 and std.mem.eql(u8, args[1], "run"));
+    assert(std.mem.eql(u8, args[0], "run"));
     const argv = try a.alloc([]const u8, args.len + 1);
     argv[0] = binary;
     @memcpy(argv[1..], args);

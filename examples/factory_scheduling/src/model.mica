@@ -1,7 +1,7 @@
 // Each month a factory either runs, between its minimum and maximum output
 // at a fixed cost, or stays off. Demand left unmet costs 10,000 per unit.
 // The data comes from two CSV files listed in mica.zon.
-// Solve: cd examples/factory_scheduling && mica build run
+// Solve: cd examples/factory_scheduling && mica run
 // Expected optimum: 12,906,400.
 use std::sum;
 

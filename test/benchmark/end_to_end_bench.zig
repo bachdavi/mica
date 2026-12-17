@@ -24,7 +24,7 @@ fn elapsed(start: i128, end: i128) u64 {
     return @intCast(end - start);
 }
 
-// Run the same project as `mica build run` in a fresh directory. Report
+// Run the same project as `mica run` in a fresh directory. Report
 // grounding separately from HiGHS and replay the outputs on the saved
 // assignment: a fast solve can otherwise hide a slow reporting join.
 test "benchmark: supply chain" {

@@ -4,7 +4,7 @@
 // composite key: a variable of it (`j`) is one key of two columns, passed
 // whole (`start[j]`, `(i, k) in pair`) and read by field (`j.order`, `j.hours`).
 // `start[next[j]]` is the start of the step after `j`.
-// Solve: cd examples/job_shop && mica build run
+// Solve: cd examples/job_shop && mica run
 // Expected optimum: 1. A17 finishes half an hour late at weight 2: its
 // mill step waits for B04's, which the mill's maintenance delays.
 use std::sum;

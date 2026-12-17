@@ -1,4 +1,4 @@
-//! End-to-end tests of runs as `mica build run` and `mica query` perform
+//! End-to-end tests of runs as `mica run` and `mica query` perform
 //! them: models analyzed against DuckDB input tables, the tables they read
 //! staged in `mica.db`, grounding, HiGHS, publication and historical queries.
 //!
@@ -76,7 +76,7 @@ const Harness = struct {
         }
     }
 
-    /// Grounds `source` over this database's tables, as `mica build run` does,
+    /// Grounds `source` over this database's tables, as `mica run` does,
     /// with the input snapshot in a temporary directory. The model is owned
     /// by the caller.
     fn ground(self: *Harness, a: std.mem.Allocator, source: [:0]const u8) !SolverModel {
@@ -107,7 +107,7 @@ const Harness = struct {
     }
 
     /// Solves `source` (its first objective, if any), saves the run under
-    /// `directory` as `mica build run` does, infeasibility diagnosis included,
+    /// `directory` as `mica run` does, infeasibility diagnosis included,
     /// and returns the results path (owned by the caller).
     fn solveAndSave(self: *Harness, a: std.mem.Allocator, directory: []const u8, source: [:0]const u8) ![]const u8 {
         return self.solveAndSaveAs(a, directory, source, "model.mica");
@@ -275,7 +275,7 @@ const Compiled = struct {
     }
 
     /// One line per entity-typed column (`Plan.Relation.entities.key_of`) with values
-    /// that are not keys of its entity, as `mica build run` reports them.
+    /// that are not keys of its entity, as `mica run` reports them.
     fn missingKeys(self: *const Compiled, a: std.mem.Allocator, directory: []const u8) ![]u8 {
         var grounding = try Grounding.init(a);
         defer grounding.deinit();
@@ -1667,7 +1667,7 @@ test "the selecting part of a requirement states its instances" {
     }
 }
 
-/// Solves `source` as `mica build run` solves a model with lazy
+/// Solves `source` as `mica run` solves a model with lazy
 /// requirements: again after each solve whose solution makes them add
 /// constraint rows, at most `limit` times. Writes one line per solve to
 /// `trace` (objective, rows added), then the rows of every lazy

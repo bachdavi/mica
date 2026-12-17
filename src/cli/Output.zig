@@ -1,6 +1,6 @@
 //! Standard output or error.
 //!
-//! Once its reader closes the pipe (`mica build run | head`), what is
+//! Once its reader closes the pipe (`mica run | head`), what is
 //! written is discarded instead of failing the command: a run still
 //! completes and is saved as it would be otherwise, and the exit status is
 //! the command's own.

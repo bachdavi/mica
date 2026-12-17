@@ -3,6 +3,8 @@
 const std = @import("std");
 const Ast = @import("../language/Ast.zig");
 const query = @import("../query.zig");
+const saved_names = @import("../diagnostics/saved_names.zig");
+const diagnostic = @import("../diagnostics/source.zig");
 const Relation = @import("../storage/Relation.zig");
 const DatabaseFile = @import("../storage/DatabaseFile.zig");
 const Results = @import("../storage/run_results.zig").Results;
@@ -14,27 +16,12 @@ const Id = Ast.Node.Index;
 const fmt = std.fmt.allocPrint;
 const Allocator = std.mem.Allocator;
 
-const Decl = struct { id: Id, prefix: Text };
-
-fn find(a: Allocator, tree: *const Ast, decls: []const Id, prefix: Text, name: Text, matches: *std.ArrayList(Decl)) !void {
-    for (decls) |id| {
-        if (tree.nodeTag(id) == .module_decl) {
-            const m = tree.nodeData(id).module_decl;
-            const child = try fmt(a, "{s}{s}::", .{ prefix, tree.getNodeSource(m.name) });
-            if (std.mem.startsWith(u8, name, child)) {
-                try find(a, tree, tree.span(m.declarations), child, name, matches);
-            }
-        } else if (tree.nodeTag(id) == .entity_decl or tree.fullDefinition(id) != null) {
-            const local = tree.getNodeSource(tree.nodeData(id).definition.name);
-            if (std.mem.eql(u8, local, name[prefix.len..])) try matches.append(a, .{ .id = id, .prefix = prefix });
-        }
-    }
-}
-
 const Probe = struct {
     depth: u8,
     label: Text,
     body: Text,
+    /// Offset of the verbatim target inside this projection, if present.
+    target_offset: ?usize = null,
     rows: bool = false,
     priority: enum { magnitude, minimum, maximum, witness, counterexample } = .magnitude,
 };
@@ -49,6 +36,9 @@ const Plan = struct {
     parameter_bytes: usize = 0,
     prefix: Text = "",
     at: usize,
+    target: Text,
+    expression_start: usize,
+    expression_len: usize,
     truncated: bool = false,
 
     fn add(p: *Plan, depth: u8, label: Text, expression: Text) !void {
@@ -57,7 +47,8 @@ const Plan = struct {
             p.truncated = true;
             return;
         }
-        try p.probes.append(p.a, .{ .depth = depth, .label = label, .body = try fmt(p.a, "{s} result: {s}", .{ p.locals, expression }) });
+        const body = try fmt(p.a, "{s} result: {s}", .{ p.locals, expression });
+        try p.probes.append(p.a, .{ .depth = depth, .label = label, .body = body, .target_offset = if (depth == 0) body.len - expression.len else null });
     }
 
     fn operand(p: *Plan, t: *const Ast, id: Id, depth: u8) !void {
@@ -159,7 +150,7 @@ const Plan = struct {
         }
     }
 
-    fn definition(p: *Plan, t: *const Ast, decl: Decl, args: []const Text, multiple: bool) !void {
+    fn definition(p: *Plan, t: *const Ast, decl: saved_names.Decl, args: []const Text, multiple: bool) !void {
         const d = t.fullDefinition(decl.id).?;
         p.at = t.tokenStart(t.nodeMainToken(decl.id));
         p.prefix = decl.prefix;
@@ -201,7 +192,7 @@ const Plan = struct {
         const body = d.body orelse return;
         if (t.nodeTag(body) == .objective_value) return p.expand(t, t.nodeData(body).reducer.value, 1);
         if (d.kind == .choose_decl) return p.domain(t, body, 1);
-        if (t.nodeTag(body) == .equal and (t.tokenTag(t.nodeMainToken(body)) == .arrow or
+        if (t.nodeTag(body) == .equal and (t.tokenTag(t.nodeMainToken(decl.id)) == .keyword_let or t.tokenTag(t.nodeMainToken(body)) == .arrow or
             (d.parameters.len == args.len + 1 and t.nodeTag(d.parameters[args.len]) == .typed_binding and
                 std.mem.eql(u8, t.tokenSlice(t.nodeMainToken(d.parameters[args.len])), t.getNodeSource(t.nodeData(body).node_and_node[0])))))
         {
@@ -263,28 +254,54 @@ const Sink = struct {
 pub fn explain(report: *Report, tree: *const Ast, db: *const DatabaseFile, r: *const Results, text: Text, question: navigation.Target, known: bool) !bool {
     if (tree.errors.items.len != 0) return error.InvalidSavedSource;
     const a = report.a;
-    var plan: Plan = .{ .a = a, .depth = report.options.depth, .limit = report.limit(), .at = tree.source.len };
     const name = question.name;
     const args = question.args;
     const expression = question.tree;
     const id = question.expression;
+    const source = expression.getNodeSource(id);
+    const expr = std.mem.cutPrefix(u8, source, "model::") orelse source;
+    var plan: Plan = .{
+        .a = a,
+        .depth = report.options.depth,
+        .limit = report.limit(),
+        .at = tree.source.len,
+        .target = text,
+        .expression_start = expression.nodeLocation(id).end - expr.len,
+        .expression_len = expr.len,
+    };
     const member = if (expression.nodeTag(id) == .range_binding) expression.fullMembership(id) else null;
     const target = if (member) |m| expression.getNodeSource(m.name) else name;
-    var matches: std.ArrayList(Decl) = .empty;
-    if (question.op == null or known) try find(a, tree, tree.rootDecls(), "", target, &matches);
-    const decl = if (matches.items.len == 0) null else matches.items[0];
+    const matches = if (question.op == null or known) try saved_names.find(a, tree, target, .qualified) else &.{};
+    const decl = if (matches.len == 0) null else matches[0];
+    if (decl) |d| {
+        if (tree.nodeTag(d.id) == .expect_decl and args == null and member == null) {
+            // An expectation is a closed predicate in its declaring module.
+            // Evaluate it alone, without running the model's other checks.
+            const body = tree.nodeData(d.id).definition.body;
+            plan.at = tree.tokenStart(tree.nodeMainToken(d.id));
+            plan.prefix = d.prefix;
+            try plan.add(0, name, tree.getNodeSource(body));
+            plan.probes.items[0].target_offset = null;
+            return evaluate(report, tree, db, r, plan, report.env.err);
+        }
+    }
     const domain = if (decl) |d| tree.nodeTag(d.id) == .choose_decl or tree.nodeTag(d.id) == .require_decl else false;
     if (domain and !known and member == null) try report.add(.{ .depth = 0, .kind = "absent", .label = text, .detail = "no grounded instances" });
     if (!known and (!domain or member != null)) {
-        const source = expression.getNodeSource(id);
-        const expr = std.mem.cutPrefix(u8, source, "model::") orelse source;
         try plan.add(0, text, expr);
         if (decl == null) try plan.expand(&expression, id, 1);
     }
     if (decl) |d| {
         const def = tree.nodeData(d.id).definition;
         const parameters = if (def.variables == 0) &.{} else tree.listItems(def.variables).?;
-        if (args == null and member == null and !domain and (def.variables == 0 or (parameters.len != 0 and !def.scalar_arrow))) {
+        const keyword = tree.tokenTag(tree.nodeMainToken(d.id));
+        // A function has no table to preview. Its signature and body are
+        // useful on their own; an actual call uses the expression path.
+        if (keyword == .keyword_function and args == null and member == null) {
+            try report.add(.{ .depth = 0, .kind = "function", .label = name, .detail = tree.getNodeSource(d.id) });
+            return true;
+        }
+        if (args == null and member == null and !domain and keyword != .keyword_let and (def.variables == 0 or (parameters.len != 0 and !def.scalar_arrow))) {
             var buffer: std.Io.Writer.Allocating = .init(a);
             const ok = try query.evaluate(report.env.gpa, report.env.io, .{ .results = r, .inputs = db }, .{ .model = db.model, .mode = .{ .describe = name } }, &buffer.writer, report.env.err);
             if (ok) try report.add(.{ .depth = 0, .kind = "relation", .label = name, .detail = buffer.written() });
@@ -296,7 +313,7 @@ pub fn explain(report: *Report, tree: *const Ast, db: *const DatabaseFile, r: *c
             for (parameters[keys.len..]) |param| {
                 if (tree.nodeTag(param) != .typed_binding) continue;
                 const field = tree.tokenSlice(tree.nodeMainToken(param));
-                try plan.add(0, field, try fmt(a, "{s}.{s}", .{ expression.getNodeSource(id), field }));
+                try plan.add(0, field, try fmt(a, "{s}.{s}", .{ expr, field }));
             }
         }
         if (member) |m| {
@@ -308,10 +325,10 @@ pub fn explain(report: *Report, tree: *const Ast, db: *const DatabaseFile, r: *c
             if (std.mem.eql(u8, key, "_")) break true;
         } else false;
         if (plan.depth != 0 and !wildcard and tree.nodeTag(d.id) != .entity_decl and (!domain or keys.len != 0)) {
-            for (matches.items) |rule| {
+            for (matches) |rule| {
                 if (tree.nodeTag(rule.id) != tree.nodeTag(d.id)) continue;
                 plan.locals = "";
-                try plan.definition(tree, rule, keys, matches.items.len > 1);
+                try plan.definition(tree, rule, keys, matches.len > 1);
             }
         }
     }
@@ -344,21 +361,54 @@ pub fn explain(report: *Report, tree: *const Ast, db: *const DatabaseFile, r: *c
     return true;
 }
 
+/// Root projections copy the question verbatim. Other generated code has
+/// no user location: attribute it to the whole target, never to a fake file.
+const Locations = struct {
+    plan: *const Plan,
+    starts: []const usize,
+
+    fn render(context: *const anyopaque, err: *std.Io.Writer, start: usize, end: usize, message: Text, kind: query.ModelDiagnostics.Kind, color: bool) !void {
+        const self: *const Locations = @ptrCast(@alignCast(context));
+        var lo: usize = 0;
+        const plan = self.plan;
+        var hi = plan.target.len;
+        for (self.starts) |base| {
+            if (start >= base and start - base < plan.expression_len) {
+                lo = plan.expression_start + (start - base);
+                hi = plan.expression_start + @min(end - base, plan.expression_len);
+                break;
+            }
+        }
+        switch (kind) {
+            .err => try diagnostic.render(err, "explain", plan.target, lo, hi, message, color),
+            .note => try diagnostic.renderNote(err, "explain", plan.target, lo, hi, message, color),
+            .warning => try diagnostic.renderWarning(err, "explain", plan.target, lo, hi, message, color),
+        }
+    }
+};
+
 fn evaluate(report: *Report, tree: *const Ast, db: *const DatabaseFile, r: *const Results, plan: Plan, err: *std.Io.Writer) !bool {
     const a = report.a;
     var injected: std.Io.Writer.Allocating = .init(a);
     const names = try a.alloc(Text, plan.probes.items.len);
     const prefix = try query.freshName(a, tree.source, "micaProbe");
+    var starts: std.ArrayList(usize) = .empty;
+    try starts.ensureTotalCapacity(a, names.len);
     for (plan.probes.items, names, 0..) |probe, *title, i| {
         const local = try fmt(a, "{s}{d}", .{ prefix, i });
         title.* = try fmt(a, "{s}{s}", .{ plan.prefix, local });
-        try injected.writer.print("\noutput {s} {{ {s} }}\n", .{ local, probe.body });
+        try injected.writer.print("\noutput {s} {{ ", .{local});
+        if (probe.target_offset) |offset| starts.appendAssumeCapacity(plan.at + injected.written().len + offset);
+        try injected.writer.print("{s} }}\n", .{probe.body});
     }
+    const locations: Locations = .{ .plan = &plan, .starts = starts.items };
     const model = try std.mem.concatWithSentinel(a, u8, &.{ tree.source[0..plan.at], injected.written(), tree.source[plan.at..] }, 0);
     var sink: Sink = .{ .report = report, .list = plan.probes.items };
     var undefined_count: u64 = 0;
     const ok = try query.evaluate(report.env.gpa, report.env.io, .{ .results = r, .inputs = db }, .{
         .model = model,
+        .color = report.env.color,
+        .model_diagnostics = .{ .context = &locations, .render = Locations.render },
         .mode = .outputs,
         .probe_outputs = names,
         .undefined_count = &undefined_count,

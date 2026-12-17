@@ -7,7 +7,7 @@
 //! (`module what_if { ... }`); inline code counts only when it is a whole
 //! output reading `model::`. A snippet reading `model::` is a query, run with
 //! `mica query`; any other is a complete model that
-//! `mica build run` must solve, unless a rule in `rules` gives it a context
+//! `mica run` must solve, unless a rule in `rules` gives it a context
 //! (files it imports, external data, a reference model to query or extend).
 //! Where the docs state a model's results, `expectations` evaluates them
 //! over the snippet's run. Every `zig` block (a `mica.zon` or a part of one)
@@ -27,6 +27,7 @@ const docs = [_]Doc{
     .{ .name = "mica.md", .text = mica.cli.docs.full },
     .{ .name = "mica_cheatsheet.md", .text = mica.cli.docs.cheatsheet },
     .{ .name = "SKILL.md", .text = mica.cli.docs.skill },
+    .{ .name = "explain/SKILL.md", .text = mica.cli.docs.explain_skill },
 };
 
 const Snippet = struct {
@@ -60,7 +61,7 @@ const File = struct { path: []const u8, data: []const u8 };
 const Database = struct { name: []const u8, sql: []const u8 };
 
 const Context = union(enum) {
-    /// A complete model: `mica build run` succeeds.
+    /// A complete model: `mica run` succeeds.
     model,
     /// A model that assumes these declarations.
     model_with: []const u8,
@@ -337,7 +338,7 @@ const References = struct {
             errdefer project.deinit();
             try project.write("mica.zon", ".{}\n");
             try project.write("src/model.mica", reference(snippets, which).text);
-            if (try project.run(a, &.{ "build", "run" })) |output| {
+            if (try project.run(a, &.{"run"})) |output| {
                 project.deinit();
                 return .{ .failed = output };
             }
@@ -399,7 +400,7 @@ fn runSnippet(a: Allocator, snippets: []const Snippet, references: *References, 
             try project.write("mica.zon", ".{ .profiles = .{ .{ .name = \"what_if\", .include = .{\"src/what_if.mica\"} } } }\n");
             try project.write("src/model.mica", reference(snippets, which).text);
             try project.write("src/what_if.mica", snippet.text);
-            return project.run(a, &.{ "build", "run", "--profile", "what_if" });
+            return project.run(a, &.{ "run", "--profile", "what_if" });
         },
         .patch => |patch| {
             const base = try withoutDeclarations(a, reference(snippets, patch.reference).text, patch.replaces);
@@ -409,7 +410,7 @@ fn runSnippet(a: Allocator, snippets: []const Snippet, references: *References, 
             try project.write("src/model.mica", try std.mem.concat(a, u8, &.{ base[0..close], snippet.text, base[close..] }));
         },
     }
-    if (try project.run(a, &.{ "build", "run" })) |failure| return failure;
+    if (try project.run(a, &.{"run"})) |failure| return failure;
     return checkResults(a, &project, snippet);
 }
 
@@ -471,14 +472,14 @@ test "a run names the failing instances of each conjunct of an expectation, besi
         \\expect range { forall x in p { x >= 1 and x < 3 and x != 2 } }
         \\
     );
-    const failure = try project.run(a, &.{ "build", "run" }) orelse return error.TestUnexpectedResult;
+    const failure = try project.run(a, &.{"run"}) orelse return error.TestUnexpectedResult;
     // The report, without the run's id. `ratio` shows the side of its
     // comparison per failing instance, with no value where `/` has none.
     var messages: std.Io.Writer.Allocating = .init(a);
     var lines = std.mem.splitScalar(u8, failure, '\n');
     while (lines.next()) |line| if (!std.mem.startsWith(u8, line, "Run: ")) try messages.writer.print("{s}\n", .{line});
     try snaptest.snap(@src(),
-        \\$ mica build run
+        \\$ mica run
         \\Compilation time: <snap:ignore>
         \\src/model.mica:4:42: error: '/' has no result for 1 row of 'ratio' (division by zero, overflow, or a non-finite float)
         \\  |
@@ -539,9 +540,9 @@ test "a model brings the run's results in with `use solution`; a query has them 
         \\
     ;
     try project.write("src/model.mica", try std.mem.replaceOwned(u8, a, model, "USE", "use super::make;"));
-    const failure = try project.run(a, &.{"build"}) orelse return error.TestUnexpectedResult;
+    const failure = try project.run(a, &.{"check"}) orelse return error.TestUnexpectedResult;
     try snaptest.snap(@src(),
-        \\$ mica build
+        \\$ mica check
         \\src/model.mica:5:40: error: unknown relation 'solution::status'
         \\  |
         \\5 |     output state { for s, v where s in solution::status and v in solution::objective { s, v } }
@@ -553,7 +554,7 @@ test "a model brings the run's results in with `use solution`; a query has them 
     try project.write("src/model.mica", try std.mem.replaceOwned(u8, a, model, "USE", "use solution;"));
     var out: std.Io.Writer.Allocating = .init(a);
     for ([_][]const []const u8{
-        &.{ "build", "run" },
+        &.{"run"},
         &.{ "query", "--csv", "--expr", "output state { for s, v where s in solution::status and v in solution::objective { s, v } }" },
     }) |args| switch (try project.output(a, args)) {
         .failed => |text| {
@@ -585,7 +586,7 @@ test "snippets are fenced Mica, sh --expr arguments, and inline query expression
         \\define x { 1 }
         \\```
         \\```sh
-        \\mica build run
+        \\mica run
         \\mica query --expr 'output result { for k where k in model::x { k } }'
         \\```
         \\```zig

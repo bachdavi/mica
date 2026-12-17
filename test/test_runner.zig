@@ -1,6 +1,7 @@
 //! Root of the suites under test/. They reach the compiler only through the
 //! public `mica` module; `test_suite` picks which files are compiled in.
 const suite = @import("test_suite").suite;
+const builtin = @import("builtin");
 const frontend_fuzz = @import("fuzz/frontend_fuzz.zig");
 const syntax_fuzz = @import("fuzz/syntax_fuzz.zig");
 const exact_fuzz = @import("fuzz/exact_fuzz.zig");
@@ -11,6 +12,8 @@ const csv_fuzz = @import("fuzz/csv_fuzz.zig");
 const differential = @import("integration/differential.zig");
 const oracle = @import("integration/oracle.zig");
 const run_tests = @import("integration/run_tests.zig");
+const explain_tests = @import("integration/explain_tests.zig");
+const repl_tests = @import("integration/repl_tests.zig");
 const doc_tests = @import("integration/doc_tests.zig");
 const example_tests = @import("integration/example_tests.zig");
 const compiler_bench = @import("benchmark/compiler_bench.zig");
@@ -49,6 +52,8 @@ comptime {
         .integration => {
             _ = differential;
             _ = run_tests;
+            _ = explain_tests;
+            if (builtin.os.tag == .macos or builtin.os.tag == .linux) _ = repl_tests;
         },
         .docs => _ = doc_tests,
         .examples => _ = example_tests,

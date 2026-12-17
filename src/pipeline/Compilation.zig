@@ -1,4 +1,4 @@
-//! A model compiled for `mica build check` and `mica build run`: its root
+//! A model compiled for `mica check` and `mica run`: its root
 //! files and the file modules they use, read as one source (`SourceSet`),
 //! parsed, analyzed against the external sources, and planned. What fails
 //! is reported to the error writer at its source location.
@@ -23,6 +23,7 @@ const SourceSet = @import("../diagnostics/SourceSet.zig");
 const Report = @import("../diagnostics/Report.zig");
 const progress = @import("../diagnostics/progress.zig");
 const source_map = @import("../diagnostics/source_map.zig");
+const saved_names = @import("../diagnostics/saved_names.zig");
 const query = @import("../query.zig");
 const snaptest = @import("../testing/snaptest.zig");
 
@@ -46,15 +47,23 @@ output_sources: []const Air.ExternalSource = &.{},
 snapshot: ?*const DatabaseFile = null,
 
 pub fn alternative(self: *Compilation, gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, db: *const DatabaseFile, condition: []const u8, err: *std.Io.Writer) !bool {
-    self.* = .{ .gpa = gpa, .color = false, .inputs = .{ .io = io, .dir = .cwd() }, .snapshot = db, .paths = &.{"saved.mica"} };
+    self.* = .{ .gpa = gpa, .color = false, .inputs = .{ .io = io, .dir = .cwd() }, .snapshot = db, .paths = &.{ "saved.mica", "explain" } };
     const name = try query.freshName(a, db.model, "micaAlternative");
-    const text = try std.fmt.allocPrint(a, "{s}\nrequire {s} {{ {s}\n}}", .{ db.model, name, condition });
-    self.sources = try SourceSet.init(gpa, &.{.{ .path = self.paths[0], .text = text }});
+    self.sources = try SourceSet.init(gpa, &.{
+        .{ .path = self.paths[0], .text = db.model },
+        .{ .path = self.paths[1], .text = condition, .wrapper = .{
+            .before = try std.fmt.allocPrint(a, "require {s} {{ ", .{name}),
+            .after = "\n}",
+        } },
+    });
     self.tree = try Ast.parse(gpa, self.sources.?.text);
     if (self.tree.?.errors.items.len != 0) return error.InvalidCondition;
     self.air = try Air.analyzeWithOptions(gpa, &self.tree.?, .{ .catalog = try query.snapshotCatalog(a, db), .optimize = true });
     if (self.air.?.diagnostics.len != 0) {
-        for (self.air.?.diagnostics) |diag| try self.sources.?.renderDiagnostic(err, diag, false);
+        for (self.air.?.diagnostics) |diag| {
+            const contextual = try saved_names.contextualize(a, &self.tree.?, diag, .explain);
+            try self.sources.?.renderDiagnostic(err, contextual, false);
+        }
         return false;
     }
     var diagnostic: Plan.Diagnostic = .{};
@@ -75,7 +84,7 @@ pub const Options = struct {
     duckdb: []const ProjectConfig.Database = &.{},
     csv: []const ProjectConfig.CsvFile = &.{},
     color: bool = false,
-    /// Stop after analysis (`mica build --dump air`).
+    /// Stop after analysis (`mica check --dump air`).
     analyze_only: bool = false,
 };
 

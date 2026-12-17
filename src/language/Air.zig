@@ -544,6 +544,9 @@ pub const Diagnostic = struct {
     tag: Tag,
     location: Location,
     message: []const u8,
+    /// The written reference, so clients can suggest names from their own
+    /// catalog without interpreting the diagnostic text.
+    unresolved_name: ?[]const u8 = null,
     /// Messages and notes are owned by AIR (or static), never analysis scratch.
     notes: []const Note = &.{},
     help: ?[]const u8 = null,
@@ -620,7 +623,7 @@ pub const Options = struct {
     require_types: bool = true,
     /// Run every optimization pass: AIR rewrites (`optimize.zig`), plan
     /// rewrites, and evaluator strategies (join ordering, leapfrog joins,
-    /// fused filters). `mica build run` optimizes; queries do not.
+    /// fused filters). `mica run` optimizes; queries do not.
     ///
     /// Optimized compilation only preserves what is observable: requirement
     /// instances, the solver model (decisions with kinds and bounds, rows per

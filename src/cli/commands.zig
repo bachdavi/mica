@@ -5,7 +5,7 @@ const format = @import("../language/format.zig");
 const Flags = @import("../Flags.zig");
 const snaptest = @import("../testing/snaptest.zig");
 
-/// Compiler stages `mica build --dump` prints.
+/// Compiler stages `mica check --dump` prints.
 pub const Dump = enum { air, plan };
 
 pub const Command = union(enum) {
@@ -23,7 +23,7 @@ pub const Command = union(enum) {
             \\
             \\DESCRIPTION
             \\    Create src/model.mica and mica.zon in the current directory. The
-            \\    project is named after the directory. Existing files are preserved. Run the starter with mica build run.
+            \\    project is named after the directory. Existing files are preserved. Run the starter with mica run.
             \\
             \\FILES
             \\    src/model.mica    Default model entry point.
@@ -31,21 +31,18 @@ pub const Command = union(enum) {
             \\
         ;
     },
-    build: union(enum) {
-        pub const help = build_usage;
-        pub const default_command = "check";
-        check: struct {
-            profile: ?[]const u8 = null,
-            dump: ?Dump = null,
-        },
-        run: Run,
+    check: struct {
+        pub const help = check_usage;
+        profile: ?[]const u8 = null,
+        dump: ?Dump = null,
     },
     run: struct {
-        pub const help = file_run_usage;
+        pub const help = run_usage;
+        profile: ?[]const u8 = null,
         objective: ?[]const u8 = null,
         jsonl: bool = false,
         @"--": void = {},
-        file: []const u8,
+        file: ?[]const u8 = null,
     },
     clean: struct {
         pub const help =
@@ -85,7 +82,7 @@ pub const Command = union(enum) {
             \\    mica config [--profile <name>]
             \\
             \\DESCRIPTION
-            \\    Print where mica.zon is and the settings build and build run would
+            \\    Print where mica.zon is and the settings check and run would
             \\    use, with the profile applied. DuckDB and CSV files that do not
             \\    exist are marked. mica.zon is found in the current directory
             \\    or the nearest parent; paths in it are relative to its directory.
@@ -121,8 +118,8 @@ pub const Command = union(enum) {
             \\        @"csv://demand"(store, qty).
             \\
             \\    .objective = "plan::cost"
-            \\        Fully qualified objective. Required when the model has several
-            \\        objectives; no objective means solve for feasibility.
+            \\        Select one of several objectives by its fully qualified name.
+            \\        Override with mica run --objective. No objective means feasibility.
             \\
             \\    .solver = .highs
             \\        Solver backend: .highs or .gurobi. Gurobi requires an installed,
@@ -147,7 +144,7 @@ pub const Command = union(enum) {
             \\        after this many solves fails.
             \\
             \\    .progress = true
-            \\        Draw live progress on standard error while build run and query
+            \\        Draw live progress on standard error while run and query
             \\        work. Off by default. Independently, each run records its
             \\        progress as JSON lines in spans.jsonl in its run directory
             \\        (and each query in query_spans.jsonl there): one begin and
@@ -242,22 +239,20 @@ pub const Command = union(enum) {
     skill: struct {
         pub const help =
             \\NAME
-            \\    mica skill - print the bundled agent skill
+            \\    mica skill - print a bundled agent skill
             \\
             \\SYNOPSIS
-            \\    mica skill
+            \\    mica skill [mica|explain]
             \\
             \\DESCRIPTION
-            \\    Print the mica agent skill as Markdown. It is embedded in
-            \\    the binary; no checkout is needed.
+            \\    Print the general Mica skill (default) or the /explain skill
+            \\    for investigating saved runs. Both are embedded in the binary.
             \\
         ;
+        @"--": void = {},
+        name: enum { mica, explain } = .mica,
     },
 
-    pub const Run = struct {
-        pub const help = run_usage;
-        profile: ?[]const u8 = null,
-    };
     pub const Explain = struct {
         pub const help =
             \\NAME
@@ -269,7 +264,8 @@ pub const Command = union(enum) {
             \\
             \\    Give a declaration, a literal-key instance, a Mica expression or
             \\    infeasibility. Quote expressions to protect them from the shell.
-            \\    Without a target, enter one per line until quit or EOF.
+            \\    Without a target, Tab completes names and :help lists editor keys.
+            \\    For pipes and --jsonl, enter one target per line until quit or EOF.
             \\
             \\OPTIONS
             \\    --run <id|path>       Select a saved run (default: latest).
@@ -278,7 +274,8 @@ pub const Command = union(enum) {
             \\    --view source         Evaluate source calculations instead of terms.
             \\    --limit <n>           Items per collection (default 10, maximum 100).
             \\    --depth <n>           Expansion depth (default 2, range 0..16).
-            \\    --jsonl               One JSON object per successful question.
+            \\    --jsonl               One JSON reply per target, including errors
+            \\                          in a session. Blank lines are ignored.
             \\    --resolve             Solve one condition using the saved backend's
             \\                          defaults and saved inputs. No baseline.
             \\
@@ -344,8 +341,8 @@ const usage =
     \\
     \\PROJECT
     \\    init                Create a project in the current directory.
-    \\    build               Check the model without solving it.
-    \\    build run           Solve the model and save its results.
+    \\    check               Check the model without solving it.
+    \\    run                 Solve the project and save its results.
     \\    run <file>          Solve one file without a project; save nothing.
     \\    fmt                 Format Mica source files.
     \\    config              Show the effective project settings.
@@ -365,156 +362,64 @@ const usage =
     \\
 ;
 
-const build_usage =
+const check_usage =
     \\NAME
-    \\    mica build - check a model, or run a build step
+    \\    mica check - check a project without solving it
     \\
     \\SYNOPSIS
-    \\    mica build [--profile <name>] [--dump <air|plan>]
-    \\    mica build <step> [options]
+    \\    mica check [--profile <name>] [--dump <air|plan>]
     \\
     \\DESCRIPTION
-    \\    Without a step, parse, analyze, and plan the model as mica build
-    \\    run would, with the same settings, including its file modules and the
-    \\    external data it reads (configured DuckDB tables and CSV files).
-    \\    Also check the configured objective. Nothing is solved or saved.
-    \\
-    \\    Grounding problems (operations without a result, requirements
-    \\    false before solving) need the data and are reported by build run.
-    \\
-    \\STEPS
-    \\    run     Ground and solve the model and save its results.
+    \\    Check the model, file modules, external schemas, outputs and objective
+    \\    using the same settings as mica run. Nothing is solved or saved.
+    \\    Data-dependent errors are reported when mica run grounds the model.
     \\
     \\OPTIONS
-    \\    --profile <name>
-    \\        Apply a named profile from mica.zon.
-    \\
-    \\    --dump <air|plan>
-    \\        Print the analyzed IR (after analysis) or the relational
-    \\        plan (after planning) instead of the summary. For
-    \\        investigating mica itself.
-    \\
-    \\EXIT STATUS
-    \\    0   The model is ready to run.
-    \\    1   The model has errors.
-    \\    2   Invalid command-line arguments or configuration.
-    \\
-    \\SEE ALSO
-    \\    mica build run --help
-    \\
-;
-
-const file_run_usage =
-    \\NAME
-    \\    mica run - solve one Mica file without a project
-    \\
-    \\SYNOPSIS
-    \\    mica run [--objective <name>] [--jsonl] <file>
-    \\
-    \\DESCRIPTION
-    \\    Solve <file> and print its outputs on standard output and its
-    \\    summary on standard error, with default
-    \\    settings: mica.zon is not read, so the model's data must be inline
-    \\    (no external DuckDB or CSV sources). The file's file modules are
-    \\    loaded as in a project.
-    \\
-    \\    Nothing is written: the run stays in memory, without solver logs,
-    \\    so it does not appear in mica runs and mica query cannot read it. An
-    \\    infeasible model's diagnosis is printed right away instead. Use a
-    \\    project (mica init, mica build run) to keep runs.
-    \\
-    \\OPTIONS
-    \\    --objective <name>
-    \\        Fully qualified objective to solve; required when the model has
-    \\        several.
-    \\
-    \\    --jsonl
-    \\        Print the outputs as JSON lines: one object per row, its
-    \\        output's name under "relation", as mica query --jsonl does.
-    \\
-    \\EXAMPLES
-    \\    mica run knapsack.mica
-    \\    mica run --objective plan::cost model.mica
-    \\
-    \\SEE ALSO
-    \\    mica build run --help
+    \\    --profile <name>    Apply a named profile from mica.zon.
+    \\    --dump <air|plan>   Print the analyzed model or relational plan instead
+    \\                        of the check summary.
     \\
 ;
 
 const run_usage =
     \\NAME
-    \\    mica build run - solve a Mica model
+    \\    mica run - solve a project or a standalone Mica file
     \\
     \\SYNOPSIS
-    \\    mica build run [--profile <name>]
+    \\    mica run [--profile <name>] [--objective <name>] [--jsonl]
+    \\    mica run [--objective <name>] [--jsonl] <file>
     \\
     \\DESCRIPTION
-    \\    Solve the model configured in mica.zon (default: src/model.mica)
-    \\    with the settings there. mica.zon is found in the current
-    \\    directory or the nearest parent; paths in it are relative to its
-    \\    directory.
+    \\    Without a file, solve the project and save a snapshot for mica query
+    \\    and mica explain. Settings come from the nearest mica.zon in this
+    \\    directory or its parents. The default model is src/model.mica.
     \\
-    \\    Each file is a module: module data; in the root file adds
-    \\    data.mica beside it as the module data (and module inputs; in
-    \\    data.mica adds data/inputs.mica). These files are part of the model
-    \\    and are saved with the run. A profile's include adds root files,
-    \\    such as a what-if.
+    \\    With a file, ignore mica.zon and solve in memory. File modules work,
+    \\    but data must be inline. No run or log is saved. An infeasible
+    \\    model's diagnosis is printed immediately.
     \\
-    \\    To explore a change, write a what-if file that adds requirements
-    \\    in a module of its own and changes relations
-    \\    with update source::demand(p, u) { p = "gizmo" and u = 6.0 } (for a
-    \\    relation with key columns), remove, and insert, and select it with
-    \\    a profile that includes it:
-    \\    .{ .name = "what_if", .include = .{"src/what_if.mica"} }.
-    \\
-    \\    After the last solve, every output declaration is evaluated with
-    \\    decisions at their solved values, printed, and saved as CSV.
-    \\
-    \\    Standard output carries only the outputs' tables; the run summary
-    \\    (run ID, model size, status, objective, phase timings) and
-    \\    diagnostics go to standard error.
-    \\    For one output as CSV or JSON lines, use mica query --csv <output>.
+    \\    Outputs go to standard output. The summary and diagnostics go to
+    \\    standard error.
     \\
     \\OPTIONS
-    \\    --profile <name>
-    \\        Apply a named profile from mica.zon on top of the project
-    \\        settings.
-    \\
-    \\    -h, --help
-    \\        Show this help.
-    \\
-    \\CONFIGURATION
-    \\    Settings (name, description, external, objective, solver,
-    \\    solver_options, solver_files, keep_runs, max_rounds, progress,
-    \\    profiles) are described in
-    \\    mica config --help.
+    \\    --profile <name>    Apply a named project profile (no file argument).
+    \\    --objective <name>  Select a fully qualified objective for this run,
+    \\                        overriding the project or profile selection.
+    \\    --jsonl             Print one JSON object per output row.
     \\
     \\EXAMPLES
-    \\    mica build run
-    \\    mica build run --profile quick
-    \\    mica build run --profile what_if
+    \\    mica run
+    \\    mica run --profile quick
+    \\    mica run --objective plan::cost model.mica
     \\
-    \\FILES
-    \\    .mica/mica.db
-    \\        Project snapshots: model, metadata, inputs, results and diagnosis.
-    \\    .mica/runs/<run-id>/
-    \\        metadata.json, outputs/
-    \\        (one CSV per output), solver.options (options
-    \\        that differ from the solver's defaults), the solver log, and
-    \\        spans.jsonl (progress events, written as the run goes).
-    \\        Models with parse or analysis errors are not saved as runs.
-    \\        Use mica query to inspect saved results.
+    \\PROJECT FILES
+    \\    .mica/mica.db           Saved model, inputs, results and diagnosis.
+    \\    .mica/runs/<run-id>/    Metadata, CSV outputs, solver logs and spans.
     \\
     \\EXIT STATUS
     \\    0   Optimal solution, or a feasible solution at a solver limit.
     \\    1   No feasible solution or another execution error.
     \\    2   Invalid command-line arguments or configuration.
-    \\
-    \\SEE ALSO
-    \\    mica build --help
-    \\    mica config --help
-    \\    mica query --help
-    \\    mica docs
     \\
 ;
 
@@ -527,8 +432,12 @@ const query_usage =
     \\
     \\DESCRIPTION
     \\    Explore a run without solving again. With nothing to evaluate,
-    \\    show status, objective, counts, and next steps. Relation names
-    \\    print whole tables and may omit the model:: prefix.
+    \\    show status, objective, counts, and next steps. On a terminal
+    \\    this opens query> for tables, expressions or multiline programs.
+    \\    Enter submits complete definitions. Type a name to evaluate it.
+    \\    At query> enter a formula or for ... { ... } directly, without output.
+    \\    :show lists session definitions; :reset clears them. Ctrl-D exits.
+    \\    Table names may omit the model:: prefix.
     \\
     \\    The model is in scope under model::, with decisions at their saved
     \\    values and objectives as one-value relations. Solve results are
@@ -606,11 +515,8 @@ fn parseForTest(args: []const []const u8, log: *std.Io.Writer) !void {
     var diagnostics: std.Io.Writer.Allocating = .init(arena.allocator());
     var flags: Flags = .{ .arena = arena.allocator(), .args = args, .diagnostics = &diagnostics.writer };
     if (flags.parse(Command)) |command| switch (command) {
-        .build => |step| switch (step) {
-            .check => |options| try log.print("build check: profile {?s}, dump {?t}\n", .{ options.profile, options.dump }),
-            .run => |options| try log.print("build run: profile {?s}\n", .{options.profile}),
-        },
-        .run => |options| try log.print("run {s}: objective {?s}, jsonl {}\n", .{ options.file, options.objective, options.jsonl }),
+        .check => |options| try log.print("check: profile {?s}, dump {?t}\n", .{ options.profile, options.dump }),
+        .run => |options| try log.print("run: file {?s}, profile {?s}, objective {?s}, jsonl {}\n", .{ options.file, options.profile, options.objective, options.jsonl }),
         .query => |options| {
             try log.print("query: run {?s}, expr {?s}, csv {}, names", .{ options.run, options.expr, options.csv });
             for (options.names) |name| try log.print(" {s}", .{name});
@@ -629,13 +535,13 @@ fn parseForTest(args: []const []const u8, log: *std.Io.Writer) !void {
     }
 }
 
-test "commands parse their options and arguments, with build check by default" {
+test "commands parse their options and arguments" {
     var log: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer log.deinit();
     const cases = [_][]const []const u8{
-        &.{"build"},
-        &.{ "build", "--dump", "plan" },
-        &.{ "build", "run", "--profile", "quick" },
+        &.{"check"},
+        &.{ "check", "--dump", "plan" },
+        &.{ "run", "--profile", "quick" },
         &.{ "run", "--objective", "cost", "model.mica" },
         &.{ "query", "--run", "1-0", "plan", "ship" },
         &.{ "query", "--csv", "--", "--odd" },
@@ -645,14 +551,14 @@ test "commands parse their options and arguments, with build check by default" {
         &.{ "query", "--help" },
         &.{ "clean", "--keep", "many" },
         &.{"solve"},
-        &.{ "build", "--dump", "core" },
+        &.{ "check", "--dump", "core" },
     };
     for (cases) |args| try parseForTest(args, &log.writer);
     try snaptest.snap(@src(),
-        \\build check: profile null, dump null
-        \\build check: profile null, dump plan
-        \\build run: profile quick
-        \\run model.mica: objective cost, jsonl false
+        \\check: profile null, dump null
+        \\check: profile null, dump plan
+        \\run: file null, profile quick, objective null, jsonl false
+        \\run: file model.mica, profile null, objective cost, jsonl false
         \\query: run 1-0, expr null, csv false, names plan ship
         \\query: run null, expr null, csv true, names --odd
         \\clean: failed true, keep 3
@@ -661,7 +567,7 @@ test "commands parse their options and arguments, with build check by default" {
         \\Help (help: mica query - query a saved run in Mica, command words: 1): 
         \\InvalidArguments (help: mica clean - delete saved runs, command words: 1): Invalid value: many
         \\InvalidArguments (help: mica - solve optimization models written in Mica, command words: 0): Unknown command: solve
-        \\InvalidArguments (help: mica build - check a model, or run a build step, command words: 1): Invalid value: core
+        \\InvalidArguments (help: mica check - check a project without solving it, command words: 1): Invalid value: core
         \\
     ).diff(log.written());
 }

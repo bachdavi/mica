@@ -16,12 +16,16 @@ io: std.Io,
 cwd: std.Io.Dir,
 /// The absolute path of `cwd`, without symlinks.
 cwd_path: []const u8,
+/// Optional piped questions for an embedded CLI session.
+input: ?*std.Io.Reader = null,
 /// Standard output: what a command produces (outputs, listings, help).
 out: *std.Io.Writer,
 /// Standard error: diagnostics and run summaries.
 err: *std.Io.Writer,
 /// Diagnostics with ANSI colors.
 color: bool = false,
+home: ?[]const u8 = null,
+plain_terminal: bool = false,
 /// Draw live progress on standard error where the project turns it on
 /// (`.progress` in mica.zon).
 live_progress: bool = true,

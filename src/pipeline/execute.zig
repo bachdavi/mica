@@ -1,4 +1,4 @@
-//! A run of a compiled model, as `mica build run` and `mica run` perform it:
+//! A run of a compiled model, as `mica run` performs it:
 //! snapshot the external sources it reads, ground it, solve it (again after
 //! each solve while lazy requirements add rows), diagnose an infeasible
 //! model, save the results, and evaluate the outputs over them.
@@ -299,9 +299,6 @@ fn execute(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
     // its outcome: a run without a solution has no decision values, but
     // `solution::` relations.
     if (source.air.output_count != 0 or source.air.after_solve.len != 0) {
-        // Separates the summary from the outputs on a terminal, not in
-        // standard output.
-        try err.writeByte('\n');
         const querying: std.Io.Timestamp = .now(io, .awake);
         if (!try evaluateOutputs(gpa, io, compilation, artifact, solved, output_format, out, err) and status == 0) status = 1;
         try err.print("Post-solve query time: {f}\n", .{Seconds{ .value = secondsSince(io, querying) }});
@@ -909,7 +906,6 @@ test "a run solves, prints its summary and outputs, and reports failed expectati
         \\Best bound: 7
         \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
-        \\
         \\model.mica:7:37: error: expectation small fails for 1 instance
         \\  |
         \\7 | expect small { forall k in demand { ship[k] <= 3.5 } }
@@ -1032,7 +1028,6 @@ test "a lazy requirement is solved again until a solve adds no row" {
         \\Best bound: 4
         \\Grounding time: <snap:ignore>
         \\Solve time: <snap:ignore>
-        \\
         \\Post-solve query time: <snap:ignore>
         \\--- status 0
         \\

@@ -1,7 +1,7 @@
 //! Fast syntax fuzzing from the grammar file itself. Programs are expanded
 //! at random from `program` in `src/language/mica.ebnf` (read by `Ebnf.zig`,
 //! so every production of the documented grammar can be drawn, and nothing
-//! else), then run through the frontend as `mica build` does:
+//! else), then run through the frontend as `mica check` does:
 //!
 //! - parsing must accept them: the EBNF promises the syntax;
 //! - `mica fmt` must give text that parses and formats to itself;
@@ -882,7 +882,7 @@ test "fuzz mica syntax corpus: the parser and mica.ebnf agree on the docs and ex
     defer arena.deinit();
     const a = arena.allocator();
     var sources: std.ArrayList([:0]const u8) = .empty;
-    for ([_][]const u8{ mica.cli.docs.full, mica.cli.docs.cheatsheet, mica.cli.docs.skill }) |doc| {
+    for ([_][]const u8{ mica.cli.docs.full, mica.cli.docs.cheatsheet, mica.cli.docs.skill, mica.cli.docs.explain_skill }) |doc| {
         var fence: ?usize = null;
         var offset: usize = 0;
         var lines = std.mem.splitScalar(u8, doc, '\n');

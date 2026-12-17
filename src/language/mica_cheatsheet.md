@@ -1,6 +1,7 @@
 # Mica quick reference
 
-Use `mica docs --full` for the language reference and worked examples.
+Run `mica init`, replace `src/model.mica` with the model below, then run
+`mica run`. See `mica docs --full` for the language reference.
 
 ## Reading a model
 
@@ -20,15 +21,12 @@ Machine A can make either product; B can only make widgets.
 
 ```mica
 module source {
-    // `->`: one row per machine. `machine[m]` reads its hours, and
-    // `update` changes rows by key.
+    // `machine[m]` reads the hours available on machine m.
     define machine(m: string) -> (hours: f64) { ("A", 40.0); ("B", 20.0) }
     define recipe(p: string, m: string) -> (rate: f64) {
         ("widget", "A", 2.0); ("widget", "B", 3.0); ("gizmo", "A", 5.0)
     }
     define demand(p: string) -> (units: f64) { ("widget", 15.0); ("gizmo", 4.0) }
-    // From a DuckDB database listed in mica.zon as "inputs" instead:
-    // define machine(m: string) -> (hours: f64) { @"duckdb://inputs.machines"(m, hours) }
 }
 module plan {
     use source::{demand, machine, recipe};
@@ -46,9 +44,18 @@ module plan {
         }
     }
     minimize totalHours { sum { recipe[p, m] * make[p, m] for p, m } }
-    // Printed by `mica build run` after the solve, decisions at their values.
+    // Printed by `mica run` after the solve, decisions at their values.
     output production { for (p, m) in recipe where make[p, m] > 0.0 { p, m, units: make[p, m] } }
 }
+```
+
+The minimum is **55 hours**. A makes 4 gizmos and 10 widgets in 40 hours.
+B makes the other 5 widgets in 15 hours. Inspect the result:
+
+```sh
+mica query plan::production
+mica explain 'plan::capacity["A"]'
+mica explain 'plan::make["gizmo", "B"]'  # absent: no recipe, not a zero assignment
 ```
 
 ## Heads and bodies
@@ -220,55 +227,46 @@ describes them:
 }
 ```
 
-## Commands
+## Run a model
 
 ```sh
-mica version                    # version and short Git commit
-mica init                       # src/model.mica and a commented mica.zon
-mica build [--profile quick]    # model and output errors, without solving
-mica build run                  # outputs on stdout; size, timings and slow steps on stderr
-mica build run --profile quick  # apply a named profile from mica.zon
-mica run model.mica             # solve one file without mica.zon; saves no run
-mica run --jsonl model.mica     # its outputs as JSON lines, one object per row
-mica config [--profile quick]   # effective settings
-mica runs [--status failed]     # saved runs: ID, time, profile, status, objective, model
-mica runs latest                # one run: settings, solver options, files
-mica runs --relations [id]      # relation versions, rows, bytes and reuse
-mica runs --storage             # database size, shared and unreferenced bytes
-mica runs --jsonl               # one JSON object (saved metadata) per run
-mica clean [--failed] [--keep 10]   # delete saved runs
-mica clean --artifacts              # delete logs and exports, keep snapshots
-mica query                      # overview of the latest run with next steps
-mica explain 'plan::make["widget", "A"]'  # bounds, value, objective and constraints
-mica explain 'plan::capacity["A"]'        # grounded terms, activity and slack
-mica explain                    # reuse one snapshot; one target per line
-mica explain infeasibility      # conflicts from a saved run
-mica query --list [plan::]      # every relation: typed columns, row count, meaning
-mica query --describe plan::make          # meaning, rows, definition, first rows
-mica query plan::make solution::diagnosis # print whole relations by name
-mica query solution::diagnosis  # why an infeasible run is infeasible, next steps
-mica query solution::iis        # minimal conflicting set (on request; stops after 10 s)
-mica query --baseline <run> solution::domainChange  # instances added/removed since <run>
-mica query --expr 'output result { for p, m, u where (p, m, u) in model::plan::make and u > 0.0 { p, m, u } }'
-mica fmt [--check]              # the project's model and its file modules
-mica fmt a.mica b.mica          # these files; --stdin formats stdin to stdout
+mica fmt                        # format the project; --check only checks
+mica check                      # check without solving
+mica run                        # solve and save; outputs on stdout, summary on stderr
+mica run --profile quick        # use a profile from mica.zon
+mica run model.mica             # standalone file; ignores mica.zon and saves nothing
+mica runs                       # run IDs, statuses and objectives
 ```
 
-`mica query` uses the latest run or `--run <id>`. In `--expr` or `--file`,
-declare outputs over `model::` (saved inputs, decisions and outputs) and
-`solution::` (results, no import needed). Use `--csv` for one table or
-`--jsonl` for structured rows.
+## Inspect a saved run
 
-## Debugging
+Use `query` for tables and `explain` for one value or condition. Both use
+the latest published run unless you pass `--run <id>`. Both accept `--jsonl`.
+Keep module paths (`plan::make`); a missing prefix can trigger a suggestion.
 
-1. Run `mica build` for syntax, type and schema errors. Run `mica build run`
-   for data checks, solving and outputs.
-2. Infeasible? Read `solution::diagnosis`, then inspect the saved data and
-   `solution::constant`. Use `solution::iis` to narrow a conflict.
-3. Unexpected answer? Check `solution::status`, decision `contribution`,
-   requirement `status` and `slack`, and `solution::disconnected`.
-4. For a what-if, add a file with `.include` in a profile. Use `insert`,
-   `remove` or `update` there, e.g. `update source::demand(p, u) { u = 1.1 * source::demand[p] }`.
-   List all columns in order. `_` matches any value in `remove`, keeps a
-   value in `update` and is invalid in `insert`. Changes read the original
-   rows. Solve again and compare with `--baseline`.
+```sh
+mica query                              # overview, then query> on a terminal
+# At query>: define days { 1; 2; 3 } then enter days or std::sum { d for d in days }
+# Or enter a formula or projection: 2 in days   |   for d in days { d, square: d * d }
+# :show lists definitions; :reset clears them. :help lists keys.
+mica query --list plan::                # discover relations
+mica query --describe plan::make        # columns, definition and sample rows
+mica query --csv plan::make             # export one table
+mica explain                            # Tab completes, Ctrl-R searches, :help lists keys
+mica explain --jsonl                    # one reply per target; keep stdin open to reuse indexes
+mica skill explain                      # /explain workflow for agents
+mica explain 'plan::make["widget", "A"]'
+mica explain plan::totalHours --view source
+mica explain infeasibility              # inspect the saved conflict
+```
+
+For custom tables, `mica query --file report.mica` or `--expr` takes output
+declarations over `model::` (saved model) and `solution::` (solver results).
+
+```sh
+mica query --expr 'output result { for p, m, u where (p, m, u) in model::plan::make and u > 0.0 { p, m, u } }'
+```
+
+To **solve again** with one extra condition, use
+`mica explain 'plan::make["widget", "A"] <= 9.0' --resolve`. This leaves the
+saved run intact. For changes to input data, see *What-ifs* in `mica docs --full`.

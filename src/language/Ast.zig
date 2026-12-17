@@ -249,13 +249,22 @@ pub const Error = struct {
 /// Like std.zig.Ast.parse, syntax errors are stored in the returned tree.
 /// Source must outlive the tree. Nodes are usable only when errors is empty.
 pub fn parse(gpa: std.mem.Allocator, source: [:0]const u8) std.mem.Allocator.Error!Ast {
+    return parseWith(gpa, source, Parse.parseRoot);
+}
+
+/// The root's only child is the expression. All locations refer to the input.
+pub fn parseExpression(gpa: std.mem.Allocator, source: [:0]const u8) std.mem.Allocator.Error!Ast {
+    return parseWith(gpa, source, Parse.parseExpression);
+}
+
+fn parseWith(gpa: std.mem.Allocator, source: [:0]const u8, comptime entry: anytype) std.mem.Allocator.Error!Ast {
     const status = progress.start("Parsing", 0);
     defer status.end();
     const block = profile.beginBlockWithBandwidth("ast.parse", source.len);
     defer profile.endBlock(block);
     var p = try Parse.init(gpa, source);
     defer p.deinit();
-    p.parseRoot() catch |err| switch (err) {
+    entry(&p) catch |err| switch (err) {
         error.ParseError => {},
         error.OutOfMemory => return error.OutOfMemory,
     };

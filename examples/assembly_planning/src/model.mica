@@ -5,7 +5,7 @@
 // Recursion over the bill of materials multiplies quantities along every
 // path and adds them up per part, before anything is solved. Parts that
 // take longer to arrive than the week can only come from stock.
-// Solve: cd examples/assembly_planning && mica build run
+// Solve: cd examples/assembly_planning && mica run
 // Expected optimum: 5164. Four road bikes use all twelve carbon tubes,
 // which take three weeks to arrive; four city bikes fill the workshop.
 use std::sum;

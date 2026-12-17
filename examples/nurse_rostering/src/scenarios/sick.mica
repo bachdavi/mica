@@ -3,7 +3,7 @@
 // others take four nights they do not want and Dara one extra shift.
 // Expected optimum: 8 (four unwanted shifts, deviations of 1 for Ben and Dara).
 //
-//   mica build run --profile sick
+//   mica run --profile sick
 //   mica query --baseline <default-run> solution::domainChange
 //
 // A root file beside src/model.mica, added by the profile's `include`: its

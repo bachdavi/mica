@@ -35,6 +35,8 @@ fn run(init: std.process.Init) !u8 {
         .io = io,
         .cwd = .cwd(),
         .cwd_path = cwd_path,
+        .home = init.environ_map.get("HOME"),
+        .plain_terminal = std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb"),
         .out = &out.interface,
         .err = &err.interface,
         .color = (std.Io.File.stderr().isTty(io) catch false) and !std.process.Environ.containsConstant(init.minimal.environ, "NO_COLOR"),

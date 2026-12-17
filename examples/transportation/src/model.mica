@@ -1,10 +1,10 @@
 // Ship pallets at minimum cost while meeting demand and respecting capacities.
 // All input rows are defined below; no source database is needed.
-// Solve: cd examples/transportation && mica build run
+// Solve: cd examples/transportation && mica run
 // Prints the outputs below once the solve finishes.
 // 12 decision variables. Expected optimum: 250.
-// What-if with entity updates: mica build run --profile peak (src/scenarios/peak.mica).
-// Infeasible what-if: mica build run --profile storm (src/scenarios/storm.mica).
+// What-if with entity updates: mica run --profile peak (src/scenarios/peak.mica).
+// Infeasible what-if: mica run --profile storm (src/scenarios/storm.mica).
 use std::sum;
 
 module source {

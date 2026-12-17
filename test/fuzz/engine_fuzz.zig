@@ -7,7 +7,7 @@
 //! unions, recursion, modules and models of many terms.
 //!
 //! Each generated program is parsed, analyzed (CSV sources resolved through
-//! `Inputs`, as `mica build run` does), planned, snapshotted, evaluated and
+//! `Inputs`, as `mica run` does), planned, snapshotted, evaluated and
 //! grounded, then checked:
 //! - evaluation (at the engine's batch size) renders the relations,
 //!   undefined-operation report and solver model the other checks compare
@@ -201,7 +201,7 @@ fn compile(gpa: Allocator, a: Allocator, files: *Files, source: [:0]const u8, op
     const columns = try a.alloc([]const []const u8, air.relations.len);
     for (columns, 0..) |*names, id| names.* = try air.columnNames(a, @intCast(id));
 
-    // Snapshot the CSV sources, as `mica build run` does.
+    // Snapshot the CSV sources, as `mica run` does.
     Timing.enter(.snapshot);
     const sources = try external.sources(gpa, &plan);
     defer external.freeSources(gpa, sources);

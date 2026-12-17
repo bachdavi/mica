@@ -1,7 +1,7 @@
 //! Evaluate Mica over a run: its results (see `storage/run_results.zig`) and
 //! input snapshot, read from the project database
 //! (`run`) or held in memory (`evaluate`): the model's `output`
-//! declarations after `mica build run` and `mica run`, and `mica query`.
+//! declarations after `mica run`, and `mica query`.
 //!
 //! The saved model is analyzed inside `module model { ... }` together
 //! with a generated Mica prelude and the query. The prelude defines
@@ -37,6 +37,7 @@ const undefined_rows = @import("evaluation/undefined.zig");
 const Grounding = @import("evaluation/Grounding.zig");
 const model_build = @import("evaluation/model.zig");
 const SourceDiagnostic = @import("diagnostics/source.zig");
+const saved_names = @import("diagnostics/saved_names.zig");
 const Report = @import("diagnostics/Report.zig");
 const progress = @import("diagnostics/progress.zig");
 const text_table = @import("text_table.zig");
@@ -61,6 +62,11 @@ pub const Request = struct {
     format: Format = .table,
     color: bool = false,
     mode: Mode = .query,
+    /// Continue exploring after the overview, borrowing the prepared catalog.
+    interactive: ?struct {
+        context: *const anyopaque,
+        run: *const fn (*const anyopaque, Explorer) anyerror!void,
+    } = null,
     /// `.outputs` mode also writes each output to `<dir>/<title>.csv`, with
     /// `.` for `::` in the title.
     output_dir: ?[]const u8 = null,
@@ -147,6 +153,7 @@ pub fn evaluate(gpa: Allocator, io: std.Io, evaluated: Run, request: Request, ou
     try builder.build(evaluated.baseline);
     const session: Session = .{
         .gpa = gpa,
+        .model_tree = &model_tree,
         .a = a,
         .request = request,
         .catalog = catalog_state.catalog(),
@@ -158,86 +165,154 @@ pub fn evaluate(gpa: Allocator, io: std.Io, evaluated: Run, request: Request, ou
         .after_solve = if (request.mode == .outputs) model_air.after_solve else &.{},
     };
 
-    if (request.mode == .query or request.mode == .outputs) {
-        const in_query = request.mode == .query;
-        var analyzed = (try session.analyze(if (in_query) request.query else "", request.query_path, err)) orelse return false;
-        defer analyzed.deinit(gpa);
-        const available = try outputRelations(a, &analyzed.air, in_query);
-        const outputs = if (request.probe_outputs) |names| blk: {
-            const selected = try a.alloc(Output, names.len);
-            for (names, selected) |name, *slot| {
-                for (available) |candidate| {
-                    if (!std.mem.eql(u8, candidate.title, name)) continue;
-                    slot.* = candidate;
-                    break;
-                } else return error.UnknownProbe;
-            }
-            break :blk selected;
-        } else available;
-        if (request.probe_outputs != null and !loaded.has_primal) {
-            const reads = try decisionReaders(a, &analyzed.air, &model_air);
-            for (outputs) |output| if (reads[output.relation]) return error.NoAssignment;
-        }
-        const expectations = if (request.probe_outputs != null) &.{} else try expectationRelations(a, &analyzed.air, &model_air, loaded.has_primal);
-        if (outputs.len == 0 and expectations.len == 0) {
-            if (!in_query) return true;
-            try err.writeAll("The expression must declare an output, e.g. `output shipped { for (w, s) in model::ship { w, s, units: model::ship[w, s] } }`.\n");
-            return false;
-        }
-        if (request.format == .csv and outputs.len > 1) {
-            try err.writeAll("--csv prints a single table; declare one output.\n");
-            return false;
-        }
-        // Errors of the evaluation are collected here and written after the
-        // tables, the last thing a reader sees.
-        var errors: std.Io.Writer.Allocating = .init(a);
-        var grounded = (try session.ground(&analyzed, outputs, expectations, &errors.writer)) orelse {
-            try err.writeAll(errors.written());
-            return false;
-        };
-        defer grounded.deinit(gpa);
-        for (outputs, 0..) |output, i| {
-            if (request.relation_sink) |sink| {
-                try sink.accept(sink.context, output, grounded.relation(output));
-            } else _ = try print(a, out, request.format, output, grounded.relation(output), i, !in_query or outputs.len > 1, null);
-        }
-        // Operations without a result for some rows
-        // (`evaluation/undefined.zig`) are errors that fail `.query` and
-        // `.outputs` after their tables are printed.
-        const complete = grounded.undefined_rows == 0;
-        if (request.undefined_count) |count| count.* = grounded.undefined_rows;
-        if (!complete) try errors.writer.writeAll("Rows are missing above: operations without a result are errors; guard them (e.g. `c != 0.0 and r = l / c`).\n");
-        const held = try session.reportExpectations(&analyzed, &grounded, expectations, &errors.writer);
-        if (errors.written().len != 0) {
-            // A blank line ends the tables; CSV and JSON lines have none.
-            if (request.relation_sink == null and outputs.len != 0 and request.format == .table) try out.writeByte('\n');
-            try out.flush();
-            try err.writeAll(errors.written());
-        }
-        if (request.output_dir) |path| if (outputs.len != 0) {
-            var dir = try std.Io.Dir.cwd().createDirPathOpen(io, path, .{});
-            defer dir.close(io);
-            for (outputs) |output| {
-                var csv: std.Io.Writer.Allocating = .init(a);
-                _ = try print(a, &csv.writer, .csv, output, grounded.relation(output), 0, false, null);
-                const file = try std.mem.replaceOwned(u8, a, output.title, "::", ".");
-                try dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}.csv", .{file}), .data = csv.written() });
-            }
-        };
-        return complete and held;
-    }
-    var base = (try session.analyze("", request.query_path, err)) orelse return false;
-    defer base.deinit(gpa);
-    const relations = try catalog(a, &base.air, &model_air, builder.entries.items);
     var info = runInfo(loaded);
     info.has_baseline = evaluated.baseline != null;
-    return switch (request.mode) {
-        .query, .outputs => unreachable,
-        .overview => overview(session, &builder, info, relations, out),
-        .show => |names| show(session, info, relations, names, out, err),
-        .list => |prefixes| listRelations(session, info, relations, prefixes, out, err),
-        .describe => |name| describe(session, info, relations, name, out, err),
+    var explorer: Explorer = .{ .session = session, .info = info, .io = io, .out = out, .err = err };
+    if (request.mode != .query and request.mode != .outputs) {
+        var base = (try session.analyze("", request.query_path, err)) orelse return false;
+        defer base.deinit(gpa);
+        explorer.relations = try catalog(a, &base.air, &model_air, builder.entries.items);
+        if (!try explorer.submit(a, request.mode, "")) return false;
+        if (request.interactive) |editor| {
+            try out.flush();
+            try editor.run(editor.context, explorer);
+        }
+        return true;
+    }
+    return explorer.submit(a, request.mode, request.query);
+}
+
+/// The analyzed model, prelude, catalog and lazily populated views live for
+/// the whole exploration. Each submission owns its analysis and row buffers.
+pub const Explorer = struct {
+    session: Session,
+    info: RunInfo,
+    relations: []const Listed = &.{},
+    io: std.Io,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+
+    pub fn submit(self: Explorer, scratch: Allocator, mode: Mode, text: []const u8) !bool {
+        var session = self.session;
+        session.a = scratch;
+        session.request.mode = mode;
+        session.request.query = text;
+        return switch (mode) {
+            .query, .outputs => executeQuery(session, self.io, self.out, self.err, null),
+            .overview => overview(session, session.builder, self.info, self.relations, self.out),
+            .show => |names| show(session, self.info, self.relations, names, self.out, self.err),
+            .list => |prefixes| listRelations(session, self.info, self.relations, prefixes, self.out, self.err),
+            .describe => |name| describe(session, self.info, self.relations, name, self.out, self.err),
+        };
+    }
+
+    /// Validate the whole proposed session before the editor commits an edit.
+    /// No planning, grounding or evaluation is needed to check definitions.
+    pub fn check(self: Explorer, scratch: Allocator, source: []const u8) !bool {
+        var session = self.session;
+        session.a = scratch;
+        var analyzed = (try session.analyze(source, "query", self.err)) orelse return false;
+        analyzed.deinit(session.gpa);
+        return true;
+    }
+
+    /// A bare `for` already supplies the output's columns. A scalar or
+    /// predicate occupies one column named `value`.
+    pub fn read(self: Explorer, scratch: Allocator, definitions: []const u8, text: []const u8, kind: enum { table, projection, value }) !bool {
+        var session = self.session;
+        session.a = scratch;
+        session.request.mode = .query;
+        if (kind == .table) {
+            session.request.query = definitions;
+            return executeQuery(session, self.io, self.out, self.err, text);
+        }
+        const name = try freshName(scratch, try std.mem.concat(scratch, u8, &.{ definitions, text }), "micaResult");
+        const source = try std.fmt.allocPrint(scratch, "{s}output {s} {{ {s}{s}\n}}", .{ definitions, name, if (kind == .value) "value: " else "", text });
+        session.expression = .{ .start = source.len - text.len - 2, .text = text };
+        session.request.query = source;
+        return executeQuery(session, self.io, self.out, self.err, null);
+    }
+};
+
+fn executeQuery(session: Session, io: std.Io, out: *std.Io.Writer, err: *std.Io.Writer, local: ?[]const u8) !bool {
+    const a = session.a;
+    const gpa = session.gpa;
+    const request = session.request;
+    const loaded = session.loaded;
+    const in_query = request.mode == .query;
+    var analyzed = (try session.analyze(if (in_query) request.query else "", request.query_path, err)) orelse return false;
+    defer analyzed.deinit(gpa);
+    const available: []const Output = if (local) |name| blk: {
+        for (analyzed.air.relations, 0..) |relation, i| {
+            if (!std.mem.eql(u8, name, relation.name)) continue;
+            const id: Air.RelationId = @intCast(i);
+            break :blk &.{.{ .relation = id, .title = name, .columns = try analyzed.air.columnNames(a, id), .types = relation.columns }};
+        }
+        try err.print("No session relation named `{s}`.\n", .{name});
+        return false;
+    } else try outputRelations(a, &analyzed.air, in_query);
+    const outputs = if (request.probe_outputs) |names| blk: {
+        const selected = try a.alloc(Output, names.len);
+        for (names, selected) |name, *slot| {
+            for (available) |candidate| {
+                if (!std.mem.eql(u8, candidate.title, name)) continue;
+                slot.* = candidate;
+                break;
+            } else return error.UnknownProbe;
+        }
+        break :blk selected;
+    } else available;
+    if (request.probe_outputs != null and !loaded.has_primal) {
+        const reads = try decisionReaders(a, &analyzed.air, session.builder.model);
+        for (outputs) |output| if (reads[output.relation]) return error.NoAssignment;
+    }
+    const expectations = if (request.probe_outputs != null) &.{} else try expectationRelations(a, &analyzed.air, session.builder.model, loaded.has_primal);
+    if (outputs.len == 0 and expectations.len == 0) {
+        if (!in_query) return true;
+        try err.writeAll("The expression must declare an output, e.g. `output shipped { for (w, s) in model::ship { w, s, units: model::ship[w, s] } }`.\n");
+        return false;
+    }
+    if (request.format == .csv and outputs.len > 1) {
+        try err.writeAll("--csv prints a single table; declare one output.\n");
+        return false;
+    }
+    // Errors of the evaluation are collected here and written after the
+    // tables, the last thing a reader sees.
+    var errors: std.Io.Writer.Allocating = .init(a);
+    var grounded = (try session.ground(&analyzed, outputs, expectations, &errors.writer)) orelse {
+        try err.writeAll(errors.written());
+        return false;
     };
+    defer grounded.deinit(gpa);
+    for (outputs, 0..) |output, i| {
+        if (request.relation_sink) |sink| {
+            try sink.accept(sink.context, output, grounded.relation(output));
+        } else _ = try print(a, out, request.format, output, grounded.relation(output), i, !in_query or outputs.len > 1, null);
+    }
+    // Operations without a result for some rows
+    // (`evaluation/undefined.zig`) are errors that fail `.query` and
+    // `.outputs` after their tables are printed.
+    const complete = grounded.undefined_rows == 0;
+    if (request.undefined_count) |count| count.* = grounded.undefined_rows;
+    if (!complete and request.undefined_count == null) try errors.writer.writeAll("Rows are missing above: operations without a result are errors; guard them (e.g. `c != 0.0 and r = l / c`).\n");
+    const held = try session.reportExpectations(&analyzed, &grounded, expectations, &errors.writer);
+    if (errors.written().len != 0) {
+        // A blank line ends the tables; CSV and JSON lines have none.
+        if (request.relation_sink == null and outputs.len != 0 and request.format == .table) try out.writeByte('\n');
+        try out.flush();
+        try err.writeAll(errors.written());
+    }
+    if (request.output_dir) |path| if (outputs.len != 0) {
+        var dir = try std.Io.Dir.cwd().createDirPathOpen(io, path, .{});
+        defer dir.close(io);
+        for (outputs) |output| {
+            var csv: std.Io.Writer.Allocating = .init(a);
+            _ = try print(a, &csv.writer, .csv, output, grounded.relation(output), 0, false, null);
+            const file = try std.mem.replaceOwned(u8, a, output.title, "::", ".");
+            try dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}.csv", .{file}), .data = csv.written() });
+        }
+    };
+    return complete and held;
 }
 
 /// Analyzes the model's outputs, and its expectations that hold after
@@ -261,7 +336,7 @@ pub fn checkOutputs(gpa: Allocator, owned: Allocator, request: Request, live: Ca
     var empty = emptyRun();
     var builder: Builder = .{ .a = a, .views = &views, .loaded = &empty, .model = &model_air, .source = request.model };
     try builder.build(null);
-    const session: Session = .{ .gpa = gpa, .a = a, .request = request, .catalog = catalog_state.catalog(), .views = &views, .builder = &builder, .inputs = null, .prelude = builder.prelude.written(), .loaded = &empty, .after_solve = model_air.after_solve };
+    const session: Session = .{ .gpa = gpa, .a = a, .request = request, .model_tree = &model_tree, .catalog = catalog_state.catalog(), .views = &views, .builder = &builder, .inputs = null, .prelude = builder.prelude.written(), .loaded = &empty, .after_solve = model_air.after_solve };
     var analyzed = (try session.analyze("", request.query_path, err)) orelse return null;
     defer analyzed.deinit(gpa);
     const outputs = try outputRelations(a, &analyzed.air, false);
@@ -1216,7 +1291,9 @@ const Grounded = struct {
 };
 
 const Session = struct {
+    expression: ?Expression = null,
     gpa: Allocator,
+    model_tree: *const Ast,
     a: Allocator,
     request: Request,
     catalog: Catalog,
@@ -1240,10 +1317,21 @@ const Session = struct {
         const combined = try std.mem.concatWithSentinel(self.a, u8, &.{ model_prefix, self.request.model, model_suffix, self.prelude, "\n", query }, 0);
         var tree = try Ast.parse(self.gpa, combined);
         errdefer tree.deinit(self.gpa);
-        const located: Located = .{ .a = self.a, .request = self.request, .query = query, .query_path = query_path, .combined = combined, .prelude_start = prelude_start, .query_start = query_start };
+        const located: Located = .{ .a = self.a, .request = self.request, .query = query, .query_path = query_path, .combined = combined, .prelude_start = prelude_start, .query_start = query_start, .expression = self.expression };
         if (tree.errors.items.len != 0) {
             for (tree.errors.items) |diagnostic| {
                 const loc = tree.tokens.items[diagnostic.token].loc;
+                if (loc.start >= query_start and query.len != 0) {
+                    const expr = try Ast.parseExpression(self.a, combined[query_start.. :0]);
+                    if (expr.errors.items.len == 0) {
+                        const id = expr.rootDecls()[0];
+                        const ref = if (expr.fullRead(id)) |read| read.name else id;
+                        const name = expr.getNodeSource(ref);
+                        const hint = try saved_names.hint(self.a, self.model_tree, name, .expression);
+                        try located.render(err, loc.start, loc.end, "a query needs an output declaration", &.{}, hint orelse "use `output result { value: ... }` or pass a relation name directly to `mica query`");
+                        break;
+                    }
+                }
                 var message: std.Io.Writer.Allocating = .init(self.a);
                 try tree.renderError(diagnostic, &message.writer);
                 try located.render(err, loc.start, loc.end, message.written(), &.{}, null);
@@ -1253,7 +1341,16 @@ const Session = struct {
         }
         var air = try Air.analyzeWithOptions(self.gpa, &tree, .{ .catalog = self.catalog, .query_start = query_start, .prelude_start = prelude_start, .after_solve = self.after_solve });
         if (air.diagnostics.len != 0) {
-            for (air.diagnostics) |diagnostic| try located.render(err, diagnostic.location.start, diagnostic.location.end, diagnostic.message, diagnostic.notes, diagnostic.help);
+            for (air.diagnostics) |failure| {
+                const loc = failure.location;
+                const d = if (self.request.probe_outputs != null)
+                    try saved_names.contextualize(self.a, self.model_tree, failure, .explain)
+                else if (loc.start >= query_start)
+                    try saved_names.contextualize(self.a, self.model_tree, failure, .expression)
+                else
+                    failure;
+                try located.render(err, loc.start, loc.end, d.message, d.notes, d.help);
+            }
             air.deinit();
             tree.deinit(self.gpa);
             return null;
@@ -1388,6 +1485,9 @@ const Session = struct {
                 if (std.mem.indexOfScalar(usize, self.request.reported, located.modelOffset(location.start)) != null) continue;
             } else if (location.start < located.query_start) continue;
             total += site.rows;
+            // Explanations report undefined operations as a node, not as
+            // missing rows in a table the user never asked to print.
+            if (self.request.undefined_count != null) continue;
             // The model's relations as the model names them.
             const message = try std.mem.replaceOwned(u8, self.a, try undefined_rows.message(self.a, plan, site), "of 'model::", "of '");
             try located.render(err, location.start, location.end, message, &.{}, null);
@@ -1494,19 +1594,18 @@ const Session = struct {
         };
         const loaded = self.loaded;
         const model = &loaded.model;
-        const a = self.a;
-        if (uses_disconnected) {
+        const a = self.views.a;
+        if (uses_disconnected and !self.views.find("disconnected").?.filled) {
             const view = self.views.find("disconnected").?;
-            view.rows.clearRetainingCapacity();
+            view.filled = true;
             for (try disconnected(a, model, loaded.selected), 0..) |yes, index| if (yes) {
                 const v = model.variables[index];
                 try self.views.row(view, &.{ .{ .string = v.name }, .{ .string = try keyText(a, v.keys) }, .{ .i64 = v.column } });
             };
         }
         if (loaded.has_primal) return;
-        if (uses_iis) {
+        if (uses_iis and !self.views.find("iis").?.filled) {
             const view = self.views.find("iis").?;
-            view.rows.clearRetainingCapacity();
             const diagnostics = self.request.diagnostics orelse backend.diagnostics(backend.Kind.fromName(loaded.solver) orelse .highs);
             if (Iis.compute(self.gpa, model, diagnostics)) |found_value| {
                 var found = found_value;
@@ -1521,14 +1620,15 @@ const Session = struct {
                     const v = model.variables[member.index];
                     try self.views.row(view, &.{ .{ .string = "decision" }, .{ .string = v.name }, .{ .string = try keyText(a, v.keys) }, .{ .string = @tagName(member.bound) } });
                 }
+                view.filled = true;
             } else |e| switch (e) {
                 error.UnsupportedOperation => try err.writeAll("note: the solver does not support IIS extraction.\n"),
                 else => return e,
             }
         }
-        if (uses_diagnosis) {
+        if (uses_diagnosis and !self.views.find("diagnosis_lines").?.filled) {
             const view = self.views.find("diagnosis_lines").?;
-            view.rows.clearRetainingCapacity();
+            view.filled = true;
             var lines = try diagnosisLines(a, loaded);
             var number: i64 = 1;
             while (lines.next()) |line| : (number += 1) try self.views.row(view, &.{ .{ .i64 = number }, .{ .string = line } });
@@ -1542,6 +1642,10 @@ const Session = struct {
         const w = &text.writer;
         for (picked, 0..) |index, i| {
             const relation = relations[index];
+            if (relation.constant) {
+                try w.print("output r{d} {{ value: {s} }}\n", .{ i, relation.entry.name });
+                continue;
+            }
             try w.print("output r{d} {{ for ", .{i});
             // Untyped: an output takes its column types from its body,
             // entity types included.
@@ -1696,14 +1800,16 @@ fn overview(session: Session, builder: *Builder, info: RunInfo, relations: []con
         if (requirement == null and std.mem.startsWith(u8, name, "solution::") and std.mem.endsWith(u8, name, "::status") and !std.mem.eql(u8, name, "solution::status")) requirement = name;
     }
     var hints: std.ArrayList([2][]const u8) = .empty;
-    if (!info.has_primal) try hints.append(a, .{ "mica query solution::diagnosis", "why it is infeasible, with sources and next steps" });
-    try hints.append(a, .{ "mica query --list", "every relation with its row count" });
+    const interactive = session.request.interactive != null;
+    const prefix: []const u8 = if (interactive) "" else "mica query ";
+    if (!info.has_primal) try hints.append(a, .{ if (interactive) "solution::diagnosis" else "mica query solution::diagnosis", "why it is infeasible, with sources and next steps" });
+    try hints.append(a, .{ if (interactive) ":list" else "mica query --list", "every relation with its row count" });
     if (info.has_primal) {
-        if (decision) |name| try hints.append(a, .{ try std.fmt.allocPrint(a, "mica query {s}", .{name}), "saved decision values" });
-        if (requirement) |name| try hints.append(a, .{ try std.fmt.allocPrint(a, "mica query {s}", .{name}), "binding, slack, or violated per instance" });
+        if (decision) |name| try hints.append(a, .{ try std.mem.concat(a, u8, &.{ prefix, name }), "saved decision values" });
+        if (requirement) |name| try hints.append(a, .{ try std.mem.concat(a, u8, &.{ prefix, name }), "binding, slack, or violated per instance" });
     }
-    try hints.append(a, .{ "mica query --describe <relation>", "columns, meaning, definition, first rows" });
-    try hints.append(a, .{ "mica query --expr 'output result { for ... { ... } }'", "any other question, in Mica" });
+    try hints.append(a, .{ if (interactive) ":describe <relation>" else "mica query --describe <relation>", "columns, meaning, definition, first rows" });
+    try hints.append(a, .{ if (interactive) "output r { status: solution::status }" else "mica query --expr 'output result { for ... { ... } }'", "any other question, in Mica" });
     var width: usize = 0;
     for (hints.items) |hint| width = @max(width, hint[0].len);
     try out.writeAll("\nNext:\n");
@@ -1749,7 +1855,7 @@ fn show(session: Session, info: RunInfo, relations: []const Listed, names: []con
     const format = session.request.format;
     const picked = try a.alloc(usize, names.len);
     for (picked, names) |*index, name| index.* = resolve(relations, name) orelse {
-        try unknownRelation(relations, name, err);
+        try unknownRelation(session, relations, name, err);
         return false;
     };
     // The command line names one relation with --csv.
@@ -1778,7 +1884,11 @@ fn listRelations(session: Session, info: RunInfo, relations: []const Listed, pre
         if (relation.entry.needs != .computed) try countable.append(a, i);
     };
     if (picked.items.len == 0) {
-        try err.print("No relation starts with {s}.\n`mica query --list` lists every relation.\n", .{prefixes[0]});
+        try err.print("No relation starts with {s}.\n", .{try std.mem.join(a, " or ", prefixes)});
+        for (prefixes) |prefix| {
+            if (try saved_names.hint(a, session.model_tree, prefix, .table)) |help| try err.print("help: {s}\n", .{help});
+        }
+        try err.writeAll("`mica query --list` lists every relation.\n");
         return false;
     }
     const counts = try a.alloc(?u64, relations.len);
@@ -1846,7 +1956,7 @@ fn describe(session: Session, info: RunInfo, relations: []const Listed, name: []
     const a = session.a;
     const format = session.request.format;
     const index = resolve(relations, name) orelse {
-        try unknownRelation(relations, name, err);
+        try unknownRelation(session, relations, name, err);
         return false;
     };
     const relation = relations[index];
@@ -1975,6 +2085,7 @@ pub const model_suffix = "\n}\n";
 /// A relation of the catalog shared by the exploring modes.
 pub const Listed = struct {
     entry: Entry,
+    constant: bool = false,
     /// Declaration in the analysis of model and prelude.
     id: Air.RelationId,
     columns: []const []const u8,
@@ -1993,8 +2104,20 @@ pub fn catalog(a: Allocator, air: *const Air, model: *const Air, generated: []co
     try listed.ensureTotalCapacity(a, model.relations.len + air.outputs.len + generated.len);
     for (model.relations, 0..) |relation, model_id| {
         // Synthesized relations (e.g. inline range domains) are not nameable.
-        if (!nameable(relation.name) or relation.metadata.role == .module_constant or relation.metadata.properties.requires_binding or relation.choiceView() != null) continue;
+        if (!nameable(relation.name) or relation.metadata.properties.requires_binding or relation.choiceView() != null) continue;
         const name = try std.fmt.allocPrint(a, "model::{s}", .{relation.name});
+        if (relation.metadata.role == .module_constant) {
+            const id = ids.get(name) orelse continue;
+            listed.appendAssumeCapacity(.{
+                .entry = .{ .name = name, .description = "module constant" },
+                .constant = true,
+                .id = id,
+                .columns = &.{"value"},
+                .types = air.relations[id].columns,
+                .line = definitionLine(model, @intCast(model_id)),
+            });
+            continue;
+        }
         const entry: Entry = switch (relation.kind) {
             .relation => if (relation.choiceBits() != null) .{ .name = name, .description = "entity choice at its saved value", .needs = .assignment } else .{ .name = name, .description = "relation" },
             .minimize, .maximize => .{ .name = name, .description = try std.fmt.allocPrint(a, "objective ({t}), one value", .{relation.kind}), .needs = .assignment },
@@ -2034,7 +2157,26 @@ pub fn resolve(relations: []const Listed, name: []const u8) ?usize {
     return null;
 }
 
-pub fn unknownRelation(relations: []const Listed, name: []const u8, err: *std.Io.Writer) !void {
+fn unknownRelation(session: Session, relations: []const Listed, name: []const u8, err: *std.Io.Writer) !void {
+    const target = try Ast.parseExpression(session.a, try session.a.dupeSentinel(u8, name, 0));
+    if (target.errors.items.len == 0) {
+        const id = target.rootDecls()[0];
+        if (target.fullRead(id)) |read| {
+            if (read.arguments.len != 0) {
+                const family = target.getNodeSource(read.name);
+                try err.writeAll("Expected a table name, got a keyed expression.\n");
+                if (resolve(relations, family) != null)
+                    try err.print("Use `mica query {s}` for the table or `mica explain '{s}'` for one instance.\n", .{ family, name })
+                else
+                    try unknownRelation(session, relations, family, err);
+                return;
+            }
+        }
+    }
+    if (try saved_names.hint(session.a, session.model_tree, name, .table)) |hint| {
+        try err.print("`{s}` is not a queryable table.\nhelp: {s}\n", .{ name, hint });
+        return;
+    }
     try err.print("Unknown relation `{s}`.\n", .{name});
     const last = if (std.mem.lastIndexOf(u8, name, "::")) |at| name[at + 2 ..] else name;
     var shown: usize = 0;
@@ -2093,8 +2235,11 @@ pub fn matches(name: []const u8, prefixes: []const []const u8) bool {
 
 pub const sample_rows = 5;
 
+const Expression = struct { start: usize, text: []const u8 };
+
 /// Maps combined-source offsets back to the model or query file.
 pub const Located = struct {
+    expression: ?Expression = null,
     a: Allocator,
     request: Request,
     query: []const u8,
@@ -2124,12 +2269,20 @@ pub const Located = struct {
 
     fn label(self: Located, err: *std.Io.Writer, start: usize, end: usize, message: []const u8, kind: ModelDiagnostics.Kind) !void {
         if (start >= self.query_start) {
-            const local_start = start - self.query_start;
-            const local_end = end - self.query_start;
+            var local_start = start - self.query_start;
+            var local_end = end - self.query_start;
+            var source = self.query;
+            if (self.expression) |expr| {
+                if (local_start >= expr.start) {
+                    source = expr.text;
+                    local_start = @min(local_start - expr.start, source.len);
+                    local_end = @min(local_end - expr.start, source.len);
+                }
+            }
             return switch (kind) {
-                .err => SourceDiagnostic.render(err, self.query_path, self.query, local_start, local_end, message, self.request.color),
-                .note => SourceDiagnostic.render(err, self.query_path, self.query, local_start, local_end, try std.fmt.allocPrint(self.a, "note: {s}", .{message}), self.request.color),
-                .warning => SourceDiagnostic.renderWarning(err, self.query_path, self.query, local_start, local_end, message, self.request.color),
+                .err => SourceDiagnostic.render(err, self.query_path, source, local_start, local_end, message, self.request.color),
+                .note => SourceDiagnostic.render(err, self.query_path, source, local_start, local_end, try std.fmt.allocPrint(self.a, "note: {s}", .{message}), self.request.color),
+                .warning => SourceDiagnostic.renderWarning(err, self.query_path, source, local_start, local_end, message, self.request.color),
             };
         }
         if (start >= self.prelude_start) {

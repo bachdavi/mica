@@ -58,8 +58,8 @@ output amounts { for k in item { k, value: amount[k] } }
 ```
 
 ```sh
-mica build        # check the model without solving it
-mica build run    # solve it and print its outputs
+mica check    # validate the project without solving it
+mica run      # solve, print outputs and save the run
 ```
 
 `0..3` gives `item` the rows 0, 1 and 2. The head `k in item` asks for
@@ -68,9 +68,10 @@ one integer per item. The formula `value >= 2` bounds each integer.
 `amount[k]`. Minimizing the sum gives 6. The output binds `k` again,
 this time to print three rows with columns `k` and `value`, each value 2.
 
-For a single file, `mica run model.mica` prints outputs without saving a
-run. `mica build run` saves a run for `mica query`. `mica docs` prints the
-quick reference; `mica docs --full` prints this guide.
+Use `mica query amounts` to print the saved rows or `mica explain 'amount[1]'`
+to inspect one decision. Passing a file to `mica run model.mica` instead
+ignores project settings and saves nothing. `mica docs` prints the quick
+reference; `mica docs --full` prints this guide.
 
 ## Relations and definitions
 
@@ -995,9 +996,9 @@ minimize weighted { spend + 0.5 * units }
 ```
 
 An objective must ground to exactly one scalar. With several objectives,
-`mica build run` requires `.objective = "module::name"` in `mica.zon` (or a
-profile); it does not combine priorities
-or weights. With no objective it solves for feasibility.
+select one with `.objective = "module::name"` in `mica.zon` or a profile.
+`mica run --objective module::name` overrides that choice for one solve.
+Mica does not combine objectives. With none, it solves for feasibility.
 
 ## Expectations
 
@@ -1062,7 +1063,7 @@ expect light { weight <= 5.0 }
 expect takenAreLight { forall k where take[k] > 0.5 { exists w { (k, _, w) in item and w <= 3.0 } } }
 ```
 
-`mica build` analyzes them with the outputs, before anything is solved, and
+`mica check` analyzes them with the outputs, before anything is solved, and
 counts them (`5 expectations (4 after solving)`). A failing instance after
 solving is reported like one before (`expectation takenAreLight fails for
 k = 3`), as an error that makes the run fail; the run's results are saved either way. A run without a saved
@@ -1078,7 +1079,7 @@ not by its name.
 The `for` uses the same domains and filter as a quantifier. Omit it for a
 single summary. Bind intermediate expressions with `let` before the columns.
 Column types are inferred. `x,` means `x: x,`; a label never binds a variable. After the
-last solve finishes, `mica build run` evaluates every output, prints each as a
+last solve finishes, `mica run` evaluates every output, prints each as a
 table titled with its full name, and saves it as
 `.mica/runs/<run-id>/outputs/<name>.csv` (`::` becomes `.` in the file name).
 
@@ -1110,7 +1111,7 @@ module report {
   (infeasible, failed, time limit without a solution) decisions have no rows,
   while `solution::status`, `solution::diagnosis`, and
   `solution::<requirement>::inConflict` explain why.
-- `mica build` checks outputs with the rest of the model, before any data is
+- `mica check` checks outputs with the rest of the model, before any data is
   solved, so a mistake in an output never costs a solve.
 - A run snapshots the input tables its outputs read along with those its
   model reads, so `mica query` over the run sees the same data.
@@ -1425,7 +1426,7 @@ pick a format. Between `u8`, `u32`, `u64`, `u128`, `i32`, `i64`, `f32`, and
 | Same numeric type | Identity (floating input must be finite) |
 
 A value the target does not represent has no result (*Partial
-operations*); `mica build run` reports an error with the cast's source
+operations*); `mica run` reports an error with the cast's source
 location and the number of rows. `1.5 as i64` has none: round explicitly
 first, `std::math::round(x) as i64`. `9007199254740993 as f64` has none
 because it would lose precision; some larger even integers, such as
@@ -1465,7 +1466,7 @@ define ratio(i: i64, r: f64) { exists l, c { (i, l) in load and (i, c) in cap an
 define safe(i: i64, r: f64) { exists l, c { (i, l) in load and (i, c) in cap and c != 0.0 and r = l / c } }
 ```
 
-`mica build run` reports an error at each operation that had no result for
+`mica run` reports an error at each operation that had no result for
 some rows, with the count and relation, so missing rows are never silent.
 Outputs and `mica query` report them the same way: the tables are still
 printed, without those rows, and the command fails. A condition in the same
@@ -1845,11 +1846,10 @@ assumes. Names compare without case and separators.
 
 ## Project settings
 
-`mica build` and `mica build run` read their settings from `mica.zon`, found in the current
+`mica check` and `mica run` read their settings from `mica.zon`, found in the current
 directory or the nearest parent: that directory is the project directory, so
 commands work from any subdirectory. Paths in `mica.zon` are relative to it.
-`mica init` writes
-a commented starter. Without `mica.zon`, `mica build run` solves `src/model.mica` with
+`mica init` writes a commented starter. Without `mica.zon`, `mica run` solves `src/model.mica` with
 HiGHS and no external data. `mica config [--profile <name>]` prints the
 effective settings, and `mica config --help` describes each one.
 
@@ -1910,13 +1910,13 @@ effective settings, and `mica config --help` describes each one.
   requirements is solved again while they add constraint rows (see *Lazy
   requirements*); a run that still adds rows after this many solves fails.
 - `progress` (default `false`): draw live progress on standard error while
-  `mica build run` and `mica query` work. Every run records its progress
+  `mica run` and `mica query` work. Every run records its progress
   regardless, as JSON lines in `spans.jsonl` in its run directory
   (`query_spans.jsonl` for evaluations), one begin and one end event per step, so `tail -f` shows what a
   long run is doing. Stage spans report final row counts; rule spans count
   batches and rows before deduplication. Join spans include input bounds
   when known and actual build, probe and output row counts.
-- `profiles`: named overrides, selected with `mica build run --profile quick`.
+- `profiles`: named overrides, selected with `mica run --profile quick`.
   Each may set `description`, `model`, `include` (replacing the list),
   `external` (each of `duckdb` and `csv`
   replacing its list), `objective`, `solver`, `solver_options` (appended to
@@ -1925,7 +1925,7 @@ effective settings, and `mica config --help` describes each one.
 
 ## Saved runs
 
-Each `mica build run` reserves a numeric ID. The project database
+A project run reserves a numeric ID. The project database
 `.mica/mica.db` stores an immutable snapshot of the model, inputs, settings,
 results and diagnosis. Unchanged inputs and derived relations can share data
 blocks across snapshots. Reuse checks the highest published ID at run start
@@ -1946,8 +1946,8 @@ spans, solver options in `solver.options`, and the solver log (`highs.log`,
 or `gurobi.log` with Gurobi). Metadata records the
 input databases and CSV files by name and absolute path. Models with parse, analysis, or
 objective errors are reported without saving a run; later failures are saved,
-possibly without results. `mica build` reports those errors without
-solving; `--profile <name>` applies a profile as `build run` would.
+possibly without results. `mica check` reports those errors without
+solving; `--profile <name>` applies a profile as `run` would.
 `mica runs` lists saved runs (ID, start time in UTC, profile,
 status, objective, elapsed time, model files), oldest first, so the latest is
 last; `--status` and `--profile` filter it, and `mica runs <id|latest>`
@@ -1975,115 +1975,175 @@ and `--keep <n>` all but the newest n finished runs. Add `--artifacts` to
 remove only run directories and keep published snapshots queryable.
 After deleting runs, `mica clean` compacts the database unless another
 writer is active. `--artifacts` skips compaction.
-`mica query` explores the latest published run without solving again (see
-"Querying a saved run"); `--run <id|path>` selects a particular ID or the
-latest snapshot of another project database. Its assignment checks validate a saved
-assignment and its diagnosis explains infeasibility; neither proves optimality.
+
+`mica query` and `mica explain` use the **latest published snapshot**. This
+can differ from the last attempt in `mica runs`. Pass `--run <id>` to select
+a run or `--run <path>` to read the latest snapshot of another project database.
 
 ## Diagnostics
 
 ```sh
-mica build               # parse, analyze, and plan with the project settings
+mica check               # parse, analyze, and plan with the project settings
 mica fmt --check         # the project's model and its file modules
 mica fmt a.mica b.mica   # these files; --stdin formats stdin to stdout
 ```
 
-`mica build` and `mica build run` report parser, analyzer, and catalog
-errors and a missing or ambiguous objective before solving; `mica build`
-stops there. While
-grounding it reports operations without a result for some rows as errors
-(*Partial operations*) and warns about requirement instances
-that hold for no assignment, such as a bound on an empty sum or a body that
-reads a data row that does not exist: those make the model infeasible before
-solving. For investigating mica itself,
-`mica build --dump air` prints the analyzed IR and `--dump plan` the
+`mica check` checks syntax, types, data schemas and the choice of objective.
+`mica run` also grounds the model against the data. It reports undefined
+operations as errors (*Partial operations*) and warns about requirements that
+no assignment can satisfy. For example, a selected `forall` instance whose
+body needs a missing row makes the model infeasible. To inspect the compiler,
+`mica check --dump air` prints the analyzed IR and `--dump plan` the
 relational plan.
 
 Parser, analyzer, and catalog diagnostics show source excerpts and underlined
 tokens, with terminal color when available (`NO_COLOR` disables color).
 Standard output carries only command data: the output tables of
-`mica build run`, and what `mica query` prints (tables, `--csv`, `--jsonl`).
+`mica run` (tables or `--jsonl`) and `mica query` (tables, `--csv`, `--jsonl`).
 The run summary (run ID, status, objective) and diagnostics go to standard
-error, so `mica build run | grep ...` and `mica query --csv plan::make > make.csv`
+error, so `mica run | grep ...` and `mica query --csv plan::make > make.csv`
 see data alone. A reader that stops early (`| head`) does not fail a run.
 
-Saved artifacts contain typed variable keys, affine rows and coefficients, named
-roots, solver outcome, primal assignments when available, and source provenance.
-Everything about a saved run is read with `mica query`.
+Start with `mica query` for status, objective and counts. Use `mica explain`
+to inspect one decision, requirement or calculation. Use `mica query` to
+compare many rows or compute a new report.
+
+On a terminal, `mica query` shows the overview and opens `query>`. Enter
+submits a complete declaration or expression. Unfinished input continues
+on the next line. For example, enter each of these in turn:
+
+```text
+query> define days { 1; 2; 3 }
+Defined days.
+query> days
+query> 4
+query> 2 in days
+query> for d in days where d > 1 { d, square: d * d }
+query> std::sum { d for d in days }
+query> output r { status: solution::status }
+```
+
+The first line checks and remembers `days`. Entering `days` prints its rows.
+Literals, arithmetic and formulas return a single `value` column. The `for`
+projection prints two rows with columns `d` and `square`; the sum returns 6.
+None of these needs an `output` declaration at the prompt.
+
+Definitions are lazy. Redefining a name checks the
+whole session, so a failed edit keeps the previous definitions. Paste
+multiple rules for one name together. An explicit `output` program can
+read session definitions, but its own declarations last for that query only.
+
+Use `:show` to inspect session definitions and `:reset` to clear them.
+`:list [prefix]`, `:describe NAME` and `:overview` explore the session and
+saved run. Tab completes names, Ctrl-R recalls input, Ctrl-C cancels it,
+and Ctrl-D or `:quit` exits. Redirecting stdin or stdout gives just the
+overview. Use `--expr` or `--file` with explicit outputs for scripts.
 
 ### Explaining a saved run
 
-`mica explain` inspects the latest published snapshot. Specify `--run <id>`
-to use a different one. Give names as written in the model, with their
-module paths. Quote expressions in the shell.
+**Why does machine B make five widgets when A is faster?** Run the complete
+model from `mica docs` with `mica run`. Use the names from the model,
+including module paths. Quote expressions in the shell.
+
+If you forget a module, `mica explain capacity` suggests `plan::capacity`.
+It lists matching declarations rather than choosing one for you. Requirements
+are constraints, not tables: use `mica explain plan::capacity` to inspect
+the family or `mica query solution::plan::capacity::status` for a table of
+statuses.
 
 ```sh
-mica explain plan::make
-mica explain 'plan::make["widget", "A"]'
+mica explain 'plan::make["widget", "B"]'
 mica explain 'plan::capacity["A"]'
-mica explain '("widget", "B") in source::recipe'
-mica explain plan::hours --view grouped
-mica explain infeasibility
-mica explain
+mica explain 'plan::make["gizmo", "B"]'
 ```
 
-For a decision, inspect its bounds, saved value, objective coefficient and
-participating comparisons. For a requirement, brackets here select a grounded
-instance by its `forall` keys. Activity, bounds, slack and coefficients refer
-to the **normalized solver row**, which can differ from the source expression.
-An absent instance differs from a contradiction and from a decision set to
-zero. Without an assignment, values and slack are unavailable.
+B spends 15 hours on five widgets. A uses all 40 hours: four gizmos at
+five hours each and ten widgets at two hours each. The third command shows
+why the gizmos cannot move to B: `("gizmo", "B") in source::recipe` is false.
+There is **no decision** for that pair. A decision assigned zero would still
+have bounds and could participate in constraints.
 
-Objectives and cached affine calculations show the constant and largest terms
-by absolute contribution (coefficient without an assignment). Use `--view grouped`
-for totals by decision declaration. A run caches a bounded subset of unguarded
-named linear calculations, with coefficients rounded as for the solver.
-`--view source` evaluates expressions from the saved model instead. This can show
-operands, aggregate bindings, membership conditions or candidate witnesses.
-Evidence comes from separate projections; a failed condition can be examined
-even when another condition fails. A projection may require a large join.
+For a requirement, brackets select an instance by its `forall` keys.
+Activity, bounds, slack and coefficients describe the normalized solver row,
+which can differ from the source expression. Without a saved assignment,
+values and slack are unavailable. For an infeasible run, start with
+`mica explain infeasibility` to inspect the saved conflict and any proof.
 
-`--limit N` limits each displayed collection (default 10, range 1..100); `--depth N`
-limits expansion (default 2, maximum 16). Each run's display is capped at
-100 nodes. These are display limits, not timeouts.
-Without a target, `mica explain` accepts one target per line (up to 16,383
-bytes) until `quit` or EOF, reusing the loaded snapshot and
-indexes. `--jsonl` writes one JSON object per successful question.
-`--baseline <id>` includes the earlier explanation and the difference of
-numeric root values when both exist.
+#### Inspect a calculation
 
 ```sh
-mica explain 'plan::make["widget", "A"] >= 3' --resolve
+mica explain plan::totalHours                 # largest individual terms
+mica explain plan::totalHours --view grouped  # totals by decision declaration
+mica explain plan::totalHours --view source   # bindings of the original sum
 ```
 
-Only `--resolve` starts an alternative solve. It imposes the given condition
-using an isolated copy of the matrix for a simple numeric decision bound,
-or recompiles the saved model with an extra requirement against saved inputs
-for general conditions and lazy requirements. It uses the saved backend with
-default options. The resulting assignment does not replace the saved one.
-Compare statuses and bounds before interpreting an objective difference:
-two incumbents need not be two proven optima.
+All three describe the same 55 hours. The default ranks solver terms by
+absolute contribution, or by coefficient magnitude without an assignment.
+Runs also cache some named linear calculations with solver-rounded coefficients.
+The source view evaluates the saved expressions and can show operands,
+aggregate bindings and membership tests. It can repeat large joins, and
+rounding can make the last digits differ.
+
+For several questions, run `mica explain` without a target. The session
+reuses the snapshot and indexes. Enter expressions without shell quotes.
+Press Tab to complete a short name like `capacity` to `plan::capacity`.
+If several names match, Tab lists them. Enter continues an unfinished
+expression, and pasted blocks wait for Enter. Ctrl-C cancels the draft.
+Use Up/Down or Ctrl-R to recall questions from `~/.mica/explain.history`.
+Type `:help` for editing keys and `quit` or Ctrl-D to finish.
+
+Pipes and `--jsonl` read one target per line (up to 16,383 bytes) without
+the editor or history. For an agent, keep `mica explain --run ID --jsonl`
+open. Write one target and a newline, flush, then read one JSON line before
+choosing the next target. Each nonblank question gets a flushed reply with
+`run`, `target` and either `nodes` or `error`. An oversized line has a null
+target. Errors leave the session open. `quit` and EOF close it without a reply.
+`mica skill explain` prints the agent workflow and a Python example.
+
+Module-level `let` constants are scalar targets. `mica explain` evaluates
+their value; `mica query` shows it as a one-row table.
+
+`--limit N` bounds each collection (default 10, range 1..100); `--depth N`
+bounds expansion (default 2, range 0..16). Each run displays at most 100
+nodes. These limits bound output, not evaluation time.
+
+#### Test an alternative
+
+A binding constraint alone does not show the cost of changing a decision.
+What if A could make at most nine widgets?
+
+```sh
+mica explain 'plan::make["widget", "A"] <= 9.0' --resolve
+```
+
+The saved assignment fails the condition. The new optimum moves one widget
+from A to B, increasing the minimum from 55 to 56 hours. Without `--resolve`,
+`explain` only checks the condition against the saved assignment.
+
+`--resolve` takes one condition on the command line and leaves the saved run
+intact. It uses the saved backend with default options. Simple numeric bounds
+can reuse the matrix; general conditions and lazy requirements need a new
+grounding against saved inputs. Check both statuses and bounds before calling
+an objective difference a change in the optimum.
+
+To compare two **saved** runs instead, use `--baseline <id>` without
+`--resolve`. It shows both explanations and the difference when both
+top-level values are numeric.
 
 ### Querying a saved run
 
-The model's outputs answer the questions known in advance; `mica query`
-answers the rest without solving again. It evaluates Mica over a saved run
-with the same rules as outputs, but the run's model is in scope under the
-`model` module: `model::plan::make`, `model::source::machine`, and the
-model's own outputs, such as `model::report::taken`. Solve results live under
-`solution`, which a query names without `use solution;`: there both are
-top-level modules. Declare one or more outputs; projection labels become column
-headers. Expression names never collide with the model's, but expressions may
-not declare anything into `model` or `solution`, and may not declare decisions
-or requirements.
+Pass a relation name to print a table. For a custom report, use `--expr` or
+`--file` with one or more `output` declarations. Inside a query, `model::`
+contains the saved model, inputs, decisions and outputs. `solution::` contains
+solver results and needs no import. You can define helpers, but cannot add
+decisions, requirements or declarations to either reserved module.
 
 ```sh
-mica query                             # overview: status, objective, counts, next steps
-mica query --list [prefix...]          # every relation: typed columns, row count, meaning
-mica query --describe amount           # one relation: meaning, rows, definition, first rows
-mica query amount solution::diagnosis  # print whole relations by name
-mica query --expr 'output result { for k, v where (k, v) in model::amount and v > 2.0 { k, v } }'
-mica query --run <run-id> --jsonl --file report.mica
+mica query --list plan::
+mica query --describe plan::make
+mica query plan::production solution::plan::capacity::status
+mica query --expr 'output result { for p, m, u where (p, m, u) in model::plan::make and u > 5.0 { p, m, u } }'
+mica query --jsonl --file report.mica
 ```
 
 ```mica
@@ -2196,14 +2256,14 @@ database as it is now. `--jsonl` prints one object per row; `--csv` a single tab
 
 ### What-ifs
 
-A what-if is another run: put the change in its own file, add it to the model
-with a profile, and compare with the original run.
+To save a scenario or change input data, put the change in its own file and
+include it through a profile. Here is the nine-widget alternative as a saved run:
 
 ```mica
 // src/what_if.mica: at most 9 widgets on machine A (the quick reference's model).
 module what_if {
     use plan::make;
-    require fewerWidgetsOnA { exists u { ("widget", "A", u) in make and u <= 9.0 } }
+    require fewerWidgetsOnA { make["widget", "A"] <= 9.0 }
 }
 ```
 
@@ -2218,9 +2278,9 @@ it names the model's (`plan::make`). Its requirement is
 ```
 
 ```sh
-mica build run --profile what_if
+mica run --profile what_if
 mica query --baseline <original-run-id> solution::domainChange
-mica query --run <original-run-id> model::plan::totalHours
+mica explain --baseline <original-run-id> plan::totalHours
 ```
 
 #### Changing relations
@@ -2343,7 +2403,7 @@ computed. Integer and mixed-integer solves have no duals.
 
 ### Infeasibility diagnosis
 
-When a solve is infeasible, `mica build run` diagnoses it once and saves the result; only
+When a solve is infeasible, `mica run` diagnoses it once and saves the result; only
 cheap, bounded steps run:
 
 1. **Constant contradictions**: comparisons without decisions that are false,

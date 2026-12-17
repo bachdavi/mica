@@ -34,6 +34,8 @@ modules: []const []const u8,
 pub const File = struct {
     path: []const u8,
     text: []const u8,
+    /// Generated syntax enclosing a user expression; excluded from excerpts.
+    wrapper: ?struct { before: []const u8, after: []const u8 } = null,
     /// The module the file is (`data::inputs`); empty for a root file.
     module: []const u8 = "",
 };
@@ -54,7 +56,7 @@ pub fn init(a: Allocator, files: []const File) !SourceSet {
         path.* = file.path;
         module.* = file.module;
     }
-    if (files.len == 1 and files[0].module.len == 0) {
+    if (files.len == 1 and files[0].module.len == 0 and files[0].wrapper == null) {
         regions[0] = 0;
         starts[0] = 0;
         ends[0] = files[0].text.len;
@@ -71,9 +73,11 @@ pub fn init(a: Allocator, files: []const File) !SourceSet {
             depth += 1;
         };
         try combined.writer.print("// file: {s}\n", .{file.path});
+        if (file.wrapper) |wrapper| try combined.writer.writeAll(wrapper.before);
         start.* = combined.written().len;
         try combined.writer.writeAll(file.text);
         end.* = combined.written().len;
+        if (file.wrapper) |wrapper| try combined.writer.writeAll(wrapper.after);
         if (!std.mem.endsWith(u8, file.text, "\n")) try combined.writer.writeByte('\n');
         if (depth != 0) {
             for (0..depth) |i| try combined.writer.writeAll(if (i == 0) "}" else " }");
