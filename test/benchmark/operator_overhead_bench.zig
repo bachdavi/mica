@@ -178,54 +178,69 @@ fn run(comptime workload: Workload, comptime location: std.builtin.SourceLocatio
     bench.report("allocations: {d} per run, {d:.1} per operator", .{ counting.calls / repetitions, @as(f64, @floatFromInt(counting.calls)) / @as(f64, @floatFromInt(evaluated)) });
     bench.report("bytes: {d} per run, {d:.0} per operator", .{ counting.bytes / repetitions, @as(f64, @floatFromInt(counting.bytes)) / @as(f64, @floatFromInt(evaluated)) });
     bench.timing("evaluation", elapsed);
-    bench.report("time per operator: {d:.0} ns", .{@as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(evaluated))});
+    bench.info("time per operator: {d:.0} ns", .{@as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(evaluated))});
 }
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, uncommitted changes):
-//     depth=400 repetitions=20 batch=1024
-//     rules=405 operators=3212 result rows=7
-//     allocations: 10575 per run, 3.3 per operator
-//     bytes: 95218558 per run, 29645 per operator
-//     evaluation: 171.608 ms
-//     time per operator: 2671 ns
-//     (batch=16: 1979 bytes and 1160 ns per operator)
 test "benchmark: operator overhead, a chain of rules" {
-    try run(.chain, @src(), 3, 400);
+    try Bench.expect(@src(), benchOperatorOverheadAChainOfRules,
+        \\depth=400
+        \\repetitions=20
+        \\batch=1024
+        \\rules=405 operators=3212 result rows=7
+        \\allocations: 10817 per run, 3.4 per operator
+        \\bytes: 169349988 per run, 52724 per operator
+        \\evaluation: 167.161 ms
+    );
 }
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, uncommitted changes):
-//     depth=24 repetitions=20 batch=1024
-//     rules=4 operators=129 result rows=8
-//     allocations: 788 per run, 6.1 per operator
-//     bytes: 47956341 per run, 371755 per operator
-//     evaluation: 50.023 ms
-//     time per operator: 19389 ns
-//     (batch=16: 18105 bytes and 3436 ns per operator)
+fn benchOperatorOverheadAChainOfRules(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try run(.chain, benchmark_site, 3, 400);
+}
+
 test "benchmark: operator overhead, nested negations in one rule" {
-    try run(.nested, @src(), 3, 24);
+    try Bench.expect(@src(), benchOperatorOverheadNestedNegationsInOneRule,
+        \\depth=24
+        \\repetitions=20
+        \\batch=1024
+        \\rules=4 operators=129 result rows=8
+        \\allocations: 587 per run, 4.6 per operator
+        \\bytes: 17612168 per run, 136528 per operator
+        \\evaluation: 10.567 ms
+    );
 }
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, uncommitted changes):
-//     depth=24 repetitions=20 batch=1024
-//     rules=4 operators=59 result rows=8
-//     allocations: 130 per run, 2.2 per operator
-//     bytes: 5407875 per run, 91659 per operator
-//     evaluation: 5.544 ms
-//     time per operator: 4698 ns
-//     (batch=16: 3750 bytes and 1004 ns per operator)
+fn benchOperatorOverheadNestedNegationsInOneRule(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try run(.nested, benchmark_site, 3, 24);
+}
+
 test "benchmark: operator overhead, a wide join in one rule" {
-    try run(.wide, @src(), 3, 24);
+    try Bench.expect(@src(), benchOperatorOverheadAWideJoinInOneRule,
+        \\depth=24
+        \\repetitions=20
+        \\batch=1024
+        \\rules=4 operators=59 result rows=8
+        \\allocations: 143 per run, 2.4 per operator
+        \\bytes: 5884954 per run, 99745 per operator
+        \\evaluation: 5.600 ms
+    );
 }
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, uncommitted changes):
-//     depth=400 repetitions=20 batch=1024
-//     rules=8 operators=23 result rows=401
-//     allocations: 16923 per run, 735.8 per operator
-//     bytes: 78929259 per run, 3431707 per operator
-//     evaluation: 273.145 ms
-//     time per operator: 593793 ns
-//     (batch=16: 383784 bytes and 306524 ns per operator. Per round: 42
-//     allocations and 34 us; at batch=16, 58 and 18 us)
+fn benchOperatorOverheadAWideJoinInOneRule(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try run(.wide, benchmark_site, 3, 24);
+}
+
 test "benchmark: operator overhead, many fixpoint rounds" {
-    try run(.rounds, @src(), 4, 400);
+    try Bench.expect(@src(), benchOperatorOverheadManyFixpointRounds,
+        \\depth=400
+        \\repetitions=20
+        \\batch=1024
+        \\rules=8 operators=23 result rows=401
+        \\allocations: 14999 per run, 652.1 per operator
+        \\bytes: 63655189 per run, 2767617 per operator
+        \\evaluation: 193.116 ms
+    );
+}
+
+fn benchOperatorOverheadManyFixpointRounds(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try run(.rounds, benchmark_site, 4, 400);
 }

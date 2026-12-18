@@ -4,7 +4,7 @@
 # the branch gh-pages, folder / (root)).
 #
 # Builds what the site needs from this checkout (`zig build site`: mica.wasm,
-# the documentation page, the examples), then the site with the Zine that
+# the reference, the cheat sheet, the examples), then the site with the Zine that
 # highlights Mica (ZINE overrides its path), and pushes it as the branch's
 # only commit: old builds of mica.wasm do not pile up in the history.
 set -eu

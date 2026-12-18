@@ -28,13 +28,17 @@ fn unordered(gpa: std.mem.Allocator, rows: usize, labels: usize) !Relation {
     return relation;
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     rows=4000000
-//     sort and deduplicate: 526.338 ms
-//     throughput: 7599685 input rows/s; checksum=6329767143167504280
 test "benchmark: relation sort and deduplicate" {
+    try Bench.expect(@src(), benchRelationSortAndDeduplicate,
+        \\rows=4000000
+        \\sort and deduplicate: 375.653 ms
+        \\checksum=6329767143167504280
+    );
+}
+
+fn benchRelationSortAndDeduplicate(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 64, 4_000_000);
     var relation = try unordered(gpa, rows, 1_000);
@@ -48,20 +52,24 @@ test "benchmark: relation sort and deduplicate" {
     for (keys[0 .. keys.len - 1], keys[1..]) |a, b| try std.testing.expect(a < b);
     bench.timing("sort and deduplicate", elapsed);
     const seconds = @as(f64, @floatFromInt(@max(elapsed, 1))) / std.time.ns_per_s;
-    bench.report("throughput: {d:.0} input rows/s; checksum={d}", .{ @as(f64, @floatFromInt(rows)) / seconds, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(keys)) });
+    bench.report("checksum={d}", .{std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(keys))});
+    bench.info("throughput: {d:.0} input rows/s", .{@as(f64, @floatFromInt(rows)) / seconds});
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     rows=16000000
-//     entries=4, rows=16000000, bytes=320051816, checksum=13376536043653750016
-//     write: 188.736 ms
-//     open: 0.066 ms
-//     disk scan: 36.704 ms
-//     throughput: write 1617 MiB/s, scan 8316 MiB/s
 test "benchmark: database file write, open, and disk scan" {
+    try Bench.expect(@src(), benchDatabaseFileWriteOpenAndDiskScan,
+        \\rows=16000000
+        \\entries=4, rows=16000000, packed=320051816, stored=320051816, checksum=13376536043653750016
+        \\write: 51.874 ms
+        \\open: 0.647 ms
+        \\disk scan: 34.219 ms
+    );
+}
+
+fn benchDatabaseFileWriteOpenAndDiskScan(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 64, 16_000_000);
     const entries = 4;
@@ -123,21 +131,38 @@ test "benchmark: database file write, open, and disk scan" {
     bench.timing("open", opened);
     bench.timing("disk scan", streamed);
     const mib = @as(f64, @floatFromInt(unpacked)) / (1024.0 * 1024.0);
-    bench.report("logical throughput: write {d:.0} MiB/s, scan {d:.0} MiB/s", .{
+    bench.info("logical throughput: write {d:.0} MiB/s, scan {d:.0} MiB/s", .{
         mib / (@as(f64, @floatFromInt(@max(written, 1))) / std.time.ns_per_s),
         mib / (@as(f64, @floatFromInt(@max(streamed, 1))) / std.time.ns_per_s),
     });
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     rows=32000000
-//     rows=32000000, bytes=256000048, checksum=511999984000000
-//     disk scan: 20.187 ms
-//     throughput: scan 12094 MiB/s
 test "benchmark: u64 relation disk scan" {
+    try Bench.expect(@src(), benchU64RelationDiskScan,
+        \\rows=32000000
+        \\rows=32000000, bytes=256000048, blocks=3907, block bytes=65536, checksum=511999984000000
+        \\raw: 18.181 ms
+        \\database: 18.406 ms
+        \\probes=50000
+        \\uniform raw_file: reads=50000, checksum=798565799559
+        \\lookups: 25.254 ms
+        \\uniform database_point: reads=50000, checksum=798565799559
+        \\lookups: 25.428 ms
+        \\uniform database_window: reads=49987, checksum=798565799559
+        \\lookups: 201.775 ms
+        \\clustered raw_file: reads=49996, checksum=204559836
+        \\lookups: 19.841 ms
+        \\clustered database_point: reads=49996, checksum=204559836
+        \\lookups: 20.248 ms
+        \\clustered database_window: reads=1, checksum=204559836
+        \\lookups: 0.084 ms
+    );
+}
+
+fn benchU64RelationDiskScan(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 64, 32_000_000);
     const keys = try gpa.alloc(u64, rows);
@@ -179,7 +204,8 @@ test "benchmark: u64 relation disk scan" {
         std.mem.sort(Sample, runs, {}, Sample.less);
         const median = runs[1];
         const mib = @as(f64, @floatFromInt(logical_bytes)) / (1024 * 1024);
-        bench.report("{s} median: setup {d:.3} ms, batches {d:.3} ms, total {d:.3} ms ({d:.0} logical MiB/s)", .{
+        bench.timing(label, median.total);
+        bench.info("{s} median: setup {d:.3} ms, batches {d:.3} ms, total {d:.3} ms ({d:.0} logical MiB/s)", .{
             label,
             Bench.toMs(median.setup),
             Bench.toMs(median.total - median.setup),
@@ -215,7 +241,9 @@ test "benchmark: u64 relation disk scan" {
             const elapsed = bench.stop();
             try std.testing.expectEqual(sum, checksum);
             const ns = @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(probes.len));
-            bench.report("{s} {t}: {d:.1} ns/lookup, {d} reads", .{ pattern, mode, ns, cursor.column_reads });
+            bench.report("{s} {t}: reads={d}, checksum={d}", .{ pattern, mode, cursor.column_reads, checksum });
+            bench.timing("lookups", elapsed);
+            bench.info("{s} {t}: {d:.1} ns/lookup", .{ pattern, mode, ns });
         }
     }
 }

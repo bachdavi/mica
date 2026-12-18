@@ -9,6 +9,7 @@ const differential_fuzz = @import("fuzz/differential_fuzz.zig");
 const grammar_fuzz = @import("fuzz/grammar_fuzz.zig");
 const engine_fuzz = @import("fuzz/engine_fuzz.zig");
 const csv_fuzz = @import("fuzz/csv_fuzz.zig");
+const cache_fuzz = @import("fuzz/cache_fuzz.zig");
 const differential = @import("integration/differential.zig");
 const oracle = @import("integration/oracle.zig");
 const run_tests = @import("integration/run_tests.zig");
@@ -48,6 +49,7 @@ comptime {
         .engine_fuzz => {
             _ = engine_fuzz;
             _ = csv_fuzz;
+            _ = cache_fuzz;
         },
         .integration => {
             _ = differential;

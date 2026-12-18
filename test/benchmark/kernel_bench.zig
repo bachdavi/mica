@@ -76,7 +76,7 @@ fn measure(bench: *Bench, input: Input, kernel: []const u8, columns: []const u8,
     bench.timing("input + kernel", total);
     const kernel_ns = total -| baseline;
     bench.timing("kernel", kernel_ns);
-    bench.report("kernel throughput: {d:.0} rows/s", .{@as(f64, @floatFromInt(input.rows)) / (@as(f64, @floatFromInt(@max(kernel_ns, 1))) / std.time.ns_per_s)});
+    bench.info("kernel throughput: {d:.0} rows/s", .{@as(f64, @floatFromInt(input.rows)) / (@as(f64, @floatFromInt(@max(kernel_ns, 1))) / std.time.ns_per_s)});
 }
 
 /// `rows` rows (i, x): x is a fractional f64 in [0.5, 1.5).
@@ -134,70 +134,88 @@ fn mapReal(comptime location: std.builtin.SourceLocation, kernel: []const u8, sm
     try measure(&bench, input, kernel, "i, y", input.rows);
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=1000000
-//     input rows=1000000, result rows=1000000
-//     input (baseline): 36.845 ms
-//     input + kernel: 57.344 ms
-//     kernel: 20.499 ms
-//     kernel throughput: 48782670 rows/s
 test "benchmark: kernel math sqrt" {
-    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { (i, x) in input and y = std::math::sqrt(x) } }", 3_000, 1_000_000);
+    try Bench.expect(@src(), benchKernelMathSqrt,
+        \\rows=1000000
+        \\input rows=1000000, result rows=1000000
+        \\input (baseline): 17.124 ms
+        \\input + kernel: 24.143 ms
+        \\kernel: 7.019 ms
+    );
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=1000000
-//     input rows=1000000, result rows=1000000
-//     input (baseline): 36.366 ms
-//     input + kernel: 60.759 ms
-//     kernel: 24.393 ms
-//     kernel throughput: 40995648 rows/s
+fn benchKernelMathSqrt(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try mapReal(benchmark_site, "define result(i: i64, y: f64) { exists x { (i, x) in input and y = std::math::sqrt(x) } }", 3_000, 1_000_000);
+}
+
 test "benchmark: kernel math sin" {
-    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { (i, x) in input and y = std::math::sin(x) } }", 3_000, 1_000_000);
+    try Bench.expect(@src(), benchKernelMathSin,
+        \\rows=1000000
+        \\input rows=1000000, result rows=1000000
+        \\input (baseline): 16.796 ms
+        \\input + kernel: 28.011 ms
+        \\kernel: 11.216 ms
+    );
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=1000000
-//     input rows=1000000, result rows=1000000
-//     input (baseline): 35.830 ms
-//     input + kernel: 65.367 ms
-//     kernel: 29.537 ms
-//     kernel throughput: 33855365 rows/s
+fn benchKernelMathSin(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try mapReal(benchmark_site, "define result(i: i64, y: f64) { exists x { (i, x) in input and y = std::math::sin(x) } }", 3_000, 1_000_000);
+}
+
 test "benchmark: kernel math exp" {
-    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { (i, x) in input and y = std::math::exp(x) } }", 3_000, 1_000_000);
+    try Bench.expect(@src(), benchKernelMathExp,
+        \\rows=1000000
+        \\input rows=1000000, result rows=1000000
+        \\input (baseline): 16.897 ms
+        \\input + kernel: 30.768 ms
+        \\kernel: 13.871 ms
+    );
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=1000000
-//     input rows=1000000, result rows=1000000
-//     input (baseline): 37.467 ms
-//     input + kernel: 57.537 ms
-//     kernel: 20.070 ms
-//     kernel throughput: 49826849 rows/s
+fn benchKernelMathExp(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try mapReal(benchmark_site, "define result(i: i64, y: f64) { exists x { (i, x) in input and y = std::math::exp(x) } }", 3_000, 1_000_000);
+}
+
 test "benchmark: kernel f64 multiply" {
-    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { (i, x) in input and y = x * x } }", 3_000, 100_000_000);
+    try Bench.expect(@src(), benchKernelF64Multiply,
+        \\rows=100000000
+        \\input rows=100000000, result rows=100000000
+        \\input (baseline): 1877.120 ms
+        \\input + kernel: 2785.144 ms
+        \\kernel: 908.024 ms
+    );
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=1000000
-//     input rows=1000000, result rows=1000000
-//     input (baseline): 36.211 ms
-//     input + kernel: 58.030 ms
-//     kernel: 21.819 ms
-//     kernel throughput: 45832052 rows/s
+fn benchKernelF64Multiply(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try mapReal(benchmark_site, "define result(i: i64, y: f64) { exists x { (i, x) in input and y = x * x } }", 3_000, 100_000_000);
+}
+
 test "benchmark: kernel f64 divide" {
-    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { (i, x) in input and y = 1.0 / x } }", 3_000, 1_000_000);
+    try Bench.expect(@src(), benchKernelF64Divide,
+        \\rows=1000000
+        \\input rows=1000000, result rows=1000000
+        \\input (baseline): 17.468 ms
+        \\input + kernel: 25.109 ms
+        \\kernel: 7.641 ms
+    );
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=1000000
-//     input rows=1000000, result rows=1000000
-//     input (baseline): 36.546 ms
-//     input + kernel: 87.976 ms
-//     kernel: 51.430 ms
-//     kernel throughput: 19443889 rows/s
+fn benchKernelF64Divide(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try mapReal(benchmark_site, "define result(i: i64, y: f64) { exists x { (i, x) in input and y = 1.0 / x } }", 3_000, 1_000_000);
+}
+
 test "benchmark: kernel builtin pow" {
-    try mapReal(@src(), "define result(i: i64, y: f64) { exists x { (i, x) in input and y = std::math::pow(x, 2.5) } }", 3_000, 1_000_000);
+    try Bench.expect(@src(), benchKernelBuiltinPow,
+        \\rows=1000000
+        \\input rows=1000000, result rows=1000000
+        \\input (baseline): 17.556 ms
+        \\input + kernel: 44.584 ms
+        \\kernel: 27.028 ms
+    );
+}
+
+fn benchKernelBuiltinPow(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try mapReal(benchmark_site, "define result(i: i64, y: f64) { exists x { (i, x) in input and y = std::math::pow(x, 2.5) } }", 3_000, 1_000_000);
 }
 
 fn mapInteger(comptime location: std.builtin.SourceLocation, kernel: []const u8, smoke: u64, rows: u64) !void {
@@ -210,60 +228,75 @@ fn mapInteger(comptime location: std.builtin.SourceLocation, kernel: []const u8,
     try measure(&bench, .{ .definition = definition, .columns = "i", .rows = count }, kernel, "i, y", count);
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=1000000
-//     input rows=1000000, result rows=1000000
-//     input (baseline): 5.206 ms
-//     input + kernel: 24.805 ms
-//     kernel: 19.599 ms
-//     kernel throughput: 51022577 rows/s
 test "benchmark: kernel i64 multiply" {
-    try mapInteger(@src(), "define result(i: i64, y: i64) { i in input and y = i * 3 }", 3_000, 1_000_000);
+    try Bench.expect(@src(), benchKernelI64Multiply,
+        \\rows=1000000
+        \\input rows=1000000, result rows=1000000
+        \\input (baseline): 10.053 ms
+        \\input + kernel: 15.662 ms
+        \\kernel: 5.609 ms
+    );
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=1000000
-//     input rows=1000000, result rows=1000000
-//     input (baseline): 5.049 ms
-//     input + kernel: 24.274 ms
-//     kernel: 19.225 ms
-//     kernel throughput: 52016506 rows/s
+fn benchKernelI64Multiply(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try mapInteger(benchmark_site, "define result(i: i64, y: i64) { i in input and y = i * 3 }", 3_000, 1_000_000);
+}
+
 test "benchmark: kernel i64 divide" {
-    try mapInteger(@src(), "define result(i: i64, y: i64) { i in input and y = i / 7 }", 3_000, 1_000_000);
+    try Bench.expect(@src(), benchKernelI64Divide,
+        \\rows=1000000
+        \\input rows=1000000, result rows=1000000
+        \\input (baseline): 9.959 ms
+        \\input + kernel: 15.782 ms
+        \\kernel: 5.823 ms
+    );
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=1000000
-//     input rows=1000000, result rows=1000000
-//     input (baseline): 5.639 ms
-//     input + kernel: 24.773 ms
-//     kernel: 19.134 ms
-//     kernel throughput: 52262875 rows/s
+fn benchKernelI64Divide(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try mapInteger(benchmark_site, "define result(i: i64, y: i64) { i in input and y = i / 7 }", 3_000, 1_000_000);
+}
+
 test "benchmark: kernel i64 remainder" {
-    try mapInteger(@src(), "define result(i: i64, y: i64) { i in input and y = i % 7 }", 3_000, 1_000_000);
+    try Bench.expect(@src(), benchKernelI64Remainder,
+        \\rows=1000000
+        \\input rows=1000000, result rows=1000000
+        \\input (baseline): 10.014 ms
+        \\input + kernel: 15.664 ms
+        \\kernel: 5.650 ms
+    );
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=1000000
-//     input rows=1000000, result rows=1000000
-//     input (baseline): 5.049 ms
-//     input + kernel: 36.942 ms
-//     kernel: 31.893 ms
-//     kernel throughput: 31355170 rows/s
+fn benchKernelI64Remainder(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try mapInteger(benchmark_site, "define result(i: i64, y: i64) { i in input and y = i % 7 }", 3_000, 1_000_000);
+}
+
 test "benchmark: kernel conversion i64 to f64" {
-    try mapInteger(@src(), "define result(i: i64, y: f64) { i in input and y = i as f64 }", 3_000, 1_000_000);
+    try Bench.expect(@src(), benchKernelConversionI64ToF64,
+        \\rows=1000000
+        \\input rows=1000000, result rows=1000000
+        \\input (baseline): 10.110 ms
+        \\input + kernel: 17.741 ms
+        \\kernel: 7.631 ms
+    );
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=1000000
-//     input rows=1000000, result rows=250000
-//     input (baseline): 37.280 ms
-//     input + kernel: 39.123 ms
-//     kernel: 1.843 ms
-//     kernel throughput: 542532073 rows/s
+fn benchKernelConversionI64ToF64(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try mapInteger(benchmark_site, "define result(i: i64, y: f64) { i in input and y = i as f64 }", 3_000, 1_000_000);
+}
+
 test "benchmark: kernel comparison filter" {
+    try Bench.expect(@src(), benchKernelComparisonFilter,
+        \\rows=1000000
+        \\input rows=1000000, result rows=250000
+        \\input (baseline): 17.359 ms
+        \\input + kernel: 14.562 ms
+        \\kernel: 0.000 ms
+    );
+}
+
+fn benchKernelComparisonFilter(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const input = try reals(gpa, bench.parameter("rows", 3_000, 1_000_000));
     defer gpa.free(input.definition);
@@ -282,31 +315,37 @@ fn stringPredicate(comptime location: std.builtin.SourceLocation, kernel: []cons
     try measure(&bench, input, kernel, "i", countStrings(input.rows, predicate));
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=500000
-//     input rows=500000, result rows=22886
-//     input (baseline): 62.556 ms
-//     input + kernel: 66.816 ms
-//     kernel: 4.261 ms
-//     kernel throughput: 117357118 rows/s
 test "benchmark: kernel string contains" {
-    try stringPredicate(@src(), "define result(i: i64) { exists s { (i, s) in input and std::string::contains(s, \"77\") } }", struct {
+    try Bench.expect(@src(), benchKernelStringContains,
+        \\rows=500000
+        \\input rows=500000, result rows=22886
+        \\input (baseline): 44.219 ms
+        \\input + kernel: 46.204 ms
+        \\kernel: 1.985 ms
+    );
+}
+
+fn benchKernelStringContains(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try stringPredicate(benchmark_site, "define result(i: i64) { exists s { (i, s) in input and std::string::contains(s, \"77\") } }", struct {
         fn f(s: []const u8) bool {
             return std.mem.indexOf(u8, s, "77") != null;
         }
     }.f);
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=500000
-//     input rows=500000, result rows=19806
-//     input (baseline): 62.186 ms
-//     input + kernel: 78.455 ms
-//     kernel: 16.269 ms
-//     kernel throughput: 30734082 rows/s
 test "benchmark: kernel string like" {
+    try Bench.expect(@src(), benchKernelStringLike,
+        \\rows=500000
+        \\input rows=500000, result rows=19806
+        \\input (baseline): 44.014 ms
+        \\input + kernel: 58.252 ms
+        \\kernel: 14.239 ms
+    );
+}
+
+fn benchKernelStringLike(comptime benchmark_site: std.builtin.SourceLocation) !void {
     // Some 1, then any digit, then 3, anywhere: `%` restarts on mismatch.
-    try stringPredicate(@src(), "define result(i: i64) { exists s { (i, s) in input and std::string::like(s, \"%1_3%\") } }", struct {
+    try stringPredicate(benchmark_site, "define result(i: i64) { exists s { (i, s) in input and std::string::like(s, \"%1_3%\") } }", struct {
         fn f(s: []const u8) bool {
             if (s.len < 3) return false;
             for (0..s.len - 2) |at| if (s[at] == '1' and s[at + 2] == '3') return true;
@@ -315,31 +354,37 @@ test "benchmark: kernel string like" {
     }.f);
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=500000
-//     input rows=500000, result rows=5556
-//     input (baseline): 61.686 ms
-//     input + kernel: 62.302 ms
-//     kernel: 0.616 ms
-//     kernel throughput: 811907105 rows/s
 test "benchmark: kernel string startsWith" {
-    try stringPredicate(@src(), "define result(i: i64) { exists s { (i, s) in input and std::string::startsWith(s, \"12\") } }", struct {
+    try Bench.expect(@src(), benchKernelStringStartsWith,
+        \\rows=500000
+        \\input rows=500000, result rows=5556
+        \\input (baseline): 44.690 ms
+        \\input + kernel: 43.260 ms
+        \\kernel: 0.000 ms
+    );
+}
+
+fn benchKernelStringStartsWith(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try stringPredicate(benchmark_site, "define result(i: i64) { exists s { (i, s) in input and std::string::startsWith(s, \"12\") } }", struct {
         fn f(s: []const u8) bool {
             return std.mem.startsWith(u8, s, "12");
         }
     }.f);
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=500000
-//     input rows=500000, result rows=500000
-//     input (baseline): 60.469 ms
-//     input + kernel: 76.680 ms
-//     kernel: 16.211 ms
-//     kernel throughput: 30843970 rows/s
 test "benchmark: kernel builtin string length" {
+    try Bench.expect(@src(), benchKernelBuiltinStringLength,
+        \\rows=500000
+        \\input rows=500000, result rows=500000
+        \\input (baseline): 45.262 ms
+        \\input + kernel: 52.564 ms
+        \\kernel: 7.303 ms
+    );
+}
+
+fn benchKernelBuiltinStringLength(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const input = try strings(gpa, bench.parameter("rows", 3_000, 500_000));
     defer gpa.free(input.definition);
@@ -363,66 +408,81 @@ fn reduce(comptime location: std.builtin.SourceLocation, comptime aggregate: []c
     try measure(&bench, input, kernel, "g, t", group_count);
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=500000
-//     groups=16
-//     input rows=500000, result rows=16
-//     input (baseline): 20.513 ms
-//     input + kernel: 59.378 ms
-//     kernel: 38.865 ms
-//     kernel throughput: 12865059 rows/s
 test "benchmark: kernel reduce f64 sum few groups" {
+    try Bench.expect(@src(), benchKernelReduceF64SumFewGroups,
+        \\rows=500000
+        \\groups=16
+        \\input rows=500000, result rows=16
+        \\input (baseline): 9.861 ms
+        \\input + kernel: 12.687 ms
+        \\kernel: 2.826 ms
+    );
+}
+
+fn benchKernelReduceF64SumFewGroups(comptime benchmark_site: std.builtin.SourceLocation) !void {
     // Fractional values: every group total spills to the exact slow path.
-    try reduce(@src(), "sum", 3_000, 500_000, 16);
+    try reduce(benchmark_site, "sum", 3_000, 500_000, 16);
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=500000
-//     groups=50000
-//     input rows=500000, result rows=50000
-//     input (baseline): 20.799 ms
-//     input + kernel: 53.395 ms
-//     kernel: 32.597 ms
-//     kernel throughput: 15338894 rows/s
 test "benchmark: kernel reduce f64 sum many groups" {
-    try reduce(@src(), "sum", 3_000, 500_000, 50_000);
+    try Bench.expect(@src(), benchKernelReduceF64SumManyGroups,
+        \\rows=500000
+        \\groups=50000
+        \\input rows=500000, result rows=50000
+        \\input (baseline): 9.671 ms
+        \\input + kernel: 33.850 ms
+        \\kernel: 24.179 ms
+    );
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=500000
-//     groups=1000
-//     input rows=500000, result rows=1000
-//     input (baseline): 20.539 ms
-//     input + kernel: 58.862 ms
-//     kernel: 38.323 ms
-//     kernel throughput: 13047080 rows/s
+fn benchKernelReduceF64SumManyGroups(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try reduce(benchmark_site, "sum", 3_000, 500_000, 50_000);
+}
+
 test "benchmark: kernel reduce f64 avg" {
-    try reduce(@src(), "avg", 3_000, 500_000, 1_000);
+    try Bench.expect(@src(), benchKernelReduceF64Avg,
+        \\rows=500000
+        \\groups=1000
+        \\input rows=500000, result rows=1000
+        \\input (baseline): 9.937 ms
+        \\input + kernel: 16.102 ms
+        \\kernel: 6.165 ms
+    );
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=500000
-//     groups=1000
-//     input rows=500000, result rows=1000
-//     input (baseline): 20.340 ms
-//     input + kernel: 56.056 ms
-//     kernel: 35.716 ms
-//     kernel throughput: 13999263 rows/s
+fn benchKernelReduceF64Avg(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try reduce(benchmark_site, "avg", 3_000, 500_000, 1_000);
+}
+
 test "benchmark: kernel reduce f64 min" {
-    try reduce(@src(), "min", 3_000, 500_000, 1_000);
+    try Bench.expect(@src(), benchKernelReduceF64Min,
+        \\rows=500000
+        \\groups=1000
+        \\input rows=500000, result rows=1000
+        \\input (baseline): 9.675 ms
+        \\input + kernel: 12.914 ms
+        \\kernel: 3.239 ms
+    );
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=500000
-//     groups=1000
-//     input rows=500000, result rows=1000
-//     input (baseline): 20.476 ms
-//     input + kernel: 47.935 ms
-//     kernel: 27.459 ms
-//     kernel throughput: 18208912 rows/s
+fn benchKernelReduceF64Min(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try reduce(benchmark_site, "min", 3_000, 500_000, 1_000);
+}
+
 test "benchmark: kernel reduce count" {
+    try Bench.expect(@src(), benchKernelReduceCount,
+        \\rows=500000
+        \\groups=1000
+        \\input rows=500000, result rows=1000
+        \\input (baseline): 9.750 ms
+        \\input + kernel: 12.764 ms
+        \\kernel: 3.014 ms
+    );
+}
+
+fn benchKernelReduceCount(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 3_000, 500_000);
     const groups = bench.parameter("groups", 10, 1_000);
@@ -433,17 +493,20 @@ test "benchmark: kernel reduce count" {
     try measure(&bench, input, kernel, "g, n", groups);
 }
 
-// Reference (2026-11-27, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=500000
-//     groups=1000
-//     input rows=500000, result rows=1000
-//     input (baseline): 11.321 ms
-//     input + kernel: 42.791 ms
-//     kernel: 31.470 ms
-//     kernel throughput: 15888211 rows/s
 test "benchmark: kernel reduce i64 sum" {
+    try Bench.expect(@src(), benchKernelReduceI64Sum,
+        \\rows=500000
+        \\groups=1000
+        \\input rows=500000, result rows=1000
+        \\input (baseline): 6.910 ms
+        \\input + kernel: 10.001 ms
+        \\kernel: 3.091 ms
+    );
+}
+
+fn benchKernelReduceI64Sum(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 3_000, 500_000);
     const groups = bench.parameter("groups", 10, 1_000);

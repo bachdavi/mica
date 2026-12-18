@@ -15,7 +15,7 @@ pub const terms = "explain/terms/";
 
 /// Only retain compact families, never a trace of every intermediate. Bound
 /// both the number of keys and the total term count across the whole run.
-pub fn stage(gpa: Allocator, db: *DatabaseFile, plan: *const Plan, state: *const Database, grounding: *const Grounding) !void {
+pub fn stage(gpa: Allocator, db: *DatabaseFile, plan: *const Plan, state: *const Database, grounding: *const Grounding, fingerprint: ?DatabaseFile.Fingerprint) !void {
     var remaining: usize = 2_000_000;
     var keys: usize = 16_384;
     for (plan.relations, state.relations) |def, *data| {
@@ -32,14 +32,14 @@ pub fn stage(gpa: Allocator, db: *DatabaseFile, plan: *const Plan, state: *const
                 if (count > remaining) break;
             }
             if (count == 0 or count > remaining) continue;
-            try save(gpa, db, def.name, data, forms, grounding, count);
+            try save(gpa, db, def.name, data, forms, grounding, count, fingerprint);
             remaining -= count;
             keys -= forms.len;
         }
     }
 }
 
-fn save(gpa: Allocator, db: *DatabaseFile, name: []const u8, data: *const Relation, forms: []const u64, g: *const Grounding, count: usize) !void {
+fn save(gpa: Allocator, db: *DatabaseFile, name: []const u8, data: *const Relation, forms: []const u64, g: *const Grounding, count: usize, fingerprint: ?DatabaseFile.Fingerprint) !void {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
@@ -75,12 +75,12 @@ fn save(gpa: Allocator, db: *DatabaseFile, name: []const u8, data: *const Relati
     }
     try index.sortAndDeduplicate(gpa);
     try index.freeze(gpa);
-    try db.stage(try std.mem.concat(a, u8, &.{ prefix, name }), &index, null);
+    try db.stage(try std.mem.concat(a, u8, &.{ prefix, name }), &index, fingerprint);
     var table = try Relation.init(gpa, &.{ .u32, .u32, .f64 });
     defer table.deinit(gpa);
     try table.appendBatch(gpa, .{ .columns = &.{ .{ .u32 = positions }, .{ .u32 = cols }, .{ .f64 = coefficients } }, .row_count = count });
     // The position column is strictly increasing by construction.
     table.sorted_unique = true;
     try table.freeze(gpa);
-    try db.stage(try std.mem.concat(a, u8, &.{ terms, name }), &table, null);
+    try db.stage(try std.mem.concat(a, u8, &.{ terms, name }), &table, fingerprint);
 }

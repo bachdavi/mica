@@ -73,6 +73,11 @@ to inspect one decision. Passing a file to `mica run model.mica` instead
 ignores project settings and saves nothing. `mica docs` prints the quick
 reference; `mica docs --full` prints this guide.
 
+In the playground, select **First model** and press **Run** (Ctrl+Enter).
+The browser runs one file with HiGHS. Edit a bound and run it again to see
+the output and log change. Use a local project for external files, saved
+runs, `query` and `explain`. **Share** puts the model text in the link.
+
 ## Relations and definitions
 
 ### Literal rows
@@ -1188,6 +1193,29 @@ require skip { level != 4 and not (level > 8) }
 minimize cost { sum { start[j] for j } + sum { open[w] for w } - level }
 ```
 
+### Controlling binaries
+
+This playground example charges a fixed cost to open a depot. The demand
+can also be met by an expensive courier. At three units, opening the depot
+costs less. Change `demand` to `1.0` and the cheapest solution uses the courier.
+
+```mica
+let demand: f64 = 3.0;
+expect validDemand { demand >= 0.0 }
+choose opened -> binary;
+choose shipped -> (units: continuous) { units >= 0.0 and units <= 10.0 }
+choose courier -> (units: continuous) { units >= 0.0 }
+require link { opened >= 1 or shipped <= 0.0 }
+require service { shipped + courier >= demand }
+minimize cost { 5.0 * opened + shipped + 4.0 * courier }
+output dispatch { opened, shipped, courier, used: shipped > 0.0 }
+```
+
+After `mica run` in a project, try `mica explain link` and `mica explain opened`.
+At `opened = 1` the first alternative holds and the zero-shipment limit
+is inactive. The positive shipment does not violate `link`. Use
+`mica query solution::indicators` to see both alternatives together.
+
 In general the solver gets one binary indicator per alternative and a row that one of
 them is on; each row of an alternative is relaxed by a big-M term that
 switches it off when its indicator is off. An alternative that fixes one
@@ -1894,6 +1922,12 @@ effective settings, and `mica config --help` describes each one.
   model has several.
 - `solver`: `.gurobi` solves with an installed, licensed Gurobi (found through
   `GUROBI_HOME` or the default install directory) instead of HiGHS.
+- `warm_start` (default `true`): offer a recent saved primal assignment
+  as a hint when the ordered variables match, even after a constraint or
+  objective edit. The solver can reject the hint. Mica still solves,
+  verifies and saves a fresh result; tied optima can differ. In-memory
+  runs and models with lazy requirements skip this step. Set
+  `.warm_start = false` for a cold solve without disabling relation reuse.
 - `solver_options`: backend options as `name=value`, applied in order, e.g.
   `time_limit=60` or `mip_rel_gap=0.01` for HiGHS, `TimeLimit=60` or
   `MIPGap=0.01` for Gurobi. A feasible solution found at such a limit still
@@ -1919,7 +1953,7 @@ effective settings, and `mica config --help` describes each one.
 - `profiles`: named overrides, selected with `mica run --profile quick`.
   Each may set `description`, `model`, `include` (replacing the list),
   `external` (each of `duckdb` and `csv`
-  replacing its list), `objective`, `solver`, `solver_options` (appended to
+  replacing its list), `objective`, `solver`, `warm_start`, `solver_options` (appended to
   the base options when the solver is unchanged), `solver_files`,
   `keep_runs`, `max_rounds`, and `progress`.
 
@@ -1959,7 +1993,9 @@ For a published run, `mica runs <id>` also reports reused relations, bytes
 and skipped evaluation stages. `mica runs --relations [id|latest]` lists
 each persisted relation's rows, bytes and version (the ID that originally
 wrote it, even if that run was later removed). It defaults to the latest
-published snapshot. Reusing storage need not skip computation: DuckDB
+published snapshot. When the model, input snapshot and indicator policy
+match the previous run, Mica can reuse the grounded solver model. It still
+solves again. Lazy requirements need fresh grounding state, and DuckDB
 inputs are read again to check for changes.
 
 `mica runs --storage` scans all published catalogs. Logical bytes count each
@@ -2012,7 +2048,7 @@ On a terminal, `mica query` shows the overview and opens `query>`. Enter
 submits a complete declaration or expression. Unfinished input continues
 on the next line. For example, enter each of these in turn:
 
-```text
+```
 query> define days { 1; 2; 3 }
 Defined days.
 query> days
@@ -2098,7 +2134,16 @@ open. Write one target and a newline, flush, then read one JSON line before
 choosing the next target. Each nonblank question gets a flushed reply with
 `run`, `target` and either `nodes` or `error`. An oversized line has a null
 target. Errors leave the session open. `quit` and EOF close it without a reply.
-`mica skill explain` prints the agent workflow and a Python example.
+`mica skill` prints the modeling workflow. `mica skill explain` prints the
+saved-run workflow and a Python example. Both accept the same install flags.
+`mica skill explain --install` installs or updates `/explain` for Claude Code.
+Use `--agent opencode` for the OpenCode skill and slash command or
+`--agent codex` for the `$explain` skill. Add `--local` to install in the
+current directory instead of your home directory.
+
+Explain a binary decision to see which requirements it controls. Explain a
+requirement instance to see each switch, its activation value and the comparison
+before any big-M relaxation. Use `--depth 3` to follow both steps from a binary.
 
 Module-level `let` constants are scalar targets. `mica explain` evaluates
 their value; `mica query` shows it as a one-row table.
@@ -2183,7 +2228,7 @@ parameters.
 | `status in solution::status` | Solver status, e.g. `"optimal"`, `"infeasible"`. |
 | `value in solution::objective` | Saved value of the selected objective; no row if none. |
 | `round in solution::round` | Number of solves of the run: 1, or more when lazy requirements added instances between them. |
-| `(name, value) in solution::metric` | Recorded solver metrics: `best_bound`, `mip_gap`, `solve_seconds`, `grounding_seconds` (wall time to ground the model, summed over the solves of lazy requirements), `simplex_iterations`, `ipm_iterations`, `crossover_iterations`, `pdlp_iterations`, `mip_nodes`; the final check `verification_violations` (rows, bounds and integrality violated beyond the assignment-check tolerances) and, for LPs, `verification_dual_violations` (only those available). |
+| `(name, value) in solution::metric` | Recorded metrics: `best_bound`, `mip_gap`, `solve_seconds`, `grounding_seconds` (wall time to ground the model across all rounds), `simplex_iterations`, `ipm_iterations`, `crossover_iterations`, `pdlp_iterations`, `mip_nodes`, `solver_warnings`, `solver_warnings_dropped`, `verification_violations` (rows, bounds, integrality and disjunctions) and `verification_dual_violations` for LPs. Only available metrics appear. |
 | `(keys..., status) in solution::<requirement>::status` | `"violated"`, `"binding"`, or `"slack"` per instance, with the assignment-check tolerances (absolute 1e-6, relative 1e-9); violated wins over binding. |
 | `(keys..., slack) in solution::<requirement>::slack` | Tightest normalized slack over the instance's comparisons; negative when violated, about 0 for satisfied equalities. |
 | `(keys..., index, activity, bound, limit) in solution::<requirement>::comparison` | Each grounded comparison of the instance (`index` from 0): its activity and one row per finite bound (`bound` is `"lower"` or `"upper"`), in normalized units. |
@@ -2200,6 +2245,10 @@ parameters.
 | `(kind, name, keys, bound) in solution::iis` | A minimal conflicting set of the LP relaxation: requirement comparison bounds and decision bounds (`kind` is `"requirement"` or `"decision"`). Computed only when queried; the reduction stops after 10 s with a note. |
 | `(name, failures) in solution::checks` | Assignment checks of a run with a saved assignment, the same checks that verify every solve: `decisions` (bounds, integrality), `requirements` (violated instances), `objective` (recomputed value differs from the saved one). |
 | `(name, keys, column, value, problem) in solution::invalidDecision` | Decision values outside their bounds or not integral (`problem` is `"bounds"` or `"integrality"`; integrality within 1e-5). |
+| `(name, keys, slack) in solution::violations` | One row per violated requirement instance, with signed slack. |
+| `(id, kind, name, keys, index, excess) in solution::verificationFailures` | One row per primal failure beyond tolerance. Zero-based `index` identifies a matrix column (`lower_bound`, `upper_bound`, `integrality`), matrix row (`constraint`) or root (`alternative`). |
+| `(requirement, keys, alternative, column, origin, controller, controllerKeys, activeWhen, value, active, excess) in solution::indicators` | One row per logical alternative. `column` identifies its binary (`decision` or generated `indicator`); `activeWhen` is true for activation at 1. `active` uses the 0.5 threshold. `excess` tests the original branch even if inactive. |
+| `(id, round, category, message, occurrences) in solution::solverWarnings` | Solver messages captured by callback, grouped by solve round and message. Available even without an assignment. |
 | `(name, keys, column) in solution::disconnected` | Decision columns the solve cannot depend on: no constraint path to the selected objective (so also every column in no comparison and no objective), or, for feasibility models, in no comparison (computed when queried). |
 | `(name, keys, satisfied) in solution::constant` | Grounded comparisons without decisions, and whether they hold. |
 | `(name, keys) in solution::emptyRequirement` | Requirement instances without comparisons. |
@@ -2247,6 +2296,8 @@ queries use the complete model in the quick reference.
 | Question | Expression |
 |---|---|
 | Nonzero decisions | `for k, value where (k, value) in model::amount and value > 0.0 { k, value }` |
+| Number of failed primal checks | `std::count { for id where (id, _, _, _, _, _) in solution::verificationFailures }` |
+| Violated instances across all requirements | `for (name, keys, slack) in solution::violations { name, keys, slack }` |
 | Instance counts of one requirement by status | `for status where status = "violated" or status = "binding" or status = "slack" { status, n: std::count { for k where (k, status) in solution::plan::capacity::status } }` |
 | Violated instances of one requirement | `for k, slack where (k, "violated") in solution::plan::capacity::status and (k, slack) in solution::plan::capacity::slack { k, slack }` |
 | Binding instances of one requirement | `for k where (k, "binding") in solution::plan::capacity::status { k }` |
@@ -2255,8 +2306,8 @@ queries use the complete model in the quick reference.
 | LP shadow prices / reduced costs | `for k, p where (k, p) in solution::plan::capacity::shadowPrice { k, p }`, `(p, m, r) in solution::plan::make::reducedCost` |
 
 `_` is handy for unused columns: `(k, _, activity, _, _) in solution::plan::capacity::comparison`.
-Counts across all requirements (violated, binding, slack) are in the overview
-`mica query` prints and in `solution::checks`.
+The `mica query` overview counts violated, binding and slack instances.
+`solution::checks` counts failures only, grouping them by what was checked.
 Status and slack relations have no rows without a saved assignment; LP
 relations have no rows for MIPs or runs without saved duals. Conflict
 relations have rows only for infeasible runs. Requirements themselves are not
@@ -2398,6 +2449,18 @@ bounds, non-integral, or missing (`decisions`, detailed in
 (`requirements`), and a recomputed selected objective that differs from the
 saved one (`objective`). A requirement instance is binding if any of its
 comparisons is binding; violations take precedence.
+
+`mica query solution::violations` lists the affected instances. For the exact
+count in `verification_violations`, use `mica query solution::verificationFailures`.
+One instance may fail several rows and also fail the check that at least one
+alternative holds as stated. Inactive native rows are skipped. A decision can
+fail both bounds and integrality. Objective and dual checks are separate.
+
+Solver warnings alone do not establish a violation. `solver_warnings` counts
+all occurrences, including drops. Mica keeps up to 64 distinct round/message
+pairs of at most 1024 bytes each. `solver_warnings_dropped` records any
+overflow or invalid text. Older snapshots without `solver_warnings` have no
+capture record. Querying a snapshot does not read solver logs.
 
 ### Solver results and sensitivity
 

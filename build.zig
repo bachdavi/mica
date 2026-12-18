@@ -23,6 +23,7 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "profiling_page_faults", b.option(bool, "profiling_page_faults", "Collect per-span minor page faults") orelse false);
     const filters = b.option([]const []const u8, "test-filter", "Run tests matching a filter") orelse &.{};
     const bench_smoke = b.option(bool, "bench-smoke", "Run benchmarks with small inputs, as a quick check that they still work") orelse false;
+    const tolerance = b.option(u32, "bench-tolerance", "Allowed slowdown for bench-check, in percent (default 25)") orelse 25;
     // Snapshot paths are relative to the root of the module that runs the test.
     const test_options = b.addOptions();
     test_options.addOption(bool, "benchmark", !bench_smoke);
@@ -79,7 +80,7 @@ pub fn build(b: *std.Build) void {
         // The suite's own files only: the files they import bring tests that
         // other suites already run.
         .{ .suite = .differential_fuzz, .step = "test-fuzz-differential", .description = "Differentially fuzz the evaluator against the Lean oracle; add --fuzz for coverage-guided fuzzing", .filters = &.{ "fuzz.differential_fuzz.", "fuzz.grammar_fuzz.", "integration.oracle." } },
-        .{ .suite = .engine_fuzz, .step = "test-fuzz-engine", .description = "Fuzz the engine against itself (batch sizes, optimizations, rewrites) without the Lean oracle; add --fuzz for coverage-guided fuzzing", .filters = &.{ "fuzz.engine_fuzz.", "fuzz.csv_fuzz." } },
+        .{ .suite = .engine_fuzz, .step = "test-fuzz-engine", .description = "Fuzz the engine against itself (evaluation, rewrites, cache edits) without the Lean oracle; add --fuzz for coverage-guided fuzzing", .filters = &.{ "fuzz.engine_fuzz.", "fuzz.csv_fuzz.", "fuzz.cache_fuzz." } },
         .{ .suite = .integration, .step = "test-integration", .description = "Run DuckDB, solve, query, and differential integration tests" },
         .{ .suite = .docs, .step = "test-docs", .description = "Run every Mica snippet of the docs and the skill through the mica binary" },
         .{ .suite = .examples, .step = "test-examples", .description = "Build every example project with every profile and solve those with known optima through the mica binary" },
@@ -110,7 +111,18 @@ pub fn build(b: *std.Build) void {
         const tests = b.addTest(.{ .root_module = module, .filters = if (filters.len == 0) entry.filters else filters });
         const run_tests = b.addRunArtifact(tests);
         // The examples suite reads examples/, which no build input covers, so it always runs.
-        if (entry.suite == .examples) run_tests.has_side_effects = true;
+        if (entry.suite == .examples or entry.suite == .benchmark) run_tests.has_side_effects = true;
+        if (entry.suite == .benchmark) {
+            const step = b.step("bench-check", "Check ReleaseFast benchmark snapshots (BENCH_UPDATE=1 to refresh)");
+            if (bench_smoke or optimize != .fast) {
+                step.dependOn(&b.addFail("bench-check requires -Doptimize=ReleaseFast and full inputs").step);
+            } else {
+                const check = b.addRunArtifact(tests);
+                check.has_side_effects = true;
+                check.setEnvironmentVariable("MICA_BENCH_TOLERANCE", b.fmt("{d}", .{tolerance}));
+                step.dependOn(&check.step);
+            }
+        }
         b.step(entry.step, entry.description).dependOn(&run_tests.step);
     }
 }
@@ -133,7 +145,7 @@ fn linkHighs(b: *std.Build, module: *std.Build.Module) void {
 
 /// The examples the playground offers: one file each, with inline data.
 const docs_examples = [_][]const u8{
-    "first_model", "functions_and_domains", "production_plan", "machine_assignment",
+    "first_model", "functions_and_domains", "production_plan", "machine_assignment", "controlling_binaries",
 };
 const project_examples = [_][]const u8{
     "staffing", "diet",              "network_flow",    "multi_commodity_network", "assembly_planning",
@@ -142,8 +154,8 @@ const project_examples = [_][]const u8{
 
 /// `zig build site` writes what the Zine site in `site/` needs besides its
 /// own files: mica for the browser (`site/assets/mica.wasm`, wasm32-wasi,
-/// single-threaded), the reference as its documentation page
-/// (`site/content/docs.smd`, by `site/docs_page.zig`), the examples
+/// single-threaded), the reference and cheat sheet as documentation pages
+/// (by `site/docs_page.zig`), the examples
 /// (`site/assets/examples/`) and the logo (from `assets/`). Then `zine` in `site/` serves it, and `zine
 /// release` builds it.
 fn addSite(b: *std.Build, options: *std.Build.Step.Options, test_options_module: *std.Build.Module) void {
@@ -175,19 +187,31 @@ fn addSite(b: *std.Build, options: *std.Build.Step.Options, test_options_module:
     convert.addFileArg(b.path("src/language/mica.md"));
     convert.addFileArg(b.path("src/language/mica_cheatsheet.md"));
     const docs = convert.addOutputFileArg("docs.smd");
+    const quick = convert.addOutputFileArg("quick.smd");
     const update = b.addUpdateSourceFiles();
+    const bundle = b.addRunArtifact(b.addExecutable(.{
+        .name = "playground_examples",
+        .root_module = b.createModule(.{ .root_source_file = b.path("site/examples.zig"), .target = b.graph.host }),
+    }));
+    update.addCopyFileToSource(bundle.addOutputFileArg("examples.js"), "site/assets/examples.js");
     for (docs_examples) |name| {
         const file = b.fmt("{s}.mica", .{name});
-        update.addCopyFileToSource(convert.addOutputFileArg(file), b.fmt("site/assets/examples/{s}", .{file}));
+        const model = convert.addOutputFileArg(file);
+        bundle.addArg(name);
+        bundle.addFileArg(model);
+        update.addCopyFileToSource(model, b.fmt("site/assets/examples/{s}", .{file}));
     }
     update.addCopyFileToSource(wasm.getEmittedBin(), "site/assets/mica.wasm");
     update.addCopyFileToSource(docs, "site/content/docs.smd");
+    update.addCopyFileToSource(quick, "site/content/quick.smd");
     update.addCopyFileToSource(b.path("assets/mica-icon-black.svg"), "site/assets/mica-icon.svg");
     update.addCopyFileToSource(b.path("assets/mica-180.png"), "site/assets/mica-180.png");
-    for (project_examples) |name| update.addCopyFileToSource(
-        b.path(b.fmt("examples/{s}/src/model.mica", .{name})),
-        b.fmt("site/assets/examples/{s}.mica", .{name}),
-    );
+    for (project_examples) |name| {
+        const model = b.path(b.fmt("examples/{s}/src/model.mica", .{name}));
+        bundle.addArg(name);
+        bundle.addFileArg(model);
+        update.addCopyFileToSource(model, b.fmt("site/assets/examples/{s}.mica", .{name}));
+    }
     var index: std.Io.Writer.Allocating = .init(b.allocator);
     std.json.Stringify.value(docs_examples ++ project_examples, .{}, &index.writer) catch @panic("OOM");
     update.addBytesToSource(index.written(), "site/assets/examples/index.json");

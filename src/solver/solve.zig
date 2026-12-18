@@ -14,15 +14,22 @@ const Allocator = std.mem.Allocator;
 pub const Outcome = struct {
     result: Solver.Result,
     verification: verify.Report,
+    start_submitted: bool = false,
 };
 
 /// Loads `model` with `objective` and solves it, writing one value per
 /// column into `values`. Afterwards the solver holds the whole model.
 pub fn run(gpa: Allocator, solver: Solver, model: *const Model, values: []f64, objective: ?Model.RootIndex) !Outcome {
+    return runWithStart(gpa, solver, model, values, objective, false);
+}
+
+/// When seeded, `values` first holds the candidate, then the new result.
+pub fn runWithStart(gpa: Allocator, solver: Solver, model: *const Model, values: []f64, objective: ?Model.RootIndex, seeded: bool) !Outcome {
     assert(values.len == model.variables.len);
     try solver.load(model, objective);
+    const submitted = seeded and solver.warmStart(values);
     const result = try solver.run(values);
-    return .{ .result = result, .verification = try check(gpa, model, objective, values, result) };
+    return .{ .result = result, .verification = try check(gpa, model, objective, values, result), .start_submitted = submitted };
 }
 
 fn check(gpa: Allocator, model: *const Model, objective: ?Model.RootIndex, values: []const f64, result: Solver.Result) !verify.Report {

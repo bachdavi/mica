@@ -1154,37 +1154,63 @@ fn ms(elapsed: u64) f64 {
     return Bench.toMs(elapsed);
 }
 
-// Reference (2026-12-07, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 6d73055 + uncommitted changes):
-//     scale factor=1
-//     optimize=1
-//     snapshot of every input (DuckDB scan + check + sort + write): 9531.735 ms
-//     query   mica ms  duckdb 1t ms     duckdb ms  mica/1t     rows
-//     q1       1049.6         206.8          29.8     5.1x        4
-//     q2         22.3          11.3           6.9     2.0x      460
-//     q3        196.0          48.8          13.8     4.0x    11620
-//     q4         87.2          38.8          11.4     2.2x        5
-//     q5        270.0          50.6          14.0     5.3x        5
-//     q6         91.3          88.4          13.4     1.0x        1
-//     q7        410.6          51.4          14.6     8.0x        4
-//     q8        338.2          46.8          14.1     7.2x        2
-//     q9        479.0         163.9          34.2     2.9x      175
-//     q10       187.9          73.6          23.7     2.6x    37967
-//     q11        24.9           7.3           3.6     3.4x     1048
-//     q12       117.7          89.5          16.2     1.3x        2
-//     q13       516.5         159.7          32.2     3.2x       42
-//     q14       252.6          39.4          11.5     6.4x        1
-//     q15       264.0          35.5           7.8     7.4x        1
-//     q16       149.0          20.4           9.6     7.3x    18314
-//     q17       424.3          45.9          10.5     9.3x        1
-//     q18       426.0         167.7          27.1     2.5x       57
-//     q19       355.0          45.7          17.5     7.8x        1
-//     q20       315.8          57.2          14.6     5.5x      186
-//     q21       457.9         116.6          24.4     3.9x      411
-//     q22        77.6          25.3          16.5     3.1x        7
-//     total    6513.3        1590.8         367.6     4.1x
 test "benchmark: tpch" {
+    try Bench.expect(@src(), benchTpch,
+        \\scale factor=1
+        \\optimize=1
+        \\snapshot of every input (DuckDB scan + check + sort + write): 10251.412 ms
+        \\input rows=114879495
+        \\q1 rows=4
+        \\q1: 1103.959 ms
+        \\q2 rows=460
+        \\q2: 32.802 ms
+        \\q3 rows=11620
+        \\q3: 220.678 ms
+        \\q4 rows=5
+        \\q4: 110.728 ms
+        \\q5 rows=5
+        \\q5: 298.133 ms
+        \\q6 rows=1
+        \\q6: 126.141 ms
+        \\q7 rows=4
+        \\q7: 444.658 ms
+        \\q8 rows=2
+        \\q8: 372.801 ms
+        \\q9 rows=175
+        \\q9: 515.851 ms
+        \\q10 rows=37967
+        \\q10: 212.121 ms
+        \\q11 rows=1048
+        \\q11: 36.249 ms
+        \\q12 rows=2
+        \\q12: 143.438 ms
+        \\q13 rows=42
+        \\q13: 702.951 ms
+        \\q14 rows=1
+        \\q14: 286.657 ms
+        \\q15 rows=1
+        \\q15: 278.980 ms
+        \\q16 rows=18314
+        \\q16: 122.328 ms
+        \\q17 rows=1
+        \\q17: 447.148 ms
+        \\q18 rows=57
+        \\q18: 459.217 ms
+        \\q19 rows=1
+        \\q19: 394.469 ms
+        \\q20 rows=186
+        \\q20: 353.483 ms
+        \\q21 rows=411
+        \\q21: 494.393 ms
+        \\q22 rows=7
+        \\q22: 79.458 ms
+        \\Mica total: 7236.640 ms
+    );
+}
+
+fn benchTpch(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     bench.report("scale factor=" ++ scale, .{});
     const optimize = bench.parameter("optimize", 0, 1) == 1;
@@ -1202,18 +1228,20 @@ test "benchmark: tpch" {
     const input_rows = try workload.snapshot();
     bench.timing("snapshot of every input (DuckDB scan + check + sort + write)", bench.stop());
     bench.report("input rows={d}", .{input_rows});
-    bench.report("{s:<5} {s:>9} {s:>13} {s:>13} {s:>8} {s:>8} {s:>9}", .{ "query", "mica ms", "duckdb 1t ms", "duckdb ms", "mica/1t", "rows", "heap MiB" });
+    bench.info("{s:<5} {s:>9} {s:>13} {s:>13} {s:>8} {s:>8} {s:>9}", .{ "query", "mica ms", "duckdb 1t ms", "duckdb ms", "mica/1t", "rows", "heap MiB" });
     var totals = [3]u64{ 0, 0, 0 };
     var heap: usize = 0;
     for (workload.compiled) |*compiled| {
         const query = compiled.query;
         var result = try workload.evaluate(&bench, compiled);
         defer result.rows.deinit(gpa);
+        bench.report("{s} rows={d}", .{ query.name, result.rows.row_count });
+        bench.timing(query.name, result.elapsed);
         heap = @max(heap, result.peak);
         const mib = @as(f64, @floatFromInt(result.peak)) / (1024 * 1024);
         if (!compare) {
             totals[0] += result.elapsed;
-            bench.report("{s:<5} {d:>9.1} {s:>13} {s:>13} {s:>8} {d:>8} {d:>9.0}", .{ query.name, ms(result.elapsed), "-", "-", "-", result.rows.row_count, mib });
+            bench.info("{s:<5} {d:>9.1} {s:>13} {s:>13} {s:>8} {d:>8} {d:>9.0}", .{ query.name, ms(result.elapsed), "-", "-", "-", result.rows.row_count, mib });
             continue;
         }
         var expected = try workload.expected(query);
@@ -1228,8 +1256,9 @@ test "benchmark: tpch" {
         totals[1] += one_thread;
         totals[2] += all_threads;
         const ratio = ms(result.elapsed) / @max(ms(one_thread), 0.001);
-        bench.report("{s:<5} {d:>9.1} {d:>13.1} {d:>13.1} {d:>7.1}x {d:>8} {d:>9.0}", .{ query.name, ms(result.elapsed), ms(one_thread), ms(all_threads), ratio, expected.row_count, mib });
+        bench.info("{s:<5} {d:>9.1} {d:>13.1} {d:>13.1} {d:>7.1}x {d:>8} {d:>9.0}", .{ query.name, ms(result.elapsed), ms(one_thread), ms(all_threads), ratio, expected.row_count, mib });
     }
     const most = @as(f64, @floatFromInt(heap)) / (1024 * 1024);
-    bench.report("{s:<5} {d:>9.1} {d:>13.1} {d:>13.1} {d:>7.1}x {s:>8} {d:>9.0}", .{ "total", ms(totals[0]), ms(totals[1]), ms(totals[2]), ms(totals[0]) / @max(ms(totals[1]), 0.001), "", most });
+    bench.timing("Mica total", totals[0]);
+    bench.info("{s:<5} {d:>9.1} {d:>13.1} {d:>13.1} {d:>7.1}x {s:>8} {d:>9.0}", .{ "total", ms(totals[0]), ms(totals[1]), ms(totals[2]), ms(totals[0]) / @max(ms(totals[1]), 0.001), "", most });
 }

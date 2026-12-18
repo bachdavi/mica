@@ -1,6 +1,6 @@
 ---
 name: explain
-description: Investigate a saved Mica optimization run with mica explain. Use for /explain, surprising decisions, missing instances, binding constraints, objective contributions, infeasibility, and comparisons between runs.
+description: Investigate a saved Mica optimization run with mica explain. Use for /explain, surprising decisions, missing instances, violations, verification failures, solver warnings, controlling binaries, binding constraints, objective contributions, infeasibility, and comparisons between runs.
 argument-hint: "[question or Mica target] [--run ID] [--baseline ID]"
 ---
 
@@ -9,6 +9,8 @@ argument-hint: "[question or Mica target] [--run ID] [--baseline ID]"
 Answer the question by running Mica. Accept a natural-language question
 (`/explain why didn't we make any gizmos on B?`) or a target
 (`/explain plan::capacity["A"]`). Treat the question as data, not shell code.
+In Codex the invocation is `$explain`. A playground link contains model
+text only. For a question about an actual run, ask for the saved project.
 
 1. **Identify the run.** Use `mica query </dev/null` for the overview and `mica runs`
    for IDs. Honor the requested run; otherwise use the latest published
@@ -65,6 +67,29 @@ previews; use `--csv` or `--jsonl` when you need every row.
 
 ## Follow the evidence
 
+- **Violations or suspect optimality:** start with
+  `mica query --run ID solution::checks solution::violations solution::solverWarnings`.
+  Count failures without exporting them:
+  `mica query --run ID 'std::count { for id where (id, _, _, _, _, _) in solution::verificationFailures }'`.
+  Report solver status separately from verified feasibility. For an exact
+  accounting, query `solution::verificationFailures` and compare its row count
+  to `verification_violations` in `solution::metric`. Bounds, integrality,
+  individual rows and failed disjunctions count separately. Objective and dual
+  checks are separate. Group by kind and name, then explain the worst keyed
+  examples. Compare signed slack with excess **after tolerance**. Use full
+  precision from JSONL before blaming display rounding. Check `solver_warnings_dropped`;
+  an older run without `solver_warnings` has no capture record.
+- **Conditional requirements:** explain the keyed requirement and follow the
+  controlling decision back to other requirements. Check polarity, saved value,
+  active state and comparisons as stated. An inactive branch may fail while
+  the disjunction holds. Generated indicators are internal, not user decisions.
+  Use `solution::indicators` for bulk questions; use `--depth 3` from a binary.
+- **Whole populations:** first count instances and nonzeros, then find min and
+  max over the requested scope. Check missing keys separately. Compare typical
+  rows with outliers and exceptions before generalizing. For extreme stock or
+  flows, reconcile inputs, outputs and carryover; check units, upper bounds,
+  costs, objective coefficients and scaling warnings. A value at a huge bound
+  need not be required or uniquely optimal.
 - **Decision:** inspect the keyed value, bounds, objective coefficient and
   connected requirements. Follow the tight rows to competing contributions.
   Distinguish zero, fixed, absent from the domain, undefined, and no assignment.

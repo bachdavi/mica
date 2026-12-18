@@ -6,6 +6,11 @@ const fixture = @import("../testing/affine_fixture.zig");
 const std = @import("std");
 const assert = std.debug.assert;
 const Solver = @This();
+pub const Warnings = @import("Warnings.zig");
+pub const Output = struct {
+    directory: ?[]const u8,
+    warnings: *Warnings,
+};
 
 ptr: *anyopaque,
 vtable: *const VTable,
@@ -13,10 +18,11 @@ vtable: *const VTable,
 pub const VTable = struct {
     diagnostics: Diagnostics = .{},
     load: *const fn (*anyopaque, *const Model, ?Model.RootIndex) anyerror!void,
+    warm_start: ?*const fn (*anyopaque, []const f64) bool = null,
     set_options: *const fn (*anyopaque, []const []const u8) anyerror!void,
     run: *const fn (*anyopaque, []f64) anyerror!Result,
     info: *const fn (*anyopaque) Info,
-    configure_output: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    configure_output: ?*const fn (*anyopaque, Output) anyerror!void = null,
     /// The options that differ from the backend's defaults.
     write_options: ?*const fn (*anyopaque, [:0]const u8) anyerror!void = null,
     /// The format follows the path's extension (`.mps` or `.lp`).
@@ -143,6 +149,13 @@ pub fn load(self: Solver, model: *const Model, objective: ?Model.RootIndex) !voi
     try self.vtable.load(self.ptr, model, objective);
 }
 
+/// Offer a primal hint after load. The backend copies it synchronously;
+/// success means submitted, not necessarily feasible or used by the solve.
+pub fn warmStart(self: Solver, values: []const f64) bool {
+    const submit = self.vtable.warm_start orelse return false;
+    return values.len != 0 and submit(self.ptr, values);
+}
+
 /// Backend-specific name=value options, applied in order, last value wins.
 /// On failure preceding options may already have been applied.
 pub fn setOptions(self: Solver, options: []const []const u8) !void {
@@ -163,9 +176,9 @@ pub fn info(self: Solver) Info {
     return self.vtable.info(self.ptr);
 }
 
-pub fn configureOutput(self: Solver, directory: []const u8) !void {
+pub fn configureOutput(self: Solver, output: Output) !void {
     const call = self.vtable.configure_output orelse return error.UnsupportedOperation;
-    try call(self.ptr, directory);
+    try call(self.ptr, output);
 }
 
 pub fn writeOptions(self: Solver, path: [:0]const u8) !void {
@@ -229,5 +242,6 @@ test "solver dispatch supports an independent backend and optional capabilities"
     try std.testing.expectError(error.UnsupportedOperation, solver.writeModel("model.mps"));
     try std.testing.expectError(error.UnsupportedOperation, solver.writeSolution("model.sol"));
     try std.testing.expectError(error.UnsupportedOperation, solver.writeOptions("options"));
-    try std.testing.expectError(error.UnsupportedOperation, solver.configureOutput("."));
+    var warnings: Warnings = .{};
+    try std.testing.expectError(error.UnsupportedOperation, solver.configureOutput(.{ .directory = ".", .warnings = &warnings }));
 }

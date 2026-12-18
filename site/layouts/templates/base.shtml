@@ -2,7 +2,7 @@
 <html lang="en">
     <head id="head">
         <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
         <link rel="icon" type="image/svg+xml" href="$site.asset('mica-icon.svg').link()">
         <link rel="apple-touch-icon" href="$site.asset('mica-180.png').link()">
         <title :text="$page.title.suffix(' — Mica')"></title>
@@ -14,10 +14,11 @@
         <header class="site">
             <a class="brand" href="$site.page('').link()">
                 <img src="$site.asset('mica-icon.svg').link()" alt="" width="26" height="26">
-                Mica
+                <span>Mica</span>
             </a>
             <nav aria-label="Main navigation">
                 <a href="$site.page('').link()" class="$site.page('').isCurrent().then('active')">Playground</a>
+                <a href="$site.page('quick').link()" class="$site.page('quick').isCurrent().then('active')">Cheat sheet</a>
                 <a href="$site.page('docs').link()" class="$site.page('docs').isCurrent().then('active')">Documentation</a>
             </nav>
         </header>

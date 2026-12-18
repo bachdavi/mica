@@ -9,7 +9,16 @@ const Counting = @import("operator_overhead_bench.zig").Counting;
 // including the first writes to the reserved pages. Counts are cumulative
 // requests at the backing allocator, not live memory or arena suballocations.
 test "benchmark: grounding decision creation" {
-    var bench = Bench.init(@src());
+    try Bench.expect(@src(), benchGroundingDecisionCreation,
+        \\decisions=100000
+        \\keys_only: 1.012 ms
+        \\incremental: 2.668 ms
+        \\reserved: 1.004 ms
+    );
+}
+
+fn benchGroundingDecisionCreation(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench = Bench.init(benchmark_site);
     defer bench.deinit();
     const n: usize = @intCast(bench.parameter("decisions", 100, 100_000));
     const Mode = enum { keys_only, incremental, reserved };
@@ -45,7 +54,8 @@ test "benchmark: grounding decision creation" {
         if (trial == repeats) {
             std.mem.sort(u64, &samples[index], {}, std.sort.asc(u64));
             const count: f64 = @floatFromInt(n);
-            bench.report("{t}: {d:.1} ns/decision, {d} backing calls, {d:.1} requested bytes/decision", .{ mode, @as(f64, @floatFromInt(samples[index][repeats / 2])) / count, counter.calls, @as(f64, @floatFromInt(counter.bytes)) / count });
+            bench.timing(@tagName(mode), samples[index][repeats / 2]);
+            bench.info("{t}: {d:.1} ns/decision, {d} backing calls, {d:.1} requested bytes/decision", .{ mode, @as(f64, @floatFromInt(samples[index][repeats / 2])) / count, counter.calls, @as(f64, @floatFromInt(counter.bytes)) / count });
         }
     };
 }
@@ -54,12 +64,19 @@ test "benchmark: grounding decision creation" {
 // or `rate * km * units * x` ground them: each column collects several
 // inexact contributions of mixed magnitude, so accumulation takes the exact
 // slow path.
-// Reference (2026-11-24, Apple M2 Max, macOS 26.7.1, Zig 0.17.0, ReleaseFast):
-//     forms=2000: dyadic exact paths 251 ms; gcd-normalized rationals 6870 ms
-//     forms=5000 (default): 441 ms with dyadic paths
 test "benchmark: grounding inexact coefficients" {
+    try Bench.expect(@src(), benchGroundingInexactCoefficients,
+        \\forms=5000
+        \\columns=32
+        \\contributions=6
+        \\forms=5000 terms=160000 rationals=278923 checksum=428635.916259
+        \\ground: 376.967 ms
+    );
+}
+
+fn benchGroundingInexactCoefficients(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const forms = bench.parameter("forms", 8, 5_000);
     const columns = bench.parameter("columns", 4, 32);

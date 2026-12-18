@@ -60,17 +60,78 @@ pub const Run = struct {
     result: Solver.Result,
     /// One per variable; read only when `result.has_primal`.
     values: []const f64,
+    start_layout: ?DatabaseFile.Fingerprint = null,
     diagnosis: ?Diagnosis = null,
     sources: []const source_map.Entry = &.{},
     /// Further named metrics, saved with the solver's (`solve_quality`).
     metrics: []const Results.Metric = &.{},
+    warnings: []const Solver.Warnings.Entry = &.{},
 };
+
+/// Dense primal vectors are interchangeable only if the ordered identities
+/// match, including generated indicator columns. Bounds, objective and
+/// constraints may change: the backend still checks the candidate.
+pub fn startLayout(model: *const SolverModel) DatabaseFile.Fingerprint {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("mica.primal.1");
+    var previous: ?Air.RelationId = null;
+    for (model.variables) |v| {
+        if (previous != v.declaration) {
+            hash.update(&.{1});
+            hash.update(std.mem.asBytes(&v.name.len));
+            hash.update(v.name);
+            previous = v.declaration;
+        } else hash.update(&.{0});
+        hash.update(&.{ @backingInt(v.kind), @backingInt(v.origin) });
+        hash.update(std.mem.asBytes(&v.column));
+        hash.update(std.mem.asBytes(&v.keys.len));
+        for (v.keys) |key| {
+            hash.update(&.{@backingInt(key.ty())});
+            switch (key) {
+                .string => |text| {
+                    hash.update(std.mem.asBytes(&text.len));
+                    hash.update(text);
+                },
+                .bool => |b| hash.update(&.{@intFromBool(b)}),
+                inline else => |number| hash.update(std.mem.asBytes(&number)),
+            }
+        }
+    }
+    var key: DatabaseFile.Fingerprint = undefined;
+    hash.final(std.mem.asBytes(&key));
+    return key;
+}
+
+/// Read only the primal table from the newest compatible catalog. The
+/// layout marker can share blocks, but each solution belongs to its run.
+pub fn warmStart(gpa: Allocator, db: *DatabaseFile, layout: DatabaseFile.Fingerprint, values: []f64) !?u64 {
+    const hit = try db.cachedWithCatalog("solution_layout", layout) orelse return null;
+    for (hit.catalog) |*entry| {
+        if (!std.mem.eql(u8, entry.name, "solution")) continue;
+        if (entry.rows != values.len or !std.mem.eql(types.Type, entry.schema, &.{ .u64, .f64 })) return null;
+        var table = try db.load(gpa, entry);
+        defer table.deinit(gpa);
+        for (table.column(0).u64, table.column(1).f64, values, 0..) |id, x, *dest, i| {
+            if (id != i or !std.math.isFinite(x)) return null;
+            dest.* = x;
+        }
+        return entry.version;
+    }
+    return null;
+}
 
 pub fn save(gpa: Allocator, io: std.Io, path: []const u8, run: Run) !void {
     var db = try DatabaseFile.begin(gpa, io, path);
     defer db.deinit();
     try stage(gpa, &db, run);
     try db.commit("", "");
+}
+
+pub fn stageModel(gpa: Allocator, db: *DatabaseFile, model: *const SolverModel, key: ?DatabaseFile.Fingerprint) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var w: Writer = .{ .gpa = gpa, .a = arena.allocator(), .db = db, .key = key };
+    try saveModel(&w, model);
 }
 
 pub fn stage(gpa: Allocator, db: *DatabaseFile, run: Run) !void {
@@ -105,16 +166,26 @@ pub fn stage(gpa: Allocator, db: *DatabaseFile, run: Run) !void {
         };
         for (run.metrics) |metric| try rows.append(w.a, try w.row(&.{ .{ .string = metric.name }, .{ .f64 = metric.value } }));
         try w.table("solve_quality", &.{ .string, .f64 }, rows.items);
+        if (run.warnings.len != 0) {
+            rows = .empty;
+            for (run.warnings, 0..) |entry, i| try rows.append(w.a, try w.row(&.{ .{ .u64 = i }, .{ .u64 = entry.round }, .{ .string = entry.category }, .{ .string = entry.message }, .{ .u64 = entry.occurrences } }));
+            try w.table("solver_warning", &.{ .u64, .u64, .string, .string, .u64 }, rows.items);
+        }
         rows = .empty;
         for (run.sources) |entry| try rows.append(w.a, try w.row(&.{ .{ .u64 = entry.declaration }, .{ .string = entry.json } }));
         try w.table("source_map", &.{ .u64, .string }, rows.items);
     }
-    try saveModel(&w, model);
+    if (db.find("declaration") == null) try saveModel(&w, model);
     {
         const count = if (result.has_primal) model.variables.len else 0;
         const ids = try w.a.alloc(u64, count);
         for (ids, 0..) |*id, i| id.* = i;
         try w.columns("solution", &.{ .{ .u64 = ids }, .{ .f64 = run.values[0..count] } });
+        if (count != 0) if (run.start_layout) |layout| {
+            var marker = w;
+            marker.key = layout;
+            try marker.optional("solution_layout", .u64, .{ .u64 = count });
+        };
     }
     if (result.sensitivity) |s| {
         if (!result.has_primal or s.reduced_costs.len != model.variables.len or s.shadow_prices.len != model.matrix.lower.len) return error.InvalidSensitivity;
@@ -212,6 +283,7 @@ const Writer = struct {
     gpa: Allocator,
     a: Allocator,
     db: *DatabaseFile,
+    key: ?DatabaseFile.Fingerprint = null,
 
     fn row(w: *Writer, values: []const types.Value) Allocator.Error![]const types.Value {
         return w.a.dupe(types.Value, values);
@@ -220,7 +292,7 @@ const Writer = struct {
     fn commit(w: *Writer, name: []const u8, relation: *Relation) !void {
         try relation.sortAndDeduplicate(w.gpa);
         try relation.freeze(w.gpa);
-        try w.db.stage(name, relation, null);
+        try w.db.stage(name, relation, w.key);
     }
 
     fn table(w: *Writer, name: []const u8, schema: []const types.Type, rows: []const []const types.Value) !void {
@@ -296,6 +368,7 @@ pub const Results = struct {
     /// Solver metrics (`solve_quality`, then `solver_work`), each part
     /// ascending by name, then value.
     metrics: []const Metric,
+    warnings: []const Solver.Warnings.Entry = &.{},
 
     pub const Metric = struct { name: []const u8, value: f64 };
     pub const Multiplier = struct { row: u64, multiplier: f64 };
@@ -372,6 +445,7 @@ pub fn fromRun(a: Allocator, run: Run) !Results {
         .shadow_prices = shadow_prices,
         .sources = sources,
         .metrics = metrics[0 .. sorted_quality.len + sorted_work.len],
+        .warnings = run.warnings,
     };
 }
 
@@ -403,30 +477,10 @@ pub fn load(gpa: Allocator, io: std.Io, path: []const u8) !Loaded {
     return fromSnapshot(gpa, &db);
 }
 
-pub fn fromSnapshot(gpa: Allocator, db: *const DatabaseFile) !Loaded {
-    var loaded: Loaded = undefined;
-    loaded.arena = .init(gpa);
-    errdefer loaded.arena.deinit();
-    const a = loaded.arena.allocator();
-    const result = &loaded.results;
+pub fn readModel(gpa: Allocator, db: *const DatabaseFile) !SolverModel {
     var model_arena = std.heap.ArenaAllocator.init(gpa);
     errdefer model_arena.deinit();
-    var r: Reader = .{ .gpa = gpa, .db = db };
-
-    {
-        var run = try r.relation("run");
-        defer run.deinit(gpa);
-        if (run.row_count != 1 or run.value(0, 0).u64 != format_version) return error.UnsupportedResultsFormat;
-        result.solver = try a.dupe(u8, run.value(0, 1).string);
-        result.solver_version = try a.dupe(u8, run.value(0, 2).string);
-        result.status = std.math.cast(i32, run.value(0, 3).i64) orelse return error.InvalidResults;
-        result.has_primal = run.value(0, 4).bool;
-    }
-    result.objective = if (try r.single(a, "objective_value")) |v| v.f64 else null;
-    result.selected = if (try r.single(a, "selected")) |v| @fromBackingInt(std.math.cast(u32, v.u64) orelse return error.InvalidResults) else null;
-    result.conflict_method = if (try r.single(a, "conflict_method")) |v| v.string else null;
-    result.diagnosis_note = if (try r.single(a, "diagnosis_note")) |v| v.string else null;
-
+    const r: Reader = .{ .gpa = gpa, .db = db };
     const ma = model_arena.allocator();
     const found = try identities(r, ma);
     const variables = found.variables;
@@ -489,7 +543,8 @@ pub fn fromSnapshot(gpa: Allocator, db: *const DatabaseFile) !Loaded {
         // Stored relations are sorted by row ID, independently of the
         // alternative order (root, indicator, polarity).
         const comparisons = try ma.alloc(SolverModel.Alternative.Comparison, stated.row_count);
-        const offsets = try a.alloc(?usize, if (stated.row_count == 0) 0 else matrix.lower.len);
+        const offsets = try gpa.alloc(?usize, if (stated.row_count == 0) 0 else matrix.lower.len);
+        defer gpa.free(offsets);
         @memset(offsets, null);
         for (comparisons, 0..) |*cmp, i| {
             const row = std.math.cast(u32, stated.value(i, 0).u64) orelse return error.InvalidResults;
@@ -525,8 +580,33 @@ pub fn fromSnapshot(gpa: Allocator, db: *const DatabaseFile) !Loaded {
         defer table.deinit(gpa);
         if (table.row_count == 1) largest_big_m = .{ .value = table.value(0, 0).f64, .root = std.math.cast(u32, table.value(0, 1).u64) orelse return error.InvalidResults };
     }
-    result.model = .{ .arena = model_arena, .variables = variables, .roots = roots, .matrix = matrix, .alternatives = alternatives, .largest_big_m = largest_big_m };
+    return .{ .arena = model_arena, .variables = variables, .roots = roots, .matrix = matrix, .alternatives = alternatives, .largest_big_m = largest_big_m };
+}
+
+pub fn fromSnapshot(gpa: Allocator, db: *const DatabaseFile) !Loaded {
+    var loaded: Loaded = undefined;
+    loaded.arena = .init(gpa);
+    errdefer loaded.arena.deinit();
+    const a = loaded.arena.allocator();
+    const result = &loaded.results;
+    const r: Reader = .{ .gpa = gpa, .db = db };
+    {
+        var run = try r.relation("run");
+        defer run.deinit(gpa);
+        if (run.row_count != 1 or run.value(0, 0).u64 != format_version) return error.UnsupportedResultsFormat;
+        result.solver = try a.dupe(u8, run.value(0, 1).string);
+        result.solver_version = try a.dupe(u8, run.value(0, 2).string);
+        result.status = std.math.cast(i32, run.value(0, 3).i64) orelse return error.InvalidResults;
+        result.has_primal = run.value(0, 4).bool;
+    }
+    result.objective = if (try r.single(a, "objective_value")) |v| v.f64 else null;
+    result.selected = if (try r.single(a, "selected")) |v| @fromBackingInt(std.math.cast(u32, v.u64) orelse return error.InvalidResults) else null;
+    result.conflict_method = if (try r.single(a, "conflict_method")) |v| v.string else null;
+    result.diagnosis_note = if (try r.single(a, "diagnosis_note")) |v| v.string else null;
+    result.model = try readModel(gpa, db);
     errdefer result.model.deinit();
+    const variables = result.model.variables;
+    const matrix = result.model.matrix;
 
     {
         var table = try r.relation("conflict_root");
@@ -570,6 +650,23 @@ pub fn fromSnapshot(gpa: Allocator, db: *const DatabaseFile) !Loaded {
         result.sources = entries;
     }
     {
+        result.warnings = &.{};
+        if (db.find("solver_warning") != null) {
+            var table = try r.relation("solver_warning");
+            defer table.deinit(gpa);
+            if (!std.mem.eql(types.Type, table.schema, &.{ .u64, .u64, .string, .string, .u64 })) return error.InvalidResults;
+            const warnings = try a.alloc(Solver.Warnings.Entry, table.row_count);
+            for (warnings, 0..) |*entry, i| {
+                if (table.value(i, 0).u64 != i) return error.InvalidResults;
+                entry.* = .{
+                    .round = std.math.cast(u32, table.value(i, 1).u64) orelse return error.InvalidResults,
+                    .category = try a.dupe(u8, table.value(i, 2).string),
+                    .message = try a.dupe(u8, table.value(i, 3).string),
+                    .occurrences = table.value(i, 4).u64,
+                };
+            }
+            result.warnings = warnings;
+        }
         var metrics: std.ArrayList(Results.Metric) = .empty;
         var quality = try r.relation("solve_quality");
         defer quality.deinit(gpa);

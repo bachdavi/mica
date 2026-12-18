@@ -1794,6 +1794,32 @@ test "domain provenance: total keyed bounds and contributions only scan their in
     ).diff(calls.written());
 }
 
+test "domain provenance: solved sums over product keys, partial reads and overflow" {
+    const gpa = std.testing.allocator;
+    var tree = try Ast.parse(gpa,
+        \\define site { 1; 2 }
+        \\define time { 0; 1 }
+        \\choose x(i in site) -> binary;
+        \\define total(i in site, t in time) -> f64 { std::sum { x[j] for j in site where j = i and j > t } }
+        \\define twice(i in site, t in time) -> f64 { total[i,t] + total[i,t] }
+        \\define huge(i in site, t in time) -> f64 { total[i,t] * 1e308 }
+        \\define subset(i in site, t in time) -> (v: f64) { v = total[i,t] and v > 0.0 }
+    );
+    defer tree.deinit(gpa);
+    const bounded: std.StringHashMapUnmanaged(void) = .empty;
+    var air = try Air.analyzeWithOptions(gpa, &tree, .{ .optimize = true, .bounded_inputs = &bounded });
+    defer air.deinit();
+    try std.testing.expectEqual(0, air.diagnostics.len);
+    var checks: std.Io.Writer.Allocating = .init(gpa);
+    defer checks.deinit();
+    for (air.after_solve) |name| try checks.writer.print("{s}\n", .{name});
+    try snaptest.snap(@src(),
+        \\huge::complete
+        \\subset::complete
+        \\
+    ).diff(checks.written());
+}
+
 test "domain provenance: empty groups, defaults and exact reads preserve coverage" {
     const gpa = std.testing.allocator;
     var tree = try Ast.parse(gpa,

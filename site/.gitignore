@@ -1,7 +1,9 @@
 # Written by `zig build site`.
 /assets/mica.wasm
 /assets/examples/
+/assets/examples.js
 /content/docs.smd
+/content/quick.smd
 /assets/mica-icon.svg
 /assets/mica-180.png
 # Written by `zine release`.

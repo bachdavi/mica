@@ -25,6 +25,7 @@ const Relation = @import("../storage/Relation.zig");
 const types = @import("../types.zig");
 const Database = @import("Database.zig");
 const Grounding = @import("Grounding.zig");
+const MatrixFamily = @import("MatrixFamily.zig");
 const operators = @import("operators.zig");
 const kernels = @import("kernels.zig");
 const profile = @import("../diagnostics/profile.zig");
@@ -32,6 +33,7 @@ const Propagation = @import("../solver/Propagation.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Options = struct {
+    families: ?[]?MatrixFamily = null,
     batch_size: usize = 1024,
     disk_buffer: Relation.DiskIterator.BufferOptions = .{},
     /// Set to the relation a data-dependent error is about
@@ -138,6 +140,27 @@ pub fn build(gpa: Allocator, plan: *const Plan, state: *const Database, groundin
     return buildFor(gpa, plan, state, grounding, options, .linear);
 }
 
+/// Physical constraint-rows / objective-terms operator. All indices and
+/// scratch storage are local; assembly consumes its output in plan order.
+pub fn materializeFamily(gpa: Allocator, plan: *const Plan, state: *const Database, grounding: *Grounding, options: Options, rule: Plan.Rule, f: *MatrixFamily) Error!void {
+    assert(rule.changes.len == 0 and options.record == null);
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var local: Builder = .{ .gpa = gpa, .a = scratch.allocator(), .plan = plan, .state = state, .grounding = grounding, .options = options, .pending_arena = .init(gpa), .scratch = .init(gpa) };
+    defer local.deinit();
+    const sink = rule.sink.?;
+    if (sink == .requirement) {
+        try local.requirement(rule, f);
+    } else try local.objective(rule, sink == .maximize);
+    _ = try Builder.solverIndex(local.lower.items.len);
+    _ = try Builder.solverIndex(local.columns.items.len);
+    try f.materialize(&local, sink != .requirement);
+    f.pending = local.pending;
+    local.pending = .empty;
+    f.arena = local.pending_arena;
+    local.pending_arena = .init(gpa);
+}
+
 pub fn buildFor(gpa: Allocator, plan: *const Plan, state: *const Database, grounding: *Grounding, options: Options, policy: Constraints.Policy) Error!SolverModel {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -147,8 +170,12 @@ pub fn buildFor(gpa: Allocator, plan: *const Plan, state: *const Database, groun
     for (plan.stages) |stage| for (stage.initial_rules) |rule_id| {
         const rule = plan.rules[rule_id];
         const sink = rule.sink orelse continue;
+        if (options.families) |families| if (families[rule.target]) |*f| {
+            try builder.appendFamily(rule, f);
+            continue;
+        };
         switch (sink) {
-            .requirement => try builder.requirement(rule),
+            .requirement => try builder.requirement(rule, null),
             .minimize, .maximize => try builder.objective(rule, sink == .maximize),
         }
     };
@@ -262,12 +289,54 @@ const Builder = struct {
 
     /// A requirement instance with two or more alternatives, each a sorted
     /// set of closed rows, no row common to all of them.
-    const Pending = struct { declaration: Plan.RelationId, root: u32, alternatives: []const []const Grounding.RowId };
+    const Pending = MatrixFamily.Pending;
 
     fn deinit(b: *Builder) void {
         inline for (.{ "roots", "lower", "upper", "starts", "columns", "values", "row_roots", "objectives", "objective_columns", "objective_values", "drops", "expect_failures", "pending", "indicators", "alternatives" }) |name| @field(b, name).deinit(b.gpa);
         b.pending_arena.deinit();
         b.scratch.deinit();
+    }
+
+    fn appendFamily(b: *Builder, rule: Plan.Rule, f: *const MatrixFamily) Error!void {
+        try b.pending.ensureUnusedCapacity(b.gpa, f.pending.items.len);
+        for (f.pending.items) |pending| {
+            var rebased = pending;
+            rebased.root = try solverIndex(b.roots.items.len + pending.root);
+            b.pending.appendAssumeCapacity(rebased);
+        }
+        const keys = &f.tables[MatrixFamily.roots].?;
+        const rows = &f.tables[MatrixFamily.rows].?;
+        const terms = &f.tables[MatrixFamily.terms].?;
+        const columns = terms.column(1).u32;
+        const values = terms.column(2).f64;
+        if (rule.sink.? != .requirement) {
+            const maximize = rule.sink.? == .maximize;
+            const root = try b.addRoot(rule, if (maximize) .maximize else .minimize, &.{});
+            const start = try solverIndex(b.objective_columns.items.len);
+            try b.objective_columns.appendSlice(b.gpa, columns);
+            try b.objective_values.appendSlice(b.gpa, values);
+            try b.objectives.append(b.gpa, .{ .root = root, .maximize = maximize, .offset = keys.column(0).f64[0], .start = start, .end = try solverIndex(b.objective_columns.items.len) });
+            return;
+        }
+        const base = try solverIndex(b.roots.items.len);
+        const tuple = try b.gpa.alloc(types.Value, keys.schema.len);
+        defer b.gpa.free(tuple);
+        try b.roots.ensureUnusedCapacity(b.gpa, keys.row_count);
+        for (0..keys.row_count) |i| {
+            for (tuple, 0..) |*v, j| v.* = keys.value(i, j);
+            _ = try b.addRoot(rule, .requirement, tuple);
+        }
+        const first = try solverIndex(b.columns.items.len);
+        _ = try solverIndex(b.columns.items.len + columns.len);
+        try b.columns.appendSlice(b.gpa, columns);
+        try b.values.appendSlice(b.gpa, values);
+        inline for (.{ "lower", "upper", "row_roots", "starts" }) |field| try @field(b, field).ensureUnusedCapacity(b.gpa, rows.row_count);
+        for (rows.column(1).u32, rows.column(2).u32, rows.column(3).u64, rows.column(4).u64) |root, offset, lo, hi| {
+            b.row_roots.appendAssumeCapacity(base + root);
+            b.starts.appendAssumeCapacity(first + offset);
+            b.lower.appendAssumeCapacity(@bitCast(lo));
+            b.upper.appendAssumeCapacity(@bitCast(hi));
+        }
     }
 
     /// The name of relation `id` in the model arena, copied once.
@@ -369,14 +438,17 @@ const Builder = struct {
         return added;
     }
 
-    fn requirement(b: *Builder, rule: Plan.Rule) Error!void {
+    fn requirement(b: *Builder, rule: Plan.Rule, family: ?*MatrixFamily) Error!void {
         if (b.options.lazy) |lazy| if (lazy.pool(rule.target)) |pool| return b.pooled(rule, pool);
         const relation = &b.state.relations[rule.target];
         const width = b.plan.relations[rule.target].columns.len;
         const guarded = b.plan.relations[rule.target].guarded;
         assert(relation.schema.len == width + @intFromBool(guarded) and relation.sorted_unique);
         var domain = try b.instances(rule, width);
-        defer domain.deinit(b.gpa);
+        // The domain is already the sorted root-key relation. Transfer
+        // ownership directly instead of copying keys into temporary roots.
+        defer if (family == null) domain.deinit(b.gpa);
+        if (family) |f| f.tables[MatrixFamily.roots] = domain;
         if (b.plan.relations[rule.target].role == .expectation) {
             if (try expectationFailure(b.a, rule.target, b.plan.relations[rule.target].name, &domain, relation)) |failure| {
                 var diagnostic = failure;
@@ -397,8 +469,10 @@ const Builder = struct {
             var end = matched;
             while (end < relation.row_count and compareKeys(relation, end, &domain, row, width) == .eq) end += 1;
             const sets: []const u64 = if (end == matched) constant[0..1] else if (guarded) relation.column(width).u64[matched..end] else constant[1..2];
-            for (keys, 0..) |*key, col| key.* = domain.value(row, col);
-            const root = try b.addRoot(rule, .requirement, keys);
+            const root = if (family != null) try solverIndex(row) else blk: {
+                for (keys, 0..) |*key, col| key.* = domain.value(row, col);
+                break :blk try b.addRoot(rule, .requirement, keys);
+            };
             try b.instance(rule.target, root, sets);
         }
         try b.dropped(rule, &domain);

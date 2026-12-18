@@ -125,6 +125,10 @@ pub const Command = union(enum) {
             \\        Solver backend: .highs or .gurobi. Gurobi requires an installed,
             \\        licensed copy, found via GUROBI_HOME or its default directory.
             \\
+            \\    .warm_start = true
+            \\        Offer the last compatible saved assignment as a hint. The
+            \\        solver runs again and writes a new solution every time.
+            \\
             \\    .solver_options = .{ "time_limit=60" }
             \\        Backend options as name=value, applied in order.
             \\        Examples: time_limit=60 (HiGHS), TimeLimit=60 (Gurobi).
@@ -153,7 +157,7 @@ pub const Command = union(enum) {
             \\
             \\    .profiles = .{ .{ .name = "quick", ... }, ... }
             \\        Named overrides of model, external (each of duckdb and csv
-            \\        replaces its list), objective, solver, solver_options
+            \\        replaces its list), objective, solver, warm_start, solver_options
             \\        (appended), solver_files, keep_runs, max_rounds, and progress;
             \\        each may have a description.
             \\
@@ -239,16 +243,25 @@ pub const Command = union(enum) {
     skill: struct {
         pub const help =
             \\NAME
-            \\    mica skill - print a bundled agent skill
+            \\    mica skill - print or install a bundled agent skill
             \\
             \\SYNOPSIS
             \\    mica skill [mica|explain]
+            \\    mica skill [mica|explain] --install [--local] [--agent claude|codex|opencode]
             \\
             \\DESCRIPTION
             \\    Print the general Mica skill (default) or the /explain skill
             \\    for investigating saved runs. Both are embedded in the binary.
+            \\    --install writes or updates the skill under your home directory.
+            \\    --local installs under the current directory instead.
+            \\    Claude Code (default): .claude/skills. Codex: .agents/skills.
+            \\    OpenCode: .config/opencode (.opencode locally), including a slash command.
+            \\    Example: mica skill explain --install --agent opencode
             \\
         ;
+        install: bool = false,
+        local: bool = false,
+        agent: ?enum { claude, codex, opencode } = null,
         @"--": void = {},
         name: enum { mica, explain } = .mica,
     },
@@ -264,6 +277,8 @@ pub const Command = union(enum) {
             \\
             \\    Give a declaration, a literal-key instance, a Mica expression or
             \\    infeasibility. Quote expressions to protect them from the shell.
+            \\    Binary decisions show which requirements they control. Requirement
+            \\    instances show the switches and the original comparisons.
             \\    Without a target, Tab completes names and :help lists editor keys.
             \\    For pipes and --jsonl, enter one target per line until quit or EOF.
             \\
@@ -355,7 +370,7 @@ const usage =
     \\
     \\REFERENCE
     \\    docs                Read the Mica quick reference; --full for details.
-    \\    skill               Print the bundled agent skill.
+    \\    skill               Print or install a bundled agent skill.
     \\    version             Print the Mica version and Git commit.
     \\
     \\Run 'mica <command> --help' for options and examples.
@@ -489,6 +504,9 @@ const query_usage =
     \\EXAMPLES
     \\    mica query
     \\    mica query plan::make solution::diagnosis
+    \\    mica query solution::violations solution::verificationFailures
+    \\    mica query solution::solverWarnings
+    \\    mica query --csv solution::indicators
     \\    mica query --list plan::
     \\    mica query --describe plan::make
     \\    mica query --run <id> --csv plan::make

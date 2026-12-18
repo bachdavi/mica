@@ -185,13 +185,16 @@ fn throughput(rows: usize, elapsed: u64) f64 {
     return @as(f64, @floatFromInt(rows)) / (@as(f64, @floatFromInt(@max(elapsed, 1))) / std.time.ns_per_s);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     stores=1000000
-//     entries=3, rows=6010000, bytes=136160176
-//     snapshot (DuckDB scan + sort + write): 456.253 ms
-//     throughput: 13172520 rows/s
 test "benchmark: duckdb input snapshot" {
-    var bench: Bench = .init(@src());
+    try Bench.expect(@src(), benchDuckdbInputSnapshot,
+        \\stores=1000000
+        \\entries=3, rows=6010000, bytes=136160176
+        \\snapshot (DuckDB scan + sort + write): 522.528 ms
+    );
+}
+
+fn benchDuckdbInputSnapshot(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     var workload: Workload = undefined;
     try workload.init(bench.parameter("stores", 20, 1_000_000));
@@ -210,16 +213,19 @@ test "benchmark: duckdb input snapshot" {
     try std.testing.expectEqual(workload.warehouses + workload.stores + workload.routes(), rows);
     bench.report("entries={d}, rows={d}, bytes={d}", .{ inputs.entries.len, rows, bytes });
     bench.timing("snapshot (DuckDB scan + sort + write)", elapsed);
-    bench.report("throughput: {d:.0} rows/s", .{throughput(rows, elapsed)});
+    bench.info("throughput: {d:.0} rows/s", .{throughput(rows, elapsed)});
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     stores=100000
-//     variables=500000, rows=101000, coefficients=1000000
-//     open + attach + evaluation + model build: 504.754 ms
-//     throughput: 990582 variables/s
 test "benchmark: grounding from a disk input snapshot" {
-    var bench: Bench = .init(@src());
+    try Bench.expect(@src(), benchGroundingFromADiskInputSnapshot,
+        \\stores=100000
+        \\variables=500000, rows=101000, coefficients=1000000
+        \\open + attach + evaluation + model build: 286.542 ms
+    );
+}
+
+fn benchGroundingFromADiskInputSnapshot(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     var workload: Workload = undefined;
     try workload.init(bench.parameter("stores", 20, 100_000));
@@ -232,17 +238,21 @@ test "benchmark: grounding from a disk input snapshot" {
     try workload.expectModel(&model);
     bench.report("variables={d}, rows={d}, coefficients={d}", .{ model.variables.len, model.matrix.lower.len, model.matrix.values.len });
     bench.timing("open + attach + evaluation + model build", elapsed);
-    bench.report("throughput: {d:.0} variables/s", .{throughput(model.variables.len, elapsed)});
+    bench.info("throughput: {d:.0} variables/s", .{throughput(model.variables.len, elapsed)});
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     stores=200000
-//     variables=1000000, rows=202000, results bytes=169501008
-//     save: 402.091 ms
-//     load: 102.992 ms
 test "benchmark: run results save and load" {
+    try Bench.expect(@src(), benchRunResultsSaveAndLoad,
+        \\stores=200000
+        \\variables=1000000, rows=202000, results bytes=148069152
+        \\save: 304.560 ms
+        \\load: 61.520 ms
+    );
+}
+
+fn benchRunResultsSaveAndLoad(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     var workload: Workload = undefined;
     try workload.init(bench.parameter("stores", 20, 200_000));
@@ -269,14 +279,18 @@ test "benchmark: run results save and load" {
     bench.timing("load", elapsed);
 }
 
-// Reference (2026-11-24, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit de241aa + uncommitted changes):
-//     stores=100000
-//     assignments=500000, output=total
-//     500000
-//     query (load + analyze + plan + evaluate + print): 237.773 ms
 test "benchmark: query over a saved run" {
+    try Bench.expect(@src(), benchQueryOverASavedRun,
+        \\stores=100000
+        \\assignments=500000, output=total
+        \\500000
+        \\query (load + analyze + plan + evaluate + print): 144.469 ms
+    );
+}
+
+fn benchQueryOverASavedRun(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     var workload: Workload = undefined;
     try workload.init(bench.parameter("stores", 20, 100_000));
@@ -306,9 +320,67 @@ test "benchmark: query over a saved run" {
     bench.timing("query (load + analyze + plan + evaluate + print)", elapsed);
 }
 
-test "benchmark: saved query with equated lookup keys" {
+test "benchmark: post-solve summary with exact domains" {
+    try Bench.expect(@src(), benchPostSolveSummaryWithExactDomains,
+        \\stores=100000
+        \\post-solve summary: 98.892 ms
+    );
+}
+
+fn benchPostSolveSummaryWithExactDomains(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
+    defer bench.deinit();
+    var workload: Workload = undefined;
+    try workload.init(bench.parameter("stores", 20, 100_000));
+    defer workload.deinit();
+    try workload.snapshot();
+    var model = try workload.ground();
+    defer model.deinit();
+    const values = try gpa.alloc(f64, model.variables.len);
+    defer gpa.free(values);
+    @memset(values, 1);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const results = try run_results.fromRun(arena.allocator(), .{
+        .model = &model,
+        .selected = objective(&model),
+        .result = .{ .status = c.kHighsModelStatusOptimal, .has_primal = true, .objective = 0 },
+        .values = values,
+    });
+    var db = try DatabaseFile.open(gpa, std.testing.io, workload.database_path);
+    defer db.deinit();
+    const source = model_source ++ "\n" ++
+        \\define sites(s: i64) { s in store }
+        \\define periods { 1; 2 }
+        \\define volume(s in sites, t in periods) -> f64 { sum { shipment[w,s] for w where (w,s) in shipment and w > t } }
+        \\define doubled(s in sites, t in periods) -> f64 { volume[s,t] + volume[s,t] }
+        \\output summary { shipments: std::count { for (w,s) in shipment } }
+    ;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    bench.start();
+    const ok = try query.evaluate(gpa, std.testing.io, .{ .results = &results, .inputs = &db }, .{ .model = source, .mode = .outputs, .format = .csv }, &out.writer, &err.writer);
+    const elapsed = bench.stop();
+    try std.testing.expectEqualStrings("", err.written());
+    try std.testing.expect(ok);
+    var expected: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "shipments\n{d}\n", .{workload.routes()}), out.written());
+    bench.timing("post-solve summary", elapsed);
+}
+
+test "benchmark: saved query with equated lookup keys" {
+    try Bench.expect(@src(), benchSavedQueryWithEquatedLookupKeys,
+        \\stores=50000
+        \\saved lookup: 67.763 ms
+    );
+}
+
+fn benchSavedQueryWithEquatedLookupKeys(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    const gpa = std.testing.allocator;
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     var workload: Workload = undefined;
     try workload.init(bench.parameter("stores", 20, 50_000));
@@ -341,16 +413,20 @@ test "benchmark: saved query with equated lookup keys" {
     bench.timing("saved lookup", elapsed);
 }
 
-// Reference (2026-11-24, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit de241aa + uncommitted changes):
-//     stores=100000
-//     assignments=500000
-//     results load (floor): 54.774 ms
-//     status query (load + analyze + plan + evaluate + print): 54.734 ms
 // Evaluating every model definition and building every `run://` view up
 // front instead took 646.858 ms.
 test "benchmark: status query over a saved run" {
+    try Bench.expect(@src(), benchStatusQueryOverASavedRun,
+        \\stores=100000
+        \\assignments=500000
+        \\results load (floor): 31.161 ms
+        \\status query (load + analyze + plan + evaluate + print): 31.290 ms
+    );
+}
+
+fn benchStatusQueryOverASavedRun(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     var workload: Workload = undefined;
     try workload.init(bench.parameter("stores", 20, 100_000));

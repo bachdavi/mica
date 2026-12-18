@@ -143,6 +143,10 @@ directly when `Machine` has a string key.
    Mica solves for feasibility. Select among several with `.objective`
    in `mica.zon` or a profile.
 
+Project runs offer a compatible saved assignment as a solver hint by
+default. Use `.warm_start = false` in `mica.zon` or a profile to disable
+the hint. Each run still solves and verifies its own result.
+
 ### Review the mathematics before running
 
 - Import aggregates in each file (`use std::{sum, count};`). `module data;`
@@ -211,8 +215,8 @@ mica query 'for p, m, u where (p, m, u) in model::plan::make and u > 0.0 { p, m,
 mica query --file report.mica --jsonl     # one or more outputs from a file
 ```
 
-Expressions declare one or more outputs and may use any Mica except
-decisions and requirements. `--jsonl` gives one JSON object
+Pass a scalar, formula or `for` projection directly. A report can declare
+multiple `output` blocks. `--jsonl` gives one JSON object
 per row; `--csv` prints a single table.
 
 The relations you need most (`--list` has all, with columns):
@@ -225,6 +229,8 @@ The relations you need most (`--list` has all, with columns):
 | `(objective, keys..., v) in solution::<decision>::contribution` | objective coefficient × value per decision |
 | `solution::<requirement>::shadowPrice`, `<decision>::reducedCost` | LP sensitivity (optimal LPs only, not MIPs) |
 | `(name, failures) in solution::checks`, `invalidDecision` | the saved assignment re-checked against the model |
+| `solution::violations`, `solution::verificationFailures` | violated requirement instances vs. individual primal failures beyond tolerance |
+| `solution::indicators`, `solution::solverWarnings` | controlling binaries and alternatives; captured solver warnings by round |
 | `(line, text) in solution::diagnosis` | why an infeasible run is infeasible, with sources and next steps |
 | `solution::<requirement>::inConflict`, `solution::certificate` | the conflicting instances and the LP proof |
 | `solution::iis` | a minimal conflicting set; computed on request, up to 10 s |
@@ -249,8 +255,10 @@ and `:reset` clears them. Scripts can pass a quoted expression or projection
 with or without `--expr`; use `--file` for programs with explicit outputs.
 Text tables are previews. Use `--csv` or `--jsonl` for full results.
 
-For `/explain` or `\explain` followed by a question or target, follow the
-companion workflow printed by `mica skill explain`. Drive one long-lived
+For `/explain` or `$explain` followed by a question or target, follow the
+companion workflow printed by `mica skill explain`. Install it with
+`mica skill explain --install --agent claude` (or `opencode` for `/explain`,
+`codex` for `$explain`; add `--local` for the current directory). Drive one long-lived
 `mica explain --run ID --jsonl` process per investigation. Write a target
 and newline, flush, then read one JSON reply. Correct an `error` reply in
 the same session. This keeps the snapshot and indexes warm across questions.

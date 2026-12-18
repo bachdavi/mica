@@ -70,9 +70,9 @@ pub fn report(bench: *Bench, elapsed: u64) void {
     var other = elapsed;
     inline for (.{ "write", "extend", "lock", "sync" }) |name| {
         const c = @field(stats, name);
-        bench.report("  {s}: {d:.3} ms ({d} calls)", .{ name, Bench.toMs(c.ns), c.calls });
+        bench.info("  {s}: {d:.3} ms ({d} calls)", .{ name, Bench.toMs(c.ns), c.calls });
         other -= c.ns;
     }
-    bench.timing("  largest sync", stats.largest_sync);
-    bench.timing("  remaining time", other);
+    bench.info("  largest sync: {d:.3} ms", .{Bench.toMs(stats.largest_sync)});
+    bench.info("  remaining time: {d:.3} ms", .{Bench.toMs(other)});
 }

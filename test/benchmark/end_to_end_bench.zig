@@ -28,7 +28,18 @@ fn elapsed(start: i128, end: i128) u64 {
 // grounding separately from HiGHS and replay the outputs on the saved
 // assignment: a fast solve can otherwise hide a slow reporting join.
 test "benchmark: supply chain" {
-    var bench = Bench.init(@src());
+    try Bench.expect(@src(), benchSupplyChain,
+        \\compilation: 6.098 ms
+        \\run including solve, publication and outputs: 1673.934 ms
+        \\compaction: 16.694 ms
+        \\grounding: 395.858 ms
+        \\solve: 1033.132 ms
+        \\saved outputs: 230.506 ms
+    );
+}
+
+fn benchSupplyChain(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench = Bench.init(benchmark_site);
     defer bench.deinit();
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -108,7 +119,19 @@ test "benchmark: supply chain" {
 // A box LP: HiGHS needs only the sign of each objective coefficient.
 // Time model ingestion separately so it isn't charged to either phase.
 test "benchmark: independent decisions grounding vs solve" {
-    var bench = Bench.init(@src());
+    try Bench.expect(@src(), benchIndependentDecisionsGroundingVsSolve,
+        \\rows=0 width=0 nnz=0
+        \\evaluation: 6.997 ms
+        \\solver model build: 2.459 ms
+        \\grounding total: 9.455 ms
+        \\HiGHS setup: 0.053 ms
+        \\HiGHS ingestion: 1.313 ms
+        \\HiGHS solve + extraction: 3.488 ms
+    );
+}
+
+fn benchIndependentDecisionsGroundingVsSolve(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench = Bench.init(benchmark_site);
     defer bench.deinit();
     const source = @embedFile("independent.mica");
     const n = if (options.benchmark) 100_000 else 100;
@@ -120,8 +143,71 @@ test "benchmark: independent decisions grounding vs solve" {
 // Each group has a budget equal to its size. The sum of the budgets
 // bounds the objective, attained by all ones (not necessarily uniquely).
 test "benchmark: trivial constraint scaling" {
+    try Bench.expect(@src(), benchTrivialConstraintScaling,
+        \\rows=100000 width=1 nnz=100000
+        \\evaluation: 22.433 ms
+        \\solver model build: 12.083 ms
+        \\grounding total: 34.516 ms
+        \\HiGHS setup: 0.047 ms
+        \\HiGHS ingestion: 3.065 ms
+        \\HiGHS solve + extraction: 32.781 ms
+        \\rows=1000000 width=1 nnz=1000000
+        \\evaluation: 257.047 ms
+        \\solver model build: 104.204 ms
+        \\grounding total: 361.251 ms
+        \\HiGHS setup: 0.055 ms
+        \\HiGHS ingestion: 21.444 ms
+        \\HiGHS solve + extraction: 242.128 ms
+        \\rows=50000 width=2 nnz=100000
+        \\evaluation: 44.642 ms
+        \\solver model build: 12.655 ms
+        \\grounding total: 57.297 ms
+        \\HiGHS setup: 0.050 ms
+        \\HiGHS ingestion: 2.473 ms
+        \\HiGHS solve + extraction: 87.927 ms
+        \\rows=10000 width=10 nnz=100000
+        \\evaluation: 38.411 ms
+        \\solver model build: 10.175 ms
+        \\grounding total: 48.586 ms
+        \\HiGHS setup: 0.072 ms
+        \\HiGHS ingestion: 2.153 ms
+        \\HiGHS solve + extraction: 94.695 ms
+        \\rows=1000 width=100 nnz=100000
+        \\evaluation: 35.888 ms
+        \\solver model build: 9.436 ms
+        \\grounding total: 45.325 ms
+        \\HiGHS setup: 0.050 ms
+        \\HiGHS ingestion: 2.077 ms
+        \\HiGHS solve + extraction: 195.049 ms
+        \\rows=100 width=1000 nnz=100000
+        \\evaluation: 40.207 ms
+        \\solver model build: 9.334 ms
+        \\grounding total: 49.541 ms
+        \\HiGHS setup: 0.055 ms
+        \\HiGHS ingestion: 3.143 ms
+        \\HiGHS solve + extraction: 1218.548 ms
+        \\sparse join weighted=false
+        \\rows=10000 width=10 nnz=100000
+        \\evaluation: 25.842 ms
+        \\solver model build: 3.716 ms
+        \\grounding total: 29.558 ms
+        \\HiGHS setup: 0.046 ms
+        \\HiGHS ingestion: 2.182 ms
+        \\HiGHS solve + extraction: 94.898 ms
+        \\sparse join weighted=true
+        \\rows=10000 width=10 nnz=100000
+        \\evaluation: 31.361 ms
+        \\solver model build: 3.629 ms
+        \\grounding total: 34.990 ms
+        \\HiGHS setup: 0.051 ms
+        \\HiGHS ingestion: 2.108 ms
+        \\HiGHS solve + extraction: 94.169 ms
+    );
+}
+
+fn benchTrivialConstraintScaling(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench = Bench.init(@src());
+    var bench = Bench.init(benchmark_site);
     defer bench.deinit();
     const n: usize = if (options.benchmark) 100_000 else 1_000;
     for ([_]usize{ 1, 10 }) |copies| {
@@ -210,23 +296,27 @@ fn measure(bench: *Bench, text: [:0]const u8, n: usize, rows: usize, width: usiz
     if (options.benchmark) profile.report();
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     variables=75000, constraints=750000, objectives=1, source bytes=344
-//     HiGHS: 4 threads
-//     parse: 0.063 ms
-//     analyze: 0.207 ms
-//     plan: 0.123 ms
-//     evaluation: 166.095 ms
-//     solver model build: 104.189 ms
-//     solver workspace + result allocation: 0.048 ms
-//     HiGHS lowering/ingestion: 17.925 ms
-//     HiGHS solve + result extraction: 212.254 ms
-//     TOTAL source-to-results: 500.904 ms
-//     throughput=1497292 constraints/s, matrix rows=750000, coefficients=750000
-//     validated: optimal objective=675000, all 75000 variable values=9, solution checksum=10191011175821242784
 test "benchmark: end-to-end 750k constraints 75k variables" {
+    try Bench.expect(@src(), benchEndToEnd750kConstraints75kVariables,
+        \\variables=75000, constraints=750000, objectives=1, source bytes=337
+        \\HiGHS: 4 threads
+        \\parse: 0.014 ms
+        \\analyze: 0.074 ms
+        \\plan: 0.036 ms
+        \\evaluation: 179.049 ms
+        \\solver model build: 88.871 ms
+        \\solver workspace + result allocation: 0.056 ms
+        \\HiGHS lowering/ingestion: 13.889 ms
+        \\HiGHS solve + result extraction: 232.949 ms
+        \\TOTAL source-to-results: 514.938 ms
+        \\matrix rows=750000, coefficients=750000
+        \\validated: optimal objective=675000, all 75000 variable values=9, solution checksum=10191011175821242784
+    );
+}
+
+fn benchEndToEnd750kConstraints75kVariables(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench = Bench.init(@src());
+    var bench = Bench.init(benchmark_site);
     defer bench.deinit();
     const variable_count: usize = if (options.benchmark) 75_000 else 20;
     const constraint_count = variable_count * 10;
@@ -300,7 +390,8 @@ test "benchmark: end-to-end 750k constraints 75k variables" {
     const total = elapsed(start, finished);
     bench.timing("TOTAL source-to-results", total);
     const seconds = @as(f64, @floatFromInt(@max(total, 1))) / std.time.ns_per_s;
-    bench.report("throughput={d:.0} constraints/s, matrix rows={d}, coefficients={d}", .{ @as(f64, @floatFromInt(constraint_count)) / seconds, model.matrix.lower.len, model.matrix.values.len });
+    bench.report("matrix rows={d}, coefficients={d}", .{ model.matrix.lower.len, model.matrix.values.len });
+    bench.info("throughput={d:.0} constraints/s", .{@as(f64, @floatFromInt(constraint_count)) / seconds});
     bench.report("validated: optimal objective={d:.0}, all {d} variable values=9, solution checksum={d}", .{ result.objective.?, solution.len, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(solution)) });
     if (options.benchmark) profile.report();
 }

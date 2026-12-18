@@ -54,6 +54,7 @@ const Metadata = struct {
     // Full effective settings are saved by the backend before ingestion/solving.
     solver_options_file: ?[]const u8 = null,
     solver_options: ?[]const u8 = null,
+    warm_start_from: ?u64 = null,
     objective: ?[]const u8,
     status: []const u8 = "running",
     stage: []const u8 = "analysis",
@@ -201,14 +202,13 @@ pub fn save(self: *const Artifact) !void {
     try self.write("metadata.json", json.written());
 }
 
-pub fn solverOptions(self: *Artifact, solver: Solver) !void {
+pub fn solverOptions(self: *Artifact, solver: Solver, warnings: *Solver.Warnings) !void {
     const info = solver.info();
     self.metadata.solver = info.name;
     self.metadata.solver_version = info.version;
-    // Without a directory the solver keeps its default: no log at all.
-    if (self.directory == null) return;
-    const directory = try self.absoluteDirectory();
-    solver.configureOutput(directory) catch |e| if (e != error.UnsupportedOperation) return e;
+    const destination = if (self.directory != null) try self.absoluteDirectory() else null;
+    solver.configureOutput(.{ .directory = destination, .warnings = warnings }) catch |e| if (e != error.UnsupportedOperation) return e;
+    const directory = destination orelse return;
     const path = try std.fmt.allocPrintSentinel(self.allocator, "{s}/solver.options", .{directory}, 0);
     solver.writeOptions(path) catch |e| {
         if (e != error.UnsupportedOperation) return e;

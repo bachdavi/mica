@@ -101,6 +101,72 @@ pub fn checkSaved(dir: std.Io.Dir, project: Text) !void {
     try std.testing.expectEqual(0, failures);
 }
 
+test "diagnostic skills install locally with an OpenCode command" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const expected = try invoke(a, tmp.dir, &.{ "skill", "explain" }, "");
+    for ([_]Text{ "opencode", "claude", "codex" }, [_]Text{ ".opencode", ".claude", ".agents" }) |agent, dir| {
+        _ = try invoke(a, tmp.dir, &.{ "skill", "explain", "--install", "--local", "--agent", agent }, "");
+        const path = try std.fs.path.join(a, &.{ dir, "skills/explain/SKILL.md" });
+        try std.testing.expectEqualStrings(expected, try tmp.dir.readFileAlloc(std.testing.io, path, a, .unlimited));
+    }
+    const prompt = try tmp.dir.readFileAlloc(std.testing.io, ".opencode/commands/explain.md", a, .unlimited);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "$ARGUMENTS") != null);
+}
+
+test "diagnostic verification counts survive an optimal solve that ignored a tiny coefficient" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "mica.zon", .data = ".{ .model = \"model.mica\", .solver = .highs }" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.mica", .data =
+        \\choose x -> (v: continuous) { v >= 0.0 and v <= 1000000000.0 }
+        \\require small { 0.0000000001 * x <= 0.01 }
+        \\maximize z { x }
+    });
+    _ = try invoke(a, tmp.dir, &.{"run"}, "");
+    const overview = try invoke(a, tmp.dir, &.{"query"}, "");
+    try std.testing.expect(std.mem.indexOf(u8, overview, "Status: optimal") != null);
+    try std.testing.expect(std.mem.indexOf(u8, overview, "verification_violations 1") != null);
+    const failures = try invoke(a, tmp.dir, &.{ "query", "--csv", "solution::verificationFailures" }, "");
+    try std.testing.expectEqual(2, std.mem.countScalar(u8, failures, '\n'));
+    try std.testing.expect(std.mem.indexOf(u8, failures, "constraint,small") != null);
+    const warnings = try invoke(a, tmp.dir, &.{ "query", "--csv", "solution::solverWarnings" }, "");
+    try std.testing.expect(std.mem.indexOf(u8, warnings, "coefficient_range") != null);
+}
+
+test "diagnostic warnings survive log removal and binary controls navigate both ways" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "mica.zon", .data = ".{ .model = \"model.mica\", .solver = .highs }" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.mica", .data =
+        \\choose x -> (v: continuous) { v >= 0.0 and v <= 1000000000.0 }
+        \\choose b -> binary;
+        \\require large { 10000000000.0 * x + b <= 10000000000.0 }
+        \\require link { b >= 1 or x <= 0.0 }
+        \\maximize z { x }
+    });
+    try std.testing.expectEqualStrings("", try invoke(a, tmp.dir, &.{"run"}, ""));
+    try tmp.dir.deleteFile(std.testing.io, ".mica/runs/1/highs.log");
+    const warnings = try invoke(a, tmp.dir, &.{ "query", "solution::solverWarnings" }, "");
+    try std.testing.expect(std.mem.indexOf(u8, warnings, "large bounds") != null);
+    const decision = try invoke(a, tmp.dir, &.{ "explain", "b" }, "");
+    try std.testing.expect(std.mem.indexOf(u8, decision, "controls") != null);
+    const requirement = try invoke(a, tmp.dir, &.{ "explain", "link" }, "");
+    try std.testing.expect(std.mem.indexOf(u8, requirement, "active at 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, requirement, "inactive") != null);
+    const indicators = try invoke(a, tmp.dir, &.{ "query", "--csv", "solution::indicators" }, "");
+    try std.testing.expect(std.mem.indexOf(u8, indicators, "decision") != null);
+}
+
 test "explain every declaration and instance, including constants, after a bad question" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

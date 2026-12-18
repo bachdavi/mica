@@ -27,6 +27,7 @@ external: External = .{},
 /// Fully qualified objective; required when the model has several.
 objective: ?[]const u8 = null,
 solver: backend.Kind = .highs,
+warm_start: bool = true,
 solver_options: []const []const u8 = &.{},
 solver_files: SolverFiles = .{},
 /// After each run, delete the oldest runs beyond this many; null keeps all.
@@ -102,6 +103,7 @@ pub const Profile = struct {
     external: ?ProfileExternal = null,
     objective: ?[]const u8 = null,
     solver: ?backend.Kind = null,
+    warm_start: ?bool = null,
     solver_options: []const []const u8 = &.{},
     solver_files: ?SolverFiles = null,
     keep_runs: ?u32 = null,
@@ -139,6 +141,7 @@ const template_tail =
     \\    },
     \\    .objective = null, // Select automatically when there is one objective.
     \\    .solver = .highs, // .highs or .gurobi
+    \\    .warm_start = true, // Offer the last compatible assignment to the solver.
     \\    .solver_options = .{
     \\        // "time_limit=60", // HiGHS; use "TimeLimit=60" for Gurobi.
     \\    },
@@ -319,6 +322,7 @@ pub fn select(self: ProjectConfig, arena: std.mem.Allocator, name: []const u8, e
     }
     if (profile.objective) |objective| result.objective = objective;
     if (profile.solver) |solver| result.solver = solver;
+    if (profile.warm_start) |enabled| result.warm_start = enabled;
     if (profile.solver_files) |files| result.solver_files = files;
     if (profile.keep_runs) |keep| result.keep_runs = keep;
     if (profile.max_rounds) |rounds| result.max_rounds = rounds;
@@ -390,6 +394,7 @@ pub fn render(self: ProjectConfig, io: std.Io, dir: std.Io.Dir, out: *std.Io.Wri
     }
     try out.print(label ++ "{s}\n", .{ "objective", self.objective orelse "automatic (the only objective, or feasibility)" });
     try out.print(label ++ "{t}\n", .{ "solver", self.solver });
+    try out.print(label ++ "{s}\n", .{ "warm_start", if (self.warm_start) "on" else "off" });
     if (self.solver_options.len == 0) try out.print(label ++ "defaults\n", .{"solver_options"});
     for (self.solver_options, 0..) |option, i| try out.print(label ++ "{s}\n", .{ if (i == 0) "solver_options" else "", option });
     try out.print(label ++ "log", .{"solver_files"});
@@ -717,6 +722,7 @@ test "effective settings render for people" {
         \\csv             demand  demand.csv  (missing)
         \\objective       automatic (the only objective, or feasibility)
         \\solver          highs
+        \\warm_start      on
         \\solver_options  time_limit=60
         \\                threads=4
         \\solver_files    log, model (lp)
@@ -731,6 +737,7 @@ test "effective settings render for people" {
         \\csv             none
         \\objective       automatic (the only objective, or feasibility)
         \\solver          highs
+        \\warm_start      on
         \\solver_options  defaults
         \\solver_files    log
         \\keep_runs       all

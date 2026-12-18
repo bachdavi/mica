@@ -2,6 +2,8 @@
 
 Run `mica init`, replace `src/model.mica` with the model below, then run
 `mica run`. See `mica docs --full` for the language reference.
+In the browser playground, select **Production plan** and press **Run**.
+Use a local project for saved runs and external data.
 
 ## Reading a model
 
@@ -219,6 +221,7 @@ describes them:
     },
     .objective = "plan::totalHours", // needed with several objectives
     .solver = .highs,             // or .gurobi
+    .warm_start = true, // default: offer a compatible saved assignment, then solve again
     .solver_options = .{"time_limit=60"},
     .solver_files = .{ .model = .lp, .solution = true },  // runs always keep the log
     .keep_runs = 50,              // retain 50 finished runs; compact after pruning
@@ -258,9 +261,21 @@ mica skill explain                      # /explain workflow for agents
 mica explain 'plan::make["widget", "A"]'
 mica explain plan::totalHours --view source
 mica explain infeasibility              # inspect the saved conflict
+mica query solution::violations         # one row per violated requirement instance
+mica query solution::verificationFailures  # individual primal checks beyond tolerance
+mica query solution::solverWarnings     # captured during the solve
+mica query --csv solution::indicators   # controlling binaries and alternatives
+mica skill explain --install            # /explain in Claude Code; --local for this directory
+mica skill explain --install --agent opencode  # /explain; --agent codex installs $explain
 ```
 
 Quote a formula or `for` projection directly (`--expr` is optional).
+An `optimal` solver status can coexist with a verification failure. Compare
+the number of `solution::verificationFailures` rows to `verification_violations`
+in `solution::metric`. Several checks can fail for one requirement instance.
+Explain the keyed requirement to see its controlling binaries, or a binary
+to see which requirements it controls.
+
 Text tables are previews; `--csv` and `--jsonl` export full results.
 Use `mica query --file report.mica` for programs with named outputs.
 

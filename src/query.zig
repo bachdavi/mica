@@ -141,7 +141,23 @@ pub fn evaluate(gpa: Allocator, io: std.Io, evaluated: Run, request: Request, ou
     // Phase 1: the saved model alone names the decision and requirement views.
     var model_tree = try Ast.parse(gpa, request.model);
     defer model_tree.deinit(gpa);
-    var model_air = try Air.analyzeWithOptions(gpa, &model_tree, .{ .catalog = catalog_state.catalog() });
+    var bounded: std.StringHashMapUnmanaged(void) = .empty;
+    // Reuse grounding's domain proofs, with tighter arithmetic bounds now
+    // that the actual assignment and materialized inputs are available.
+    const bounded_solution = request.mode == .outputs and loaded.has_primal and for (loaded.values) |value| {
+        if (!(@abs(value) <= Air.input_limit)) break false;
+    } else true;
+    if (bounded_solution) {
+        if (evaluated.inputs) |db| for (db.entries) |entry| {
+            const name = std.mem.cutPrefix(u8, entry.name, "derived/") orelse continue;
+            if ((entry.max_abs orelse continue) <= Air.input_limit) try bounded.put(a, name, {});
+        };
+    }
+    var model_air = try Air.analyzeWithOptions(gpa, &model_tree, .{
+        .catalog = catalog_state.catalog(),
+        .optimize = request.mode == .outputs,
+        .bounded_inputs = if (bounded_solution) &bounded else null,
+    });
     defer model_air.deinit();
     if (model_tree.errors.items.len != 0 or model_air.diagnostics.len != 0) {
         try err.print("{s}: the saved model no longer analyzes against its input snapshot:\n", .{request.model_path});
@@ -335,7 +351,7 @@ pub fn checkOutputs(gpa: Allocator, owned: Allocator, request: Request, live: Ca
     var catalog_state: QueryCatalog = .{ .inputs = .{ .live = live }, .views = &views };
     var model_tree = try Ast.parse(gpa, request.model);
     defer model_tree.deinit(gpa);
-    var model_air = try Air.analyzeWithOptions(gpa, &model_tree, .{ .catalog = catalog_state.catalog() });
+    var model_air = try Air.analyzeWithOptions(gpa, &model_tree, .{ .catalog = catalog_state.catalog(), .optimize = true });
     defer model_air.deinit();
     // The caller analyzed the model against the same sources.
     assert(model_tree.errors.items.len == 0 and model_air.diagnostics.len == 0);
@@ -418,6 +434,9 @@ const Fill = union(enum) {
     constant,
     empty_requirement,
     invalid_decision,
+    violations,
+    verification_failures,
+    indicators,
     checks,
     source,
     domain_change,
@@ -632,6 +651,9 @@ const Builder = struct {
             .constant => try b.fillConstant(view),
             .empty_requirement => try b.fillEmptyRequirement(view),
             .invalid_decision => try b.fillInvalidDecision(view),
+            .violations => try b.fillViolations(view),
+            .verification_failures => try b.fillFailures(view),
+            .indicators => try b.fillIndicators(view),
             .checks => try b.fillChecks(view),
             .source => try b.fillSource(view),
             .domain_change => try b.fillDomainChange(view),
@@ -669,6 +691,20 @@ const Builder = struct {
             const comparison = verify.Comparison.at(value, lo, hi);
             slacks[r] = @min(slacks[r], comparison.slack);
             ranks[r] = @max(ranks[r], @backingInt(comparison.rank));
+        }
+        // Even an integral-within-tolerance switch can relax a big-M row
+        // enough that none of the original alternatives hold.
+        var first: usize = 0;
+        while (first < loaded.model.alternatives.len) {
+            const root = loaded.model.alternatives[first].root;
+            const start = first;
+            while (first < loaded.model.alternatives.len and loaded.model.alternatives[first].root == root) first += 1;
+            const group = verify.groupPosition(&m, loaded.model.alternatives[start..first], loaded.values);
+            if (group.excess > 0) {
+                ranks[root] = 2;
+                slacks[root] = @min(slacks[root], group.slack);
+                has_rows[root] = true;
+            }
         }
         for (status, slacks, ranks, has_rows) |*s, slack, rank, has| {
             if (!has or !std.math.isFinite(slack)) continue;
@@ -763,6 +799,51 @@ const Builder = struct {
         for (loaded.model.variables, loaded.values, keys) |v, value, text| {
             const problem = verify.column(v, value).problem() orelse continue;
             try b.views.row(view, &.{ .{ .string = v.name }, .{ .string = text }, .{ .i64 = v.column }, .{ .f64 = value }, .{ .string = @tagName(problem) } });
+        }
+    }
+
+    fn fillViolations(b: *Builder, view: *View) !void {
+        if (!b.loaded.has_primal) return;
+        for (try b.statuses(), b.loaded.model.roots) |status, root| {
+            const s = status orelse continue;
+            if (root.kind != .requirement or !std.mem.eql(u8, s.status, "violated")) continue;
+            try b.views.row(view, &.{ .{ .string = root.name }, .{ .string = try keyText(b.a, root.keys) }, .{ .f64 = s.slack } });
+        }
+    }
+
+    fn fillFailures(b: *Builder, view: *View) !void {
+        const r = b.loaded;
+        if (!r.has_primal) return;
+        const model = &r.model;
+        const failures = try verify.failures(b.a, model, r.values);
+        try view.rows.ensureTotalCapacity(b.a, failures.len);
+        for (failures, 0..) |failure, id| {
+            const i = failure.index;
+            const name, const keys = switch (failure.kind) {
+                .constraint, .alternative => blk: {
+                    const root = model.roots[if (failure.kind == .constraint) model.matrix.roots[i] else i];
+                    break :blk .{ root.name, root.keys };
+                },
+                else => .{ model.variables[i].name, model.variables[i].keys },
+            };
+            try b.views.row(view, &.{ .{ .i64 = @intCast(id) }, .{ .string = @tagName(failure.kind) }, .{ .string = name }, .{ .string = try keyText(b.a, keys) }, .{ .i64 = i }, .{ .f64 = failure.excess } });
+        }
+    }
+
+    fn fillIndicators(b: *Builder, view: *View) !void {
+        const r = b.loaded;
+        if (!r.has_primal) return;
+        try view.rows.ensureTotalCapacity(b.a, r.model.alternatives.len);
+        for (r.model.alternatives, 0..) |alt, id| {
+            const root = r.model.roots[alt.root];
+            const v = r.model.variables[alt.indicator];
+            const value = r.values[alt.indicator];
+            try b.views.row(view, &.{
+                .{ .string = root.name },                  .{ .string = try keyText(b.a, root.keys) },                           .{ .i64 = @intCast(id) },
+                .{ .i64 = alt.indicator },                 .{ .string = @tagName(v.origin) },                                    .{ .string = v.name },
+                .{ .string = try keyText(b.a, v.keys) },   .{ .bool = alt.active },                                              .{ .f64 = value },
+                .{ .bool = (value >= 0.5) == alt.active }, .{ .f64 = verify.alternativeExcess(&r.model.matrix, alt, r.values) },
+            });
         }
     }
 
@@ -915,6 +996,11 @@ const Builder = struct {
         _ = try b.views.add("empty_requirement", &.{ "name", "keys" }, &.{ .string, .string }, .empty_requirement);
         _ = try b.views.add("invalid_decision", &.{ "name", "keys", "col", "value", "problem" }, &.{ .string, .string, .i64, .f64, .string }, .invalid_decision);
         _ = try b.views.add("checks", &.{ "name", "failures" }, &.{ .string, .i64 }, .checks);
+        _ = try b.views.add("violations", &.{ "name", "keys", "slack" }, &.{ .string, .string, .f64 }, .violations);
+        _ = try b.views.add("verification_failures", &.{ "id", "kind", "name", "keys", "index", "excess" }, &.{ .i64, .string, .string, .string, .i64, .f64 }, .verification_failures);
+        _ = try b.views.add("indicators", &.{ "requirement", "keys", "alternative", "column", "origin", "controller", "controllerKeys", "activeWhen", "value", "active", "excess" }, &.{ .string, .string, .i64, .i64, .string, .string, .string, .bool, .f64, .bool, .f64 }, .indicators);
+        const warnings = try b.views.add("solver_warnings", &.{ "id", "round", "category", "message", "occurrences" }, &.{ .i64, .i64, .string, .string, .i64 }, .given);
+        for (b.loaded.warnings, 0..) |entry, i| try b.views.row(warnings, &.{ .{ .i64 = @intCast(i) }, .{ .i64 = entry.round }, .{ .string = entry.category }, .{ .string = entry.message }, .{ .i64 = @intCast(entry.occurrences) } });
         _ = try b.views.add("source", &.{ "name", "kind", "line", "text" }, &.{ .string, .string, .i64, .string }, .source);
         _ = try b.views.add("disconnected", &.{ "name", "keys", "col" }, &.{ .string, .string, .i64 }, .given);
         _ = try b.views.add("diagnosis_lines", &.{ "line", "text" }, &.{ .i64, .string }, .given);
@@ -924,6 +1010,10 @@ const Builder = struct {
             "define solution::constant(name: string, keys: string, satisfied: bool) { @\"run://constant\"(name, keys, satisfied) }\n" ++
             "define solution::emptyRequirement(name: string, keys: string) { @\"run://empty_requirement\"(name, keys) }\n" ++
             "define solution::checks(name: string, failures: i64) { @\"run://checks\"(name, failures) }\n" ++
+            "define solution::violations(name: string, keys: string, slack: f64) { @\"run://violations\"(name, keys, slack) }\n" ++
+            "define solution::verificationFailures(id: i64, kind: string, name: string, keys: string, index: i64, excess: f64) { @\"run://verification_failures\"(id, kind, name, keys, index, excess) }\n" ++
+            "define solution::indicators(requirement: string, keys: string, alternative: i64, column: i64, origin: string, controller: string, controllerKeys: string, activeWhen: bool, value: f64, active: bool, excess: f64) { @\"run://indicators\"(requirement, keys, alternative, column, origin, controller, controllerKeys, activeWhen, value, active, excess) }\n" ++
+            "define solution::solverWarnings(id: i64, round: i64, category: string, message: string, occurrences: i64) { @\"run://solver_warnings\"(id, round, category, message, occurrences) }\n" ++
             "define solution::invalidDecision(name: string, keys: string, column: i64, value: f64, problem: string) { @\"run://invalid_decision\"(name, keys, column, value, problem) }\n" ++
             "define solution::diagnosis(line: i64, text: string) { @\"run://diagnosis_lines\"(line, text) }\n" ++
             "define solution::iis(kind: string, name: string, keys: string, bound: string) { @\"run://iis\"(kind, name, keys, bound) }\n");
@@ -934,6 +1024,10 @@ const Builder = struct {
             .{ .name = "solution::emptyRequirement", .description = "requirement instances without comparisons" },
             .{ .name = "solution::checks", .description = "assignment check failures: decisions (invalid or missing values), violated requirements, objective mismatch", .needs = .assignment },
             .{ .name = "solution::invalidDecision", .description = "decision values outside their bounds or not integral", .needs = .assignment },
+            .{ .name = "solution::violations", .description = "violated requirement instances and signed slack", .needs = .assignment },
+            .{ .name = "solution::verificationFailures", .description = "one row per primal verification failure; index is column, row or alternative root", .needs = .computed },
+            .{ .name = "solution::indicators", .description = "logical alternatives, controlling binaries and excess as stated", .needs = .computed },
+            .{ .name = "solution::solverWarnings", .description = "solver warnings captured during optimization, grouped by round and message" },
             .{ .name = "solution::diagnosis", .description = "the infeasibility diagnosis as text: derivation or certificate, sources, next steps", .needs = .computed },
             .{ .name = "solution::iis", .description = "a minimal conflicting set of the LP relaxation; computed when queried, can take seconds", .needs = .computed },
         });
@@ -1783,6 +1877,7 @@ fn overview(session: Session, builder: *Builder, info: RunInfo, relations: []con
         }
         if (shown != 0) try out.writeByte('\n');
     }
+    try Solver.Warnings.show(session.loaded.warnings, out);
     if (!info.has_primal) {
         const conflict = try a.alloc([]const Value, session.loaded.conflict_roots.len);
         for (conflict, session.loaded.conflict_roots) |*row, root| {
@@ -1814,6 +1909,13 @@ fn overview(session: Session, builder: *Builder, info: RunInfo, relations: []con
     const prefix: []const u8 = if (interactive) "" else "mica query ";
     if (!info.has_primal) try hints.append(a, .{ if (interactive) "solution::diagnosis" else "mica query solution::diagnosis", "why it is infeasible, with sources and next steps" });
     try hints.append(a, .{ if (interactive) ":list" else "mica query --list", "every relation with its row count" });
+    if (session.loaded.warnings.len != 0) try hints.append(a, .{ if (interactive) "solution::solverWarnings" else "mica query solution::solverWarnings", "all captured solver warnings" });
+    for (session.loaded.metrics) |metric| {
+        if (metric.value > 0 and std.mem.eql(u8, metric.name, "verification_violations")) {
+            try hints.append(a, .{ if (interactive) "solution::violations" else "mica query solution::violations", "violated requirement instances" });
+            try hints.append(a, .{ if (interactive) "solution::verificationFailures" else "mica query solution::verificationFailures", "individual verification failures" });
+        }
+    }
     if (info.has_primal) {
         if (decision) |name| try hints.append(a, .{ try std.mem.concat(a, u8, &.{ prefix, name }), "saved decision values" });
         if (requirement) |name| try hints.append(a, .{ try std.mem.concat(a, u8, &.{ prefix, name }), "binding, slack, or violated per instance" });

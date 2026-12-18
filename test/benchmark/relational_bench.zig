@@ -91,7 +91,7 @@ fn measureOptimized(bench: *Bench, model: []const u8, columns: []const u8, expec
     const after = try evaluate(bench, model, columns, expected, true);
     bench.timing("unoptimized", before.evaluation);
     bench.timing("optimized", after.evaluation);
-    bench.report("speedup: {d:.2}x", .{@as(f64, @floatFromInt(before.evaluation)) / @as(f64, @floatFromInt(@max(after.evaluation, 1)))});
+    bench.info("speedup: {d:.2}x", .{@as(f64, @floatFromInt(before.evaluation)) / @as(f64, @floatFromInt(@max(after.evaluation, 1)))});
     bench.report("result rows={d}", .{expected});
 }
 
@@ -111,7 +111,7 @@ fn measureLeapfrog(bench: *Bench, inputs: []const u8, result: []const u8, column
     bench.timing("inputs (baseline)", baseline);
     bench.timing("unoptimized (hash join)", hash);
     bench.timing("optimized (leapfrog join)", leapfrog);
-    bench.report("speedup: {d:.2}x", .{@as(f64, @floatFromInt(hash)) / @as(f64, @floatFromInt(@max(leapfrog, 1)))});
+    bench.info("speedup: {d:.2}x", .{@as(f64, @floatFromInt(hash)) / @as(f64, @floatFromInt(@max(leapfrog, 1)))});
     bench.report("result rows={d}", .{expected});
 }
 
@@ -120,16 +120,20 @@ fn mod(comptime x: []const u8, comptime m: []const u8) []const u8 {
     return "(" ++ x ++ " - (" ++ x ++ " / " ++ m ++ ") * " ++ m ++ ")";
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     facts=8000000
-//     optimize=1
-//     unobservable relations=1
-//     evaluation: 394.783 ms
-//     TOTAL: 394.785 ms
-//     result rows=800001
 test "benchmark: relational star join in a bad order" {
+    try Bench.expect(@src(), benchRelationalStarJoinInABadOrder,
+        \\facts=8000000
+        \\optimize=1
+        \\unobservable relations=1
+        \\evaluation: 195.562 ms
+        \\TOTAL: 195.570 ms
+        \\result rows=800001
+    );
+}
+
+fn benchRelationalStarJoinInABadOrder(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const facts = bench.parameter("facts", 3_000, 8_000_000);
     // Dimensions first, the selective one last, the fact table at the end.
@@ -147,15 +151,19 @@ test "benchmark: relational star join in a bad order" {
     try measure(&bench, model, "i, x, y", expected);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     size=600000
-//     optimize=1
-//     evaluation: 473.405 ms
-//     TOTAL: 473.407 ms
-//     result rows=200
 test "benchmark: relational chain join in a bad order" {
+    try Bench.expect(@src(), benchRelationalChainJoinInABadOrder,
+        \\size=600000
+        \\optimize=1
+        \\evaluation: 220.975 ms
+        \\TOTAL: 220.982 ms
+        \\result rows=200
+    );
+}
+
+fn benchRelationalChainJoinInABadOrder(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const size = bench.parameter("size", 2_000, 600_000);
     const fanout = 20;
@@ -178,15 +186,19 @@ test "benchmark: relational chain join in a bad order" {
     try measure(&bench, model, "a, e", expected);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     size=4000000
-//     optimize=1
-//     evaluation: 217.907 ms
-//     TOTAL: 217.909 ms
-//     result rows=200
 test "benchmark: relational selective filter written after a large join" {
+    try Bench.expect(@src(), benchRelationalSelectiveFilterWrittenAfterALargeJoin,
+        \\size=4000000
+        \\optimize=1
+        \\evaluation: 81.754 ms
+        \\TOTAL: 81.762 ms
+        \\result rows=200
+    );
+}
+
+fn benchRelationalSelectiveFilterWrittenAfterALargeJoin(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const size = bench.parameter("size", 2_000, 4_000_000);
     const model = try std.fmt.allocPrint(gpa,
@@ -198,15 +210,19 @@ test "benchmark: relational selective filter written after a large join" {
     try measure(&bench, model, "i, j", 20 * 10);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     orders=4000000
-//     optimize=1
-//     evaluation: 534.628 ms
-//     TOTAL: 534.630 ms
-//     result rows=50
 test "benchmark: relational group-by aggregate over a join" {
+    try Bench.expect(@src(), benchRelationalGroupByAggregateOverAJoin,
+        \\orders=4000000
+        \\optimize=1
+        \\evaluation: 146.779 ms
+        \\TOTAL: 146.785 ms
+        \\result rows=50
+    );
+}
+
+fn benchRelationalGroupByAggregateOverAJoin(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const orders = bench.parameter("orders", 5_000, 4_000_000);
     const model = try std.fmt.allocPrint(gpa,
@@ -219,15 +235,19 @@ test "benchmark: relational group-by aggregate over a join" {
     try measure(&bench, model, "g, t", @min(50, orders / 10));
 }
 
-// Reference (2026-12-01, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, uncommitted tree):
-//     orders=500000
-//     optimize=1
-//     evaluation: 469.454 ms
-//     TOTAL: 469.487 ms
-//     result rows=8
 test "benchmark: relational group-by sum over a many-to-many join" {
+    try Bench.expect(@src(), benchRelationalGroupBySumOverAManyToManyJoin,
+        \\orders=500000
+        \\optimize=1
+        \\evaluation: 91.981 ms
+        \\TOTAL: 91.987 ms
+        \\result rows=8
+    );
+}
+
+fn benchRelationalGroupBySumOverAManyToManyJoin(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const orders = bench.parameter("orders", 2_000, 500_000);
     const segments = 8;
@@ -246,15 +266,19 @@ test "benchmark: relational group-by sum over a many-to-many join" {
     try measure(&bench, model, "g", segments);
 }
 
-// Reference (2026-12-01, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, uncommitted tree):
-//     orders=550000
-//     optimize=1
-//     evaluation: 490.344 ms
-//     TOTAL: 490.387 ms
-//     result rows=4
 test "benchmark: relational count over a many-to-many join" {
+    try Bench.expect(@src(), benchRelationalCountOverAManyToManyJoin,
+        \\orders=550000
+        \\optimize=1
+        \\evaluation: 95.590 ms
+        \\TOTAL: 95.597 ms
+        \\result rows=4
+    );
+}
+
+fn benchRelationalCountOverAManyToManyJoin(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const orders = bench.parameter("orders", 2_000, 550_000);
     const warehouses = 8;
@@ -271,16 +295,20 @@ test "benchmark: relational count over a many-to-many join" {
     try measure(&bench, model, "r", 4);
 }
 
-// Reference (2026-12-01, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, uncommitted tree):
-//     items=20000
-//     hours=200
-//     optimize=1
-//     evaluation: 458.481 ms
-//     TOTAL: 458.510 ms
-//     result rows=16
 test "benchmark: relational sum over a product" {
+    try Bench.expect(@src(), benchRelationalSumOverAProduct,
+        \\items=20000
+        \\hours=200
+        \\optimize=1
+        \\evaluation: 38.229 ms
+        \\TOTAL: 38.237 ms
+        \\result rows=16
+    );
+}
+
+fn benchRelationalSumOverAProduct(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const items = bench.parameter("items", 2_000, 20_000);
     const hours = bench.parameter("hours", 20, 200);
@@ -299,15 +327,19 @@ test "benchmark: relational sum over a product" {
     try measure(&bench, model, "g", 16);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     size=12000
-//     optimize=1
-//     evaluation: 3.403 ms
-//     TOTAL: 3.404 ms
-//     result rows=60000
 test "benchmark: relational join keys equated by a comparison" {
+    try Bench.expect(@src(), benchRelationalJoinKeysEquatedByAComparison,
+        \\size=12000
+        \\optimize=1
+        \\evaluation: 2.693 ms
+        \\TOTAL: 2.698 ms
+        \\result rows=60000
+    );
+}
+
+fn benchRelationalJoinKeysEquatedByAComparison(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const size = bench.parameter("size", 300, 12_000);
     // Written as a product filtered by `a = b`; propagation makes `a` the
@@ -368,15 +400,19 @@ const closure =
     \\define result(x: i64, y: i64) { (x, y) in edge or exists z { (x, z) in result and (z, y) in edge } }
 ;
 
-// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
-//     nodes=350
-//     optimize=1
-//     evaluation: 38.526 ms
-//     TOTAL: 38.531 ms
-//     result rows=61425
 test "benchmark: relational transitive closure of a chain" {
+    try Bench.expect(@src(), benchRelationalTransitiveClosureOfAChain,
+        \\nodes=350
+        \\optimize=1
+        \\evaluation: 37.274 ms
+        \\TOTAL: 37.279 ms
+        \\result rows=61425
+    );
+}
+
+fn benchRelationalTransitiveClosureOfAChain(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const n = bench.parameter("nodes", 100, 350);
     const model = try std.fmt.allocPrint(gpa, "define edge(x: i64, y: i64) {{ x in 0..{d} and y = x + 1 }}\n{s}", .{ n, closure });
@@ -384,15 +420,19 @@ test "benchmark: relational transitive closure of a chain" {
     try measure(&bench, model, "x, y", n * (n + 1) / 2);
 }
 
-// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
-//     width=33
-//     optimize=1
-//     evaluation: 63.592 ms
-//     TOTAL: 63.597 ms
-//     result rows=313632
 test "benchmark: relational transitive closure of a grid" {
+    try Bench.expect(@src(), benchRelationalTransitiveClosureOfAGrid,
+        \\width=33
+        \\optimize=1
+        \\evaluation: 62.060 ms
+        \\TOTAL: 62.065 ms
+        \\result rows=313632
+    );
+}
+
+fn benchRelationalTransitiveClosureOfAGrid(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const w = bench.parameter("width", 10, 33);
     const model = try std.fmt.allocPrint(gpa,
@@ -427,15 +467,19 @@ fn randomGraph(gpa: std.mem.Allocator, nodes: u32, count: usize, seed: u64) !str
     return .{ try text.toOwnedSlice(), edges };
 }
 
-// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
-//     nodes=3200
-//     optimize=1
-//     evaluation: 85.684 ms
-//     TOTAL: 85.690 ms
-//     result rows=276466
 test "benchmark: relational transitive closure of a random graph" {
+    try Bench.expect(@src(), benchRelationalTransitiveClosureOfARandomGraph,
+        \\nodes=3200
+        \\optimize=1
+        \\evaluation: 83.691 ms
+        \\TOTAL: 83.696 ms
+        \\result rows=276466
+    );
+}
+
+fn benchRelationalTransitiveClosureOfARandomGraph(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const n = bench.parameter("nodes", 60, 3_200);
     // Average out-degree 1.1: past the giant-component threshold, so the
@@ -448,15 +492,19 @@ test "benchmark: relational transitive closure of a random graph" {
     try measure(&bench, model, "x, y", try reachable(gpa, n, edges, null));
 }
 
-// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
-//     nodes=2800
-//     optimize=1
-//     evaluation: 382.156 ms
-//     TOTAL: 382.164 ms
-//     result rows=3511719
 test "benchmark: relational same generation" {
+    try Bench.expect(@src(), benchRelationalSameGeneration,
+        \\nodes=2800
+        \\optimize=1
+        \\evaluation: 375.097 ms
+        \\TOTAL: 375.106 ms
+        \\result rows=3511719
+    );
+}
+
+fn benchRelationalSameGeneration(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const n = bench.parameter("nodes", 100, 2_800);
     const arity = 3;
@@ -482,15 +530,19 @@ test "benchmark: relational same generation" {
     try measure(&bench, model, "x, y", expected);
 }
 
-// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
-//     nodes=350
-//     optimize=1
-//     evaluation: 39.692 ms
-//     TOTAL: 39.696 ms
-//     result rows=350
 test "benchmark: relational recursion queried with a bound argument" {
+    try Bench.expect(@src(), benchRelationalRecursionQueriedWithABoundArgument,
+        \\nodes=350
+        \\optimize=1
+        \\evaluation: 37.325 ms
+        \\TOTAL: 37.330 ms
+        \\result rows=350
+    );
+}
+
+fn benchRelationalRecursionQueriedWithABoundArgument(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const n = bench.parameter("nodes", 100, 350);
     // Only the nodes reachable from 0 are needed, not the whole closure.
@@ -503,16 +555,20 @@ test "benchmark: relational recursion queried with a bound argument" {
     try measure(&bench, model, "y", n);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     size=6000
-//     optimize=1
-//     unobservable relations=80
-//     evaluation: 0.232 ms
-//     TOTAL: 0.233 ms
-//     result rows=62
 test "benchmark: relational dead definitions around one requirement" {
+    try Bench.expect(@src(), benchRelationalDeadDefinitionsAroundOneRequirement,
+        \\size=6000
+        \\optimize=1
+        \\unobservable relations=120
+        \\evaluation: 0.103 ms
+        \\TOTAL: 0.107 ms
+        \\result rows=62
+    );
+}
+
+fn benchRelationalDeadDefinitionsAroundOneRequirement(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const size = bench.parameter("size", 200, 6_000);
     const dead = 40;
@@ -532,15 +588,19 @@ test "benchmark: relational dead definitions around one requirement" {
     try measure(&bench, text.written(), "i", expected);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     size=4000000
-//     optimize=1
-//     evaluation: 510.901 ms
-//     TOTAL: 510.903 ms
-//     result rows=3199998
 test "benchmark: relational arithmetic, filter, and projection chain" {
+    try Bench.expect(@src(), benchRelationalArithmeticFilterAndProjectionChain,
+        \\size=4000000
+        \\optimize=1
+        \\evaluation: 193.901 ms
+        \\TOTAL: 193.910 ms
+        \\result rows=3199998
+    );
+}
+
+fn benchRelationalArithmeticFilterAndProjectionChain(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const size = bench.parameter("size", 5_000, 4_000_000);
     const model = try std.fmt.allocPrint(gpa,
@@ -562,16 +622,20 @@ test "benchmark: relational arithmetic, filter, and projection chain" {
     try measure(&bench, model, "d", expected);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     size=600000
-//     optimize=1
-//     unobservable relations=1
-//     evaluation: 31.364 ms
-//     TOTAL: 31.367 ms
-//     result rows=200
 test "benchmark: relational filter on a definition over a large join" {
+    try Bench.expect(@src(), benchRelationalFilterOnADefinitionOverALargeJoin,
+        \\size=600000
+        \\optimize=1
+        \\unobservable relations=1
+        \\evaluation: 11.638 ms
+        \\TOTAL: 11.647 ms
+        \\result rows=200
+    );
+}
+
+fn benchRelationalFilterOnADefinitionOverALargeJoin(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const size = bench.parameter("size", 2_000, 600_000);
     // `pairs` has 10 rows per `left` row; only 20 `left` rows pass the filter
@@ -586,15 +650,19 @@ test "benchmark: relational filter on a definition over a large join" {
     try measure(&bench, model, "i, j", 20 * 10);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     size=6000
-//     optimize=1
-//     evaluation: 2.287 ms
-//     TOTAL: 2.289 ms
-//     result rows=30000
 test "benchmark: relational equality of two head variables" {
+    try Bench.expect(@src(), benchRelationalEqualityOfTwoHeadVariables,
+        \\size=6000
+        \\optimize=1
+        \\evaluation: 1.920 ms
+        \\TOTAL: 1.924 ms
+        \\result rows=30000
+    );
+}
+
+fn benchRelationalEqualityOfTwoHeadVariables(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const size = bench.parameter("size", 300, 6_000);
     // `a` and `b` are both columns of `result`, so propagation keeps them
@@ -610,16 +678,20 @@ test "benchmark: relational equality of two head variables" {
     try measure(&bench, model, "i, j, a, b", expected);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     size=1000000
-//     optimize=1
-//     unobservable relations=2
-//     evaluation: 67.240 ms
-//     TOTAL: 67.242 ms
-//     result rows=12
 test "benchmark: relational join order across intermediate definitions" {
+    try Bench.expect(@src(), benchRelationalJoinOrderAcrossIntermediateDefinitions,
+        \\size=1000000
+        \\optimize=1
+        \\unobservable relations=2
+        \\evaluation: 31.091 ms
+        \\TOTAL: 31.100 ms
+        \\result rows=12
+    );
+}
+
+fn benchRelationalJoinOrderAcrossIntermediateDefinitions(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const size = bench.parameter("size", 2_000, 1_000_000);
     // `wide` joins two large relations into one four times larger; only the
@@ -636,15 +708,19 @@ test "benchmark: relational join order across intermediate definitions" {
     try measure(&bench, model, "a, c", 4 * 3);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     size=2000000
-//     optimize=1
-//     evaluation: 111.556 ms
-//     TOTAL: 111.558 ms
-//     result rows=1461125
 test "benchmark: relational filters over a wide stored relation" {
+    try Bench.expect(@src(), benchRelationalFiltersOverAWideStoredRelation,
+        \\size=2000000
+        \\optimize=1
+        \\evaluation: 49.521 ms
+        \\TOTAL: 49.529 ms
+        \\result rows=1461125
+    );
+}
+
+fn benchRelationalFiltersOverAWideStoredRelation(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const size = bench.parameter("size", 5_000, 2_000_000);
     // Five filters on `wide`, each keeping most rows: unfused, every one
@@ -670,15 +746,20 @@ const item_entity =
     \\
 ;
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=1000000
-//     one call per field: 299.437 ms
-//     merged call: 68.677 ms
-//     speedup: 4.36x
-//     result rows=1000000
 test "benchmark: relational entity fields of its own rows" {
+    try Bench.expect(@src(), benchRelationalEntityFieldsOfItsOwnRows,
+        \\rows=1000000
+        \\unobservable relations=1
+        \\unobservable relations=1
+        \\unoptimized: 205.052 ms
+        \\optimized: 25.340 ms
+        \\result rows=1000000
+    );
+}
+
+fn benchRelationalEntityFieldsOfItsOwnRows(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 2_000, 1_000_000);
     // Four field reads of the row the body already scans: no join is needed.
@@ -689,16 +770,19 @@ test "benchmark: relational entity fields of its own rows" {
     try measureOptimized(&bench, model, "i, s", rows);
 }
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=500000
-//     references=2000000
-//     one call per field: 443.700 ms
-//     merged call: 192.334 ms
-//     speedup: 2.31x
-//     result rows=2000000
 test "benchmark: relational entity fields through a reference" {
+    try Bench.expect(@src(), benchRelationalEntityFieldsThroughAReference,
+        \\rows=500000
+        \\references=2000000
+        \\unoptimized: 525.279 ms
+        \\optimized: 305.880 ms
+        \\result rows=2000000
+    );
+}
+
+fn benchRelationalEntityFieldsThroughAReference(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 2_000, 500_000);
     const references = bench.parameter("references", 3_000, 2_000_000);
@@ -711,16 +795,19 @@ test "benchmark: relational entity fields through a reference" {
     try measureOptimized(&bench, model, "o, s", references);
 }
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=2000000
-//     inputs (baseline): 173.689 ms
-//     hash join: 110.302 ms
-//     leapfrog join: 45.077 ms
-//     speedup: 2.45x
-//     result rows=2000000
 test "benchmark: relational leapfrog of two relations with every key" {
+    try Bench.expect(@src(), benchRelationalLeapfrogOfTwoRelationsWithEveryKey,
+        \\rows=2000000
+        \\inputs (baseline): 36.443 ms
+        \\unoptimized (hash join): 96.939 ms
+        \\optimized (leapfrog join): 54.261 ms
+        \\result rows=2000000
+    );
+}
+
+fn benchRelationalLeapfrogOfTwoRelationsWithEveryKey(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 2_000, 2_000_000);
     // Both hold every key: the join advances both cursors row by row.
@@ -735,16 +822,19 @@ test "benchmark: relational leapfrog of two relations with every key" {
     try measureLeapfrog(&bench, inputs, result, "i, s", rows);
 }
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=8000000
-//     inputs (baseline): 294.523 ms
-//     hash join: 108.331 ms
-//     leapfrog join: 7.464 ms
-//     speedup: 14.51x
-//     result rows=8000
 test "benchmark: relational leapfrog of a small and a large relation" {
+    try Bench.expect(@src(), benchRelationalLeapfrogOfASmallAndALargeRelation,
+        \\rows=8000000
+        \\inputs (baseline): 73.786 ms
+        \\unoptimized (hash join): 85.198 ms
+        \\optimized (leapfrog join): 3.395 ms
+        \\result rows=8000
+    );
+}
+
+fn benchRelationalLeapfrogOfASmallAndALargeRelation(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 4_000, 8_000_000);
     const step = 1000;
@@ -760,16 +850,19 @@ test "benchmark: relational leapfrog of a small and a large relation" {
     try measureLeapfrog(&bench, inputs, result, "i, s", rows / step);
 }
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=1000000
-//     inputs (baseline): 143.161 ms
-//     hash join: 164.940 ms
-//     leapfrog join: 52.370 ms
-//     speedup: 3.15x
-//     result rows=1000000
 test "benchmark: relational leapfrog of four relations on one key" {
+    try Bench.expect(@src(), benchRelationalLeapfrogOfFourRelationsOnOneKey,
+        \\rows=1000000
+        \\inputs (baseline): 35.133 ms
+        \\unoptimized (hash join): 119.859 ms
+        \\optimized (leapfrog join): 45.745 ms
+        \\result rows=1000000
+    );
+}
+
+fn benchRelationalLeapfrogOfFourRelationsOnOneKey(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 2_000, 1_000_000);
     // One pass over four cursors instead of three hash tables.
@@ -786,16 +879,19 @@ test "benchmark: relational leapfrog of four relations on one key" {
     try measureLeapfrog(&bench, inputs, result, "i, s", rows);
 }
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=1000000
-//     inputs (baseline): 399.123 ms
-//     hash join: 170.076 ms
-//     leapfrog join: 148.263 ms
-//     speedup: 1.15x
-//     result rows=1000000
 test "benchmark: relational leapfrog on a string key" {
+    try Bench.expect(@src(), benchRelationalLeapfrogOnAStringKey,
+        \\rows=1000000
+        \\inputs (baseline): 601.229 ms
+        \\unoptimized (hash join): 114.593 ms
+        \\optimized (leapfrog join): 110.818 ms
+        \\result rows=1000000
+    );
+}
+
+fn benchRelationalLeapfrogOnAStringKey(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 2_000, 1_000_000);
     // Text keys compare through two string tables at every step.
@@ -811,16 +907,19 @@ test "benchmark: relational leapfrog on a string key" {
     try measureLeapfrog(&bench, inputs, result, "k, s", rows);
 }
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=2000000
-//     inputs (baseline): 143.527 ms
-//     hash join: 152.500 ms
-//     leapfrog join: 71.352 ms
-//     speedup: 2.14x
-//     result rows=1999990
 test "benchmark: relational leapfrog driven by a filtered relation" {
+    try Bench.expect(@src(), benchRelationalLeapfrogDrivenByAFilteredRelation,
+        \\rows=2000000
+        \\inputs (baseline): 36.358 ms
+        \\unoptimized (hash join): 100.663 ms
+        \\optimized (leapfrog join): 51.076 ms
+        \\result rows=1999990
+    );
+}
+
+fn benchRelationalLeapfrogDrivenByAFilteredRelation(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 2_000, 2_000_000);
     // The filter's output is a stream in key order: it drives, `stock` seeks.
@@ -835,16 +934,19 @@ test "benchmark: relational leapfrog driven by a filtered relation" {
     try measureLeapfrog(&bench, inputs, result, "i, s", rows - 10);
 }
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=8000000
-//     inputs (baseline): 296.307 ms
-//     hash join: 118.109 ms
-//     leapfrog join: 9.423 ms
-//     speedup: 12.53x
-//     result rows=8000
 test "benchmark: relational leapfrog skipping a filtered large relation" {
+    try Bench.expect(@src(), benchRelationalLeapfrogSkippingAFilteredLargeRelation,
+        \\rows=8000000
+        \\inputs (baseline): 73.368 ms
+        \\unoptimized (hash join): 98.316 ms
+        \\optimized (leapfrog join): 9.423 ms
+        \\result rows=8000
+    );
+}
+
+fn benchRelationalLeapfrogSkippingAFilteredLargeRelation(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 4_000, 8_000_000);
     const step = 1000;
@@ -861,16 +963,19 @@ test "benchmark: relational leapfrog skipping a filtered large relation" {
     try measureLeapfrog(&bench, inputs, result, "i, s", rows / step);
 }
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=2000000
-//     inputs (baseline): 142.932 ms
-//     hash join: 160.869 ms
-//     leapfrog join: 84.019 ms
-//     speedup: 1.91x
-//     result rows=1999990
 test "benchmark: relational leapfrog of two filtered relations" {
+    try Bench.expect(@src(), benchRelationalLeapfrogOfTwoFilteredRelations,
+        \\rows=2000000
+        \\inputs (baseline): 37.081 ms
+        \\unoptimized (hash join): 103.004 ms
+        \\optimized (leapfrog join): 64.887 ms
+        \\result rows=1999990
+    );
+}
+
+fn benchRelationalLeapfrogOfTwoFilteredRelations(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 2_000, 2_000_000);
     // Two streams in key order: one drives, the other is buffered.
@@ -1012,16 +1117,20 @@ fn measurePaths(bench: *Bench, graph: []const u8, nodes: u32, edges: []const Pat
     bench.report("edges={d} pairs={d} distinct quantities={d} paths={d}", .{ edges.len, counts.pairs, counts.keys, counts.paths });
 }
 
-// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
-//     nodes=150000
-//     optimize=1
-//     closure: 82.392 ms
-//     paths with quantities: 116.833 ms
-//     paths with routes: 478.002 ms
-//     edges=149999 pairs=1233495 distinct quantities=1233495 paths=1233495
 test "benchmark: relational paths through a tree" {
+    try Bench.expect(@src(), benchRelationalPathsThroughATree,
+        \\nodes=150000
+        \\optimize=1
+        \\closure: 83.104 ms
+        \\paths with quantities: 120.993 ms
+        \\paths with routes: 476.120 ms
+        \\edges=149999 pairs=1233495 distinct quantities=1233495 paths=1233495
+    );
+}
+
+fn benchRelationalPathsThroughATree(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const n = bench.parameter("nodes", 200, 150_000);
     const fanout = 4;
@@ -1038,16 +1147,20 @@ test "benchmark: relational paths through a tree" {
     try measurePaths(&bench, graph, @intCast(n), edges, std.math.log2_int_ceil(u64, n) + 1);
 }
 
-// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
-//     width=200
-//     optimize=1
-//     closure: 7.219 ms
-//     paths with quantities: 12.355 ms
-//     paths with routes: 402.843 ms
-//     edges=4200 pairs=39200 distinct quantities=64400 paths=981600
 test "benchmark: relational paths through a layered graph" {
+    try Bench.expect(@src(), benchRelationalPathsThroughALayeredGraph,
+        \\width=200
+        \\optimize=1
+        \\closure: 7.232 ms
+        \\paths with quantities: 12.422 ms
+        \\paths with routes: 407.725 ms
+        \\edges=4200 pairs=39200 distinct quantities=64400 paths=981600
+    );
+}
+
+fn benchRelationalPathsThroughALayeredGraph(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const width = bench.parameter("width", 10, 200);
     const layers = 8;
@@ -1079,16 +1192,20 @@ test "benchmark: relational paths through a layered graph" {
     try measurePaths(&bench, graph, @intCast(layers * width), edges, layers);
 }
 
-// Reference (2026-12-09, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit c448454 + uncommitted changes):
-//     nodes=500
-//     optimize=1
-//     closure: 67.372 ms
-//     paths with quantities: 120.363 ms
-//     paths with routes: 392.960 ms
-//     edges=499 pairs=124750 distinct quantities=124750 paths=124750
 test "benchmark: relational paths along a chain" {
+    try Bench.expect(@src(), benchRelationalPathsAlongAChain,
+        \\nodes=500
+        \\optimize=1
+        \\closure: 63.622 ms
+        \\paths with quantities: 114.683 ms
+        \\paths with routes: 389.679 ms
+        \\edges=499 pairs=124750 distinct quantities=124750 paths=124750
+    );
+}
+
+fn benchRelationalPathsAlongAChain(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const n = bench.parameter("nodes", 50, 500);
     // One path per pair, as many rounds as nodes, and routes of up to n

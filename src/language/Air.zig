@@ -601,6 +601,11 @@ pub fn analyzeWithCatalog(gpa: Allocator, tree: *const Ast, catalog: ?Catalog) A
     return analyzeWithOptions(gpa, tree, .{ .catalog = catalog });
 }
 
+/// Seed for the post-solve floating-point range proof. Both the assignment
+/// and every named data relation in `bounded_inputs` satisfy this bound.
+pub const input_exponent = 64;
+pub const input_limit: f64 = 1 << input_exponent;
+
 pub const Options = struct {
     /// Borrowed for the analysis call only.
     catalog: ?Catalog = null,
@@ -618,6 +623,9 @@ pub const Options = struct {
     /// (`Air.after_solve`). They are analyzed with the outputs, over the
     /// run's decision values; the model's other expectations are skipped.
     after_solve: []const []const u8 = &.{},
+    /// Concrete relations whose floating columns are bounded for this
+    /// assignment. Used only to prove deferred exact-head checks.
+    bounded_inputs: ?*const std.StringHashMapUnmanaged(void) = null,
     /// Only the differential generator infers types for template parameters
     /// before emitting a fully typed program.
     require_types: bool = true,
@@ -687,7 +695,7 @@ pub fn analyzeWithOptions(gpa: Allocator, tree: *const Ast, options: Options) Al
         // The passes below rewrite instructions in place.
         var instructions: []Inst = a.builder.instructions.items;
         if (options.query_start == null) {
-            if (try groundingSlice(scratch.allocator(), a.gpa, &result, &a.builder.after_solve)) |keep| {
+            if (try groundingSlice(scratch.allocator(), a.gpa, &result, &a.builder.after_solve, options.bounded_inputs)) |keep| {
                 // A later query can use a definition no solver root reads.
                 result.unoptimized_sources = try optimize.externalSources(a.gpa, &result);
                 instructions = try optimize.retain(&result, keep);
@@ -745,7 +753,7 @@ pub fn analyzeWithOptions(gpa: Allocator, tree: *const Ast, options: Options) Al
 /// Outputs and deferred expectations elaborate the same source again with
 /// solved decision values. Run this after ordinary type and scope checking
 /// but before checking linearity and symbolic membership.
-fn groundingSlice(scratch: Allocator, owned: Allocator, air: *const Air, after_solve: *std.ArrayList([]const u8)) Allocator.Error!?[]bool {
+fn groundingSlice(scratch: Allocator, owned: Allocator, air: *const Air, after_solve: *std.ArrayList([]const u8), bounded_inputs: ?*const std.StringHashMapUnmanaged(void)) Allocator.Error!?[]bool {
     // An expectation of several conjuncts is several relations
     // (`{name}${i}`), each with its instances (`{name}$domain`): if one reads
     // a decision, all of them hold after solving.
@@ -759,7 +767,7 @@ fn groundingSlice(scratch: Allocator, owned: Allocator, air: *const Air, after_s
         const entry = try names.getOrPut(scratch, name);
         if (entry.found_existing) continue;
         if (air.optimized and relation.headDomain() != null and name.len == relation.name.len) {
-            if (redundant == null) redundant = try domain_analysis.redundantDeferred(scratch, air);
+            if (redundant == null) redundant = try domain_analysis.redundantDeferred(scratch, air, bounded_inputs);
             if (redundant.?[id]) continue;
         }
         try after_solve.append(owned, name);

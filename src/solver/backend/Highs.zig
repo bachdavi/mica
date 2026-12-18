@@ -32,6 +32,7 @@ pub fn interface(self: *Highs) Solver {
 const vtable: Solver.VTable = .{
     .diagnostics = diagnostics,
     .load = Adapter.load,
+    .warm_start = Adapter.warmStart,
     .set_options = Adapter.setOptions,
     .run = Adapter.run,
     .info = Adapter.info,
@@ -113,6 +114,11 @@ const Adapter = struct {
     fn cast(ptr: *anyopaque) *Highs {
         return @ptrCast(@alignCast(ptr));
     }
+    fn warmStart(ptr: *anyopaque, values: []const f64) bool {
+        const self = cast(ptr);
+        if (!self.loaded or self.infeasible or self.columns != values.len) return false;
+        return c.Highs_setSolution(self.handle, values.ptr, null, null, null) != c.kHighsStatusError;
+    }
     fn load(ptr: *anyopaque, model: *const Model, objective: ?Model.RootIndex) !void {
         try cast(ptr).load(model, objective);
     }
@@ -125,12 +131,21 @@ const Adapter = struct {
     fn info(_: *anyopaque) Solver.Info {
         return .{ .name = "HiGHS", .version = std.mem.span(c.Highs_version()), .file_stem = "highs" };
     }
-    fn configureOutput(ptr: *anyopaque, directory: []const u8) !void {
+    fn logCallback(_: c_int, message: [*c]const u8, data: [*c]const c.HighsCallbackDataOut, _: [*c]c.HighsCallbackDataIn, context: ?*anyopaque) callconv(.c) void {
+        const warnings: *Solver.Warnings = @ptrCast(@alignCast(context.?));
+        // HighsLogType::kWarning (not the API return code kHighsStatusWarning).
+        if (data[0].log_type == 4) warnings.capture(std.mem.span(message), true);
+    }
+    fn configureOutput(ptr: *anyopaque, output: Solver.Output) !void {
         const self = cast(ptr);
-        const a = self.arena.child_allocator;
-        const path = try std.fmt.allocPrintSentinel(a, "{s}/highs.log", .{directory}, 0);
-        defer a.free(path);
-        try check(c.Highs_setStringOptionValue(self.handle, "log_file", path));
+        if (output.directory) |directory| {
+            const a = self.arena.child_allocator;
+            const path = try std.fmt.allocPrintSentinel(a, "{s}/highs.log", .{directory}, 0);
+            defer a.free(path);
+            try check(c.Highs_setStringOptionValue(self.handle, "log_file", path));
+        }
+        try check(c.Highs_setCallback(self.handle, logCallback, output.warnings));
+        try check(c.Highs_startCallback(self.handle, c.kHighsCallbackLogging));
         try check(c.Highs_setBoolOptionValue(self.handle, "log_to_console", 0));
         try check(c.Highs_setBoolOptionValue(self.handle, "output_flag", 1));
     }
@@ -405,7 +420,7 @@ test "time limit preserves an incumbent and distinguishes no solution" {
         try solver.setOption("time_limit=0");
         try solver.load(&model, null);
         const incumbent = [_]f64{ 2, 3 };
-        if (seed) try check(c.Highs_setSolution(solver.handle, &incumbent, null, null, null));
+        if (seed) try std.testing.expect(solver.interface().warmStart(&incumbent));
         var solution = [_]f64{ -99, -99 };
         const result = try solver.run(&solution);
         try std.testing.expectEqual(c.kHighsModelStatusTimeLimit, result.status);

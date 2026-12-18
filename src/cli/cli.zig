@@ -73,10 +73,36 @@ pub fn run(env: *const Env, args: []const []const u8) !u8 {
             return 0;
         },
         .skill => |options| {
-            try out.writeAll(switch (options.name) {
+            const content: []const u8 = switch (options.name) {
                 .mica => docs.skill,
                 .explain => docs.explain_skill,
-            });
+            };
+            if (!options.install) {
+                if (options.local or options.agent != null) {
+                    try err.writeAll("--local and --agent require --install.\n");
+                    return 2;
+                }
+                try out.writeAll(content);
+                return 0;
+            }
+            const root = if (options.local) env.cwd_path else env.home orelse {
+                try err.writeAll("HOME is not set; use --local to install here.\n");
+                return 2;
+            };
+            const agent = options.agent orelse .claude;
+            const folder: []const u8 = switch (agent) {
+                .claude => ".claude",
+                .codex => ".agents",
+                .opencode => if (options.local) ".opencode" else ".config/opencode",
+            };
+            const name = @tagName(options.name);
+            const path = try std.fs.path.join(a, &.{ root, folder, "skills", name, "SKILL.md" });
+            try installFile(env, path, content);
+            if (agent == .opencode) {
+                const command_path = try std.fs.path.join(a, &.{ root, folder, "commands", try std.fmt.allocPrint(a, "{s}.md", .{name}) });
+                try installFile(env, command_path, try std.fmt.allocPrint(a, "Load the {s} skill and follow it for this Mica request:\n\n$ARGUMENTS\n", .{name}));
+            }
+            try out.print("Invoke with {s}{s} in {t}.\n", .{ if (agent == .codex) "$" else "/", name, agent });
             return 0;
         },
         .docs => |options| {
@@ -268,6 +294,15 @@ const Project = struct {
         return if (inside) path[root.len + 1 ..] else path;
     }
 };
+
+fn installFile(env: *const Env, path: []const u8, contents: []const u8) !void {
+    try env.cwd.createDirPath(env.io, std.fs.path.dirname(path).?);
+    var file = try env.cwd.createFileAtomic(env.io, path, .{ .replace = true });
+    defer file.deinit(env.io);
+    try file.file.writeStreamingAll(env.io, contents);
+    try file.replace(env.io);
+    try env.out.print("Installed {s}\n", .{path});
+}
 
 fn queryCommand(env: *const Env, project: *const Project, options: commands.Command.Query, results: *DatabaseFile, baseline: ?*DatabaseFile) !u8 {
     const a = env.arena;
@@ -845,6 +880,195 @@ test "explain distinguishes missing assignments from false predicates and keeps 
         log.clearRetainingCapacity();
         try runForTest(tmp.dir, &.{ "explain", question.written(), "--depth", "0" }, &log.writer);
         try std.testing.expect(std.mem.indexOf(u8, log.written(), expected) != null);
+    }
+}
+
+test "matrix families follow dependencies and rebase rows across edits" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "mica.zon", .data = ".{ .model = \"model.mica\" }" });
+    const source =
+        \\choose x -> (v: continuous) { v >= 0.0 and v <= 10.0 }
+        \\choose y -> (v: continuous) { v >= 0.0 and v <= 10.0 }
+        \\require cap { x <= 3.0 }
+        \\require other { y <= 4.0 }
+        \\maximize total { x + y }
+    ;
+    var log = std.Io.Writer.Allocating.init(gpa);
+    defer log.deinit();
+    const changed = try std.mem.replaceOwned(u8, gpa, source, "x <= 3.0", "x <= 2.0 and x >= 1.0");
+    defer gpa.free(changed);
+    const shifted = try std.mem.concat(gpa, u8, &.{ "choose z -> binary;\n", changed, "\nrequire fixed { z = 0.0 }" });
+    defer gpa.free(shifted);
+    for ([_][]const u8{ source, "// comment\n" ++ source, changed, shifted }, 1..) |text, run_id| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data = text });
+        log.clearRetainingCapacity();
+        try runForTest(tmp.dir, &.{"run"}, &log.writer);
+        if (!std.mem.endsWith(u8, log.written(), "--- status 0\n")) return std.testing.expectEqualStrings("", log.written());
+        const path = try tmp.dir.realPathFileAlloc(io, DatabaseFile.path, gpa);
+        defer gpa.free(path);
+        var db = try DatabaseFile.open(gpa, io, path);
+        defer db.deinit();
+        try std.testing.expectEqual(if (run_id <= 2) @as(u64, 1) else run_id, db.find("matrix/rows/cap").?.version);
+        for ([_][]const u8{ "matrix/rows/other", "matrix/terms/other", "matrix/terms/total" }) |name|
+            try std.testing.expectEqual(if (run_id < 4) @as(u64, 1) else run_id, db.find(name).?.version);
+        try std.testing.expectEqual(run_id, db.find("solution").?.version);
+        var objective = try db.load(gpa, db.find("objective_value").?);
+        defer objective.deinit(gpa);
+        try std.testing.expectEqual(@as(f64, if (run_id <= 2) 7 else 6), objective.value(0, 0).f64);
+    }
+}
+
+test "a shared symbolic input stays live on a partial hit and a revert cuts the whole graph" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "mica.zon", .data = ".{ .model = \"model.mica\" }" });
+    const source =
+        \\define items { 1; 2; 3 }
+        \\choose x(i in items) -> binary;
+        \\define used -> f64 { std::sum { x[i] for i in x } }
+        \\require cap { used <= 2.0 }
+        \\maximize total { used }
+    ;
+    const edited = try std.mem.replaceOwned(u8, gpa, source, "2.0", "1.0");
+    defer gpa.free(edited);
+    var log = std.Io.Writer.Allocating.init(gpa);
+    defer log.deinit();
+    var partial: usize = 0;
+    for ([_][]const u8{ source, edited, source }, 1..) |text, id| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data = text });
+        log.clearRetainingCapacity();
+        try runForTest(tmp.dir, &.{"run"}, &log.writer);
+        if (!std.mem.endsWith(u8, log.written(), "--- status 0\n")) return std.testing.expectEqualStrings("", log.written());
+        const path = try tmp.dir.realPathFileAlloc(io, DatabaseFile.path, gpa);
+        defer gpa.free(path);
+        var db = try DatabaseFile.open(gpa, io, path);
+        defer db.deinit();
+        const meta = try std.json.parseFromSlice(struct { snapshot: struct { skipped_stages: usize } }, gpa, db.metadata, .{ .ignore_unknown_fields = true });
+        defer meta.deinit();
+        const skipped = meta.value.snapshot.skipped_stages;
+        if (id == 2) {
+            try std.testing.expect(skipped > 0);
+            partial = skipped;
+        }
+        if (id == 3) try std.testing.expect(skipped > partial);
+        try std.testing.expectEqual(1, db.find("matrix/terms/total").?.version);
+        try std.testing.expectEqual(@as(u64, if (id == 2) 2 else 1), db.find("row_upper").?.version);
+        try std.testing.expectEqual(id, db.find("solution").?.version);
+        var objective = try db.load(gpa, db.find("objective_value").?);
+        defer objective.deinit(gpa);
+        try std.testing.expectEqual(@as(f64, if (id == 2) 1 else 2), objective.value(0, 0).f64);
+    }
+}
+
+test "matrix cache invalidates a data-dependent family before lowering disjunctions" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "mica.zon", .data =
+        \\.{ .model = "model.mica", .external = .{ .csv = .{ .{ .name = "limits", .path = "limits.csv" } } } }
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data =
+        \\define limit(i: i64) -> (v: f64) { @"csv://limits"(i, v) }
+        \\choose x -> (v: continuous) { v >= 0.0 and v <= 10.0 }
+        \\require cap { x <= limit[1] }
+        \\require split { x <= 2.0 or x >= 8.0 }
+        \\maximize total { 2.0 * x + 1.0 }
+    });
+    var log = std.Io.Writer.Allocating.init(gpa);
+    defer log.deinit();
+    for ([_][]const u8{ "i,v\n1,9.0\n", "i,v\n1,6.0\n" }, 1..) |data, id| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "limits.csv", .data = data });
+        log.clearRetainingCapacity();
+        try runForTest(tmp.dir, &.{"run"}, &log.writer);
+        if (!std.mem.endsWith(u8, log.written(), "--- status 0\n")) return std.testing.expectEqualStrings("", log.written());
+        const path = try tmp.dir.realPathFileAlloc(io, DatabaseFile.path, gpa);
+        defer gpa.free(path);
+        var db = try DatabaseFile.open(gpa, io, path);
+        defer db.deinit();
+        try std.testing.expectEqual(id, db.find("matrix/rows/cap").?.version);
+        try std.testing.expectEqual(1, db.find("matrix/terms/total").?.version);
+        var objective = try db.load(gpa, db.find("objective_value").?);
+        defer objective.deinit(gpa);
+        try std.testing.expectEqual(@as(f64, if (id == 1) 19 else 5), objective.value(0, 0).f64);
+    }
+}
+
+test "warm starts follow ordered keys, profiles and fresh objectives" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "mica.zon", .data =
+        \\.{ .model = "model.mica", .profiles = .{.{ .name = "cold", .warm_start = false }} }
+    });
+    const source =
+        \\define item { 1; 2 }
+        \\choose take(i in item) -> binary;
+        \\maximize total { std::sum { take[i] for i in take } }
+    ;
+    const minimize = try std.mem.replaceOwned(u8, gpa, source, "maximize", "minimize");
+    defer gpa.free(minimize);
+    const rekeyed = try std.mem.replaceOwned(u8, gpa, source, "1; 2", "2; 3");
+    defer gpa.free(rekeyed);
+    for ([_][]const u8{ source, minimize, rekeyed, rekeyed, source }, [_]?u64{ null, 1, null, null, 2 }, 1..) |text, from, id| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data = text });
+        var log = std.Io.Writer.Allocating.init(gpa);
+        defer log.deinit();
+        try runForTest(tmp.dir, if (id == 4) &.{ "run", "--profile", "cold" } else &.{"run"}, &log.writer);
+        if (!std.mem.endsWith(u8, log.written(), "--- status 0\n")) return std.testing.expectEqualStrings("", log.written());
+        const path = try tmp.dir.realPathFileAlloc(io, DatabaseFile.path, gpa);
+        defer gpa.free(path);
+        var db = try DatabaseFile.open(gpa, io, path);
+        defer db.deinit();
+        const meta = try std.json.parseFromSlice(struct { warm_start_from: ?u64 = null }, gpa, db.metadata, .{ .ignore_unknown_fields = true });
+        defer meta.deinit();
+        try std.testing.expectEqual(from, meta.value.warm_start_from);
+        try std.testing.expectEqual(id, db.find("solution").?.version);
+        var objective = try db.load(gpa, db.find("objective_value").?);
+        defer objective.deinit(gpa);
+        try std.testing.expectEqual(@as(f64, if (id == 2) 0 else 2), objective.value(0, 0).f64);
+    }
+}
+
+test "repeat runs share solver input, but solve again and invalidate on data or model changes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "mica.zon", .data =
+        \\.{ .model = "model.mica", .external = .{ .csv = .{ .{ .name = "items", .path = "items.csv" } } } }
+    });
+    const model =
+        \\define item(i: i64) { @"csv://items"(i) }
+        \\choose take(i in item) -> binary;
+        \\maximize total { std::sum { take[i] for i in take } }
+        \\use solution;
+        \\output result { value: solution::objective }
+    ;
+    var log = std.Io.Writer.Allocating.init(gpa);
+    defer log.deinit();
+    for ([_]u64{ 1, 1, 3, 4 }, 1..) |version, run_id| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "items.csv", .data = if (run_id < 3) "i\n1\n" else "i\n1\n2\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.mica", .data = if (run_id < 4) model else model ++ "\nrequire cap { take[1] = 0.0 }" });
+        log.clearRetainingCapacity();
+        try runForTest(tmp.dir, &.{"run"}, &log.writer);
+        if (!std.mem.endsWith(u8, log.written(), "--- status 0\n")) return std.testing.expectEqualStrings("", log.written());
+        const filename = try tmp.dir.realPathFileAlloc(io, DatabaseFile.path, gpa);
+        defer gpa.free(filename);
+        var db = try DatabaseFile.open(gpa, io, filename);
+        defer db.deinit();
+        try std.testing.expectEqual(version, db.find("variable").?.version);
+        try std.testing.expectEqual(version, db.find("objective_coefficient").?.version);
+        try std.testing.expectEqual(run_id, db.find("solution").?.version);
+        var objective = try db.load(gpa, db.find("objective_value").?);
+        defer objective.deinit(gpa);
+        try std.testing.expectEqual(@as(f64, if (run_id == 3) 2 else 1), objective.value(0, 0).f64);
     }
 }
 

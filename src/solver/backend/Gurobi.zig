@@ -32,6 +32,7 @@ pub fn interface(self: *Gurobi) Solver {
 const vtable: Solver.VTable = .{
     .diagnostics = diagnostics,
     .load = Adapter.load,
+    .warm_start = Adapter.warmStart,
     .set_options = Adapter.setOptions,
     .run = Adapter.run,
     .info = Adapter.info,
@@ -73,6 +74,7 @@ const Status = struct {
 /// symbol names; signatures have been stable since Gurobi 9. Environment
 /// creation is the exception, see `Library.emptyEnv`.
 const Api = struct {
+    GRBsetlogcallbackfunc: *const fn (*Native, *const fn ([*:0]const u8, *anyopaque) callconv(.c) c_int, *anyopaque) callconv(.c) c_int,
     GRBstartenv: *const fn (*Env) callconv(.c) c_int,
     GRBfreeenv: *const fn (*Env) callconv(.c) void,
     GRBgeterrormsg: *const fn (*Env) callconv(.c) [*:0]const u8,
@@ -96,6 +98,7 @@ const Api = struct {
     GRBsetdblattr: *const fn (*Native, [*:0]const u8, f64) callconv(.c) c_int,
     GRBgetintattrarray: *const fn (*Native, [*:0]const u8, c_int, c_int, [*]c_int) callconv(.c) c_int,
     GRBgetdblattrarray: *const fn (*Native, [*:0]const u8, c_int, c_int, [*]f64) callconv(.c) c_int,
+    GRBsetdblattrarray: *const fn (*Native, [*:0]const u8, c_int, c_int, [*]const f64) callconv(.c) c_int,
     GRBsetcharattrarray: *const fn (*Native, [*:0]const u8, c_int, c_int, [*]const u8) callconv(.c) c_int,
 };
 
@@ -185,6 +188,7 @@ const Row = struct { row: u32, side: Side };
 library: Library,
 env: *Env,
 native: ?*Native = null,
+warnings: ?*Solver.Warnings = null,
 arena: std.heap.ArenaAllocator,
 load_arena: std.heap.ArenaAllocator,
 coefficients: []f64,
@@ -403,6 +407,7 @@ pub fn load(self: *Gurobi, model: *const Model, requested: ?Model.RootIndex) Err
         _ = api.GRBfreemodel(self.native.?);
         self.native = null;
     }
+    if (self.warnings) |warnings| try check(api.GRBsetlogcallbackfunc(self.native.?, Adapter.logCallback, warnings));
     self.objective_offset = if (chosen) |objective| objective.offset else 0;
     try check(api.GRBsetdblattr(self.native.?, "ObjCon", self.objective_offset));
     try check(api.GRBsetintattr(self.native.?, "ModelSense", if (chosen != null and chosen.?.maximize) -1 else 1));
@@ -648,6 +653,12 @@ const Adapter = struct {
     fn cast(ptr: *anyopaque) *Gurobi {
         return @ptrCast(@alignCast(ptr));
     }
+    fn warmStart(ptr: *anyopaque, values: []const f64) bool {
+        const self = cast(ptr);
+        if (!self.loaded or self.columns != values.len) return false;
+        const attr = if (self.integer) "Start" else "PStart";
+        return self.library.api.GRBsetdblattrarray(self.native.?, attr, 0, @intCast(values.len), values.ptr) == 0;
+    }
     fn load(ptr: *anyopaque, model: *const Model, objective: ?Model.RootIndex) !void {
         try cast(ptr).load(model, objective);
     }
@@ -661,12 +672,21 @@ const Adapter = struct {
         const self = cast(ptr);
         return .{ .name = "Gurobi", .version = self.version[0..self.version_len], .file_stem = "gurobi" };
     }
-    fn configureOutput(ptr: *anyopaque, directory: []const u8) !void {
+    fn logCallback(message: [*:0]const u8, context: *anyopaque) callconv(.c) c_int {
+        const warnings: *Solver.Warnings = @ptrCast(@alignCast(context));
+        var lines = std.mem.splitScalar(u8, std.mem.span(message), '\n');
+        while (lines.next()) |line| warnings.capture(line, false);
+        return 0;
+    }
+    fn configureOutput(ptr: *anyopaque, output: Solver.Output) !void {
         const self = cast(ptr);
-        const a = self.arena.child_allocator;
-        const path = try std.fmt.allocPrintSentinel(a, "{s}/gurobi.log", .{directory}, 0);
-        defer a.free(path);
-        try self.setParam("LogFile", path);
+        self.warnings = output.warnings;
+        if (output.directory) |directory| {
+            const a = self.arena.child_allocator;
+            const path = try std.fmt.allocPrintSentinel(a, "{s}/gurobi.log", .{directory}, 0);
+            defer a.free(path);
+            try self.setParam("LogFile", path);
+        }
         try self.setParam("LogToConsole", "0");
         try self.setParam("OutputFlag", "1");
     }
@@ -756,6 +776,20 @@ fn sumModel(bounds: []const [2]f64) !Model {
     model.matrix.values = values;
     try model.matrix.validate(2, bounds.len);
     return model;
+}
+
+test "diagnostic Gurobi callback groups repeated warnings within a solve" {
+    var warnings: Solver.Warnings = .{};
+    const text = "Warning: max constraint violation exceeds tolerance\n";
+    _ = Adapter.logCallback("Presolve\n" ++ text ++ text, &warnings);
+    warnings.round = 2;
+    _ = Adapter.logCallback(text, &warnings);
+    try std.testing.expectEqual(2, warnings.items().len);
+    try std.testing.expectEqual(2, warnings.items()[0].occurrences);
+    try std.testing.expectEqualStrings("constraint_violation", warnings.items()[1].category);
+    const large: [2048]u8 = @splat('x');
+    warnings.capture(&large, true);
+    try std.testing.expectEqual(1, warnings.dropped);
 }
 
 test "Gurobi options validate names and values across parameter types" {

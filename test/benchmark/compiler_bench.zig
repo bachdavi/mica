@@ -19,7 +19,14 @@ const test_options = @import("test_options");
 const Phase = enum { tokenize, parse, analyze, format, plan };
 
 test "benchmark: explain wide objective" {
-    var bench = Bench.init(@src());
+    try Bench.expect(@src(), benchExplainWideObjective,
+        \\rounds=180, terms=736062, checksum=9283624
+        \\select top ten: 178.321 ms
+    );
+}
+
+fn benchExplainWideObjective(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench = Bench.init(benchmark_site);
     defer bench.deinit();
     const terms = 736_062;
     const rounds: usize = if (test_options.benchmark) 180 else 1;
@@ -36,7 +43,14 @@ test "benchmark: explain wide objective" {
 }
 
 test "benchmark: compiler decision dependency chain" {
-    var bench = Bench.init(@src());
+    try Bench.expect(@src(), benchCompilerDecisionDependencyChain,
+        \\rounds=200, links=256
+        \\analyze: 107.006 ms
+    );
+}
+
+fn benchCompilerDecisionDependencyChain(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench = Bench.init(benchmark_site);
     defer bench.deinit();
     const gpa = std.testing.allocator;
     var source: std.Io.Writer.Allocating = .init(gpa);
@@ -70,7 +84,14 @@ test "benchmark: compiler decision dependency chain" {
 }
 
 test "benchmark: compiler nested Boolean guards" {
-    var bench = Bench.init(@src());
+    try Bench.expect(@src(), benchCompilerNestedBooleanGuards,
+        \\rounds=1600, checksum=224000
+        \\analyze and plan: 442.240 ms
+    );
+}
+
+fn benchCompilerNestedBooleanGuards(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench = Bench.init(benchmark_site);
     defer bench.deinit();
     const gpa = std.testing.allocator;
     var source: std.Io.Writer.Allocating = .init(gpa);
@@ -100,7 +121,14 @@ test "benchmark: compiler nested Boolean guards" {
 }
 
 test "benchmark: compiler shared function calls" {
-    var bench = Bench.init(@src());
+    try Bench.expect(@src(), benchCompilerSharedFunctionCalls,
+        \\rounds=1600, checksum=1294400
+        \\analyze: 309.413 ms
+    );
+}
+
+fn benchCompilerSharedFunctionCalls(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench = Bench.init(benchmark_site);
     defer bench.deinit();
     const gpa = std.testing.allocator;
     var source: std.Io.Writer.Allocating = .init(gpa);
@@ -235,37 +263,55 @@ fn run(comptime phase: Phase, comptime location: std.builtin.SourceLocation) !vo
     bench.timing(@tagName(phase), elapsed);
     const mib = @as(f64, @floatFromInt(source.len)) / (1024.0 * 1024.0);
     const seconds = @as(f64, @floatFromInt(@max(elapsed, 1))) / std.time.ns_per_s;
-    bench.report("throughput: {d:.2} MiB/s (source bytes)", .{mib / seconds});
+    bench.info("throughput: {d:.2} MiB/s (source bytes)", .{mib / seconds});
     if (test_options.benchmark) profile.report();
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     bytes=262144252, checksum=10662011304146475
-//     tokenize: 543.158 ms
-//     throughput: 460.27 MiB/s (source bytes)
 test "benchmark: compiler tokenize" {
-    try run(.tokenize, @src());
+    try Bench.expect(@src(), benchCompilerTokenize,
+        \\bytes=262144048, checksum=9757747752795630
+        \\tokenize: 559.584 ms
+    );
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     bytes=47186756, checksum=26432987
-//     parse: 512.169 ms
-//     throughput: 87.86 MiB/s (source bytes)
+fn benchCompilerTokenize(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try run(.tokenize, benchmark_site);
+}
+
 test "benchmark: compiler parse" {
-    try run(.parse, @src());
+    try Bench.expect(@src(), benchCompilerParse,
+        \\bytes=47186480, checksum=24977603
+        \\parse: 472.345 ms
+    );
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     optimize=1
-//     bytes=18874618, checksum=806896
-//     analyze: 637.634 ms
-//     throughput: 28.23 MiB/s (source bytes)
+fn benchCompilerParse(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try run(.parse, benchmark_site);
+}
+
 test "benchmark: compiler analyze" {
-    try run(.analyze, @src());
+    try Bench.expect(@src(), benchCompilerAnalyze,
+        \\optimize=1
+        \\bytes=18874690, checksum=976120
+        \\analyze: 1205.875 ms
+    );
+}
+
+fn benchCompilerAnalyze(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try run(.analyze, benchmark_site);
 }
 
 test "benchmark: compiler definition index" {
-    var bench = Bench.init(@src());
+    try Bench.expect(@src(), benchCompilerDefinitionIndex,
+        \\relations=16384
+        \\iterations=6500
+        \\checksum=3489554432000
+        \\build and traverse: 568.035 ms
+    );
+}
+
+fn benchCompilerDefinitionIndex(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench = Bench.init(benchmark_site);
     defer bench.deinit();
     const gpa = std.testing.allocator;
     const relations = bench.parameter("relations", 16, 16384);
@@ -298,7 +344,16 @@ test "benchmark: compiler definition index" {
 }
 
 test "benchmark: compiler analyze entity choices" {
-    var bench = Bench.init(@src());
+    try Bench.expect(@src(), benchCompilerAnalyzeEntityChoices,
+        \\choices=256
+        \\iterations=150
+        \\checksum=1348500
+        \\analyze: 438.098 ms
+    );
+}
+
+fn benchCompilerAnalyzeEntityChoices(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench = Bench.init(benchmark_site);
     defer bench.deinit();
     const gpa = std.testing.allocator;
     var source: std.Io.Writer.Allocating = .init(gpa);
@@ -329,19 +384,25 @@ test "benchmark: compiler analyze entity choices" {
     bench.timing("analyze", elapsed);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     bytes=35651636, checksum=14930954164305082323
-//     format: 476.804 ms
-//     throughput: 71.31 MiB/s (source bytes)
 test "benchmark: compiler format" {
-    try run(.format, @src());
+    try Bench.expect(@src(), benchCompilerFormat,
+        \\bytes=35652080, checksum=13430811286759895924
+        \\format: 1035.144 ms
+    );
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     optimize=1
-//     bytes=28312286, checksum=1013886
-//     plan: 212.873 ms
-//     throughput: 126.84 MiB/s (source bytes)
+fn benchCompilerFormat(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try run(.format, benchmark_site);
+}
+
 test "benchmark: compiler plan" {
-    try run(.plan, @src());
+    try Bench.expect(@src(), benchCompilerPlan,
+        \\optimize=1
+        \\bytes=28312250, checksum=1272960
+        \\plan: 407.325 ms
+    );
+}
+
+fn benchCompilerPlan(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try run(.plan, benchmark_site);
 }

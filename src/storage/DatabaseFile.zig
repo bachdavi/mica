@@ -93,6 +93,8 @@ pub const Entry = struct {
     schema: []const Relation.Type,
     version: u64,
     fingerprint: ?Fingerprint,
+    /// Maximum absolute floating value in a materialized data relation.
+    max_abs: ?f64 = null,
     rows: usize,
     length: usize,
     blocks: []const Block,
@@ -299,7 +301,7 @@ pub fn find(db: *const Self, name: []const u8) ?*const Entry {
     return null;
 }
 
-fn match(entries: []const Entry, name: []const u8, fingerprint: Fingerprint) ?*const Entry {
+pub fn match(entries: []const Entry, name: []const u8, fingerprint: Fingerprint) ?*const Entry {
     for (entries) |*entry| {
         const key = entry.fingerprint orelse continue;
         if (std.mem.eql(u64, &key, &fingerprint) and std.mem.eql(u8, entry.name, name)) return entry;
@@ -308,8 +310,28 @@ fn match(entries: []const Entry, name: []const u8, fingerprint: Fingerprint) ?*c
 }
 
 pub fn cached(db: *Self, name: []const u8, fingerprint: Fingerprint) !?*const Entry {
-    assert(db.writable);
+    const hit = try db.cachedWithCatalog(name, fingerprint) orelse return null;
+    return hit.entry;
+}
+
+/// A downstream hit may come from any already inspected generation. Forward
+/// its dependencies without opening another catalog or reading table data.
+pub fn cachedInMemory(db: *const Self, name: []const u8, fingerprint: Fingerprint) ?*const Entry {
     if (match(db.base, name, fingerprint)) |entry| return entry;
+    for (db.older) |slot| {
+        const entries = slot orelse break;
+        if (match(entries, name, fingerprint)) |entry| return entry;
+    }
+    return null;
+}
+
+pub const Hit = struct { entry: *const Entry, catalog: []const Entry };
+
+/// A multi-output operator can produce a data-dependent set of tables.
+/// Select one committed generation by its mandatory first output.
+pub fn cachedWithCatalog(db: *Self, name: []const u8, fingerprint: Fingerprint) !?Hit {
+    assert(db.writable);
+    if (match(db.base, name, fingerprint)) |entry| return .{ .entry = entry, .catalog = db.base };
     for (&db.older, 1..) |*slot, distance| {
         if (distance >= db.generation.root) break;
         if (slot.* == null) {
@@ -317,7 +339,7 @@ pub fn cached(db: *Self, name: []const u8, fingerprint: Fingerprint) !?*const En
             const offset = try db.generation.lookup(db.file, db.io, id);
             slot.* = if (offset == 0) &.{} else try db.readEntries(try catalog(db.file, db.io, id, offset), offset);
         }
-        if (match(slot.*.?, name, fingerprint)) |entry| return entry;
+        if (match(slot.*.?, name, fingerprint)) |entry| return .{ .entry = entry, .catalog = slot.*.? };
     }
     return null;
 }
@@ -384,10 +406,20 @@ pub fn stage(db: *Self, name: []const u8, relation: *const Relation, key: ?Finge
         .schema = try a.dupe(Relation.Type, relation.schema),
         .version = db.id,
         .fingerprint = key,
+        .max_abs = if (std.mem.startsWith(u8, name, "derived/")) maxAbs(relation) else null,
         .rows = relation.row_count,
         .length = bytes.len,
         .blocks = try db.writeBlocks(bytes),
     });
+}
+
+pub fn maxAbs(relation: *const Relation) f64 {
+    var largest: f64 = 0;
+    for (relation.schema, 0..) |ty, i| {
+        if (ty != .f64) continue;
+        for (relation.column(i).f64) |v| largest = @max(largest, @abs(v));
+    }
+    return largest;
 }
 
 pub fn commit(db: *Self, model: []const u8, metadata: []const u8) !void {

@@ -8,7 +8,13 @@
 //! Non-goals:
 //! - absolute benchmarking,
 //! - continuous benchmarking,
-//! - automatic regression detection.
+//! - cross-machine performance comparisons.
+//!
+//! `zig build bench-check -Doptimize=ReleaseFast` checks inline references.
+//! `report` is exact, `timing` allows max(5 ms, 25%) extra, `info` is
+//! display-only. A slow first sample triggers two retries of that workload.
+//! Override the percent with `-Dbench-tolerance=15`. Refresh on the reference
+//! host (Apple M2 Max) with `BENCH_UPDATE=1` and review the diff.
 //!
 //! Benchmarks live in test/benchmark. If you run
 //!     $ zig build bench -Doptimize=ReleaseFast
@@ -51,10 +57,11 @@ test "benchmark: API tutorial" {
     // NB: print as little as possible, because humans read slowly.
     // It's the job of benchmark author to optimize for conciseness.
 
-    // Each benchmark runs once. Use an external runner for repeated samples.
+    // `bench` runs once. `bench-check` only repeats a slow workload.
 }
 
 const std = @import("std");
+const snaptest = @import("snaptest.zig");
 const test_options = @import("test_options");
 const assert = std.debug.assert;
 
@@ -139,9 +146,105 @@ pub fn stop(bench: *Bench) u64 {
     return elapsed;
 }
 
-pub fn report(_: *const Bench, comptime fmt: []const u8, args: anytype) void {
+pub fn info(_: *const Bench, comptime fmt: []const u8, args: anytype) void {
     switch (mode) {
         .smoke => {},
         .benchmark => std.debug.print(fmt ++ "\n", args),
     }
+}
+
+// One capture spans the whole workload, including helpers that construct
+// their own Bench. Never include derived throughput or speedup in it.
+threadlocal var capture: ?*std.Io.Writer = null;
+
+pub fn report(bench: *const Bench, comptime fmt: []const u8, args: anytype) void {
+    bench.info(fmt, args);
+    if (capture) |out| out.print(fmt ++ "\n", args) catch @panic("benchmark output allocation failed");
+}
+
+fn sample(comptime site: std.builtin.SourceLocation, comptime workload: anytype, arena: std.mem.Allocator) ![]const u8 {
+    var output = std.Io.Writer.Allocating.init(arena);
+    assert(capture == null);
+    capture = &output.writer;
+    defer capture = null;
+    try workload(site);
+    const text = output.written();
+    if (text.len == 0) return error.EmptyBenchmark;
+    return text[0 .. text.len - 1];
+}
+
+/// The workload returns (and releases its resources) before each retry.
+pub fn expect(comptime site: std.builtin.SourceLocation, comptime workload: anytype, comptime reference: []const u8) !void {
+    if (mode == .smoke or !std.process.Environ.containsConstant(std.testing.environ, "MICA_BENCH_TOLERANCE")) return workload(site);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tolerance: f64 = @floatFromInt(try benchmarkParameter("MICA_BENCH_TOLERANCE", 25));
+    var samples: [3][]const u8 = undefined;
+    samples[0] = try sample(site, workload, a);
+    if (try benchmarkParameter("BENCH_UPDATE", 0) == 1)
+        return snaptest.snap(site, reference).rewrite(samples[0]);
+    if (try compare(reference, samples[0..1], tolerance, false)) return;
+    std.debug.print("Slow sample, retrying {s} twice\n", .{site.fn_name});
+    for (samples[1..]) |*s| s.* = try sample(site, workload, a);
+    if (!try compare(reference, &samples, tolerance, true)) return error.BenchmarkRegression;
+}
+
+const Timing = struct {
+    label: []const u8,
+    ms: f64,
+
+    fn parse(line: []const u8) ?Timing {
+        const body = std.mem.cutSuffix(u8, line, " ms") orelse return null;
+        const split = std.mem.lastIndexOf(u8, body, ": ") orelse return null;
+        const ms = std.fmt.parseFloat(f64, body[split + 2 ..]) catch return null;
+        if (!std.math.isFinite(ms) or ms < 0) return null;
+        return .{ .label = body[0..split], .ms = ms };
+    }
+};
+
+fn compare(reference: []const u8, samples: []const []const u8, tolerance: f64, verbose: bool) !bool {
+    assert(samples.len == 1 or samples.len == 3);
+    var lines: [3]std.mem.SplitIterator(u8, .scalar) = undefined;
+    for (samples, 0..) |s, i| lines[i] = std.mem.splitScalar(u8, s, '\n');
+    var expected = std.mem.splitScalar(u8, reference, '\n');
+    var passed = true;
+    while (expected.next()) |line| {
+        const baseline = Timing.parse(line);
+        var times: [3]f64 = undefined;
+        for (lines[0..samples.len], 0..) |*it, i| {
+            const got = it.next() orelse return error.MissingBenchmarkOutput;
+            if (baseline) |before| {
+                if (Timing.parse(got)) |after| if (std.mem.eql(u8, before.label, after.label)) {
+                    times[i] = after.ms;
+                    continue;
+                };
+            } else if (std.mem.eql(u8, line, got)) continue;
+            if (mode == .benchmark) std.debug.print("Benchmark output mismatch\n  expected: {s}\n  received: {s}\n", .{ line, got });
+            return error.BenchmarkMismatch;
+        }
+        const before = baseline orelse continue;
+        std.mem.sort(f64, times[0..samples.len], {}, std.sort.asc(f64));
+        const actual = times[samples.len / 2];
+        const limit = before.ms + @max(5, before.ms * tolerance / 100);
+        if (actual > limit) {
+            passed = false;
+            if (verbose) std.debug.print("{s}: median {d:.3} ms, reference {d:.3} ms, limit {d:.3} ms\n", .{ before.label, actual, before.ms, limit });
+        }
+    }
+    for (lines[0..samples.len]) |*it| if (it.next() != null) return error.ExtraBenchmarkOutput;
+    return passed;
+}
+
+test "timing tolerance uses per-metric medians and an absolute floor" {
+    const expected = "hash: 71\nparse: 100 ms\nsave: 2 ms";
+    const high = "hash: 71\nparse: 126 ms\nsave: 1 ms";
+    const low = "hash: 71\nparse: 105 ms\nsave: 7 ms";
+    try std.testing.expect(!try compare(expected, &.{high}, 25, false));
+    try std.testing.expect(try compare(expected, &.{ high, low, low }, 25, false));
+    try std.testing.expect(!try compare(expected, &.{ high, low, high }, 25, false));
+    try std.testing.expect(try compare(expected, &.{low}, 1, false));
+    try std.testing.expectError(error.MissingBenchmarkOutput, compare(expected, &.{"hash: 71"}, 25, false));
+    try std.testing.expectError(error.BenchmarkMismatch, compare(expected, &.{"hash: 72\nparse: 1 ms\nsave: 1 ms"}, 25, false));
+    try std.testing.expectError(error.BenchmarkMismatch, compare(expected, &.{ low, high, "hash: 71\nparse: 1 ms\nload: 1 ms" }, 25, false));
 }

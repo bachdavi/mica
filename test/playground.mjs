@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { highlight } from "../site/assets/highlight.js";
+import models from "../site/assets/examples.js";
 
 const assets = new URL("../site/assets/", import.meta.url);
 const read = (path) => readFile(new URL(path, assets), "utf8");
@@ -48,10 +49,13 @@ async function request(args, options = {}) {
 }
 
 const examples = JSON.parse(await read("examples/index.json"));
+assert.deepEqual(Object.keys(models), examples);
 assert.ok(examples.includes("first_model"));
 for (const name of examples) {
   test(`format and solve ${name}`, async () => {
-    const source = await read(`examples/${name}.mica`);
+    const source = models[name];
+    assert.equal(source, await read(`examples/${name}.mica`));
+    assert.match(highlight(source), /class="keyword"/);
     const formatted = await request(["fmt", "--stdin"], { stdin: source });
     assert.equal(formatted.code, 0, formatted.stderr);
     assert.ok(formatted.stdout.trim());
@@ -74,8 +78,26 @@ for (const name of examples) {
     if (name === "first_model") {
       assert.deepEqual(rows, [0, 1, 2].map((k) => ({ relation: "amounts", k, value: 2 })));
     }
+    if (name === "controlling_binaries") {
+      assert.deepEqual(rows, [{ relation: "dispatch", opened: 1, shipped: 3, courier: 0, used: true }]);
+    }
   });
 }
+
+test("the browser log distinguishes solver warnings from verification failures", async () => {
+  const model = `
+    choose x -> (v: continuous) { v >= 0.0 and v <= 1000000000.0 }
+    require small { 0.0000000001 * x <= 0.01 }
+    maximize z { x }
+    output result { x }
+  `;
+  const { code, stdout, stderr } = await request(["run", "--jsonl", "model.mica"], { files: { "model.mica": model } });
+  assert.equal(code, 0, stderr);
+  assert.equal(JSON.parse(stdout).x, 1000000000);
+  assert.match(stderr, /^Status: optimal/m);
+  assert.match(stderr, /^Solver warnings: [1-9]/m);
+  assert.match(stderr, /^Solution: warning: verification failed/m);
+});
 
 test("diagnostics and files are isolated between requests", async () => {
   const args = ["run", "--jsonl", "model.mica"];

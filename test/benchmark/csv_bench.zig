@@ -13,13 +13,17 @@ fn generate(writer: *std.Io.Writer, rows: usize) !void {
     for (0..rows) |i| try writer.print("{d},\"label {d}\",{d}.5,unused\n", .{ i, i % 1000, i % 97 });
 }
 
-// Reference (2026-11-24, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit de241aa + uncommitted changes):
-//     rows=1000000
-//     rows=1000000 bytes=30675813
-//     parse: 102.809 ms
 test "benchmark: csv parse" {
+    try Bench.expect(@src(), benchCsvParse,
+        \\rows=1000000
+        \\rows=1000000 bytes=30675813
+        \\parse: 178.390 ms
+    );
+}
+
+fn benchCsvParse(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 64, 1_000_000);
     var text: std.Io.Writer.Allocating = .init(gpa);
@@ -36,9 +40,17 @@ test "benchmark: csv parse" {
 }
 
 test "benchmark: csv snapshot reuse" {
+    try Bench.expect(@src(), benchCsvSnapshotReuse,
+        \\rows=1000000
+        \\initial: 210.540 ms
+        \\unchanged: 23.006 ms
+    );
+}
+
+fn benchCsvSnapshotReuse(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const rows = bench.parameter("rows", 64, 1_000_000);
     var tmp = std.testing.tmpDir(.{});
@@ -69,7 +81,8 @@ test "benchmark: csv snapshot reuse" {
         if (offset) |first| try std.testing.expectEqual(first, entry.blocks[0].offset);
         offset = entry.blocks[0].offset;
         const size = try db.file.length(io);
-        bench.report("{s}: {d:.3} ms, database growth={d} bytes", .{ label, Bench.toMs(elapsed), size - previous });
+        bench.timing(label, elapsed);
+        bench.info("database growth={d} bytes", .{size - previous});
         previous = size;
     }
 }

@@ -15,6 +15,7 @@
         "wasi.js",
         "worker.js",
         "highlight.js",
+        "examples.js",
         "examples",
     ],
 }),

@@ -1,6 +1,6 @@
 //! Prove coverage from the definitions or independently checked inputs.
-//! One plain relation scan identifies a domain, with the entire tuple in
-//! column order. All tables here are scratch, indexed by AIR relation ID.
+//! Plain scans identify a domain, with each tuple in column order.
+//! All tables here are scratch, indexed by AIR relation ID.
 const std = @import("std");
 const Air = @import("Air.zig");
 const Calls = @import("Calls.zig");
@@ -10,11 +10,12 @@ const Allocator = std.mem.Allocator;
 
 const Coverage = struct {
     domain: Id,
+    product: []const Id = &.{},
     width: usize,
     within: bool = false,
     complete: bool = false,
-    /// Literal and external tables retain both checks. Their consumers
-    /// may rely on them, but never use this to rewrite a contribution.
+    /// Literal and external tables retain both checks. After solving we
+    /// can also rely on data-only heads validated during grounding.
     checked_input: bool = false,
 };
 
@@ -24,6 +25,9 @@ const Proof = struct {
     air: *const Air,
     facts: []const ?Coverage,
     domain: Id,
+    product: []const Id = &.{},
+    matched: usize = 0,
+    arithmetic: bool = false,
     keys: []const Ref,
     /// Only fresh outputs may be bound. Reusing one is a filter.
     bound: *std.DynamicBitSetUnmanaged,
@@ -44,8 +48,12 @@ const Proof = struct {
     }
 
     fn available(p: *const Proof, ref: Ref) bool {
-        return p.air.instructions[ref].data == .constant or p.bound.isSet(ref) or
-            std.mem.indexOfScalar(Ref, p.keys, ref) != null;
+        if (p.bound.isSet(ref) or std.mem.indexOfScalar(Ref, p.keys, ref) != null) return true;
+        return switch (p.air.instructions[ref].data) {
+            .constant => true,
+            .add, .subtract, .multiply => |pair| p.arithmetic and p.available(pair.lhs) and p.available(pair.rhs),
+            else => false,
+        };
     }
 
     /// Match `x(k, v) or (not exists w { x(k, w) } and v = default)`.
@@ -96,13 +104,25 @@ const Proof = struct {
                 }
             },
             .call => |call| {
+                if (p.product.len != 0) {
+                    var start: usize = 0;
+                    for (p.product, 0..) |part, i| {
+                        const end = start + p.air.relations[part].columns.len;
+                        if (call.relation == part and std.mem.eql(Ref, call.arguments, p.keys[start..end])) {
+                            p.matched |= @as(usize, 1) << @intCast(i);
+                            if (@popCount(p.matched) == p.product.len) p.within = true;
+                            return;
+                        }
+                        start = end;
+                    }
+                }
                 if (call.arguments.len < p.keys.len or !std.mem.eql(Ref, call.arguments[0..p.keys.len], p.keys)) return p.reject();
-                if (call.relation == p.domain) {
+                if (p.product.len == 0 and call.relation == p.domain) {
                     p.within = true;
                     return;
                 }
                 const fact = p.facts[call.relation] orelse return p.reject();
-                if (fact.domain != p.domain or fact.width != p.keys.len) return p.reject();
+                if (fact.domain != p.domain or fact.width != p.keys.len or !std.mem.eql(Id, fact.product, p.product)) return p.reject();
                 const checked = head and fact.checked_input;
                 p.within = p.within or fact.within or checked;
                 if (!fact.complete and !checked) return p.reject();
@@ -129,7 +149,94 @@ fn scan(air: *const Air, body: Ref, keys: []const Ref) ?Id {
     return data.call.relation;
 }
 
-fn prove(a: Allocator, air: *const Air, counts: []usize, bound: *std.DynamicBitSetUnmanaged, deferred: bool) Allocator.Error![]?Coverage {
+fn productScans(air: *const Air, body: Ref, keys: *[]const Ref, parts: *std.ArrayList(Id)) bool {
+    switch (air.instructions[body].data) {
+        .logical_and => |pair| return productScans(air, pair.lhs, keys, parts) and productScans(air, pair.rhs, keys, parts),
+        .call => |call| {
+            if (call.arguments.len > keys.len) return false;
+            const id = scan(air, body, keys.*[0..call.arguments.len]) orelse return false;
+            parts.appendBounded(id) catch return false;
+            keys.* = keys.*[call.arguments.len..];
+            return true;
+        },
+        else => return false,
+    }
+}
+
+const Bounded = std.StringHashMapUnmanaged(void);
+
+/// Conservative powers of two for a single f64 result. Only known data
+/// and solved values (at most 2^64 in magnitude) can seed the proof.
+/// A sum can have at most 2^64 contributions. Leave room for rounding;
+/// an unknown operand or possible overflow keeps the runtime check.
+fn magnitude(air: *const Air, d: *const Air.Definition, exponents: []const ?u16, powers: []?u16) ?u16 {
+    @memset(powers[d.start..d.end], null);
+    for (air.instructions[d.start..d.end], d.start..) |inst, i| switch (inst.data) {
+        .arg, .variable => {},
+        .constant => |v| if (v == .f64 and @abs(v.f64) <= Air.input_limit) {
+            powers[i] = Air.input_exponent;
+        },
+        .call => |call| {
+            const r = air.relations[call.relation];
+            for (call.arguments, r.columns) |arg, ty| {
+                if (ty != .f64) continue;
+                if (air.instructions[arg].data != .variable) return null;
+                powers[arg] = @max(powers[arg] orelse 0, exponents[call.relation] orelse return null);
+            }
+        },
+        .add, .subtract, .multiply => |pair| {
+            const left = powers[pair.lhs] orelse return null;
+            const right = powers[pair.rhs] orelse return null;
+            const exp = if (inst.data == .multiply) left + right + 1 else @max(left, right) + 2;
+            if (exp > 1022) return null;
+            powers[i] = exp;
+        },
+        .reduce => |reduce| for (reduce.aggregates) |agg| {
+            if (agg.kind != .sum) return null;
+            const exp = powers[agg.arguments[agg.arguments.len - 1]] orelse return null;
+            if (exp > 956) return null;
+            powers[agg.result] = exp + 66;
+        },
+        .equal => |pair| {
+            const kind = air.instructions[pair.rhs].result_kind;
+            if (kind != .scalar or kind.scalar != .f64) continue;
+            const exp = powers[pair.rhs] orelse return null;
+            if (air.instructions[pair.lhs].data != .arg and air.instructions[pair.lhs].data != .variable) return null;
+            powers[pair.lhs] = @max(powers[pair.lhs] orelse 0, exp);
+        },
+        .logical_and, .logical_or, .logical_not, .exists, .less, .less_equal, .greater, .greater_equal, .not_equal => {},
+        else => return null,
+    };
+    return powers[d.parameters[d.parameters.len - 1]];
+}
+
+fn magnitudes(a: Allocator, air: *const Air, counts: []const usize, bounded: *const Bounded) ![]const ?u16 {
+    const exponents = try a.alloc(?u16, counts.len);
+    @memset(exponents, null);
+    const powers = try a.alloc(?u16, air.instructions.len);
+    var pending = try Calls.Worklist.init(a, counts.len);
+    for (air.relations, 0..) |r, i| {
+        if (r.kind == .variable) {
+            if (std.mem.indexOfScalar(Air.Type, r.columns[0..r.kind.variable.key_count], .f64) == null) exponents[i] = Air.input_exponent;
+        } else if (!r.metadata.properties.reads_decisions and bounded.contains(r.name)) {
+            exponents[i] = Air.input_exponent;
+        } else if (r.metadata.properties.reads_decisions) pending.add(@intCast(i));
+    }
+    while (pending.pop()) |id| {
+        if (exponents[id] != null or counts[id] != 1) continue;
+        const d = air.firstDefinition(id).?;
+        const r = air.relations[id];
+        if (r.kind != .relation or r.metadata.properties.reads_results) continue;
+        const cols = r.columns;
+        if (cols.len == 0 or d.parameters.len != cols.len or cols[cols.len - 1] != .f64 or
+            std.mem.countScalar(Air.Type, cols, .f64) != 1) continue;
+        exponents[id] = magnitude(air, d, exponents, powers) orelse continue;
+        for (air.calls.callers.get(id)) |caller| pending.add(caller);
+    }
+    return exponents;
+}
+
+fn prove(a: Allocator, air: *const Air, counts: []usize, bound: *std.DynamicBitSetUnmanaged, deferred: bool, bounded: ?*const Bounded) Allocator.Error![]?Coverage {
     const n = air.relations.len;
     for (counts, 0..) |*count, id| count.* = air.definitionCount(@intCast(id));
     for (air.changes) |change| counts[change.target] = 0;
@@ -139,7 +246,11 @@ fn prove(a: Allocator, air: *const Air, counts: []usize, bound: *std.DynamicBitS
         const check = r.headDomain() orelse continue;
         if (!check.complete or counts[check.promised] != 1 or counts[check.target] != 1) continue;
         const promised = air.firstDefinition(check.promised).?;
-        const domain = scan(air, promised.body, promised.parameters) orelse continue;
+        var storage: [@bitSizeOf(usize)]Id = undefined;
+        var parts: std.ArrayList(Id) = .initBuffer(&storage);
+        var remaining: []const Ref = promised.parameters;
+        if (!productScans(air, promised.body, &remaining, &parts) or remaining.len != 0) continue;
+        if (parts.items.len > 1 and bounded == null) continue;
         const target = air.relations[check.target];
         if (target.choiceBits() != null or target.choiceView() != null or target.metadata.properties.reads_results or
             (!deferred and target.kind != .variable and target.metadata.properties.reads_decisions)) continue;
@@ -150,19 +261,35 @@ fn prove(a: Allocator, air: *const Air, counts: []usize, bound: *std.DynamicBitS
             .facts, .external => true,
             else => false,
         };
-        facts[check.target] = .{ .domain = domain, .width = width, .checked_input = input };
+        facts[check.target] = .{
+            .domain = parts.items[0],
+            .product = if (parts.items.len > 1) try a.dupe(Id, parts.items) else &.{},
+            .width = width,
+            .checked_input = input or (deferred and !target.metadata.properties.reads_decisions),
+        };
     }
     // Each fact grows at most twice: unknown -> within -> complete.
     // Revisit only its consumers, irrespective of declaration order.
     var pending = try Calls.Worklist.init(a, n);
+    const exponents = if (bounded) |inputs| try magnitudes(a, air, counts, inputs) else null;
     for (facts, 0..) |fact, id| if (fact != null) pending.add(@intCast(id));
     while (pending.pop()) |id| {
         const fact = &facts[id].?;
         const d = air.firstDefinition(id).?;
         if (d.parameters.len < fact.width) continue;
         bound.setRangeValue(.{ .start = d.start, .end = d.end }, false);
-        var p: Proof = .{ .air = air, .facts = facts, .domain = fact.domain, .keys = d.parameters[0..fact.width], .bound = bound };
+        const arithmetic = exponents != null and exponents.?[id] != null;
+        var p: Proof = .{
+            .air = air,
+            .facts = facts,
+            .domain = fact.domain,
+            .product = fact.product,
+            .keys = d.parameters[0..fact.width],
+            .bound = bound,
+            .arithmetic = arithmetic,
+        };
         p.visit(d.body, true);
+        if (fact.product.len != 0 and !arithmetic) p.total = false;
         if (!p.within or (fact.within and !p.total)) continue;
         fact.within = true;
         fact.complete = p.total;
@@ -175,10 +302,10 @@ fn prove(a: Allocator, air: *const Air, counts: []usize, bound: *std.DynamicBitS
 
 /// Decision-dependent definitions are sliced out before the optimizer.
 /// Prove their checks while their bodies and promised domains still exist.
-pub fn redundantDeferred(a: Allocator, air: *const Air) Allocator.Error![]const bool {
+pub fn redundantDeferred(a: Allocator, air: *const Air, bounded: ?*const Bounded) Allocator.Error![]const bool {
     var bound = try std.DynamicBitSetUnmanaged.initEmpty(a, air.instructions.len);
     const counts = try a.alloc(usize, air.relations.len);
-    const facts = try prove(a, air, counts, &bound, true);
+    const facts = try prove(a, air, counts, &bound, true, bounded);
     const redundant = try a.alloc(bool, air.relations.len);
     @memset(redundant, false);
     for (air.relations, 0..) |r, id| {
@@ -198,7 +325,7 @@ pub fn analyze(a: Allocator, air: *const Air, keep: []bool) Allocator.Error!?[]c
     } else return null;
     const counts = try a.alloc(usize, n);
     var bound = try std.DynamicBitSetUnmanaged.initEmpty(a, air.instructions.len);
-    const facts = try prove(a, air, counts, &bound, false);
+    const facts = try prove(a, air, counts, &bound, false, null);
     for (air.relations, 0..) |r, id| {
         const check = r.headDomain() orelse continue;
         const fact = facts[check.target] orelse continue;

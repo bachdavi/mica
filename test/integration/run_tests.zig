@@ -1838,6 +1838,44 @@ test "a lazy requirement's instance is one conjunction" {
     , 3, &out.writer));
 }
 
+test "diagnostic views distinguish failed rows and unsatisfied alternatives from instances" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(directory);
+    const source =
+        \\choose x -> (v: continuous) { v >= 0.0 and v <= 10.0 }
+        \\require split { x <= 2.0 or x >= 8.0 }
+        \\minimize cost { x }
+    ;
+    var db = try Harness.init();
+    defer db.deinit();
+    const path = try db.solveAndSave(a, directory, source);
+    defer a.free(path);
+    try db.edit(a, path, 5);
+    const text = try db.show(a, path, source, &.{ "solution::violations", "solution::verificationFailures" });
+    defer a.free(text);
+    try snaptest.snap(@src(),
+        \\solution::violations:
+        \\name  | keys | slack
+        \\------+------+------
+        \\split |      | -35
+        \\(1 row)
+        \\
+        \\solution::verificationFailures:
+        \\id | kind        | name  | keys | index | excess
+        \\---+-------------+-------+------+-------+-------------
+        \\0  | upper_bound | split |      | 1     | 3.999998995
+        \\1  | upper_bound | split |      | 2     | 3.999998995
+        \\2  | constraint  | split |      | 0     | 34.999998955
+        \\3  | constraint  | split |      | 1     | 34.999998965
+        \\4  | alternative | split |      | 0     | 2.999998992
+        \\(5 rows)
+        \\
+    ).diff(text);
+}
+
 test "assignment checks detect modified assignments" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
@@ -2582,6 +2620,10 @@ test "query lists model and solution relations with typed columns" {
         \\      0  solution::emptyRequirement(name: string, keys: string)  requirement instances without comparisons
         \\      3  solution::checks(name: string, failures: i64)  assignment check failures: decisions (invalid or missing values), violated requirements, objective mismatch
         \\      0  solution::invalidDecision(name: string, keys: string, column: i64, value: f64, problem: string)  decision values outside their bounds or not integral
+        \\      0  solution::violations(name: string, keys: string, slack: f64)  violated requirement instances and signed slack
+        \\      -  solution::verificationFailures(id: i64, kind: string, name: string, keys: string, index: i64, excess: f64)  one row per primal verification failure; index is column, row or alternative root (computed when queried)
+        \\      -  solution::indicators(requirement: string, keys: string, alternative: i64, column: i64, origin: string, controller: string, controllerKeys: string, activeWhen: bool, value: f64, active: bool, excess: f64)  logical alternatives, controlling binaries and excess as stated (computed when queried)
+        \\      0  solution::solverWarnings(id: i64, round: i64, category: string, message: string, occurrences: i64)  solver warnings captured during optimization, grouped by round and message
         \\      -  solution::diagnosis(line: i64, text: string)  the infeasibility diagnosis as text: derivation or certificate, sources, next steps (computed when queried)
         \\      -  solution::iis(kind: string, name: string, keys: string, bound: string)  a minimal conflicting set of the LP relaxation; computed when queried, can take seconds (computed when queried)
         \\      0  solution::domainChange(change: string, kind: string, name: string, keys: string, column: i64)  instances added or removed relative to the --baseline run (empty: no --baseline run given)

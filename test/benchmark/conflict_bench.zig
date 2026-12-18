@@ -56,15 +56,19 @@ fn transportation(gpa: std.mem.Allocator, facilities: usize, customers: usize) !
     return model;
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     facilities=70
-//     customers=1400
-//     propagation: 1.739 ms
-//     conflict (propagation + LP certificate): 550.437 ms
-//     variables=98000 rows=1470 events=98000 certificate_rows=1470
 test "benchmark: infeasibility diagnosis on a large transportation LP" {
+    try Bench.expect(@src(), benchInfeasibilityDiagnosisOnALargeTransportationLP,
+        \\facilities=70
+        \\customers=1400
+        \\propagation: 1.500 ms
+        \\conflict (propagation + LP certificate): 489.062 ms
+        \\variables=98000 rows=1470 events=98000 certificate_rows=1470
+    );
+}
+
+fn benchInfeasibilityDiagnosisOnALargeTransportationLP(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const facilities = bench.parameter("facilities", 3, 70);
     const customers = bench.parameter("customers", 40, 1_400);
@@ -125,13 +129,17 @@ fn chain(gpa: std.mem.Allocator, length: usize) !Model {
     return model;
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     length=10000000
-//     conflict (propagation + explain + minimize): 387.707 ms
-//     variables=10000000 rows=10000000 events=5000000 conflict_rows=5000001
 test "benchmark: infeasibility diagnosis by bound propagation on a long chain" {
+    try Bench.expect(@src(), benchInfeasibilityDiagnosisByBoundPropagationOnALongChain,
+        \\length=10000000
+        \\conflict (propagation + explain + minimize): 368.469 ms
+        \\variables=10000000 rows=10000000 events=5000000 conflict_rows=5000001
+    );
+}
+
+fn benchInfeasibilityDiagnosisByBoundPropagationOnALongChain(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const length = bench.parameter("length", 64, 10_000_000);
     var model = try chain(gpa, length);
@@ -146,14 +154,18 @@ test "benchmark: infeasibility diagnosis by bound propagation on a long chain" {
     bench.report("variables={d} rows={d} events={d} conflict_rows={d}", .{ model.variables.len, model.matrix.lower.len, conflict.propagation.?.events.items.len, conflict.count });
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     facilities=10
-//     customers=135
-//     IIS: 453.481 ms
-//     variables=1350 rows=145 iis_rows=111 iis_columns=340 irreducible=true
 test "benchmark: IIS of an infeasible transportation LP" {
+    try Bench.expect(@src(), benchIISOfAnInfeasibleTransportationLP,
+        \\facilities=10
+        \\customers=135
+        \\IIS: 1956.005 ms
+        \\variables=1350 rows=145 iis_rows=111 iis_columns=340 irreducible=true
+    );
+}
+
+fn benchIISOfAnInfeasibleTransportationLP(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const facilities = bench.parameter("facilities", 2, 10);
     const customers = bench.parameter("customers", 25, 135);

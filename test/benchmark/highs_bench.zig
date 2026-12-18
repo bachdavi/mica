@@ -7,11 +7,15 @@ const Bench = mica.Bench;
 const options = @import("test_options");
 const c = mica.c;
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     HiGHS affine ingestion: 558.410 ms
-//     variables=1800000, constraints=18000000, throughput=32234356 constraints/s
 test "benchmark: HiGHS affine ingestion" {
-    var bench = Bench.init(@src());
+    try Bench.expect(@src(), benchHiGHSAffineIngestion,
+        \\HiGHS affine ingestion: 494.783 ms
+        \\variables=1800000, constraints=18000000
+    );
+}
+
+fn benchHiGHSAffineIngestion(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench = Bench.init(benchmark_site);
     defer bench.deinit();
     const count: usize = if (options.benchmark) 1_800_000 else 10;
     var model = try fixture.create(std.testing.allocator, count, count * 10);
@@ -25,14 +29,19 @@ test "benchmark: HiGHS affine ingestion" {
     try std.testing.expectEqual(@as(c.HighsInt, @intCast(count)), c.Highs_getNumCol(solver.handle));
     bench.timing("HiGHS affine ingestion", elapsed);
     const seconds = @as(f64, @floatFromInt(@max(elapsed, 1))) / std.time.ns_per_s;
-    bench.report("variables={d}, constraints={d}, throughput={d:.0} constraints/s", .{ count, count * 10, @as(f64, @floatFromInt(count * 10)) / seconds });
+    bench.report("variables={d}, constraints={d}", .{ count, count * 10 });
+    bench.info("throughput={d:.0} constraints/s", .{@as(f64, @floatFromInt(count * 10)) / seconds});
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     batched replacement: 500.012 ms
-//     batches=11259, rows/batch=1000
 test "benchmark: solver interface batched model replacement" {
-    var bench = Bench.init(@src());
+    try Bench.expect(@src(), benchSolverInterfaceBatchedModelReplacement,
+        \\replacement per 10000 batches: 282.634 ms
+        \\rows/batch=1000
+    );
+}
+
+fn benchSolverInterfaceBatchedModelReplacement(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench = Bench.init(benchmark_site);
     defer bench.deinit();
     var model = try fixture.create(std.testing.allocator, 100, 1000);
     defer model.deinit();
@@ -48,6 +57,7 @@ test "benchmark: solver interface batched model replacement" {
         batches += 1;
     }
     try std.testing.expectEqual(@as(c.HighsInt, 1000), c.Highs_getNumRow(backend.handle));
-    bench.timing("batched replacement", elapsed);
-    bench.report("batches={d}, rows/batch=1000", .{batches});
+    bench.timing("replacement per 10000 batches", elapsed * 10000 / batches);
+    bench.report("rows/batch=1000", .{});
+    bench.info("batches={d}", .{batches});
 }

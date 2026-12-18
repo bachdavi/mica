@@ -23,12 +23,20 @@ const Bench = mica.Bench;
 // = t and tour[j] != t`), it states every pair of a node on the cycle and
 // one off it as its domain, and the round is quadratic in the nodes: 3.3 s
 // at 4000 nodes against 5 ms.
-// Reference (2026-12-08, Apple M2 Max, macOS 26.7.1, Zig 0.17.0, ReleaseFast):
-//     nodes=200000 (default): variables=1199988, instances added=50000, rows=250000
-//     results: 45 ms; evaluate round: 375 ms; absorb: 2 ms; build model: 75 ms
 test "benchmark: one round of a lazy requirement" {
+    try Bench.expect(@src(), benchOneRoundOfALazyRequirement,
+        \\nodes=200000
+        \\nodes=200000 variables=1199988 instances added=50000 rows=250000
+        \\results: 44.374 ms
+        \\evaluate round: 374.536 ms
+        \\absorb: 2.448 ms
+        \\build model: 68.643 ms
+    );
+}
+
+fn benchOneRoundOfALazyRequirement(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const nodes = bench.parameter("nodes", 40, 200_000);
     const source = try std.fmt.allocPrintSentinel(gpa,

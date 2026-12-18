@@ -142,10 +142,47 @@ const Index = struct {
     }
 };
 
+/// Native indicators need not occur in the matrix. Index their logical
+/// links separately, only on the first binary lookup, once per root.
+const Controls = struct {
+    starts: []u32,
+    roots: []u32,
+
+    fn init(a: Allocator, model: *const Model) !Controls {
+        const starts = try a.alloc(u32, model.variables.len + 1);
+        @memset(starts, 0);
+        const alts = model.alternatives;
+        for (alts, 0..) |alt, i| {
+            if (i > 0 and alts[i - 1].root == alt.root and alts[i - 1].indicator == alt.indicator) continue;
+            starts[alt.indicator] += 1;
+        }
+        var end: u32 = 0;
+        for (starts) |*n| {
+            end += n.*;
+            n.* = end;
+        }
+        const roots = try a.alloc(u32, end);
+        var i = alts.len;
+        while (i != 0) {
+            i -= 1;
+            const alt = alts[i];
+            if (i > 0 and alts[i - 1].root == alt.root and alts[i - 1].indicator == alt.indicator) continue;
+            starts[alt.indicator] -= 1;
+            roots[starts[alt.indicator]] = alt.root;
+        }
+        return .{ .starts = starts, .roots = roots };
+    }
+};
+
+fn compareRoot(id: u32, alt: Model.Alternative) std.math.Order {
+    return std.math.order(id, alt.root);
+}
+
 const Session = struct {
     db: *const DatabaseFile,
     r: *const results.Results,
     index: ?Index = null,
+    controls: ?Controls = null,
     inactive: ?std.DynamicBitSetUnmanaged = null,
     source: ?Ast = null,
     tables: std.StringHashMapUnmanaged(Relation) = .empty,
@@ -564,6 +601,7 @@ pub const Report = struct {
         }
         try self.add(.{ .depth = 0, .kind = "requirement", .label = if (family) t.name else try label(self.a, root), .count = count, .detail = "instances" });
         try self.source(s.r, root.declaration);
+        if (!family and self.options.depth > 0) try self.alternatives(s.r, @intCast(first), 1);
         var rows: usize = 0;
         for (m.roots[start..], start..) |rid, row_id| {
             if (s.sorted_rows.? and rid >= roots.end) break;
@@ -576,6 +614,49 @@ pub const Report = struct {
         try self.add(.{ .depth = 1, .kind = "comparisons", .label = t.name, .count = rows });
         self.omitted = self.omitted or rows > self.limit();
         return true;
+    }
+
+    fn alternatives(self: *Report, r: *const results.Results, root: u32, depth: u8) !void {
+        if (depth > self.options.depth) return;
+        const alts = r.model.alternatives;
+        const first = std.sort.lowerBound(Model.Alternative, alts, root, compareRoot);
+        var holds = false;
+        for (alts[first..], first..) |alt, id| {
+            if (alt.root != root) break;
+            const excess = if (r.has_primal) verify.alternativeExcess(&r.model.matrix, alt, r.values) else null;
+            if (excess == 0) holds = true;
+            if (id - first >= self.limit()) {
+                self.omitted = true;
+                continue;
+            }
+            const v = r.model.variables[alt.indicator];
+            const value = if (r.has_primal) r.values[alt.indicator] else null;
+            const state: Text = if (value) |x| if ((x >= 0.5) == alt.active) "active" else "inactive" else "no assignment";
+            const result: Text = if (excess) |x| if (x == 0) "; holds" else try fmt(self.a, "; excess {d}", .{x}) else "";
+            try self.add(.{
+                .depth = depth,
+                .kind = if (v.origin == .decision) "indicator" else "internal indicator",
+                .label = if (v.origin == .decision) try label(self.a, v) else try fmt(self.a, "column {d}", .{alt.indicator}),
+                .value = value,
+                .detail = try fmt(self.a, "alternative {d}, active at {d}, {s}{s}", .{ id, @intFromBool(alt.active), state, result }),
+            });
+            if (depth >= self.options.depth) continue;
+            for (alt.comparisons, alt.start..) |cmp, row_id| {
+                if (row_id - alt.start >= self.limit()) {
+                    self.omitted = true;
+                    break;
+                }
+                try self.add(.{
+                    .depth = depth + 1,
+                    .kind = "as stated",
+                    .label = try fmt(self.a, "row {d}", .{row_id}),
+                    .value = if (r.has_primal) alt.statedActivity(&r.model.matrix, row_id, r.values) else null,
+                    .detail = try fmt(self.a, "{s} {d} ({t})", .{ if (cmp.upper) "<=" else ">=", cmp.bound, cmp.encoding }),
+                });
+            }
+        }
+        if (r.has_primal and !holds and first < alts.len and alts[first].root == root)
+            try self.add(.{ .depth = depth, .kind = "violated", .label = "no alternative holds within tolerance" });
     }
 
     fn variable(self: *Report, r: *const results.Results, v: Model.Variable, depth: u8) !void {
@@ -603,6 +684,16 @@ pub const Report = struct {
             const pos = obj.start + lowerBound(m.objective_columns[obj.start..obj.end], v.id);
             const coefficient = if (pos < obj.end and m.objective_columns[pos] == v.id) m.objective_values[pos] else 0;
             try self.add(.{ .depth = 1, .kind = "objective", .label = r.model.roots[obj.root].name, .coefficient = coefficient, .contribution = if (r.has_primal) coefficient * r.values[v.id] else null });
+        }
+        if (v.kind == .binary and r.model.alternatives.len != 0) {
+            if (s.controls == null) s.controls = try Controls.init(self.env.arena, &r.model);
+            const controls = s.controls.?;
+            const roots = controls.roots[controls.starts[v.id]..controls.starts[v.id + 1]];
+            for (roots[0..@min(roots.len, self.limit())]) |root| {
+                try self.add(.{ .depth = 1, .kind = "controls", .label = try label(self.a, r.model.roots[root]) });
+                try self.alternatives(r, root, 2);
+            }
+            self.omitted = self.omitted or roots.len > self.limit();
         }
         if (s.index == null) s.index = try Index.init(self.env.arena, &r.model);
         const index = s.index.?;

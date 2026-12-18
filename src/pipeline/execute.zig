@@ -32,7 +32,6 @@ const model_builder = @import("../evaluation/model.zig");
 const undefined_rows = @import("../evaluation/undefined.zig");
 const external = @import("../connector/external.zig");
 const run_results = @import("../storage/run_results.zig");
-const affine_cache = @import("../storage/affine_cache.zig");
 const source_map = @import("../diagnostics/source_map.zig");
 const progress = @import("../diagnostics/progress.zig");
 const Report = @import("../diagnostics/Report.zig");
@@ -93,6 +92,9 @@ fn execute(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
     artifact.metadata.stage = "objective_selection";
     var chosen: ?SolverModel.RootIndex = null;
     if (try selectObjective(&model, config.objective, artifact, err)) |selection| chosen = selection.root else return 2;
+    const warnings = try gpa.create(Solver.Warnings);
+    defer gpa.destroy(warnings);
+    warnings.* = .{};
     var instance = backend.Instance.init(config.solver, gpa, model.variables.len, err) catch |e| switch (e) {
         error.GurobiUnavailable => {
             try artifact.failure("Gurobi is not installed.");
@@ -116,9 +118,17 @@ fn execute(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
         return 2;
     };
     if (chosen) |index| artifact.metadata.objective = try artifact.allocator.dupe(u8, model.getRoot(index).name);
-    try artifact.solverOptions(solver);
+    try artifact.solverOptions(solver, warnings);
     var values = try gpa.alloc(f64, model.variables.len);
     defer gpa.free(values);
+    const layout = if (artifact.database != null and values.len > 0 and !rounds.active()) run_results.startLayout(&model) else null;
+    const seed = if (config.warm_start and layout != null)
+        run_results.warmStart(gpa, &artifact.database.?, layout.?, values) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => null,
+        }
+    else
+        null;
     // One solve, or with lazy requirements one per round: each solution
     // selects their instances, and the model is solved again with the
     // constraint rows they add, until a round adds none.
@@ -127,6 +137,7 @@ fn execute(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
     var solve_seconds: ?f64 = null;
     const outcome = while (true) {
         solves += 1;
+        warnings.round = solves;
         artifact.metadata.stage = "solving";
         var binary: usize = 0;
         var integer: usize = 0;
@@ -148,7 +159,7 @@ fn execute(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
             size.constraints, plural(size.constraints), size.nonzeros, plural(size.nonzeros),
         });
         const solving = progress.startWith("Solving", 0, size);
-        const solved = solve.run(gpa, solver, &model, values, chosen) catch |e| {
+        const solved = solve.runWithStart(gpa, solver, &model, values, chosen, seed != null and solves == 1) catch |e| {
             solving.end();
             try artifact.failure(@errorName(e));
             if (e == error.ValueBeyondSolverRange) {
@@ -157,6 +168,7 @@ fn execute(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
             return 1;
         };
         solving.endWith(.{ .status = solved.result.status, .solve_seconds = solved.result.solve_seconds });
+        if (solved.start_submitted) artifact.metadata.warm_start_from = seed;
         if (solved.result.solve_seconds) |seconds| solve_seconds = (solve_seconds orelse 0) + seconds;
         // Without a solution nothing is selected: the run ends as solved.
         if (!rounds.active() or !solved.result.has_primal) break solved;
@@ -193,7 +205,8 @@ fn execute(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
             instance = try backend.Instance.init(config.solver, gpa, model.variables.len, err);
             solver = instance.interface();
             try solver.setOptions(config.solver_options);
-            try artifact.solverOptions(solver);
+            warnings.round = solves + 1;
+            try artifact.solverOptions(solver, warnings);
         }
     };
     // The solver holds the whole model it solved.
@@ -224,15 +237,21 @@ fn execute(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
     // Lives until the outputs and the diagnosis below are written.
     var run_arena = std.heap.ArenaAllocator.init(gpa);
     defer run_arena.deinit();
+    var warning_count = warnings.dropped;
+    for (warnings.items()) |entry| warning_count += entry.occurrences;
+    try metrics.append(gpa, .{ .name = "solver_warnings", .value = @floatFromInt(warning_count) });
+    if (warnings.dropped != 0) try metrics.append(gpa, .{ .name = "solver_warnings_dropped", .value = @floatFromInt(warnings.dropped) });
     const source = compilation.source();
     const solved: run_results.Run = .{
         .model = &model,
+        .start_layout = layout,
         .selected = chosen,
         .result = result,
         .values = values,
         .diagnosis = if (conflict) |*found| run_results.diagnosis(found) else null,
         .sources = try source_map.entries(run_arena.allocator(), source),
         .metrics = metrics.items,
+        .warnings = warnings.items(),
     };
     if (alternative) |sink| {
         if (result.has_primal and !outcome.verification.passed()) return error.InvalidAlternative;
@@ -256,6 +275,11 @@ fn execute(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
     try artifact.finish(label);
     if (artifact.database != null) try err.writeAll("Results: " ++ DatabaseFile.path ++ "\n");
     try err.print("Status: {s} ({s} {d})\n", .{ label, result.backend.name, result.status });
+    if (warning_count != 0) {
+        try err.print("Solver warnings: {d} ({d} dropped)\n", .{ warning_count, warnings.dropped });
+        try Solver.Warnings.show(warnings.items(), err);
+        if (artifact.database != null) try err.writeAll("Inspect with: mica query solution::solverWarnings\n");
+    }
     if (rounds.active()) try err.print("Solves: {d}\n", .{solves});
     if (result.has_primal and !outcome.verification.passed()) {
         const check = outcome.verification;
@@ -263,7 +287,7 @@ fn execute(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, 
         if (check.violations != 0) try err.print("  {d} bound, integrality or constraint violation{s}; largest excess {d}.\n", .{ check.violations, plural(check.violations), check.largest_violation });
         if (check.objective_mismatch) try err.writeAll("  The recomputed objective differs from the solver's value.\n");
         if (check.dual_violations) |count| if (count != 0) try err.print("  {d} dual violation{s}.\n", .{ count, plural(count) });
-        if (artifact.database != null) try err.writeAll("Inspect with: mica query solution::checks solution::invalidDecision\n");
+        if (artifact.database != null) try err.writeAll("Inspect with: mica query solution::checks solution::violations solution::verificationFailures\n");
     } else try err.writeAll(solutionLine(result.status, result.has_primal));
     if (chosen) |index| {
         const root = model.getRoot(index);
@@ -343,8 +367,8 @@ fn selectObjective(model: *const SolverModel, requested: ?[]const u8, artifact: 
 }
 
 /// Prints the model's outputs over the run just solved, and reports its
-/// expectations that fail after solving: from its saved files, also written
-/// as CSV to `outputs/`, or from `solved` for a run kept in memory. False
+/// expectations that fail after solving. Borrow the just-solved model and
+/// values; only external inputs need the snapshot. False
 /// after an output or an expectation failed.
 fn evaluateOutputs(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, artifact: *const Artifact, solved: run_results.Run, format: query.Format, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
     const plan = &compilation.plan.?;
@@ -362,11 +386,10 @@ fn evaluateOutputs(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compi
         .color = compilation.color,
         .reported = reported,
     };
-    if (artifact.database) |*db| return query.runSnapshot(gpa, io, db, null, request, out, err);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const results = try run_results.fromRun(arena.allocator(), solved);
-    return query.evaluate(gpa, io, .{ .results = &results, .inputs = null }, request, out, err);
+    return query.evaluate(gpa, io, .{ .results = &results, .inputs = if (artifact.database) |*db| db else null }, request, out, err);
 }
 
 /// The `Solution:` line of a run summary.
@@ -460,6 +483,8 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
     artifact.metadata.stage = "grounding";
     const started: std.Io.Timestamp = .now(io, .awake);
     defer seconds.* = secondsSince(io, started);
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
     rounds.state = Database.init(gpa, plan) catch |e| {
         if (e == error.OutOfMemory) return e;
         try artifact.failure(@errorName(e));
@@ -469,9 +494,12 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
     const state = &rounds.state.?;
     if (artifact.database) |*file| try state.attach(gpa, plan, file, null);
     if (compilation.snapshot) |file| try state.attach(gpa, plan, file, null);
-    var scratch = std.heap.ArenaAllocator.init(gpa);
-    defer scratch.deinit();
-    const reuse = if (artifact.database) |*db| try Reuse.prepare(scratch.allocator(), gpa, plan, state, db) else null;
+    const reuse = if (artifact.database) |*db| try Reuse.prepare(scratch.allocator(), gpa, plan, air, state, db, policy) else null;
+    defer if (reuse) |cache| cache.deinit(gpa);
+    if (reuse) |cache| {
+        for (plan.stages) |stage| artifact.skipped_stages += @intFromBool(cache.hits[stage.relations[0]]);
+        if (try cache.restore(gpa, plan, state, &artifact.database.?)) |result| return result;
+    }
     rounds.grounding = try Grounding.init(gpa);
     const grounding = &rounds.grounding.?;
     // No solve yet: the results a model reads have no rows.
@@ -508,13 +536,11 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
         try report.entityLiterals(air, state);
         artifact.metadata.idle_changes = try Report.findIdleChanges(artifact.allocator, plan, air, state);
         try report.idleChanges(air, artifact.metadata.idle_changes);
-        if (reuse) |cache| {
-            try cache.stageMisses(state, &artifact.database.?);
-            for (plan.stages) |stage| artifact.skipped_stages += @intFromBool(cache.hits[stage.relations[0]]);
-        }
         // The instances lazy requirements select without a solution.
         _ = model_builder.absorb(gpa, plan, state, grounding, .{ .failed = &failed }, lazy) catch |e| break :blk e;
-        break :blk model_builder.buildFor(gpa, plan, state, grounding, .{ .failed = &failed, .lazy = lazy }, policy);
+        const options: model_builder.Options = .{ .failed = &failed, .lazy = lazy };
+        if (reuse) |cache| break :blk cache.execute(gpa, plan, state, grounding, options, policy);
+        break :blk model_builder.buildFor(gpa, plan, state, grounding, options, policy);
     };
     const model = evaluated catch |e| {
         if (e == error.OutOfMemory) return e;
@@ -523,12 +549,12 @@ fn ground(gpa: std.mem.Allocator, io: std.Io, compilation: *const Compilation, a
         return null;
     };
     artifact.metadata.drops = try dupeDrops(artifact.allocator, model.drops);
-    if (artifact.database) |*db| {
+    if (reuse) |cache| {
         errdefer {
             var owned = model;
             owned.deinit();
         }
-        try affine_cache.stage(gpa, db, plan, state, grounding);
+        try cache.stageMisses(gpa, plan, state, grounding, &model, &artifact.database.?);
     }
     return model;
 }

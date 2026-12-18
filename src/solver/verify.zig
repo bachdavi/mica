@@ -125,6 +125,26 @@ pub fn objectiveMismatch(m: *const Model.Matrix, objective: Model.Matrix.Objecti
 /// are the row duals of an LP solve (one per row). `gpa` holds scratch for the
 /// call only.
 pub fn solution(gpa: std.mem.Allocator, model: *const Model, objective: ?Model.Matrix.Objective, values: []const f64, reported: ?f64, duals: ?[]const f64) !Report {
+    return checkSolution(gpa, model, objective, values, reported, duals, null);
+}
+
+pub const Failure = struct {
+    kind: enum { lower_bound, upper_bound, integrality, constraint, alternative },
+    /// Zero-based matrix column, matrix row, or alternative group root.
+    index: u32,
+    excess: f64,
+};
+
+/// Same checks as the solve, without objective and dual checks (separate metrics).
+pub fn failures(a: std.mem.Allocator, model: *const Model, values: []const f64) ![]const Failure {
+    var list: std.ArrayList(Failure) = .empty;
+    errdefer list.deinit(a);
+    const report = try checkSolution(a, model, null, values, null, null, &list);
+    assert(list.items.len == report.violations);
+    return list.toOwnedSlice(a);
+}
+
+fn checkSolution(gpa: std.mem.Allocator, model: *const Model, objective: ?Model.Matrix.Objective, values: []const f64, reported: ?f64, duals: ?[]const f64, details: ?*std.ArrayList(Failure)) !Report {
     const m = &model.matrix;
     assert(values.len == model.variables.len);
     var report: Report = .{};
@@ -133,10 +153,12 @@ pub fn solution(gpa: std.mem.Allocator, model: *const Model, objective: ?Model.M
         integer = integer or variable.kind != .continuous;
         const checked = column(variable, value);
         if (checked.excess > 0) {
+            if (details) |list| try list.append(gpa, .{ .kind = if (value < variable.lower or (variable.kind == .binary and value < 0)) .lower_bound else .upper_bound, .index = variable.id, .excess = checked.excess });
             report.violations += 1;
             if (std.math.isFinite(checked.excess)) report.largest_violation = @max(report.largest_violation, checked.excess);
         }
         if (checked.fraction > integrality_tolerance) {
+            if (details) |list| try list.append(gpa, .{ .kind = .integrality, .index = variable.id, .excess = checked.fraction - integrality_tolerance });
             report.violations += 1;
             report.largest_violation = @max(report.largest_violation, checked.fraction);
         }
@@ -147,6 +169,7 @@ pub fn solution(gpa: std.mem.Allocator, model: *const Model, objective: ?Model.M
         if (inactive.isSet(row)) continue;
         const place = position(m.activity(row, values), m.lower[row], m.upper[row]);
         if (place.excess > 0) {
+            if (details) |list| try list.append(gpa, .{ .kind = .constraint, .index = @intCast(row), .excess = place.excess });
             report.violations += 1;
             report.largest_violation = @max(report.largest_violation, place.excess);
         }
@@ -155,9 +178,9 @@ pub fn solution(gpa: std.mem.Allocator, model: *const Model, objective: ?Model.M
     while (first < model.alternatives.len) {
         var end = first + 1;
         while (end < model.alternatives.len and model.alternatives[end].root == model.alternatives[first].root) end += 1;
-        var least = std.math.inf(f64);
-        for (model.alternatives[first..end]) |alternative| least = @min(least, alternativeExcess(m, alternative, values));
+        const least = groupPosition(m, model.alternatives[first..end], values).excess;
         if (least > 0) {
+            if (details) |list| try list.append(gpa, .{ .kind = .alternative, .index = model.alternatives[first].root, .excess = least });
             report.violations += 1;
             report.largest_violation = @max(report.largest_violation, least);
         }
@@ -215,17 +238,38 @@ pub fn inactiveRows(gpa: std.mem.Allocator, model: *const Model, values: []const
 /// How far `alternative`'s rows as stated (a literal: its decision at its
 /// value) are from holding; 0 when they hold within tolerance.
 pub fn alternativeExcess(m: *const Model.Matrix, alternative: Model.Alternative, values: []const f64) f64 {
+    return alternativePosition(m, alternative, values).excess;
+}
+
+pub const AlternativePosition = struct { slack: f64, excess: f64 };
+
+/// One satisfied alternative suffices. Slack is meaningful for failures only.
+pub fn groupPosition(m: *const Model.Matrix, alternatives: []const Model.Alternative, values: []const f64) AlternativePosition {
+    var best: AlternativePosition = .{ .slack = -std.math.inf(f64), .excess = std.math.inf(f64) };
+    for (alternatives) |alt| {
+        const place = alternativePosition(m, alt, values);
+        if (place.excess == 0) return place;
+        best.slack = @max(best.slack, place.slack);
+        best.excess = @min(best.excess, place.excess);
+    }
+    return best;
+}
+
+pub fn alternativePosition(m: *const Model.Matrix, alternative: Model.Alternative, values: []const f64) AlternativePosition {
     if (alternative.literal) {
         const on: f64 = if (alternative.active) 1 else 0;
-        return @max(0, @abs(values[alternative.indicator] - on) - integrality_tolerance);
+        const distance = @abs(values[alternative.indicator] - on);
+        return .{ .slack = -distance, .excess = @max(0, distance - integrality_tolerance) };
     }
     var excess: f64 = 0;
     const inf = std.math.inf(f64);
+    var slack = inf;
     for (alternative.start..alternative.end, alternative.comparisons) |row, comparison| {
         const activity = alternative.statedActivity(m, row, values);
+        slack = @min(slack, if (comparison.upper) comparison.bound - activity else activity - comparison.bound);
         excess = @max(excess, position(activity, if (comparison.upper) -inf else comparison.bound, if (comparison.upper) comparison.bound else inf).excess);
     }
-    return excess;
+    return .{ .slack = slack, .excess = excess };
 }
 
 /// `d` is a reduced cost or row dual in minimization signs.
@@ -282,4 +326,13 @@ test "verification checks integrality and skips duals of integer models" {
     const fractional = try solution(gpa, &model, null, &.{3.5}, null, &.{0});
     try std.testing.expectEqual(@as(usize, 1), fractional.violations);
     try std.testing.expect(fractional.dual_violations == null);
+    variables[0].upper = 4;
+    const assignment = [_]f64{4.5};
+    const report = try solution(gpa, &model, null, &assignment, null, null);
+    const details = try failures(gpa, &model, &assignment);
+    defer gpa.free(details);
+    try std.testing.expectEqual(report.violations, details.len);
+    try std.testing.expectEqual(2, details.len);
+    try std.testing.expectEqual(.upper_bound, details[0].kind);
+    try std.testing.expectEqual(.integrality, details[1].kind);
 }

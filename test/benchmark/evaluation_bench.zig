@@ -66,7 +66,8 @@ fn ground(bench: *Bench, source: [:0]const u8, repetitions: usize) !Counts {
     for (model.roots) |root| requirements += @intFromBool(root.kind == .requirement);
     const counts: Counts = .{ .variables = model.variables.len, .requirements = requirements, .objectives = model.matrix.objectives.len, .rows = model.matrix.lower.len, .coefficients = model.matrix.values.len };
     const seconds = @as(f64, @floatFromInt(@max(total, 1))) / std.time.ns_per_s;
-    bench.report("throughput: {d:.0} constraints/s; {d} rows, {d} coefficients; affine forms={d}", .{ @as(f64, @floatFromInt(counts.requirements)) / seconds, counts.rows, model.matrix.values.len, grounding.form_offset.items.len });
+    bench.report("{d} rows, {d} coefficients; affine forms={d}", .{ counts.rows, model.matrix.values.len, grounding.form_offset.items.len });
+    bench.info("throughput: {d:.0} constraints/s", .{@as(f64, @floatFromInt(counts.requirements)) / seconds});
     return counts;
 }
 
@@ -115,49 +116,75 @@ fn run(comptime scenario: Scenario, comptime location: std.builtin.SourceLocatio
     try std.testing.expectEqual(@as(usize, if (scenario == .simple) 0 else 1), counts.objectives);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     variables=130000, constraints=1300000
-//     evaluation: 341.413 ms
-//     solver model build: 209.585 ms
-//     TOTAL grounding: 550.998 ms
-//     throughput: 2359353 constraints/s; 1300000 rows, 1300000 coefficients; affine forms=130001
 test "benchmark: grounding simple 1.3M constraints 130k variables" {
-    try run(.simple, @src());
-}
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     variables=400000, constraints=400000
-//     evaluation: 411.762 ms
-//     solver model build: 68.604 ms
-//     TOTAL grounding: 480.366 ms
-//     throughput: 832699 constraints/s; 400000 rows, 400000 coefficients; affine forms=1600001
-test "benchmark: grounding weighted 400k constraints 400k variables" {
-    try run(.weighted, @src());
-}
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     variables=1000000, constraints=100000
-//     evaluation: 464.228 ms
-//     solver model build: 54.948 ms
-//     TOTAL grounding: 519.176 ms
-//     throughput: 192613 constraints/s; 100000 rows, 1000000 coefficients; affine forms=1100002
-test "benchmark: grounding aggregate 100k constraints 1M variables" {
-    try run(.aggregate, @src());
+    try Bench.expect(@src(), benchGroundingSimple13MConstraints130kVariables,
+        \\variables=130000, constraints=1300000
+        \\evaluation: 321.480 ms
+        \\solver model build: 148.572 ms
+        \\TOTAL grounding: 470.052 ms
+        \\1300000 rows, 1300000 coefficients; affine forms=1
+    );
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     variables=250000, constraints=25000
-//     evaluation: 228.348 ms
-//     solver model build: 13.122 ms
-//     TOTAL grounding: 241.470 ms
-//     throughput: 103532 constraints/s; 25000 rows, 250000 coefficients; affine forms=275002
+fn benchGroundingSimple13MConstraints130kVariables(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try run(.simple, benchmark_site);
+}
+test "benchmark: grounding weighted 400k constraints 400k variables" {
+    try Bench.expect(@src(), benchGroundingWeighted400kConstraints400kVariables,
+        \\variables=400000, constraints=400000
+        \\evaluation: 341.927 ms
+        \\solver model build: 42.372 ms
+        \\TOTAL grounding: 384.299 ms
+        \\400000 rows, 400000 coefficients; affine forms=1200001
+    );
+}
+
+fn benchGroundingWeighted400kConstraints400kVariables(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try run(.weighted, benchmark_site);
+}
+test "benchmark: grounding aggregate 100k constraints 1M variables" {
+    try Bench.expect(@src(), benchGroundingAggregate100kConstraints1MVariables,
+        \\variables=1000000, constraints=100000
+        \\evaluation: 159.853 ms
+        \\solver model build: 37.209 ms
+        \\TOTAL grounding: 197.062 ms
+        \\100000 rows, 1000000 coefficients; affine forms=100002
+    );
+}
+
+fn benchGroundingAggregate100kConstraints1MVariables(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try run(.aggregate, benchmark_site);
+}
+
 test "benchmark: grounding aggregate over a join 25k constraints 250k variables" {
-    try run(.joined, @src());
+    try Bench.expect(@src(), benchGroundingAggregateOverAJoin25kConstraints250kVariables,
+        \\variables=250000, constraints=25000
+        \\evaluation: 104.433 ms
+        \\solver model build: 9.218 ms
+        \\TOTAL grounding: 113.651 ms
+        \\25000 rows, 250000 coefficients; affine forms=25002
+    );
+}
+
+fn benchGroundingAggregateOverAJoin25kConstraints250kVariables(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    try run(.joined, benchmark_site);
 }
 
 // Each correlated sum reads the group keys of the preceding stream, then
 // joins its result back to that stream. Opening both paths independently
 // doubles the work at each successive sum.
 test "benchmark: grounding sibling function aggregates" {
-    var bench: Bench = .init(@src());
+    try Bench.expect(@src(), benchGroundingSiblingFunctionAggregates,
+        \\repetitions=100
+        \\evaluation: 199.827 ms
+        \\solver model build: 6.446 ms
+        \\TOTAL grounding: 206.273 ms
+        \\100 rows, 1200 coefficients; affine forms=1101
+    );
+}
+
+fn benchGroundingSiblingFunctionAggregates(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const source =
         \\define group(g: i64) { g in 0..100 }
@@ -179,14 +206,18 @@ test "benchmark: grounding sibling function aggregates" {
     try std.testing.expectEqual(1200, counts.coefficients);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     repetitions=700
-//     evaluation: 512.868 ms
-//     solver model build: 90.174 ms
-//     TOTAL grounding: 603.042 ms
-//     throughput: 27 constraints/s; 24 rows, 60 coefficients; affine forms=81
 test "benchmark: grounding staffing" {
-    var bench: Bench = .init(@src());
+    try Bench.expect(@src(), benchGroundingStaffing,
+        \\repetitions=700
+        \\evaluation: 770.182 ms
+        \\solver model build: 41.860 ms
+        \\TOTAL grounding: 812.042 ms
+        \\24 rows, 60 coefficients; affine forms=54
+    );
+}
+
+fn benchGroundingStaffing(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const counts = try ground(&bench, @embedFile("staffing_example"), if (options.benchmark) 700 else 1);
     try std.testing.expectEqual(@as(usize, 27), counts.variables);
@@ -194,16 +225,20 @@ test "benchmark: grounding staffing" {
     try std.testing.expectEqual(@as(usize, 3), counts.objectives);
 }
 
-// Reference (2026-11-23, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, commit 1500699 + uncommitted changes):
-//     candidates=1000000
-//     workers=1000000, tasks=1000000, eligible pairs=999999
-//     evaluation: 452.362 ms
-//     solver model build: 28.342 ms
-//     TOTAL grounding: 480.704 ms
-//     throughput: 0 constraints/s; 0 rows, 0 coefficients; affine forms=1000000
 test "benchmark: grounding sparse staffing candidates" {
+    try Bench.expect(@src(), benchGroundingSparseStaffingCandidates,
+        \\candidates=1000000
+        \\workers=1000000, tasks=1000000, eligible pairs=999999
+        \\evaluation: 133.236 ms
+        \\solver model build: 23.580 ms
+        \\TOTAL grounding: 156.815 ms
+        \\0 rows, 0 coefficients; affine forms=1
+    );
+}
+
+fn benchGroundingSparseStaffingCandidates(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const a = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const count = bench.parameter("candidates", 20, 1_000_000);
     const source = try std.fmt.allocPrintSentinel(a, "define worker(w: i64) {{ w in 0..{d} }} define task(t: i64) {{ t in 0..{d} }} " ++
@@ -217,16 +252,20 @@ test "benchmark: grounding sparse staffing candidates" {
     try std.testing.expectEqual(count - 1, counts.variables);
 }
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, uncommitted changes):
-//     keys=1000000
-//     keys=1000000, instances=500000
-//     evaluation: 432.787 ms
-//     solver model build: 67.648 ms
-//     TOTAL grounding: 500.435 ms
-//     throughput: 999131 constraints/s; 500000 rows, 500000 coefficients; affine forms=1000001
 test "benchmark: grounding a requirement whose domain is a join" {
+    try Bench.expect(@src(), benchGroundingARequirementWhoseDomainIsAJoin,
+        \\keys=1000000
+        \\keys=1000000, instances=500000
+        \\evaluation: 193.386 ms
+        \\solver model build: 59.688 ms
+        \\TOTAL grounding: 253.075 ms
+        \\500000 rows, 500000 coefficients; affine forms=1
+    );
+}
+
+fn benchGroundingARequirementWhoseDomainIsAJoin(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const a = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     const count = bench.parameter("keys", 40, 1_000_000);
     // The stated domain joins `demand` with `eligible`, which holds half of its keys.
@@ -244,8 +283,19 @@ test "benchmark: grounding a requirement whose domain is a join" {
 // (400k disjunctive instances, 1.2M rows) evaluation took about 0.5 s and the
 // solver model build 0.2 s on an Apple Silicon laptop (2026-11-29).
 test "benchmark: disjunctions ground to big-M rows" {
+    try Bench.expect(@src(), benchDisjunctionsGroundToBigMRows,
+        \\jobs=200000
+        \\jobs=200000
+        \\evaluation: 415.244 ms
+        \\solver model build: 193.036 ms
+        \\TOTAL grounding: 608.279 ms
+        \\1199997 rows, 2799992 coefficients; affine forms=400000
+    );
+}
+
+fn benchDisjunctionsGroundToBigMRows(comptime benchmark_site: std.builtin.SourceLocation) !void {
     const gpa = std.testing.allocator;
-    var bench: Bench = .init(@src());
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     // Disjunctive scheduling on a chain of neighbors: each pair of jobs in
     // one order or the other (two alternatives with a big-M row each), and

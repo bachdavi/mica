@@ -1,6 +1,7 @@
 // The playground: an editor for one Mica file, run by mica.wasm in a worker
 // (`mica run --jsonl`), with each output as a table.
 import { highlight } from "./highlight.js";
+import examples from "./examples.js";
 
 const $ = (id) => document.getElementById(id);
 const source = $("source");
@@ -12,6 +13,18 @@ const runButton = $("run");
 const status = $("status");
 const outputs = $("outputs");
 const log = $("log");
+const compact = matchMedia("(max-width: 52rem)");
+
+function showPane(view) {
+  $("panes").dataset.view = view;
+  $("show-model").setAttribute("aria-pressed", String(view === "model"));
+  $("show-results").setAttribute("aria-pressed", String(view === "results"));
+  if (view === "model") syncScroll();
+}
+
+$("show-model").addEventListener("click", () => showPane("model"));
+$("show-results").addEventListener("click", () => showPane("results"));
+compact.addEventListener("change", () => showPane("model"));
 
 // Editor
 
@@ -63,6 +76,7 @@ source.addEventListener("keydown", (event) => {
 
 function setSource(text) {
   source.value = text;
+  source.scrollTop = source.scrollLeft = 0;
   render();
 }
 
@@ -105,6 +119,7 @@ function setStatus(text, failed = false) {
 async function run() {
   if (source.readOnly) return;
   if (pending) return stop();
+  if (compact.matches) source.blur();
   setRunning(true);
   setStatus("Solving…");
   const args = ["run", "--jsonl"];
@@ -125,13 +140,14 @@ function stop() {
   pending = null;
   worker.terminate();
   startWorker();
-  resolve({ code: -1, stdout: "", stderr: "Stopped.\n", ms: 0 });
+  resolve({ code: -1, stdout: "", stderr: "Stopped.\n", ms: 0, stopped: true });
 }
 
 async function format() {
   if (pending) return;
   const result = await mica(["fmt", "--stdin"], { stdin: source.value });
   if (result.code === 0) {
+    showPane("model");
     source.focus();
     source.select();
     insert(result.stdout);
@@ -158,14 +174,20 @@ function resetObjectives() {
 
 // Results
 
-function show({ code, stdout, stderr, ms }) {
+function show({ code, stdout, stderr, ms, stopped }) {
   log.textContent = stderr.trim();
   const summary = stderr.match(/^Status: (.*)$/m)?.[1];
   const value = stderr.match(/^Objective value: (.*)$/m)?.[1];
   const time = ms ? ` · ${Math.round(ms)} ms` : "";
-  if (code === 0) setStatus(`${summary ?? "Done"}${value ? ` · objective ${value}` : ""}${time}`);
+  const failedCheck = /^Solution: warning: verification failed\./m.test(stderr);
+  const warnings = stderr.match(/^Solver warnings: (\d+)/m)?.[1];
+  const diagnostic = failedCheck ? " · verification failed" : warnings ? ` · solver warnings: ${warnings}` : "";
+  if (failedCheck || warnings || code !== 0) $("log-section").open = true;
+  if (code === 0) setStatus(`${summary ?? "Done"}${diagnostic}${value ? ` · objective ${value}` : ""}${time}`, failedCheck);
   else setStatus(`${summary ?? (code === -1 ? "Stopped" : "Failed")}${time}`, true);
   renderOutputs(stdout);
+  $("results").scrollTop = 0;
+  if (compact.matches && !stopped) showPane("results");
 }
 
 /// The JSON lines of `mica run --jsonl`, grouped by output in order.
@@ -279,37 +301,25 @@ function saveEdit() {
   localStorage.setItem(selectionKey, draft.value);
 }
 
-async function exampleFile(file) {
-  const response = await fetch(new URL(`examples/${file}`, import.meta.url), { cache: "no-cache" });
-  if (!response.ok) throw new Error(`Cannot load ${file}: ${response.status}`);
-  return response;
-}
-
-async function loadExample() {
+function loadExample() {
   const name = exampleSelect.value;
-  setLoading(true);
   try {
     let text;
     if (name === "draft") text = localStorage.getItem(draftKey);
     else if (name === "previous") text = previous;
     else if (name === "shared") text = fromBase64(shared);
-    else text = await (await exampleFile(`${name}.mica`)).text();
+    else text = examples[name];
     resetObjectives();
+    showPane("model");
     setSource(text);
     if (name !== "shared") localStorage.setItem(selectionKey, name);
-    outputs.replaceChildren();
+    outputs.innerHTML = `<p class="empty">Run the model to see results.</p>`;
+    $("results").scrollTop = 0;
     log.textContent = "";
     setStatus("Ready: Run or Ctrl+Enter.");
   } catch (error) {
     setStatus(error.message, true);
-  } finally {
-    setLoading(false);
   }
-}
-
-function setLoading(loading) {
-  source.readOnly = loading;
-  for (const control of [exampleSelect, runButton, $("format"), $("share")]) control.disabled = loading;
 }
 
 exampleSelect.addEventListener("change", loadExample);
@@ -324,14 +334,8 @@ runButton.addEventListener("click", run);
 $("format").addEventListener("click", format);
 
 startWorker();
-setLoading(true);
-try {
-  const names = await (await exampleFile("index.json")).json();
-  for (const name of names) {
-    exampleSelect.append(new Option(name[0].toUpperCase() + name.slice(1).replaceAll("_", " "), name));
-  }
-} catch (error) {
-  setStatus(error.message, true);
+for (const name of Object.keys(examples)) {
+  exampleSelect.append(new Option(name[0].toUpperCase() + name.slice(1).replaceAll("_", " "), name));
 }
 // The old editor saved even untouched models. Keep that text available
 // without letting an outdated starter override the current example.
@@ -340,5 +344,4 @@ if (localStorage.getItem(draftKey) !== null) exampleSelect.append(draft);
 if (shared) exampleSelect.append(new Option("Shared model", "shared"));
 exampleSelect.value = shared ? "shared" : localStorage.getItem(selectionKey) ?? "first_model";
 if (!exampleSelect.value) exampleSelect.selectedIndex = 0;
-if (exampleSelect.value) await loadExample();
-else setLoading(false);
+loadExample();

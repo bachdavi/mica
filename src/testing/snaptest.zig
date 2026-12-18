@@ -68,6 +68,14 @@ const Snap = struct {
             return error.SnapDiff;
         }
 
+        try snapshot.rewrite(got);
+        return error.SnapUpdated;
+    }
+
+    /// Explicit updates (also used by the benchmark runner) share the
+    /// moved-source guard and the line offsets of earlier edits.
+    pub fn rewrite(snapshot: *const Snap, got: []const u8) !void {
+        if (std.mem.eql(u8, got, snapshot.text)) return;
         var arena_instance = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena_instance.deinit();
 
@@ -82,7 +90,7 @@ const Snap = struct {
         var file_text_updated = try std.ArrayList(u8).initCapacity(arena, file_text.len);
 
         const line_zero_based = shifted(snapshot.location) - 1;
-        const range = snap_range(file_text, line_zero_based);
+        const range = snap_range(file_text, line_zero_based) orelse return error.SnapMoved;
 
         const snapshot_prefix = file_text[0..range.start];
         const snapshot_text = file_text[range.start..range.end];
@@ -111,7 +119,6 @@ const Snap = struct {
 
         record(snapshot.location, @as(i64, @intCast(std.mem.count(u8, got, "\n") + 1)) - @as(i64, @intCast(std.mem.count(u8, snapshot_text, "\n"))));
         std.debug.print("Updated {s}\n", .{file_path_relative});
-        return error.SnapUpdated;
     }
 };
 /// Lines added (or removed) by updates earlier in this run, in the lines the
@@ -196,21 +203,21 @@ const Range = struct { start: usize, end: usize };
 /// While we expect to find a snapshot after a given line, this is not guaranteed (the file could
 /// have been modified between compilation and running the test), but should be rare enough to
 /// just fail with an assertion.
-fn snap_range(text: []const u8, src_line: u32) Range {
+fn snap_range(text: []const u8, src_line: u32) ?Range {
     var offset: usize = 0;
     var line_number: u32 = 0;
 
     var lines = std.mem.splitScalar(u8, text, '\n');
     const snap_start = while (lines.next()) |line| : (line_number += 1) {
         if (line_number == src_line) {
-            assert(std.mem.indexOf(u8, line, "@src()") != null);
+            if (std.mem.indexOf(u8, line, "@src()") == null) return null;
         }
         if (line_number == src_line + 1) {
-            assert(is_multiline_string(line));
+            if (!is_multiline_string(line)) return null;
             break offset;
         }
         offset += line.len + 1; // 1 for \n
-    } else unreachable;
+    } else return null;
 
     lines = std.mem.splitScalar(u8, text[snap_start..], '\n');
     const snap_end = while (lines.next()) |line| {
@@ -218,7 +225,7 @@ fn snap_range(text: []const u8, src_line: u32) Range {
             break offset;
         }
         offset += line.len + 1; // 1 for \n
-    } else unreachable;
+    } else return null;
 
     return Range{ .start = snap_start, .end = snap_end };
 }

@@ -129,33 +129,39 @@ fn lookups(bench: *Bench, comptime key: types.Type) !void {
     bench.timing("hash join (build + probe)", hash_ns);
     bench.timing("binary search", search_ns);
     bench.timing("dense position", dense_ns);
-    bench.report("ns per reference: hash join {d:.1}, binary search {d:.1}, dense position {d:.1}", .{ nsPerRow(hash_ns, count), nsPerRow(search_ns, count), nsPerRow(dense_ns, count) });
+    bench.info("ns per reference: hash join {d:.1}, binary search {d:.1}, dense position {d:.1}", .{ nsPerRow(hash_ns, count), nsPerRow(search_ns, count), nsPerRow(dense_ns, count) });
 }
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=500000
-//     references=2000000
-//     hash: 999000000
-//     hash join (build + probe): 41.526 ms
-//     binary search: 137.302 ms
-//     dense position: 1.714 ms
-//     ns per reference: hash join 20.8, binary search 68.7, dense position 0.9
 test "benchmark: key lookup of an integer entity key" {
-    var bench: Bench = .init(@src());
+    try Bench.expect(@src(), benchKeyLookupOfAnIntegerEntityKey,
+        \\rows=500000
+        \\references=2000000
+        \\hash: 999000000
+        \\hash join (build + probe): 32.446 ms
+        \\binary search: 133.614 ms
+        \\dense position: 1.879 ms
+    );
+}
+
+fn benchKeyLookupOfAnIntegerEntityKey(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     try lookups(&bench, .i64);
 }
 
-// Reference (2026-11-28, Apple M2 Max (Mac14,5, 12 cores, 64 GiB), macOS 26.7.1, Zig 0.17.0, ReleaseFast, initial uncommitted tree):
-//     rows=500000
-//     references=2000000
-//     hash: 999000000
-//     hash join (build + probe): 132.362 ms
-//     binary search: 616.629 ms
-//     dense position: 1.715 ms
-//     ns per reference: hash join 66.2, binary search 308.3, dense position 0.9
 test "benchmark: key lookup of a string entity key" {
-    var bench: Bench = .init(@src());
+    try Bench.expect(@src(), benchKeyLookupOfAStringEntityKey,
+        \\rows=500000
+        \\references=2000000
+        \\hash: 999000000
+        \\hash join (build + probe): 123.883 ms
+        \\binary search: 611.417 ms
+        \\dense position: 1.978 ms
+    );
+}
+
+fn benchKeyLookupOfAStringEntityKey(comptime benchmark_site: std.builtin.SourceLocation) !void {
+    var bench: Bench = .init(benchmark_site);
     defer bench.deinit();
     try lookups(&bench, .string);
 }
